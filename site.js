@@ -28,9 +28,11 @@
   // Copy buttons
   if (navigator.clipboard) {
     for (const box of all(".code:not(.printed)")) {
+      const bar = box.querySelector(".bar");
+      if (!bar) continue;
       const button = make("button", "copy", words.copy);
       button.type = "button";
-      box.querySelector(".bar").append(button);
+      bar.append(button);
       button.addEventListener("click", async () => {
         await navigator.clipboard.writeText(box.querySelector("pre").textContent.trimEnd() + "\n");
         button.textContent = words.copied;
@@ -39,7 +41,7 @@
     }
   }
 
-  // Things that appear on scroll, and demos that start when they are seen
+  // Demos start when they are seen
   const seen = (what, share, then) => {
     const watch = new IntersectionObserver((list) => {
       for (const one of list) if (one.isIntersecting) { watch.unobserve(one.target); then(one.target); }
@@ -68,7 +70,7 @@
     demo.classList.remove("done");
     for (const e of all(".on, .cur", demo)) e.classList.remove("on", "cur");
     (async () => {
-      await wait(450);
+      await wait(600);
       for (const step of steps) {
         const typed = step.classList.contains("type");
         if (typed) step.chars ||= letters(step);
@@ -79,9 +81,9 @@
             last?.classList.remove("cur");
             ch.classList.add("on", "cur");
             last = ch;
-            if (ch.textContent !== " ") await wait(30);
+            if (ch.textContent !== " ") await wait(34);
           }
-          await wait(260);
+          await wait(380);
           last?.classList.remove("cur");
         } else {
           await wait(step.dataset.wait || 0);
@@ -92,23 +94,14 @@
   };
 
   if (root.classList.contains("anim")) {
-    seen(all(".rise"), 0.05, (e) => e.classList.add("in"));
     const demos = all(".demo");
-    seen(demos, 0.1, play);
+    seen(demos, 0.25, play);
     for (const demo of demos) {
       const controls = make("div", "controls");
       const again = make("button", "control", words.replay);
       again.type = "button";
       again.addEventListener("click", () => play(demo));
       controls.append(again);
-      if (demo.closest(".hero")) {
-        const hold = make("button", "control", words.hold);
-        hold.type = "button";
-        hold.addEventListener("click", () => {
-          hold.textContent = root.classList.toggle("still") ? words.move : words.hold;
-        });
-        controls.append(hold);
-      }
       demo.querySelector("figcaption").append(controls);
     }
   }
@@ -141,6 +134,13 @@
     show(systems[hints.startsWith("win") ? 2 : /linux|x11/.test(hints) ? 1 : 0]);
     linked();
     addEventListener("hashchange", linked);
+  }
+
+  // Docs: the page that is open is in sight in a long list of chapters
+  for (const a of all('aside.side a[aria-current="page"]')) {
+    const list = a.closest("aside");
+    const at = a.getBoundingClientRect(), box = list.getBoundingClientRect();
+    if (at.bottom > box.bottom || at.top < box.top) list.scrollTop += at.top - box.top - box.height / 3;
   }
 
   // Docs: which section is being read
