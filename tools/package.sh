@@ -2,7 +2,7 @@
 # tools/package.sh [<out dir>]: builds `zex` for this machine and packs it.
 #
 # Makes <out dir>/zex-<version>-<os>-<arch>.tar.gz and the same name with `.sha256` (default: target/package).
-# In the archive, one folder: `zex`, `GETTING-STARTED.md` (and `.vi.md` if there is one), `examples/`, `LICENSE`, `THIRD-PARTY.md`, and
+# In the archive, one folder: `zex`, `GETTING-STARTED.md` (and `.vi.md` if there is one), `examples/`, `LICENSE`, `THIRD-PARTY.md` (which is tools/package-notices.md), and
 # `licenses/` with the notices of the Rust standard library, which is inside `zex`. Only committed files are packed, and the tree must be clean. It downloads and publishes nothing.
 # Try the result with `python3 tools/test-package.py <archive>`.
 #
@@ -43,7 +43,7 @@ case $(uname -m) in
   *) die "no package for $(uname -m)" ;;
 esac
 
-for f in LICENSE THIRD-PARTY.md; do
+for f in LICENSE tools/package-notices.md; do
   [ -s "$f" ] || die "there is no $f: a package must have it"
 done
 # The notices must come from the Rust that builds `zex`.
@@ -76,7 +76,7 @@ if [ $os = linux ]; then
 fi
 
 # The notices must name every library that Rust links into a program, even if `zex` shows no trace of it. Libraries
-# that the file leaves out are in THIRD-PARTY.md, with their notices.
+# that the file leaves out are in tools/package-notices.md, with their notices.
 libraries=0
 for lib in "$(rustc --print target-libdir)"/lib*.rlib; do
   lib=${lib##*/lib}
@@ -87,8 +87,8 @@ for lib in "$(rustc --print target-libdir)"/lib*.rlib; do
     rustc_std_workspace_* | std | std_detect | sysroot | test | unwind) continue ;;
   esac
   if [ $kind = html ]; then named="<h3>[^<]* (${lib}|${lib//_/-})-[0-9]"; else named="^(Files:)? +vendor/(${lib}|${lib//_/-})-[0-9*]"; fi
-  grep -qE "$named" "$rust" || grep -qxE "### (${lib}|${lib//_/-})" THIRD-PARTY.md ||
-    die "no notice for $lib, a library inside the Rust library: put it in THIRD-PARTY.md"
+  grep -qE "$named" "$rust" || grep -qxE "### (${lib}|${lib//_/-})" tools/package-notices.md ||
+    die "no notice for $lib, a library inside the Rust library: put it in tools/package-notices.md"
   libraries=$((libraries + 1))
 done
 [ $libraries -gt 0 ] || die "found no library of Rust in $(rustc --print target-libdir)"
@@ -121,7 +121,8 @@ git -c tar.umask=022 archive HEAD examples | tar -xf - -C "$work/$name"
 install -m 755 target/release/zex "$work/$name/zex"
 install -m 644 docs/GETTING-STARTED.md "$work/$name/"
 [ ! -f docs/GETTING-STARTED.vi.md ] || install -m 644 docs/GETTING-STARTED.vi.md "$work/$name/"
-install -m 644 LICENSE THIRD-PARTY.md "$work/$name/"
+install -m 644 LICENSE "$work/$name/"
+install -m 644 tools/package-notices.md "$work/$name/THIRD-PARTY.md"
 install -d -m 755 "$work/$name/licenses"
 install -m 644 "$rust" "$work/$name/licenses/rust-standard-library.$kind"
 [ -z "$apache" ] || install -m 644 "$apache" "$work/$name/licenses/Apache-2.0.txt"

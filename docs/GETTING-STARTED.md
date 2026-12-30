@@ -344,6 +344,7 @@ git. `zex explain E0906` lists the standard library modules. The known limits of
 Not in this version: an HTTP server or client, TLS, cryptography and database drivers. When a program uses something
 that isn't there yet, the compiler mostly reports an `E09xx` error.
 
-Zex's license is in `LICENSE`, third-party licenses in `THIRD-PARTY.md`.
+Zex's license is in `LICENSE`. A package also has `THIRD-PARTY.md` and `licenses/`, with the notices of what is inside its
+`zex` program.
 
 To uninstall Zex, delete the folder you unpacked, `~/.zex` (the cache), and the `export` line if you added one.

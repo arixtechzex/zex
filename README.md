@@ -286,4 +286,4 @@ Section numbers in source comments (`§n`, `spec §n`) refer to the language spe
 ## License
 
 MIT, with an additional permission: programs you build with Zex may be distributed without its copyright notice. See
-[LICENSE](LICENSE). Third-party code and data are listed in [THIRD-PARTY.md](THIRD-PARTY.md).
+[LICENSE](LICENSE).

@@ -1,7 +1,7 @@
 # Third-party code and data
 
-Zex is under the MIT license, see [LICENSE](LICENSE). This file lists the parts that build on other people's work: where
-they come from, their licenses, and the notices that must go with them.
+Zex is under the MIT license, see `LICENSE`. This file goes into every package as `THIRD-PARTY.md`. It lists the parts of
+a package that build on other people's work: where they come from, their licenses, and the notices that must go with them.
 
 The compiler uses no external crates: `Cargo.lock` only lists the crates of Zex.
 
