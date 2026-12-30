@@ -397,6 +397,25 @@ message then usually says the compiler has an error, and that's so. Nothing is b
 
   fc main() { print("{ROLL} {ROLL}") }
   ```
+
+- **A time limit in the middle of a line loses the part that had already come.** When `time.timeout` or a cancellation
+  stops `io.read_line` while a line has only arrived in part, that part is dropped without an error, and the next
+  `io.read_line` returns the rest as if it were a whole line. `BufReader.read_line` does the same, and by its code so
+  does `read_until`. It mostly concerns pipes and connections, because a terminal sends whole lines. After a time limit, treat
+  the input as broken: stop reading from it, or close the connection. A fix for `io.read_line` comes after 0.1.0. Tried on
+  2026-12-30 on macOS, debug and release. To see it, put this in `line.zex`, run `zex build line.zex`, and then
+  `(printf 'ab'; sleep 1; printf 'c\n') | target/debug/line`. It prints `timed out` and `c`; the `ab` is gone:
+
+  ```zex
+  import std.io
+  import std.time
+
+  fc main() {
+      fix first = time.timeout(300ms, fc(): str! { io.read_line() else "the end" }) else { err.message() }
+      print(first)
+      print(io.read_line() else "the end")
+  }
+  ```
 - **Removing an entry from a `Map` or `Set` costs more than it used to.** Lookups, inserts and iteration no longer slow
   down with what was removed earlier; the price is a fixed amount of work per removal. When the author of the change tried
   it, removals took longer, more so in small maps than in large ones, and so did iterating over or `clear`ing a map that
