@@ -207,7 +207,7 @@
   // Error codes: filter
   const filter = document.querySelector(".filter");
   if (filter) {
-    const label = make("label", "", "Filter by code or words");
+    const label = make("label", "", words.filter);
     const input = make("input");
     const count = make("p");
     input.type = "search";
@@ -225,7 +225,7 @@
         shown += yes;
       }
       for (const g of groups) g.hidden = !g.querySelector("li:not([hidden])");
-      count.textContent = `${shown} of ${entries.length} codes`;
+      count.textContent = `${shown} / ${entries.length}`;
     };
     input.addEventListener("input", apply);
     apply();
