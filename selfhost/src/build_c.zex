@@ -1,0 +1,1048 @@
+// Turns the C files of a program into an executable with the machine's C compiler
+// (spec §39.2). Port of `Options`, and `generate` to `each`, in zex_build's `lib.rs`.
+//
+// Generated C goes to `<profile>/gen.c/<name>.<which program>/`, and the executable is
+// linked there. Object files are named by a hash of everything that went into them, so
+// only what changed is recompiled, and concurrent builds can share them.
+//
+// The options are in `options.zex`, ownership of the directory is in `outdir.zex`, and
+// what happens to the program is in `exe.zex`. Not here: the pages of `[ui]`
+// (`ui.rs`), which arrive as the C file generated from them, and `--pgo`
+// (`measured.rs`).
+
+import std.mem
+import std.text.{StrBuilder}
+
+import app.embed
+import app.kept
+import app.names
+import app.objects
+import app.objects.{Header, Headers, Shared, Source}
+pub import app.options.{CCode, Options, Pages, Program, Trouble}
+import app.options.{GEN_C, LINK, LOCK, OS_C, RT_C, RT_H, TOOL_DEPS, TOOL_OUT, io_err}
+import app.outdir
+import app.paths
+import app.sys
+import app.sys.{File, IoError, Ran, Running}
+import app.target
+import app.target.{Cc, Cmd, Native, Runs}
+import app.times
+import app.trust
+
+// ------------------------------------------------------------- what to build
+
+/// The result of a build.
+pub type Linked {
+    /// The `kept.file_id` of the executable, which is at `Options.made`.
+    pub id: str
+    /// The C files of the packages that went into it, along with what they include, and the bytes
+    /// of each.
+    pub read: [(str, bytes)]
+    /// The other headers that were read, with their hashes; `none` if that is not known for every
+    /// object.
+    pub heard: [Header]?
+}
+
+// ------------------------------------------------- files that zex wrote itself
+
+/// Writes a file unless it already has this text and only this user can write to it (`read_own`).
+/// Uses a new file and a rename, so a link there is replaced and never written through.
+fc write(p: str, text: str) ! Trouble {
+    fix now = read_own(p)
+    if now != none && now == text.to_bytes() { return }
+    trust.put(p, text.to_bytes()) else { fail io_err("write", p, err) }
+}
+
+/// The bytes of a file zex wrote to a cache, provided that only this user can write to it, as for
+/// `ZEX_HOME` (`trust.trusted_file`). If another user owns it or others can write to it, it is
+/// treated as missing, and a line says that zex creates it again.
+pub fc read_own(p: str): bytes? {
+    var f = trust.open_nofollow(p, sys.READ) else { return none }
+    fix m = f.metadata() else { return none }
+    fix why = trust.judge(m, false, trust.is_me)
+    if why != none {
+        not_own(p, why)
+        return none
+    }
+    f.read_to_end() else { return none }
+}
+
+/// Whether a file zex wrote to a cache exists and only this user can write to it.
+pub fc own_file(p: str): bool {
+    fix why = trust.trusted_file(p) else { return true }
+    not_own(p, why)
+    false
+}
+
+/// Says that zex recreates a file that someone else could have written.
+fc not_own(p: str, why: trust.Distrust) {
+    if why.is_security() { eprint("zex makes `{sys.shown(p)}` again: {why.message()}") }
+}
+
+/// Whether an object exists as a regular file that only this user can write to (`own_file`). A link
+/// in its place is removed, and the object is built again.
+fc have(obj: str): bool {
+    fix m = sys.link_metadata(obj) else { return false }
+    if m.is_link() {
+        sys.remove(obj) else {}
+        return false
+    }
+    m.is_file() && own_file(obj)
+}
+
+fc make_dirs(d: str) ! Trouble {
+    trust.make_dirs(d, trust.DIR_MODE) else { fail io_err("create", d, err) }
+}
+
+/// A directory from `trust.tool_dir` for a single call of a tool that writes a file zex reads or
+/// links. The tool writes `out` (and what it read, `deps`) there, where nobody else can open
+/// them, even in a `gen.o/` that others can enter. When the tool is done, `finish` sets the mode
+/// on the open file, hashes it, and renames it into place. The directory is removed when this is
+/// dropped.
+type ToolDir: Drop {
+    dir: str
+
+    /// Where the tool writes its output.
+    fc out(self): str { paths.join(self.dir, TOOL_OUT) }
+
+    /// Where the C compiler lists what it read (`-MF`).
+    fc deps(self): str { paths.join(self.dir, TOOL_DEPS) }
+
+    /// Gives the tool's output the mode of a cache file (`fchmod`), hashes it and renames it to
+    /// `dest`. Returns the hash of what was renamed.
+    fc finish(self, dest: str): str ! Trouble {
+        trust.own_mode(self.out(), trust.FILE_MODE) else { fail io_err("write", dest, err) }
+        fix b = read_own(self.out()) else {
+            fail Trouble.Env(what: "`{sys.shown(self.out())}` is not what the tool wrote")
+        }
+        sys.rename(self.out(), dest) else { fail io_err("write", dest, err) }
+        kept.hash(b)
+    }
+
+    /// `finish` for a program. Returns its identity (`kept.file_id`), since its hash isn't needed.
+    fc finish_program(self, dest: str): str ! Trouble {
+        trust.own_mode(self.out(), trust.EXE_MODE) else { fail io_err("write", dest, err) }
+        fix id = kept.file_id(self.out()) else ""
+        sys.rename(self.out(), dest) else { fail io_err("write", dest, err) }
+        id
+    }
+
+    fc drop(mut self) {
+        // Created by zex with mode 0700, so it only contains what the tool wrote.
+        sys.remove_all(self.dir) else {}
+    }
+}
+
+/// For a file that will be moved to `dest`, in the same directory.
+fc tool_dir(dest: str): ToolDir ! Trouble {
+    fix dir = trust.tool_dir(dest) else { fail io_err("create", dest, err) }
+    ToolDir(dir: dir)
+}
+
+/// Waits until no other `zex` holds the lock. It is released with the file, and at the latest when
+/// the process ends. `none` where files have no locks.
+fc held(p: str): File? {
+    fix f = trust.lock_file(p) else { return none }
+    f.lock() else { return none }
+    f
+}
+
+// ------------------------------------------------------------ running a tool
+
+/// A running command, or its result if it did not have to run.
+type Step {
+    | Going(r: Running)
+    | Over(r: Ran)
+}
+
+fc begin(runs: Runs, c: Cmd): Step ! Trouble {
+    fix r = runs.instead(c)
+    if r != none { return Step.Over(r: own r) }
+    fix going = sys.start(c.program, c.args, c.env, c.dir) else { fail cannot_run(err) }
+    Step.Going(r: own going)
+}
+
+fc cannot_run(e: IoError): Trouble { Trouble.Env(what: "cannot run the C compiler: {e.message()}") }
+
+/// Waits for it to end; an error says what it was about.
+fc end(own s: Step, about: str): Ran ! Trouble {
+    match own s {
+        Over(r) -> try checked(own r, about)
+        Going(g) -> {
+            var going = own g
+            fix r = going.finish() else { fail cannot_run(err) }
+            try checked(own r, about)
+        }
+    }
+}
+
+fc checked(own r: Ran, about: str): Ran ! Trouble {
+    if !r.ok() { fail Trouble.Internal(file: about, output: kept.lossy(r.err)) }
+    r
+}
+
+/// Runs the C compiler and returns its output.
+fc run(runs: Runs, c: Cmd, about: str): Ran ! Trouble {
+    fix s = try begin(runs, c)
+    try end(own s, about)
+}
+
+// ----------------------------------------------------------- flags and probes
+
+/// The flags for compiling the runtime and the generated code, except for the stack probes. The
+/// mode comes first, so that `ZEX_CFLAGS=-O1` sets the level, then the user's flags, then those the
+/// generated code depends on, so that no user flag undoes them. `a * b + c` rounds twice on every
+/// machine.
+pub fc c_flags(cc: shared Cc, release: bool, user: [str]): [str] {
+    var flags = cc.mode_flags(release)
+    loop f in for_compiling(user) { flags.push(f) }
+    loop f in ["-std=c11", "-fexceptions", "-fno-strict-aliasing", "-ffp-contract=off"] {
+        flags.push(f)
+    }
+    flags
+}
+
+/// The user's flags without `-pie`, which is only for linking: when compiling it causes a warning,
+/// and with `-Werror` an error.
+fc for_compiling(user: [str]): [str] { user.filter(fc(f) { f != "-pie" }) }
+
+/// The C compiler flag for stack probes, once it is known to work with `flags`, the build's other
+/// flags. This is checked once per compiler, target and flags, and remembered next to the objects.
+/// The file holds the whole key, which is compared in full: a file with the right name but other
+/// text proves nothing, and the check runs again. It only counts if zex may reuse the contents of
+/// the output directory (`reuse`).
+fc probes(o: Options, cc: shared Cc, flags: [str], reuse: bool): str ! Trouble {
+    fix on_off = target.probe_flags(o.target)
+    fix key = probe_key(cc, flags, on_off)
+    fix stamp = paths.join(o.objects(), "{kept.two(key.to_bytes())}.probes.txt")
+    if !(reuse && same_bytes(read_own(stamp), key)) {
+        target.try_probes(cc, flags, on_off, o.runs) else { fail blame(err.text, cc, o) }
+        try write(stamp, key)
+    }
+    on_off[0]
+}
+
+fc same_bytes(b: bytes?, s: str): bool { if b == none { false } else { b == s.to_bytes() } }
+
+/// What the result of the probe check depends on: the compiler, its version, the toolchain behind
+/// it (its file, and on macOS `SDKROOT` and `DEVELOPER_DIR`), the flags of the build, and the flags
+/// that turn probing on and off.
+fc probe_key(cc: shared Cc, flags: [str], on_off: [str; 2]): str {
+    fix who = "{cc.shown()}\n{cc.which()}\n{cc.version}\n{kept.env_text()}"
+    "{who}{cc.toolchain()}{flags.join(" ")}\n{on_off[0]}\n{on_off[1]}\n"
+}
+
+/// Says which user flag is at fault if the probe check fails with the flags of `o` but passes
+/// without them: a warning name the C compiler doesn't know, or a processor or sanitizer it doesn't
+/// have.
+fc blame(all: str, cc: shared Cc, o: Options): Trouble {
+    if o.cflags.is_empty() || fault_of(cc, o, []) != none { return Trouble.NoProbes(why: all) }
+    loop f in o.cflags {
+        fix why = fault_of(cc, o, [f])
+        if why != none { return Trouble.Flag(flag: f, why: why) }
+    }
+    Trouble.Flag(flag: o.cflags.join(" "), why: all)
+}
+
+/// What the probe check reports with the user's flags `user`.
+fc fault_of(cc: shared Cc, o: Options, user: [str]): str? {
+    fix flags = c_flags(cc, o.release, user)
+    target.try_probes(cc, flags, target.probe_flags(o.target), o.runs) else { return err.text }
+    none
+}
+
+// --------------------------------------------------------------- the C files
+
+/// Common to all ways of building a program.
+type Made {
+    cc: shared Cc
+    /// The generated C files.
+    files: [Source]
+    /// How they are compiled; the stack probe flag comes last.
+    flags: [str]
+    /// As long as this exists, no other build of the same program writes the files. The source may
+    /// be edited between two builds, and the C compiler would read one build's files for the
+    /// other's objects.
+    held: File?
+    /// The native code of library modules used by the program. Their headers have been written, and
+    /// the C files of their apps are among `files`.
+    native: [Native]
+    /// Whether the contents of the output directory may be reused (`own_target`).
+    reuse: bool
+}
+
+/// Creates the directories for the C files, and finds the compiler and its flags.
+fc generate(p: Program, o: Options): Made ! Trouble {
+    var files = p.files.clone()
+    // Files and processes: few programs need them.
+    if files.each().any(fc(f) { f.text.contains("zx_os_") }) {
+        files.push(Source(name: OS_C, text: embed.OS_C))
+    }
+    files.push(Source(name: RT_C, text: embed.RT_C))
+    fix native = target.natives(p.lib_functions)
+    loop n in native {
+        if !target.for_target(n, o.target) {
+            fail Trouble.Unsupported(what: "`{n.module}` can be built only for {n.os} for now")
+        }
+        match o.ui {
+            Text(c) -> files.push(Source(name: n.app, text: c))
+            Bad(code, message) -> fail Trouble.Ui(code: code, what: message)
+            No -> fail Trouble.Ui(
+                code: "E1450",
+                what: "a program that uses `{n.module}` needs `[ui]` with `dir` in `zex.toml`: the directory of its pages",
+            )
+        }
+    }
+    fix at = sys.clock()
+    fix cc = target.cc_for(o.target, o.release) else {
+        fail Trouble.Env(what: "{err.text}; see `zex doctor`")
+    }
+    times.say("find the C compiler", at)
+
+    fix reuse = try outdir.own_target(o)
+    try make_dirs(o.top())
+    try make_dirs(o.gen_dir())
+    try make_dirs(o.objects())
+    // Only use names that zex also removes.
+    loop f in files {
+        if !generated(f.name) {
+            fail Trouble.Internal(
+                file: paths.join(o.gen_dir(), f.name),
+                output: "zex does not know this name of a generated file again",
+            )
+        }
+    }
+    fix lock = held(paths.join(o.gen_dir(), LOCK))
+    try write(paths.join(o.gen_dir(), RT_H), embed.RT_H)
+    loop n in native { try write(paths.join(o.gen_dir(), n.header.0), n.header.1) }
+
+    // The stack probe check uses the flags of this build.
+    var flags = c_flags(cc, o.release, o.cflags)
+    // Last, so that no user flag turns it off.
+    flags.push(try probes(o, cc, flags, reuse))
+    Made(
+        cc: cc,
+        files: own files,
+        flags: own flags,
+        held: own lock,
+        native: own native,
+        reuse: reuse,
+    )
+}
+
+/// Whether a C file is named by the C generator, belongs to the runtime, or is the app of a library
+/// module.
+fc generated(name: str): bool {
+    loop n in target.NATIVE { if n.app == name { return true } }
+    names.generated(name)
+}
+
+/// The name a macOS program is signed with. It is first linked under another name, and Apple's
+/// linker signs it with the name it sees, so no two builds would be identical. A name is never
+/// treated as a response file.
+fc signed_as(o: Options): [str] {
+    if !target.is_macos(o.target) { return [] }
+    fix name = if o.name.starts_with("-") || o.name.starts_with("@") {
+        "./{o.name}"
+    } else {
+        o.name
+    }
+    ["-Xlinker", "-final_output", "-Xlinker", name]
+}
+
+/// The arguments of a complete link after the objects: those of the C compiler, the flags, the
+/// library's native code, and what the C compiler needs in addition. The program's libraries are
+/// separate (`Options.libs`).
+fc link_words(o: Options, cc: shared Cc, more: [str]): [str] {
+    var w = cc.args.clone()
+    loop x in o.cflags { w.push(x) }
+    w.push(target.probe_flags(o.target)[0])
+    loop x in more { w.push(x) }
+    loop x in signed_as(o) { w.push(x) }
+    loop x in cc.link { w.push(x) }
+    w
+}
+
+// --------------------------------------------------------------- the objects
+
+const HEARD: str = "zex headers 2"
+
+/// The file listing an object's headers.
+fc heard_file(obj: str): str { paths.with_extension(obj, "h.txt") }
+
+/// The headers of an existing object, if they were recorded for this very object and are all
+/// unchanged.
+fc still(obj: str, mut h: Headers): [Header]? {
+    if !have(obj) { return none }
+    fix b = read_own(heard_file(obj)) else { return none }
+    fix text = b.to_str() else { return none }
+    fix object = read_own(obj) else { return none }
+    var all: [Header] = []
+    var n = 0
+    loop l in text.lines() {
+        n += 1
+        if n == 1 {
+            if l != HEARD { return none }
+        } else if n == 2 {
+            if l != kept.hash(object) { return none }
+        } else {
+            // `<hash> <stat> <file>`
+            fix a = l.find(" ") else { return none }
+            fix rest = l.slice(a + 1, l.len())
+            fix z = rest.find(" ") else { return none }
+            fix then = kept.Seen(hash: l.slice(0, a), stat: rest.slice(0, z))
+            all.push(h.same(rest.slice(z + 1, rest.len()), then) else { return none })
+        }
+    }
+    if n < 2 { return none }
+    all
+}
+
+/// Records the headers of a newly built object. If this fails, the object is built again next
+/// time.
+fc note_heard(obj: str, hash: str, heard: [Header]) {
+    var s = StrBuilder()
+    s.add("{HEARD}\n{hash}\n")
+    loop f in heard {
+        if f.path.contains("\n") { return }
+        s.add("{f.seen.hash} {f.seen.stat} {f.path}\n")
+    }
+    trust.put(heard_file(obj), s.to_str().to_bytes()) else {}
+}
+
+/// The headers named in a `make` rule, with their hashes, except for those in `skip`, whose text is
+/// part of the key. `none` if one cannot be read or changed during compilation, because then we
+/// don't know what the compiler read.
+fc heard_in(deps: str, skip: str, since: int, mut h: Headers): [Header]? {
+    var all: [Header] = []
+    loop f in objects.prerequisites(deps) {
+        if objects.in_place(f, skip) { continue }
+        fix m = sys.metadata(f) else { return none }
+        if (m.sec + 2) * 1_000_000_000 + m.nsec >= since { return none }
+        fix seen = h.hash(f) else { return none }
+        all.push(Header(path: f, seen: seen))
+    }
+    all
+}
+
+/// A single C file to compile.
+type Job {
+    c: str
+    obj: str
+    /// For objects that other projects share: where they are, and the files this one is built from.
+    place: (shared Shared)?
+    sources: [Source; 2]
+    flags: shared [str]
+}
+
+/// A job that is being compiled, or finished except for moving the result into place.
+type Working {
+    job: shared Job
+    /// The C compiler writes to a directory of its own, and zex does the same with what it takes
+    /// from ZEX_HOME.
+    tool: ToolDir
+    /// The object's directory in ZEX_HOME; empty if it isn't compiled there.
+    at: str
+    /// When the compiler started, by `sys.now` and by `sys.clock`.
+    since: int
+    began: int
+    /// The running step; `none` if the object came from ZEX_HOME, with `heard`.
+    step: Step?
+    heard: [Header]?
+}
+
+/// The command that compiles `c` to `obj` and lists the headers it read in `deps`.
+fc compile(cc: shared Cc, flags: [str], c: str, obj: str, deps: str): Cmd {
+    var cmd = cc.command()
+    cmd.add(flags)
+    cmd.add(["-MD", "-MT", "o", "-MF", trust.path_arg(deps)])
+    cmd.add(["-c", trust.path_arg(c), "-o", trust.path_arg(obj)])
+    cmd
+}
+
+/// Takes the object from ZEX_HOME, or starts the C compiler.
+fc start_job(job: shared Job, cc: shared Cc, runs: Runs, mut h: Headers): Working ! Trouble {
+    fix tool = try tool_dir(job.obj)
+    fix (now, clock) = (sys.now(), sys.clock())
+    fix s = job.place
+    if s != none {
+        fix at = s.place(job.sources)
+        fix had = s.get(at, mut h)
+        if had != none && put_new(tool.out(), had.0) {
+            return Working(
+                job: job,
+                tool: own tool,
+                at: at,
+                since: now,
+                began: clock,
+                step: none,
+                heard: had.1.clone(),
+            )
+        }
+        fix step = start_shared(job, s, at, tool, cc, runs)
+        if step != none {
+            return Working(
+                job: job,
+                tool: own tool,
+                at: at,
+                since: now,
+                began: clock,
+                step: own step,
+                heard: none,
+            )
+        }
+    }
+    fix step = try begin(
+        runs,
+        compile(cc, job.flags.each().to_list(), job.c, tool.out(), tool.deps()),
+    )
+    Working(job: job, tool: own tool, at: "", since: now, began: clock, step: own step, heard: none)
+}
+
+fc put_new(p: str, b: bytes): bool {
+    var f = trust.create_new(p, trust.FILE_MODE) else { return false }
+    f.write_all(b) else { return false }
+    true
+}
+
+/// Compiles the file where every project finds it. The compiler is started there, so that the
+/// object doesn't mention any project.
+fc start_shared(
+    job: shared Job,
+    s: shared Shared,
+    at: str,
+    tool: ToolDir,
+    cc: shared Cc,
+    runs: Runs,
+): Step? {
+    fix c = s.sources(at, job.sources) else { return none }
+    fix out = paths.absolute(tool.out()) else { return none }
+    fix deps = paths.absolute(tool.deps()) else { return none }
+    var cmd = compile(cc, job.flags.each().to_list(), c, out, deps)
+    cmd.dir = at
+    begin(runs, cmd) else { return none }
+}
+
+/// Waits for a job to end and moves the object into place. Returns the headers it was built from,
+/// if known, and records them next to it.
+fc end_job(own w: Working, cc: shared Cc, runs: Runs, mut h: Headers): Known ! Trouble {
+    var it = own w
+    var from = "from ZEX_HOME"
+    var known = Known(heard: mem.take(mut it.heard))
+    fix step = mem.take(mut it.step)
+    if step != none {
+        from = "compiled"
+        if it.at == "" {
+            known = try ended(own step, it.job.c, it.tool, it.since, mut h)
+        } else {
+            fix kept_too = end_shared(own step, it.job, it.at, it.tool, it.since, mut h)
+            if kept_too != none {
+                from = "compiled, kept in ZEX_HOME"
+                known = own kept_too
+            } else {
+                fix since = sys.now()
+                fix cmd = compile(
+                    cc,
+                    it.job.flags.each().to_list(),
+                    it.job.c,
+                    it.tool.out(),
+                    it.tool.deps(),
+                )
+                fix once_more = try begin(runs, cmd)
+                known = try ended(own once_more, it.job.c, it.tool, since, mut h)
+            }
+        }
+    }
+    fix hash = try it.tool.finish(it.job.obj)
+    fix heard = known.heard
+    if heard != none { note_heard(it.job.obj, hash, heard) }
+    if times.on() {
+        times.say("  C file {sys.shown(paths.file_name(it.job.c) else "")}: {from}", it.began)
+    }
+    known
+}
+
+/// Waits for the C compiler to end; returns the headers it read, if known.
+fc ended(own s: Step, c: str, tool: ToolDir, since: int, mut h: Headers): Known ! Trouble {
+    fix done = end(own s, c)
+    fix text = sys.read(tool.deps()) else "".to_bytes()
+    sys.remove(tool.deps()) else {}
+    done else { fail err }
+    if text.is_empty() { return Known(heard: none) }
+    fix deps = text.to_str() else { return Known(heard: none) }
+    Known(heard: heard_in(deps, paths.parent(c) else "", since, mut h))
+}
+
+/// The headers objects were built from, if known.
+type Known { heard: [Header]? }
+
+/// Ends a step started by `start_shared`: `none` if there is no object, else the headers it was
+/// built from, if known.
+fc end_shared(
+    own s: Step,
+    job: shared Job,
+    at: str,
+    tool: ToolDir,
+    since: int,
+    mut h: Headers,
+): Known? {
+    fix done = end(own s, at)
+    fix text = sys.read(tool.deps()) else "".to_bytes()
+    sys.remove(tool.deps()) else {}
+    done else { return none }
+    // Only stored for all projects if we know what the compiler read, which is not the case if a
+    // header changed during compilation.
+    if text.is_empty() { return Known(heard: none) }
+    fix deps = text.to_str() else { return Known(heard: none) }
+    fix fresh = heard_in(deps, at, since, mut h) else { return Known(heard: none) }
+    fix place = job.place else { return Known(heard: own fresh) }
+    fix b = sys.read(tool.out()) else { return Known(heard: own fresh) }
+    fix all = place.keep(at, b, deps, mut h) else { return Known(heard: own fresh) }
+    Known(heard: own all)
+}
+
+/// Runs the jobs, several at a time. Returns the headers of all of them, if all are known.
+///
+/// The Rust compiler uses one thread per processor. Here a single thread starts that many C
+/// compilers and waits for the first one, then for the next. One that writes more messages than fit
+/// in a pipe has to wait for its turn.
+fc each(jobs: [shared Job], cc: shared Cc, runs: Runs, mut h: Headers): Known ! Trouble {
+    fix most = sys.cores().min(jobs.len())
+    var going: [Working] = []
+    var next = 0
+    var all: [Header] = []
+    var known = true
+    // If one fails, `going` is dropped along with the others, waiting for each.
+    loop {
+        loop next < jobs.len() && going.len() < most {
+            going.push(try start_job(jobs[next], cc, runs, mut h))
+            next += 1
+        }
+        if going.is_empty() { break }
+        fix got = try end_job(going.remove(0), cc, runs, mut h)
+        fix heard = got.heard
+        if heard == none { known = false } else { loop x in heard { all.push(x) } }
+    }
+    if known { Known(heard: own all) } else { Known(heard: none) }
+}
+
+// ------------------------------------------------------ C files of packages
+
+/// Compiles the C files of the packages. The object is named by the file's preprocessed text, so a
+/// change in a header is noticed. Returns the objects, and adds what was read to `read` and
+/// `heard`.
+fc own_c(
+    o: Options,
+    m: Made,
+    mut read: [(str, bytes)],
+    mut heard: [Header],
+    mut h: Headers,
+): [str] ! Trouble {
+    var objs: [str] = []
+    loop p in o.c_code {
+        loop c in p.sources {
+            var cmd = m.cc.command()
+            // The probe flag comes last, so that no package flag turns it off.
+            cmd.add(m.cc.mode_flags(o.release))
+            cmd.add(for_compiling(o.cflags))
+            cmd.add(p.args())
+            cmd.arg(target.probe_flags(o.target)[0])
+            cmd.arg(trust.path_arg(c))
+            // Includes the compiler's fixed arguments, which are added once more below, as in the
+            // Rust compiler.
+            fix flags = cmd.args.clone()
+            cmd.arg("-E")
+            fix text = (run(o.runs, cmd, c) else { fail as_theirs(err) }).out
+            fix shown = "[{flags.map(fc(f) { kept.quoted(sys.shown(f)) }).join(", ")}]"
+            fix head = "{m.cc.shown()}\n{m.cc.which()}\n{m.cc.version}\n{shown}\n{kept.env_text()}"
+            fix key = sys.joined([head.to_bytes(), text])
+            fix obj = paths.join(o.objects(), "{kept.two(key)}.o")
+            // A hash of the object is stored next to it, like for the others: an object that was
+            // overwritten in place is not linked.
+            if !m.reuse || still(obj, mut h) == none {
+                // In a directory of its own.
+                fix tool = try tool_dir(obj)
+                var again = m.cc.command()
+                again.add(flags)
+                again.add(["-c", "-o", trust.path_arg(tool.out())])
+                run(o.runs, again, c) else { fail as_theirs(err) }
+                note_heard(obj, try tool.finish(obj), [])
+            }
+            objs.push(obj)
+            loop (f, system) in included(text) {
+                if system {
+                    // The project's build cache checks these too.
+                    fix seen = h.hash(f) else { continue }
+                    heard.push(Header(path: f, seen: seen))
+                } else if !read.each().any(fc(r) { r.0 == f }) {
+                    fix b = sys.read(f) else { fail io_err("read", f, err) }
+                    read.push((f, b))
+                }
+            }
+        }
+    }
+    objs
+}
+
+/// If the C compiler rejects a package's C file, that is not a bug in zex.
+fc as_theirs(e: Trouble): Trouble {
+    match e {
+        Internal(file, output) -> Trouble.UserC(file: file, output: output)
+        Env(s) -> Trouble.Env(what: s)
+        _ -> panic("a command gives no other error")
+    }
+}
+
+/// The files that preprocessed C came from, and whether each is a system header: a line
+/// `# 1 "file" 3` says that what follows comes from one. With `-g`, gcc also writes the directory,
+/// as `"dir//"`.
+///
+/// Works on bytes, because a directory name may not be UTF-8 and gcc writes it as it is.
+pub fc included(text: bytes): [(str, bool)] {
+    var out: [(str, bool)] = []
+    var there: {str: bool} = {}
+    fix n = text.len()
+    var lo = 0
+    loop lo < n {
+        var hi = lo
+        loop hi < n && text[hi] != 10 { hi += 1 }
+        fix from = lo
+        lo = hi + 1
+        // `# `
+        if hi - from < 2 || text[from] != 35 || text[from + 1] != 32 { continue }
+        // After the number, from the first ` "` to the last `"`.
+        var a = from + 2
+        loop a + 1 < hi && !(text[a] == 32 && text[a + 1] == 34) { a += 1 }
+        if a + 1 >= hi { continue }
+        a += 2
+        var z = hi - 1
+        loop z >= a && text[z] != 34 { z -= 1 }
+        // No closing `"`, or starts with `<`, or ends with `/`.
+        if z < a || (z > a && (text[a] == 60 || text[z - 1] == 47)) { continue }
+        fix p = c_unescaped(text.slice(a, z))
+        if there.get(p) != none { continue }
+        there[p] = true
+        out.push((p, has_word_3(text, z + 1, hi)))
+    }
+    out
+}
+
+/// Whether one of the words in this range is `3`.
+fc has_word_3(b: bytes, lo: int, hi: int): bool {
+    loop i in lo..hi {
+        if b[i] == 51 && (i == lo || b[i - 1] == 32) && (i + 1 == hi || b[i + 1] == 32) {
+            return true
+        }
+    }
+    false
+}
+
+/// Decodes a file name as the preprocessor writes it in a line marker. clang writes `\\`, `\"`,
+/// `\n`, `\t`, and every byte that is not printable ASCII (a byte of `é`, a `\r`) as `\ooo`; gcc
+/// leaves most of them as they are. Without this, a project in a directory named `é` or containing
+/// a tab could not build its C code.
+fc c_unescaped(b: bytes): str {
+    var out: [u8] = []
+    var i = 0
+    fix n = b.len()
+    loop i < n {
+        if b[i] != 92 || i + 1 == n {
+            out.push(b[i])
+            i += 1
+            continue
+        }
+        fix c = b[i + 1].to_int()
+        i += 2
+        match c {
+            // Up to three octal digits
+            48..=55 -> {
+                var v = c - 48
+                var k = 0
+                loop k < 2 && i < n && b[i] >= 48 && b[i] <= 55 {
+                    v = v * 8 + b[i].to_int() - 48
+                    i += 1
+                    k += 1
+                }
+                out.push(v.min(255).to_u8())
+            }
+            // `x` and up to two hex digits
+            120 -> {
+                var v = 0
+                var k = 0
+                loop k < 2 && i < n {
+                    fix d = hex_digit(b[i].to_int())
+                    if d < 0 { break }
+                    v = v * 16 + d
+                    i += 1
+                    k += 1
+                }
+                if k == 0 {
+                    out.push(92)
+                    out.push(120)
+                } else {
+                    out.push(v.to_u8())
+                }
+            }
+            110 -> out.push(10)
+            116 -> out.push(9)
+            114 -> out.push(13)
+            97 -> out.push(7)
+            98 -> out.push(8)
+            102 -> out.push(12)
+            118 -> out.push(11)
+            _ -> out.push(c.to_u8())
+        }
+    }
+    sys.path_of(sys.of_list(own out))
+}
+
+/// Negative if it is not a digit.
+fc hex_digit(c: int): int {
+    match c {
+        48..=57 -> c - 48
+        65..=70 -> c - 55
+        97..=102 -> c - 87
+        _ -> -1
+    }
+}
+
+// ----------------------------------------------------------------- the build
+
+/// Whether a generated file belongs to the runtime or to a library module. The latter are named
+/// like `<alloc.text>`, others by a path ending in `.zex`.
+fc of_library(file: str): bool {
+    if file == RT_C || file == OS_C { return true }
+    if !file.starts_with("m__") { return false }
+    fix rest = file.slice(3, file.len())
+    fix b = rest.to_bytes()
+    var i = b.len() - 1
+    loop i >= 0 && b[i] != 95 { i -= 1 }
+    i > 0 && b[i - 1] == 95
+}
+
+/// `more` are flags for this link only. Only regular files are linked, never a link to another
+/// one.
+fc link(o: Options, cc: shared Cc, objs: [str], more: [str], to: str) ! Trouble {
+    loop p in objs {
+        fix m = sys.link_metadata(p)
+        fix there = m else { fail not_ours(p) }
+        if !there.is_file() { fail not_ours(p) }
+    }
+    var cmd = cc.command()
+    loop p in objs { cmd.arg(trust.path_arg(p)) }
+    cmd.arg("-o")
+    cmd.arg(trust.path_arg(to))
+    // Without the warning flags: with `-Werror`, clang would fail for a flag that has no effect on
+    // this link, such as `-pie` on macOS.
+    cmd.add(o.cflags.filter(fc(f) { !f.starts_with("-W") }))
+    cmd.add(more)
+    cmd.arg(target.probe_flags(o.target)[0])
+    loop l in o.libs { cmd.arg(l.path) }
+    cmd.add(signed_as(o))
+    cmd.add(cc.link)
+    run(o.runs, cmd, o.gen_dir()) else { fail of_link(err) }
+}
+
+fc not_ours(p: str): Trouble {
+    Trouble.Env(what: "`{sys.shown(p)}` is not an object that zex made")
+}
+
+/// What `zex` generates itself always exists. A function of the library's native code does not if
+/// the program declares it itself.
+fc of_link(e: Trouble): Trouble {
+    match e {
+        Internal(file, output) -> {
+            var theirs = true
+            loop s in ["\"_zx_", "reference to `zx_", "symbol: zx_"] {
+                if output.contains(s) { theirs = false }
+            }
+            loop n in target.NATIVE {
+                loop s in ["\"_{n.prefix}", "reference to `{n.prefix}", "symbol: {n.prefix}"] {
+                    if output.contains(s) { theirs = true }
+                }
+            }
+            if theirs {
+                Trouble.Link(output: output)
+            } else {
+                Trouble.Internal(file: file, output: output)
+            }
+        }
+        Env(s) -> Trouble.Env(what: s)
+        _ -> panic("a command gives no other error")
+    }
+}
+
+/// Builds the program.
+pub fc build(p: Program, o: Options): Linked ! Trouble {
+    fix m = try generate(p, o)
+    fix cc = m.cc
+    fix cdir = o.gen_dir()
+    // The variables that affect the C compiler's output are part of every key.
+    fix env = kept.env_text()
+    var base = "{cc.shown()}\n{cc.which()}\n{cc.version}\n{m.flags.join(" ")}\n{env}\n{embed.RT_H}"
+    // The C files of apps include these.
+    loop n in m.native { base = "{base}\n{n.header.1}" }
+
+    fix at = sys.clock()
+    var h = objects.new_headers()
+    var heard: [Header] = []
+    var jobs: [shared Job] = []
+    var objs: [str] = []
+    fix flags = shared m.flags.clone()
+    fix lib = objects.open(o.home, cc, m.flags)
+    fix place: (shared Shared)? = if lib == none { none } else { shared own lib }
+    loop f in m.files {
+        fix c = paths.join(cdir, f.name)
+        try write(c, f.text)
+        fix obj = paths.join(o.objects(), "{kept.two("{base}\n{f.text}".to_bytes())}.o")
+        objs.push(obj)
+        fix had = if m.reuse { still(obj, mut h) } else { none }
+        if had != none {
+            loop x in had { heard.push(x) }
+            continue
+        }
+        jobs.push(
+            shared Job(
+                c: c,
+                obj: obj,
+                place: if of_library(f.name) { place } else { none },
+                sources: [f, Source(name: RT_H, text: embed.RT_H)],
+                flags: flags,
+            ),
+        )
+    }
+    // The library's native code: has its own flags, and is shared like the runtime.
+    var more: [str] = []
+    loop n in m.native {
+        fix (name, text) = n.source
+        fix c = paths.join(cdir, name)
+        try write(c, text)
+        var own_flags = m.flags.clone()
+        loop x in n.cflags { own_flags.push(x) }
+        fix key = "{base}\n{own_flags.join(" ")}\n{text}"
+        fix obj = paths.join(o.objects(), "{kept.two(key.to_bytes())}.o")
+        objs.push(obj)
+        loop x in n.link { more.push(x) }
+        fix had = if m.reuse { still(obj, mut h) } else { none }
+        if had != none {
+            loop x in had { heard.push(x) }
+            continue
+        }
+        fix theirs = objects.open(o.home, cc, own_flags)
+        jobs.push(
+            shared Job(
+                c: c,
+                obj: obj,
+                place: if theirs == none { none } else { shared own theirs },
+                sources: [
+                    Source(name: name, text: text),
+                    Source(name: n.header.0, text: n.header.1),
+                ],
+                flags: shared own own_flags,
+            ),
+        )
+    }
+    times.say("write C files, hash them", at)
+
+    fix at_c = sys.clock()
+    var read: [(str, bytes)] = []
+    fix theirs = try own_c(o, m, mut read, mut heard, mut h)
+    loop x in theirs { objs.push(x) }
+    times.say("C files of packages", at_c)
+
+    fix at_all = sys.clock()
+    fix done = try each(jobs, cc, o.runs, mut h)
+    times.say("C compiler, {jobs.len()} of {objs.len()} files, at once", at_all)
+    var known: [Header]? = none
+    fix got = done.heard
+    if got != none {
+        loop x in got { heard.push(x) }
+        known = sorted(own heard)
+    }
+
+    fix exe = o.made()
+    fix stamp = paths.join(cdir, LINK)
+    var list = StrBuilder()
+    fix words = link_words(o, cc, more).map(fc(w) { kept.quoted(w, false) }).join(", ")
+    list.add("{cc.shown()}\n{cc.which()}\n{env}[{words}]\n")
+    list.add(o.libs.map(fc(l) { "{sys.shown(l.path)} {l.seen.hash}" }).join("\n"))
+    list.add("\n")
+    // An object's name doesn't say which headers it was built from, so one rebuilt under the same
+    // name has to be linked again.
+    list.add(objs.map(fc(p) { "{sys.shown(p)} {kept.file_id(p) else ""}" }).join("\n"))
+    fix all = list.to_str()
+    if m.reuse && own_file(exe) {
+        fix id = kept.file_id(exe)
+        if id != none && same_bytes(read_own(stamp), "{id}\n{all}") {
+            times.say("link: not needed, nothing it reads changed", sys.clock())
+            return Linked(id: id, read: own read, heard: own known)
+        }
+    }
+    // The linker writes to a directory of its own.
+    fix tool = try tool_dir(exe)
+    fix at_link = sys.clock()
+    try link(o, cc, objs, more, tool.out())
+    times.say("link", at_link)
+    fix id = try tool.finish_program(exe)
+    try write(stamp, "{id}\n{all}")
+    Linked(id: id, read: own read, heard: own known)
+}
+
+/// Ordered by path, component by component, without duplicates.
+fc sorted(own xs: [Header]): [Header] {
+    var all = own xs
+    // `/` sorts before every other byte a name can contain.
+    all.sort_by(fc(a, b) {
+        fix by_path = a.path.replace("/", "\0").compare(b.path.replace("/", "\0"))
+        if by_path != 0 { return by_path }
+        fix by_hash = a.seen.hash.compare(b.seen.hash)
+        if by_hash != 0 { by_hash } else { a.seen.stat.compare(b.seen.stat) }
+    })
+    var out: [Header] = []
+    loop x in all {
+        fix last = out.last()
+        if last != none && last.path == x.path && last.seen.hash == x.seen.hash &&
+                last.seen.stat == x.seen.stat {
+            continue
+        }
+        out.push(x)
+    }
+    out
+}
+
+test "files that preprocessed C came from" {
+    fix text = "# 1 \"/a/b.c\"\n# 1 \"<built-in>\" 1\n# 7 \"/usr/x.h\" 1 3 4\nint a;\n# 2 \"/a/b.c\" 2\n# 1 \"/a//\"\n# 1 \"/\\303\\251/\\\"q\\\\\" 33\n#pragma x \"y\"\n"
+    fix got = included(text.to_bytes()).map(fc(x) { "{x.0} {x.1}" }).join("|")
+    assert_eq(got, "/a/b.c false|/usr/x.h true|/é/\"q\\ false")
+}
+
+test "names of generated files" {
+    loop n in [
+        "program.c",
+        "zex_rt.c",
+        "common_0.c",
+        "m_a_b_0123abcd.c",
+        "m__alloc_text__0123abcd.c",
+        "zex_wv_app.c",
+    ] {
+        assert(generated(n), n)
+    }
+    loop n in [
+        "a.c",
+        "common_.c",
+        "m_a_0123abc.c",
+        "m_a/b_0123abcd.c",
+        "program.h",
+        "../program.c",
+    ] {
+        assert(!generated(n), n)
+    }
+    assert(of_library("m__alloc_text__0123abcd.c") && of_library("zex_os.c"))
+    assert(!of_library("m_src_main_zex_0123abcd.c") && !of_library("m__0123abcd.c"))
+}
+
+test "flags of the user" {
+    fix cc = shared Cc(path: "cc", args: [], version: "gcc 14", about: "", link: [])
+    fix all = c_flags(cc, false, ["-O1", "-pie", "-Wall"]).join(" ")
+    assert_eq(all, "-O0 -g -O1 -Wall -std=c11 -fexceptions -fno-strict-aliasing -ffp-contract=off")
+}

@@ -1,0 +1,319 @@
+// A single computation spread over all cores (spec §37.7).
+//
+// The work is cut into parts, and as many tasks as there are workers, the caller
+// included, take one part after another. The caller waits for all of them, so the
+// parts may borrow. How the work is cut depends only on its size, which makes a sum
+// of `f64`s the same on every machine.
+//
+// The user's closures are checked at the call site (E0850, E0857): they may move to
+// other tasks and change nothing outside themselves. So the pointers in here only
+// lead to things nobody changes, or to things that belong to a single part.
+
+import alloc.block
+import alloc.list
+import alloc.list.{ChunksMut}
+import core.atomic.{Atomic}
+import core.mem
+import core.ptr
+import core.value
+import std.rt
+
+/// The most parts there can be.
+const PARTS: int = 256
+/// A sort isn't split further for fewer elements than this.
+const SORT: int = 4096
+
+/// What each task of a call runs.
+type Work: Copy, unsafe Send {
+    f: *fc(int)
+    next: *Atomic<int>
+    n: int
+
+    fc run(self) {
+        // SAFETY: `spread` owns both, and waits for everyone who runs this
+        unsafe {
+            // Also after a panic, so nobody starts another part.
+            defer self.next.deref().store(self.n)
+            loop {
+                // Gives other tasks a turn, and is where a cancelled one ends.
+                rt.yield_now()
+                fix k = self.next.deref().add(1)
+                if k >= self.n { return }
+                fix f = self.f
+                f.deref()(k)
+            }
+        }
+    }
+}
+
+/// Calls `f` once with each number below `n`, from several tasks.
+fc spread(n: int, f: fc(int)) {
+    if n < 1 { return }
+    var next = Atomic(0)
+    // SAFETY: `f` stays in place until the group has ended
+    fix it = Work(f: unsafe { value.at(f) }, next: ptr.of(mut next), n: n)
+    group {
+        loop _i in 1..rt.workers().min(n) { spawn { it.run() } }
+        it.run()
+    }
+}
+
+/// Where part `k` of `parts` starts, for `n` elements.
+fc begin(n: int, parts: int, k: int): int { k * (n / parts) + k.min(n % parts) }
+
+/// Memory of which each part uses a piece of its own.
+type At<T>: Copy, unsafe Send {
+    p: *T
+
+    fc at(self, i: int): *T { self.p.offset(i.to_isize()) }
+}
+
+/// Records how far a part got, also when it ends with a panic.
+type Count: Drop {
+    to: *int
+    n: int
+
+    // SAFETY: the location belongs to this part until all parts have ended
+    fc drop(mut self) { unsafe { self.to.write(self.n) } }
+}
+
+/// Results under construction.
+type Made<U>: Drop {
+    list: [U]
+    /// How many elements of each part exist. Empty once the list has them all.
+    done: [int]
+    n: int
+
+    fc drop(mut self) {
+        fix parts = self.done.len()
+        fix p = self.list.ptr()
+        loop k in 0..parts {
+            fix from = begin(self.n, parts, k)
+            // SAFETY: these were written, and the list doesn't know about them
+            loop i in from..from + self.done[k] { unsafe { value.destroy(p.offset(i.to_isize())) } }
+        }
+    }
+}
+
+/// `f` applied to every element, in the same order.
+@lang("par.map")
+pub fc map<T: Send, U: Send>(xs: [T], f: fc(T): U): [U] {
+    fix n = xs.len()
+    fix parts = n.min(PARTS)
+    var made = Made<U>(list: list.with_room<U>(n), done: [], n: n)
+    loop _k in 0..parts { made.done.push(0) }
+    fix (to, done) = (At<U>(p: made.list.ptr()), At<int>(p: made.done.ptr()))
+    spread(parts, fc(k) {
+        fix (a, b) = (begin(n, parts, k), begin(n, parts, k + 1))
+        var c = Count(to: done.at(k), n: 0)
+        loop i in a..b {
+            // SAFETY: there is room for `n`, and this element belongs to no other part
+            unsafe { to.at(i).write(f(xs[i])) }
+            c.n = i + 1 - a
+        }
+    })
+    made.done = []
+    // SAFETY: every part has ended and written all of its elements
+    unsafe { list.filled(mut made.list, n) }
+    list.split_off(mut made.list, 0)
+}
+
+/// Calls `f` with each chunk of a list, for changing in place: `xs.chunks_mut(4096)`.
+@lang("par.each")
+pub fc each<T: Send>(mut parts: ChunksMut<T>, f: fc(mut SliceMut<T>)) {
+    fix chunks = parts.len()
+    fix (items, n, size) = parts.all()
+    fix xs = At<[T]>(p: items)
+    fix cut = chunks.min(PARTS)
+    spread(cut, fc(k) {
+        loop c in begin(chunks, cut, k)..begin(chunks, cut, k + 1) {
+            // SAFETY: the list itself doesn't change, and no other part has these elements
+            unsafe {
+                f(mut xs.p.deref()[c * size..(c * size + size).min(n)])
+            }
+        }
+    })
+}
+
+fc each_of<U>(a: int, n: int, f: fc(int): U): Seq<U> {
+    // `a + i` is within the caller's range, which may end at the largest `int`.
+    loop i in 0..n { yield f(a.wrapping_add(i)) }
+}
+
+/// The sum of `f` over every number in `r`, added up like `sum` of a sequence.
+@lang("par.sum")
+pub fc sum<U: Send>(r: Range<int>, f: fc(int): U): U {
+    fix (from, last, whole) = value.ends(r)
+    fix n = if last < from { 0 } else {
+        // Nobody would live to see the end of more than that.
+        fix d = last.checked_sub(from) else panic("`par.sum` of too many numbers")
+        if whole { d.checked_add(1) else panic("`par.sum` of too many numbers") } else { d }
+    }
+    fix parts = n.min(PARTS)
+    var sums = list.with_room<U>(parts)
+    fix to = At<U>(p: sums.ptr())
+    spread(parts, fc(k) {
+        fix a = begin(n, parts, k)
+        fix size = begin(n, parts, k + 1) - a
+        // SAFETY: there is room for `parts` results
+        unsafe { to.at(k).write(each_of(from + a, size, f).sum()) }
+    })
+    // SAFETY: every part has ended and written its result
+    unsafe { list.filled(mut sums, parts) }
+    sums.each().sum()
+}
+
+/// Combines all elements: each part starts from `start` and folds its elements in with
+/// `f`, in order, then `join` merges neighbouring results. Equals a single `fold` if
+/// joining with `start` changes nothing.
+@lang("par.reduce")
+pub fc reduce<T: Send, U: Send + Clone>(
+    xs: [T], start: U, f: fc(own U, T): U, join: fc(own U, own U): U
+): U {
+    fix n = xs.len()
+    fix parts = n.min(PARTS)
+    var got: [U?] = []
+    loop _k in 0..parts { got.push(none) }
+    fix to = At<U?>(p: got.ptr())
+    spread(parts, fc(k) {
+        var all = start.clone()
+        loop i in begin(n, parts, k)..begin(n, parts, k + 1) { all = f(own all, xs[i]) }
+        // SAFETY: the slot holds `none`, and it belongs to no other part
+        unsafe { to.at(k).write(own all) }
+    })
+    var all: U? = none
+    loop one in own got {
+        fix b = own one else continue
+        fix a = own all else {
+            all = own b
+            continue
+        }
+        all = join(own a, own b)
+    }
+    all else start.clone()
+}
+
+/// Sorts like `xs.sort()`; equal elements keep their order.
+pub fc sort<T: Send + Ord>(mut xs: [T]) { sort_all<T, 1>(mut xs, fc(_a, _b) { 0 }) }
+
+/// Sorts like `xs.sort_by(f)`.
+@lang("par.sort_by")
+pub fc sort_by<T: Send>(mut xs: [T], f: fc(T, T): int) { sort_all<T, 0>(mut xs, f) }
+
+/// Tracks where the elements are. Dropped last, when it puts them back in their list.
+type Whole<T>: Drop {
+    home: *T
+    room: *T
+    now: *T
+    n: int
+
+    fc drop(mut self) {
+        // SAFETY: all parts have ended. `now` has every element once; the other
+        // buffer has only bitwise copies
+        unsafe {
+            if self.now.addr() != self.home.addr() { mem.copy(self.home, self.now, self.n.to_usize()) }
+            block.free_block(self.room)
+        }
+    }
+}
+
+/// Two sorted runs, or pieces of them, to be merged at `to`.
+type Join: Copy {
+    a: int
+    a_end: int
+    b: int
+    b_end: int
+    to: int
+}
+
+/// Sorts the `n` elements at `p` in place.
+unsafe fc sort_part<T, const OWN: int>(p: *T, n: int, f: fc(T, T): int) {
+    var bits: [usize; 3] = [0; 3]
+    list.sort_at<T, OWN>(ptr.of(mut bits).cast<[T]>(), p, n, f)
+}
+
+fc sort_all<T: Send, const OWN: int>(mut xs: [T], f: fc(T, T): int) {
+    fix n = xs.len()
+    var runs = 1
+    loop runs < rt.workers() * 2 && n / (runs * 2) >= SORT { runs *= 2 }
+    fix home = At<T>(p: xs.ptr())
+    if runs == 1 {
+        // SAFETY: these are the elements of the list
+        unsafe { sort_part<T, OWN>(home.p, n, f) }
+        return
+    }
+    // SAFETY: there is room for as many elements, whose bytes get copied there
+    var all = unsafe { Whole(home: home.p, room: block.new_block<T>(n), now: home.p, n: n) }
+    spread(runs, fc(k) {
+        fix a = begin(n, runs, k)
+        // SAFETY: no other part has these elements
+        unsafe { sort_part<T, OWN>(home.at(a), begin(n, runs, k + 1) - a, f) }
+    })
+    var from = home
+    var to = At<T>(p: all.room)
+    var left = runs
+    loop left > 1 {
+        var js: [Join] = []
+        loop half in 0..left / 2 {
+            fix k = half * 2
+            fix a = begin_of(n, runs, left, k)
+            fix b = begin_of(n, runs, left, k + 1)
+            // SAFETY: both runs exist, one right after the other
+            unsafe { cut<T, OWN>(mut js, from, a, b, begin_of(n, runs, left, k + 2), n, f) }
+        }
+        fix (src, dst) = (from, to)
+        // SAFETY: nobody changes the elements the pieces read, and each piece
+        // writes to a place of its own
+        spread(js.len(), fc(k) { unsafe { merge<T, OWN>(js[k], src, dst, f) } })
+        from = dst
+        to = src
+        all.now = dst.p
+        left /= 2
+    }
+}
+
+/// Where run `k` starts, after the initial `runs` were merged down to `left`.
+fc begin_of(n: int, runs: int, left: int, k: int): int { begin(n, runs, k * (runs / left)) }
+
+/// Cuts the merge of the runs `a..b` and `b..end` into pieces. Whatever `f` returns,
+/// each element ends up in exactly one of them.
+unsafe fc cut<T, const OWN: int>(
+    mut js: [Join], from: At<T>, a: int, b: int, end: int, n: int, f: fc(T, T): int
+) {
+    fix pieces = ((end - a) * PARTS / n).max(1).min(end - a)
+    var (i, j) = (a, b)
+    loop p in 1..=pieces {
+        // How many elements come before the end of this piece.
+        fix before = begin(end - a, pieces, p)
+        // `i` ends up between `low` and `high`.
+        var low = i.max(a + before - (end - b))
+        var high = (a + before - (j - b)).min(b)
+        loop low < high {
+            fix mid = low + (high - low) / 2
+            fix other = b + (a + before - mid) - 1
+            if less<T, OWN>(from.at(other), from.at(mid), f) { high = mid } else { low = mid + 1 }
+        }
+        fix next = b + (a + before - low)
+        js.push(Join(a: i, a_end: low, b: j, b_end: next, to: i + j - b))
+        i = low
+        j = next
+    }
+}
+
+unsafe fc less<T, const OWN: int>(x: *T, y: *T, f: fc(T, T): int): bool {
+    if OWN == 1 { value.cmp(x.deref(), y.deref()) < 0 } else { f(x.deref(), y.deref()) < 0 }
+}
+
+unsafe fc merge<T, const OWN: int>(one: Join, from: At<T>, dst: At<T>, f: fc(T, T): int) {
+    var (a, b, to) = (one.a, one.b, one.to)
+    loop a < one.a_end && b < one.b_end {
+        // Branchless, since the outcome can't be predicted.
+        fix other = less<T, OWN>(from.at(b), from.at(a), f)
+        mem.copy(dst.at(to), from.at(if other { b } else { a }), 1)
+        b += if other { 1 } else { 0 }
+        a += if other { 0 } else { 1 }
+        to += 1
+    }
+    mem.copy(dst.at(to), from.at(a), (one.a_end - a).to_usize())
+    mem.copy(dst.at(to + one.a_end - a), from.at(b), (one.b_end - b).to_usize())
+}

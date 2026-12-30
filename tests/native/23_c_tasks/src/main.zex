@@ -1,0 +1,107 @@
+// C code called from tasks: it runs on the thread's stack, which is large, and what it
+// calls back may do anything the program does.
+import std.c.{c_double, c_int, c_longlong}
+import std.rt
+import std.sync.{Mutex}
+import std.time
+
+@repr(c)
+type Pair {
+    a: i32
+    b: f64
+}
+
+extern "C" {
+    fc c_deep(n: c_int): c_longlong
+    fc c_call(f: extern fc(c_int): c_int, x: c_int): c_int
+    fc c_mean(n: c_int, ...): c_double
+    fc c_swap(p: Pair): Pair
+    fc c_fails(): c_int
+    fc c_errno(): c_int
+    fc c_nothing()
+    fc c_calls(): c_int
+    fc c_which(a: extern fc(c_int): c_int, b: extern fc(c_int): c_int, first: bool): extern fc(c_int): c_int
+}
+
+extern "C" fc plain(x: c_int): c_int { x + 1 }
+
+/// Sleeps halfway, so other threads run meanwhile, then calls C again.
+extern "C" fc sleepy(x: c_int): c_int {
+    time.sleep(1ms)
+    if x == 0 { 0 } else { 1 + unsafe { c_call(sleepy, x - 1) } }
+}
+
+/// Spawns a task and waits for it with C code on the stack.
+extern "C" fc starts(x: c_int): c_int {
+    fix n = x.to_int()
+    fix t = spawn { n * 2 }
+    (t.wait() else 0).to_i32()
+}
+
+type Note: Drop {
+    name: str
+    fc drop(mut self) { print("  {self.name} is cleaned up") }
+}
+
+/// Cancelled while it's in here, which has to wait until it returns.
+extern "C" fc long(x: c_int): c_int {
+    fix _n = Note(name: "what C called")
+    time.sleep(30ms)
+    print("  it went on to its end")
+    x
+}
+
+fc all_kinds(i: int): int! {
+    unsafe {
+        fix n = i.to_i32()
+        if c_deep(3) != 6 { fail error("deep") }
+        if c_call(plain, n) != n + 1 { fail error("call") }
+        if c_mean(3, 1.0, 2.0, i.to_f64()) != (3.0 + i.to_f64()) / 3.0 { fail error("mean") }
+        fix p = c_swap(Pair(a: n, b: 9.5))
+        if p.a != 9 || p.b != i.to_f64() { fail error("swap") }
+        if c_fails() != -1 || c_errno() != 42 { fail error("errno") }
+        fix f = c_which(plain, sleepy, i % 2 == 0)
+        if f(0) != (if i % 2 == 0 { 1 } else { 0 }) { fail error("which") }
+        rt.yield_now()
+        if c_call(sleepy, 3) != 3 { fail error("sleepy") }
+        c_nothing()
+    }
+    i
+}
+
+fc main() ! {
+    fix sum = Mutex(0)
+    try group {
+        loop i in 0..50 {
+            spawn {
+                fix n = try all_kinds(i)
+                with s = sum.lock() { s += n }
+            }
+        }
+    }
+    with s = sum.lock() { print(s) }
+    // The first task already runs on its thread's stack.
+    print(try all_kinds(7))
+    print(unsafe { c_calls() })
+
+    // Needs a second worker to be free for the new task.
+    if rt.workers() > 1 { print(unsafe { c_call(starts, 21) }) } else { print(42) }
+
+    print("told to end in C")
+    fix t = spawn {
+        fix _n = Note(name: "the task")
+        fix r = unsafe { c_call(long, 1) }
+        print("  C came back with {r}")
+        time.sleep(1h)
+    }
+    time.sleep(10ms)
+    t.cancel()
+    t.wait() else { print("  {err.message()}") }
+
+    print("over the time in C")
+    time.timeout(5ms, fc() ! {
+        fix r = unsafe { c_call(long, 2) }
+        print("  C came back with {r}")
+        time.sleep(1h)
+    }) else { print("  {err.message()}") }
+}

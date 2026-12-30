@@ -1,0 +1,333 @@
+// Reads and successors of statements and terminators, plus the initialization dataflow: for every
+// local and program point, whether it may hold a value (`INIT`) and whether it may not (`UNINIT`).
+// Shared by drop elaboration and the verifier.
+//
+// The Rust version shares pages between copied states. Here a state is a flat list of words with
+// two bits per tracked local. Both compute the same least solution, whatever the visiting order;
+// only the cost on very long functions differs.
+
+import app.ir.{BlockId, Func, LocalId, Operand, Place, Rvalue, Stmt, Terminator}
+import app.limits.{pay}
+
+pub const INIT: int = 1
+pub const UNINIT: int = 2
+
+/// Successors of a terminator, each with whether it is the unwind edge.
+pub fc edges(t: Terminator): [(BlockId, bool)] {
+    match t {
+        Call(c) -> two(c.target, c.unwind)
+        Drop(d) -> two(d.target, d.unwind)
+        Panic(p) -> two(none, p.unwind)
+        Goto(_) | Branch(..) | Switch(..) | Return | Resume | Unreachable -> t
+            .successors()
+            .map(fc(b) { (b, false) })
+    }
+}
+
+fc two(target: BlockId?, unwind: BlockId?): [(BlockId, bool)] {
+    var out: [(BlockId, bool)] = []
+    if target != none { out.push((target, false)) }
+    if unwind != none { out.push((unwind, true)) }
+    out
+}
+
+pub fc rvalue_operands(r: Rvalue): [Operand] {
+    match r {
+        Use(o) | UnOp(_, o) | Cast(o, _) | MakeDyn(o, _) -> [o]
+        BinOp(_, a, b) | CheckedBinOp(_, a, b) | MakeFn(a, b, _) | BoxNew(a, b) |
+                SharedNew(a, b) -> [a, b]
+        Aggregate(_, os) -> os.map(fc(o) { o })
+        Retain(_) | Ref(..) | Discriminant(_) | Len(_) | DynIs(..) | DynData(..) -> []
+    }
+}
+
+/// Places an rvalue reads other than through operands.
+pub fc rvalue_places(r: Rvalue): [Place] {
+    match r {
+        Retain(p) | Ref(p, _) | Discriminant(p) | Len(p) | DynIs(p, _) | DynData(p, _) -> [p]
+        Use(_) | UnOp(..) | Cast(..) | MakeDyn(..) | BinOp(..) | CheckedBinOp(..) | MakeFn(..) |
+                BoxNew(..) | SharedNew(..) | Aggregate(..) -> []
+    }
+}
+
+pub fc term_operands(t: Terminator): [Operand] {
+    match t {
+        Branch(o, ..) | Switch(o, ..) -> [o]
+        Call(c) -> c.args.map(fc(o) { o })
+        Panic(p) -> [p.msg]
+        Goto(_) | Drop(_) | Return | Resume | Unreachable -> []
+    }
+}
+
+/// The local that a move operand empties.
+pub fc moved(o: Operand): LocalId? {
+    match o {
+        Move(p) -> p.as_local()
+        Copy(_) | Const(..) -> none
+    }
+}
+
+/// Reachable blocks, each after its predecessors except across back edges (`range.rs`). `next`
+/// returns the successors of a block.
+pub fc order(n: int, next: fc(int): [(BlockId, bool)]): [int] {
+    var seen: [bool] = []
+    loop _i in 0..n { seen.push(false) }
+    var out: [int] = []
+    // A block and its remaining successors.
+    var at = [0]
+    var left = [next(0)]
+    seen[0] = true
+    loop at.len() > 0 {
+        fix k = at.len() - 1
+        fix way = left[k].pop() else {
+            out.push(at[k])
+            at.pop()
+            left.pop()
+            continue
+        }
+        fix s = way.0.n
+        if !seen[s] {
+            seen[s] = true
+            at.push(s)
+            left.push(next(s))
+        }
+    }
+    out.reverse()
+    out
+}
+
+pub fc order_of(f: Func): [int] { order(f.blocks.len(), fc(b) { edges(f.blocks[b].term) }) }
+
+/// Which locals an analysis tracks, and each one's position in the state. Locals are independent of
+/// each other, so an analysis that only cares about a few need not carry the rest through every
+/// block.
+pub type Slots {
+    /// -1: not tracked.
+    of_local: [int]
+    /// Number of tracked locals.
+    pub count: int
+
+    pub fc all(n: int): Slots {
+        var of: [int] = []
+        loop i in 0..n { of.push(i) }
+        Slots(of_local: own of, count: n)
+    }
+
+    /// Tracks the locals marked `true`.
+    pub fc some(want: [bool]): Slots {
+        var of: [int] = []
+        var n = 0
+        loop w in want {
+            of.push(if w { n } else { -1 })
+            if w { n += 1 }
+        }
+        Slots(of_local: own of, count: n)
+    }
+
+    /// Position of local `l` in a state, -1 if it is not tracked.
+    pub fc of(self, l: LocalId): int { self.of_local.get(l.n) else -1 }
+
+    /// Tracks one more local at the end of the state. For locals created after the analysis, which
+    /// start out empty.
+    pub fc push(mut self, l: LocalId) {
+        loop self.of_local.len() <= l.n { self.of_local.push(-1) }
+        if self.of_local[l.n] < 0 {
+            self.of_local[l.n] = self.count
+            self.count += 1
+        }
+    }
+}
+
+/// Two bits per tracked local, 32 locals to a word.
+pub type State = [u64]
+
+pub fc new_state(n: int): State {
+    var out: [u64] = []
+    loop _i in 0..(n + 31) / 32 { out.push(0) }
+    out
+}
+
+pub fc get(st: State, i: int): int { ((st[i / 32] >> (i % 32 * 2).to_u64()) & 3).to_int() }
+
+pub fc set(mut st: State, i: int, v: int) {
+    fix at = (i % 32 * 2).to_u64()
+    fix mask: u64 = 3
+    st[i / 32] = (st[i / 32] & ~(mask << at)) | (v.to_u64() << at)
+}
+
+fc set_local(mut st: State, slots: Slots, l: LocalId, v: int) {
+    fix i = slots.of(l)
+    if i >= 0 { set(mut st, i, v) }
+}
+
+/// Merges `o` into `st`. Returns whether anything changed.
+pub fc join(mut st: State, o: State): bool {
+    var new = false
+    loop i in 0..st.len() {
+        fix x = st[i] | o[i]
+        if x != st[i] {
+            st[i] = x
+            new = true
+        }
+    }
+    new
+}
+
+pub fc stmt_effect(s: Stmt, mut st: State, slots: Slots) {
+    match s {
+        Assign(p, r) -> {
+            loop o in rvalue_operands(r) {
+                fix l = moved(o)
+                if l != none { set_local(mut st, slots, l, UNINIT) }
+            }
+            fix l = p.as_local()
+            if l != none { set_local(mut st, slots, l, INIT) }
+        }
+        Forget(l) -> set_local(mut st, slots, l, UNINIT)
+        Init(l) -> set_local(mut st, slots, l, INIT)
+        Line(..) -> {}
+    }
+}
+
+/// The effect of a statement on `l` only.
+pub fc stmt_effect_on(s: Stmt, l: LocalId): int? {
+    match s {
+        Assign(p, r) -> {
+            fix to = p.as_local()
+            if to != none && to == l { return INIT }
+            loop o in rvalue_operands(r) {
+                fix x = moved(o)
+                if x != none && x == l { return UNINIT }
+            }
+            none
+        }
+        Forget(x) -> if x == l { UNINIT } else { none }
+        Init(x) -> if x == l { INIT } else { none }
+        Line(..) -> none
+    }
+}
+
+/// The effect of a terminator before control leaves the block.
+pub fc term_pre(t: Terminator, mut st: State, slots: Slots) {
+    loop o in term_operands(t) {
+        fix l = moved(o)
+        if l != none { set_local(mut st, slots, l, UNINIT) }
+    }
+}
+
+/// The same, for `l` only.
+pub fc term_pre_on(t: Terminator, l: LocalId): int? {
+    loop o in term_operands(t) {
+        fix x = moved(o)
+        if x != none && x == l { return UNINIT }
+    }
+    none
+}
+
+/// The local an outgoing edge changes, and its state on that edge.
+pub fc edge_effect(t: Terminator, unwind: bool): (LocalId, int)? {
+    match t {
+        Call(c) if !unwind -> {
+            fix l = c.dest.as_local() else { return none }
+            (l, INIT)
+        }
+        Drop(d) -> {
+            fix l = d.place.as_local() else { return none }
+            (l, UNINIT)
+        }
+        _ -> none
+    }
+}
+
+/// The entry state of every reachable block.
+pub type Flow {
+    pub reached: [bool]
+    pub states: [State]
+}
+
+/// Local `l` is at `slots.of(l)` in a state. Parameters start out initialized.
+pub fc analyze(f: Func, slots: Slots): Flow {
+    fix n = f.blocks.len()
+    var out = Flow(reached: [], states: [])
+    loop _i in 0..n {
+        out.reached.push(false)
+        out.states.push([])
+    }
+    if n == 0 { return out }
+    var first = new_state(slots.count)
+    fix size = first.len()
+    loop i in 0..f.locals.len() {
+        set_local(
+            mut first,
+            slots,
+            LocalId(n: i),
+            if i >= 1 && i <= f.params { INIT } else { UNINIT },
+        )
+    }
+    out.states[0] = own first
+    out.reached[0] = true
+    fix order = order_of(f)
+    var at = f.blocks.map(fc(_b) { 0 })
+    loop (i, b) in order.enumerate() { at[b] = i }
+    // Indexed by position in `order`. Blocks before `i` are up to date unless re-queued.
+    var queued = order.map(fc(_b) { false })
+    queued[0] = true
+    var i = 0
+    loop i < order.len() {
+        if !queued[i] {
+            i += 1
+            continue
+        }
+        queued[i] = false
+        fix b = order[i]
+        pay(1 + f.blocks[b].stmts.len() / 4 + size / 8)
+        var st = out.states[b].clone()
+        loop s in f.blocks[b].stmts { stmt_effect(s, mut st, slots) }
+        fix t = f.blocks[b].term
+        term_pre(t, mut st, slots)
+        var next = i + 1
+        loop (to, unwind) in edges(t) {
+            pay(1 + size / 8)
+            var there = st.clone()
+            fix e = edge_effect(t, unwind)
+            if e != none { set_local(mut there, slots, e.0, e.1) }
+            var changed = true
+            if out.reached[to.n] {
+                changed = join(mut out.states[to.n], there)
+            } else {
+                out.reached[to.n] = true
+                out.states[to.n] = own there
+            }
+            if changed {
+                fix k = at[to.n]
+                queued[k] = true
+                if k < next { next = k }
+            }
+        }
+        i = next
+    }
+    out
+}
+
+/// The state right before the terminator of block `b`, given its entry state from `analyze`.
+pub fc before_term(f: Func, b: int, entry: State, slots: Slots): State {
+    pay(1 + f.blocks[b].stmts.len() / 4 + slots.count / 1024)
+    var st = entry.clone()
+    loop s in f.blocks[b].stmts { stmt_effect(s, mut st, slots) }
+    term_pre(f.blocks[b].term, mut st, slots)
+    st
+}
+
+/// The same for local `l` only; `at` is its position in `entry`.
+pub fc before_term_in(f: Func, b: int, entry: State, l: LocalId, at: int): int {
+    pay(1 + f.blocks[b].stmts.len() / 8)
+    fix v = term_pre_on(f.blocks[b].term, l)
+    if v != none { return v }
+    var i = f.blocks[b].stmts.len() - 1
+    loop i >= 0 {
+        fix x = stmt_effect_on(f.blocks[b].stmts[i], l)
+        if x != none { return x }
+        i -= 1
+    }
+    get(entry, at)
+}

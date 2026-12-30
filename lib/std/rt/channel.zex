@@ -1,0 +1,266 @@
+// Channels (spec §29). The queue and the waiting are in runtime/zex_chan.c,
+// which moves values as raw bytes. A value travels as a `T?` that is set:
+// the slot of a value that hasn't arrived yet holds `none`, and a value that
+// was sent leaves `none` behind.
+
+import alloc.block
+import core.ptr
+import core.value
+import std.rt.arm.{Arm}
+import std.rt.arm
+import std.rt.job
+import std.mem
+
+extern "C" {
+    fc zx_chan_new(cap: int, size: int): *u8
+    fc zx_chan_left(ch: *u8, to: *u8): bool
+    fc zx_chan_free(ch: *u8)
+    fc zx_chan_send(ch: *u8, slot: *u8): i32
+    fc zx_chan_recv(ch: *u8, slot: *u8): i32
+    fc zx_chan_close(ch: *u8)
+    fc zx_chan_len(ch: *u8): int
+    fc zx_chan_closed(ch: *u8): bool
+    fc zx_chan_select(arms: *u8, n: int, ns: int, waits: bool): int
+}
+
+/// The channel is closed, so nobody will receive the value.
+pub type Closed: Error {
+    pub fc message(self): str { "the channel is closed" }
+}
+
+/// The state shared by all handles of a channel.
+type Core<T>: unsafe Send, Drop {
+    raw: *u8
+    cap: int
+
+    fc drop(mut self) {
+        // SAFETY: the last handle is gone, so nobody is waiting here
+        unsafe {
+            loop {
+                var left: T? = none
+                if !zx_chan_left(self.raw, ptr.of(mut left).cast<u8>()) { break }
+            }
+            zx_chan_free(self.raw)
+        }
+    }
+
+    fc send(self, own v: T): bool {
+        var one: T? = own v
+        // SAFETY: the channel is alive, and `one` lives until this returns
+        unsafe {
+            fix p = ptr.of(mut one)
+            // The receiver may outlive the allocator the value came from.
+            value.rehome(p, block.process())
+            loop {
+                job.point()
+                match zx_chan_send(self.raw, p.cast<u8>()) {
+                    1 -> {
+                        p.write(none)
+                        return true
+                    }
+                    2 -> return false
+                    _ -> { }
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether a value arrived; false once the channel is closed.
+    fc recv(self, mut to: T?): bool {
+        loop {
+            job.point()
+            // SAFETY: as in `send`; the slot holds `none` until there is a value
+            match unsafe { zx_chan_recv(self.raw, ptr.of(mut to).cast<u8>()) } {
+                1 -> return true
+                2 -> return false
+                _ -> { }
+            }
+        }
+        false
+    }
+
+    fc one(self): T? {
+        var one: T? = none
+        fix _came = self.recv(mut one)
+        one
+    }
+
+    fc each(self): Seq<own T> {
+        var absent: T? = none
+        loop {
+            var one: T? = none
+            if !self.recv(mut one) { break }
+            // SAFETY: a value that arrived and is `none` has an optional type, and
+            // then `T?` is the same as `T` (§11)
+            yield own (one else unsafe { ptr.of(mut absent).cast<T>().read() })
+        }
+    }
+
+    // SAFETY: the channel lives as long as this does
+    fc close(self) { unsafe { zx_chan_close(self.raw) } }
+    fc len(self): int { unsafe { zx_chan_len(self.raw) } }
+    fc is_closed(self): bool { unsafe { zx_chan_closed(self.raw) } }
+}
+
+/// A queue between tasks and threads. A copy is another handle to the same channel.
+pub type Channel<T: Send>: Copy {
+    core: shared Core<T>
+
+    /// Buffers up to `capacity` values. With 0, a sender waits for a receiver.
+    @lang("init")
+    pub fc new(capacity: int = 0): Channel<T> {
+        if capacity < 0 { panic("a channel cannot have the capacity {capacity}") }
+        // SAFETY: only creates it
+        fix raw = unsafe { zx_chan_new(capacity, mem.size_of<T?>().to_int()) }
+        if raw.is_null() { panic("there is no memory for a channel of capacity {capacity}") }
+        Channel(core: shared Core(raw: raw, cap: capacity))
+    }
+
+    /// Waits while the channel is full. Fails with `rt.Closed` once it is closed.
+    pub fc send(self, own v: T)! { if !self.core.send(own v) { fail Closed() } }
+    /// Waits while the channel is empty. `none` once it is closed and drained.
+    pub fc recv(self): T? { self.core.one() }
+    /// Closes the channel: waiting senders get an error, receivers get what is
+    /// left. Closing it again does nothing.
+    pub fc close(self) { self.core.close() }
+    pub fc len(self): int { self.core.len() }
+    pub fc capacity(self): int { self.core.cap }
+    pub fc is_closed(self): bool { self.core.is_closed() }
+    /// The same channel, for sending only.
+    pub fc sender(self): Sender<T> { Sender(core: self.core) }
+    /// The same channel, for receiving only.
+    pub fc receiver(self): Receiver<T> { Receiver(core: self.core) }
+
+    /// Receives until the channel is closed and empty.
+    pub fc each(self): Seq<own T> { loop v in self.core.each() { yield own v } }
+
+    fc recv_arm(self): Got<T> { Got(core: self.core, one: none) }
+    fc send_arm(self, own v: T): Put<T> { put(self.core, own v) }
+    fc own_arm(self): Put<T> { Put(core: self.core, one: none, lent: true) }
+}
+
+/// The sending end of a channel.
+pub type Sender<T: Send>: Copy {
+    core: shared Core<T>
+
+    pub fc send(self, own v: T)! { if !self.core.send(own v) { fail Closed() } }
+    pub fc close(self) { self.core.close() }
+    pub fc len(self): int { self.core.len() }
+    pub fc capacity(self): int { self.core.cap }
+    pub fc is_closed(self): bool { self.core.is_closed() }
+
+    fc send_arm(self, own v: T): Put<T> { put(self.core, own v) }
+    fc own_arm(self): Put<T> { Put(core: self.core, one: none, lent: true) }
+}
+
+/// The receiving end of a channel.
+pub type Receiver<T: Send>: Copy {
+    core: shared Core<T>
+
+    pub fc recv(self): T? { self.core.one() }
+    pub fc close(self) { self.core.close() }
+    pub fc len(self): int { self.core.len() }
+    pub fc capacity(self): int { self.core.cap }
+    pub fc is_closed(self): bool { self.core.is_closed() }
+    pub fc each(self): Seq<own T> { loop v in self.core.each() { yield own v } }
+
+    fc recv_arm(self): Got<T> { Got(core: self.core, one: none) }
+}
+
+/// The slot for what a `select` arm receives.
+pub type Got<T> {
+    core: shared Core<T>
+    one: T?
+
+    pub fc ready(mut self, mut a: Arm) {
+        a.on = self.core.raw
+        a.slot = ptr.of(mut self.one).cast<u8>()
+        a.does = 0
+    }
+
+    pub fc take(mut self): T? {
+        var one: T? = none
+        mem.swap(mut one, mut self.one)
+        one
+    }
+
+    pub fc skip(mut self) { self.one = none }
+}
+
+/// The slot for what a `select` arm sends.
+type Put<T>: Drop {
+    core: shared Core<T>
+    one: T?
+    /// The bits of `one` are those of a variable in the program,
+    /// which still owns the value.
+    lent: bool
+
+    // SAFETY: `write` drops nothing, which is the point here
+    fc drop(mut self) { if self.lent { unsafe { ptr.of(mut self.one).write(none) } } }
+
+    /// For `own v` in an arm: `v` is untouched if another arm is chosen, and consumed by
+    /// `sent_own` if this one is. No user code runs in between.
+    fc lend(mut self, mut v: T) {
+        // SAFETY: these bits are used only once; `lent` and `sent_own` make sure of it
+        unsafe {
+            fix p = ptr.of(mut v)
+            value.rehome(p, block.process())
+            ptr.of(mut self.one).write(p.read())
+        }
+    }
+
+    fc ready(mut self, mut a: Arm) {
+        a.on = self.core.raw
+        a.slot = ptr.of(mut self.one).cast<u8>()
+        a.does = 1
+    }
+
+    /// Whether the value was sent, for the arm that was chosen. If not, it is dropped here.
+    fc sent(mut self, a: Arm): bool {
+        // SAFETY: the value is gone, and the other side has it
+        if a.moved { unsafe { ptr.of(mut self.one).write(none) } }
+        else { self.one = none }
+        a.moved
+    }
+
+    fc sent_own(mut self, a: Arm, own v: T): bool {
+        // SAFETY: these are the bits that were sent, and `drop` forgets them
+        if a.moved { unsafe { ptr.of(mut self.one).write(own v) } }
+        a.moved
+    }
+}
+
+fc put<T>(core: shared Core<T>, own v: T): Put<T> {
+    var one: T? = own v
+    // SAFETY: nobody else has this value
+    unsafe { value.rehome(ptr.of(mut one), block.process()) }
+    Put(core: core, one: own one, lent: false)
+}
+
+/// For an arm without a name that sends: a closed channel is a bug in the program.
+@lang("select.sent") @at_caller
+pub fc sent(went: bool) { if !went { panic("`select` sent to a closed channel") } }
+
+/// For `std.rt.spread`: sends `v` if that works without waiting; the task can't be
+/// cancelled here. If it doesn't work, the value is dropped.
+pub fc offer<T: Send>(ch: Channel<T>, own v: T): bool {
+    var p = ch.send_arm(own v)
+    var a = arm.arm()
+    p.ready(mut a)
+    // SAFETY: one arm, and what it points to is in this frame
+    unsafe { zx_chan_select(ptr.of(mut a).cast<u8>(), 1, 0, false) } == 0 && p.sent(a)
+}
+
+/// For `std.rt.spread`: the slot for what an arm receives.
+pub fc got<T: Send>(ch: Channel<T>): Got<T> { ch.recv_arm() }
+
+/// The counterpart of `offer`: receives a value if there is one.
+pub fc poll<T: Send>(ch: Channel<T>): T? {
+    var g = ch.recv_arm()
+    var a = arm.arm()
+    g.ready(mut a)
+    // SAFETY: as in `offer`
+    fix _arm = unsafe { zx_chan_select(ptr.of(mut a).cast<u8>(), 1, 0, false) }
+    g.take()
+}

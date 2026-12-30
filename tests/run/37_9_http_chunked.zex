@@ -1,0 +1,146 @@
+// Spec §37.4 std.http: bodies, chunked (RFC 9112 §7.1), by Content-Length and
+// until close; read whole, cut off at every length, and fed to a BodyReader a
+// piece at a time.
+import std.http
+
+fc show(data: bytes): str {
+    fix s = data.to_str() else { return "<not utf-8, {data.len()} bytes>" }
+    s.replace("\r", "\\r").replace("\n", "\\n")
+}
+
+fc whole(what: str, s: str, kind: http.Body, closed: bool) {
+    fix b = s.to_bytes()
+    fix g = http.read_content(b, kind, closed: closed) else {
+        print("{what}: {err.status()} {err.message()}")
+        return
+    }
+    match g {
+        Done(data, used, trailers) -> {
+            print("{what}: [{show(data)}] used {used} of {b.len()}, {trailers.len()} trailers")
+            loop t in trailers.list { print("  [{t.name}] [{t.value}]") }
+        }
+        More(need) -> print("{what}: more {need}")
+    }
+}
+
+/// Cuts `s` at every length and counts how many say More; none may fail.
+fc cuts(what: str, s: str, kind: http.Body) {
+    fix b = s.to_bytes()
+    var more = 0
+    var bad = 0
+    var done = 0
+    loop n in 0..(b.len() + 1) {
+        fix g = http.read_content(b.slice(0, n), kind) else {
+            bad += 1
+            continue
+        }
+        match g {
+            Done(_, used, _) -> {
+                done += 1
+                if used != b.len() { bad += 1 }
+            }
+            More(need) -> {
+                more += 1
+                if need < 1 || n + need > b.len() { bad += 1 }
+            }
+        }
+    }
+    print("{what}: {b.len() + 1} cuts, {more} more, {done} done, {bad} wrong")
+}
+
+/// `s` fed to a BodyReader `step` bytes at a time, carrying over what it did
+/// not consume.
+fc feed(what: str, s: str, kind: http.Body, step: int) {
+    fix all = s.to_bytes()
+    var r = http.content_reader(kind) else {
+        print("{what}: {err.message()}")
+        return
+    }
+    var keep = 0
+    var at = 0
+    var calls = 0
+    loop !r.done() {
+        var to = at + step
+        if to > all.len() { to = all.len() }
+        fix piece = all.slice(keep, to)
+        calls += 1
+        fix f = r.feed(piece, closed: to == all.len()) else {
+            print("{what}: {err.message()}")
+            return
+        }
+        match f {
+            Done(used) -> { keep += used }
+            More(used, _) -> { keep += used }
+        }
+        at = to
+        if calls > 10000 { break }
+    }
+    print("{what}: [{show(r.content())}] {r.trailers().len()} trailers, {calls} calls, kept {all.len() - keep}")
+}
+
+fc main() {
+    fix c = http.Body.Chunked
+    // The well-known example for §7.1: three chunks, then 0.
+    fix wiki = "4\r\nWiki\r\n5\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\n\r\n"
+    whole("wiki", wiki, c, false)
+    whole("wiki and more", "{wiki}GET / HTTP/1.1\r\n", c, false)
+    // Hex digits of both cases, leading zeros.
+    whole("hex", "a\r\n0123456789\r\nA\r\nabcdefghij\r\n00000001\r\nz\r\n0\r\n\r\n", c, false)
+    // Extensions are skipped (§7.1.1), whitespace before ; too.
+    whole("extensions", "3;name=value\r\nabc\r\n2 ; a ;b=\"q s\"\r\nde\r\n0;last\r\n\r\n", c, false)
+    // Trailers (§7.1.2) are kept apart from the head.
+    whole("trailers", "1\r\nx\r\n0\r\nExpires: never\r\nX-Sum:  42 \r\n\r\n", c, false)
+    // Binary data: CR and LF in chunk data are data.
+    whole("crlf in data", "4\r\n\r\n\r\n\r\n0\r\n\r\n", c, false)
+    // Not whole yet: how much is still needed.
+    whole("cut in size", "4", c, false)
+    whole("cut after size", "4\r\n", c, false)
+    whole("cut in data", "4\r\nWi", c, false)
+    whole("cut before CRLF", "4\r\nWiki", c, false)
+    whole("cut in CRLF", "4\r\nWiki\r", c, false)
+    whole("cut before trailers", "0\r\n", c, false)
+    whole("cut in trailer", "0\r\nA: b", c, false)
+    whole("empty", "", c, false)
+    // Every cut of these.
+    cuts("wiki cuts", wiki, c)
+    cuts("trailer cuts", "3;x=y\r\nabc\r\n0\r\nA: b\r\nC: d\r\n\r\n", c)
+    cuts("length cuts", "0123456789", http.Body.Length(n: 10))
+    // Fed a piece at a time.
+    feed("wiki by 1", wiki, c, 1)
+    feed("wiki by 3", wiki, c, 3)
+    feed("wiki by 7", wiki, c, 7)
+    feed("wiki whole", wiki, c, 1000)
+    feed("trailers by 2", "1\r\nx\r\n0\r\nA: b\r\n\r\n", c, 2)
+    feed("length by 4", "0123456789", http.Body.Length(n: 10), 4)
+    feed("until close by 3", "abcdefg", http.Body.UntilClose, 3)
+    // Content-Length and until close.
+    whole("length", "hello world", http.Body.Length(n: 5), false)
+    whole("length short", "hel", http.Body.Length(n: 5), false)
+    whole("length closed", "hel", http.Body.Length(n: 5), true)
+    whole("length 0", "abc", http.Body.Length(n: 0), false)
+    whole("empty body", "abc", http.Body.Empty, false)
+    whole("until close, open", "abc", http.Body.UntilClose, false)
+    whole("until close, closed", "abc", http.Body.UntilClose, true)
+    // Broken chunked bodies.
+    whole("closed inside", "4\r\nWi", c, true)
+    whole("closed before last", "4\r\nWiki\r\n", c, true)
+    whole("no hex", "x\r\n", c, false)
+    whole("empty size", "\r\n", c, false)
+    whole("sign", "+4\r\nWiki\r\n", c, false)
+    whole("0x", "0x4\r\nWiki\r\n", c, false)
+    whole("space after size", "4 \r\nWiki\r\n0\r\n\r\n", c, false)
+    whole("space before size", " 4\r\nWiki\r\n", c, false)
+    whole("overflow 16 f", "ffffffffffffffff\r\n", c, false)
+    whole("overflow 17 digits", "10000000000000000\r\n", c, false)
+    whole("2^59", "800000000000000\r\n", c, false)
+    whole("data longer than size", "4\r\nWikipedia\r\n0\r\n\r\n", c, false)
+    whole("data shorter than size", "4\r\nWik\r\n0\r\n\r\n", c, false)
+    whole("LF only after size", "4\nWiki\r\n", c, false)
+    whole("LF only after data", "4\r\nWiki\n0\r\n\r\n", c, false)
+    whole("CR only after size", "4\rWiki\r\n", c, false)
+    whole("NUL in extension", "4;a=\0\r\nWiki\r\n", c, false)
+    whole("LF only in last line", "0\r\n\n", c, false)
+    whole("bad trailer", "0\r\nA : b\r\n\r\n", c, false)
+    whole("folded trailer", "0\r\nA: b\r\n c\r\n\r\n", c, false)
+    whole("NUL in trailer", "0\r\nA: \0\r\n\r\n", c, false)
+}

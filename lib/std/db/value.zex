@@ -1,0 +1,138 @@
+// A parameter or column value (spec §37.6): the definition behind `db.Value`.
+// The query builder makes lists of them, and each protocol encodes and decodes
+// them its own way.
+//
+// Invariants: in `bits_of_f64`, `m` times 2 to the power `e` is always the number, and in `scaled`
+// every intermediate value is a double. So no step rounds, and each function reverses the other for
+// every number, including the sign of zero. All NaNs become the same one.
+
+import std.decimal.{Decimal}
+import std.time_calendar.{Date, DateTime}
+
+/// A value going into or coming out of a database.
+pub type Value {
+    | Null
+    | Bool(value: bool)
+    | Int(value: int)
+    | Float(value: f64)
+    | Decimal(value: Decimal)
+    | Text(value: str)
+    | Blob(data: bytes)
+    | Date(value: Date)
+    /// Always UTC.
+    | DateTime(value: DateTime)
+    /// The text of a JSON value, for a JSON column.
+    | Json(text: str)
+
+    pub fc is_null(self): bool {
+        match self {
+            Null -> true
+            _ -> false
+        }
+    }
+
+    /// The name of the kind, for messages.
+    pub fc kind(self): str {
+        match self {
+            Null -> "null"
+            Bool(_) -> "a boolean"
+            Int(_) -> "an integer"
+            Float(_) -> "a float"
+            Decimal(_) -> "a decimal"
+            Text(_) -> "a text"
+            Blob(_) -> "bytes"
+            Date(_) -> "a date"
+            DateTime(_) -> "a date and time"
+            Json(_) -> "JSON"
+        }
+    }
+}
+
+/// The double with the IEEE 754 bits `bits` (an `int` is just as wide), which is the binary format
+/// of both protocols. All NaNs map to the same NaN.
+pub fc f64_of_bits(bits: int): f64 {
+    fix negative = bits < 0
+    fix exponent = (bits >> 52) & 0x7FF
+    fix fraction = bits & 0xF_FFFF_FFFF_FFFF
+    fix zero = 0.0
+    var v = 0.0
+    if exponent == 0x7FF {
+        v = if fraction == 0 { 1.0 / zero } else { zero / zero }
+    } else if exponent == 0 {
+        v = scaled(fraction.to_f64(), -1074)
+    } else {
+        v = scaled((fraction | 0x10_0000_0000_0000).to_f64(), exponent - 1075)
+    }
+    if negative { -v } else { v }
+}
+
+/// The IEEE 754 bits of `x`. NaN becomes the quiet one without a sign.
+pub fc bits_of_f64(x: f64): int {
+    if x.is_nan() { return 0x7FF8_0000_0000_0000 }
+    fix one = 1.0
+    fix negative = x < 0.0 || (x == 0.0 && one / x < 0.0)
+    fix a = if negative { -x } else { x }
+    fix top = if negative { -9223372036854775807 - 1 } else { 0 }
+    if a == 0.0 { return top }
+    if a > 1.7976931348623157e308 { return top | 0x7FF0_0000_0000_0000 }
+    // `m` times 2 to the power `e` equals `a`. `m` ends up as an integer of 53 bits, or fewer if
+    // `e` reaches its limit. Every step is exact.
+    var m = a
+    var e = 0
+    var step = 512
+    loop step > 0 {
+        fix big = power(step)
+        if m >= 9007199254740992.0 * big {
+            m = m / big
+            e += step
+        }
+        step /= 2
+    }
+    // At most one more round, since the powers above sum to 1023.
+    loop m >= 9007199254740992.0 {
+        m = m / 2.0
+        e += 1
+    }
+    step = 512
+    loop step > 0 {
+        fix big = power(step)
+        if e - step >= -1074 && m * big < 9007199254740992.0 {
+            m = m * big
+            e -= step
+        }
+        step /= 2
+    }
+    loop e > -1074 && m * 2.0 < 9007199254740992.0 {
+        m = m * 2.0
+        e -= 1
+    }
+    fix whole = m.to_int()
+    if whole < 0x10_0000_0000_0000 { return top | whole }
+    top | ((e + 1075) << 52) | (whole & 0xF_FFFF_FFFF_FFFF)
+}
+
+/// 2 to the power `n`, for `n` a power of two up to 512.
+fc power(n: int): f64 {
+    var p = 2.0
+    var k = 1
+    loop k < n {
+        p = p * p
+        k *= 2
+    }
+    p
+}
+
+/// `m`, an integer of at most 53 bits, times 2 to the power `e`. The result is a double, so every
+/// step on the way is exact: none goes below 2^-1074.
+fc scaled(m: f64, e: int): f64 {
+    var v = m
+    var left = e.abs()
+    var step = 512
+    loop left > 0 {
+        loop step > left { step /= 2 }
+        fix p = power(step)
+        v = if e < 0 { v / p } else { v * p }
+        left -= step
+    }
+    v
+}

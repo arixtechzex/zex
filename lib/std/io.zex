@@ -1,0 +1,427 @@
+// Byte streams (spec §37.5).
+
+import alloc.text
+import alloc.list
+import alloc.str.{lossy}
+import core.fmt.{Format}
+import std.c.{c_char, c_int}
+import std.mem
+
+extern "C" {
+    /// Opens a file for reading, or truncates it for writing. Negative on error.
+    fc zx_open(path: *c_char, to_write: bool): c_int
+    fc zx_close(file: c_int)
+    /// Reads up to `n` bytes; zero at the end of the file, negative on error.
+    fc zx_read(file: c_int, to: *u8, n: usize): isize
+    /// Writes all the bytes; negative on error.
+    fc zx_write(file: c_int, from: *u8, n: usize): c_int
+    /// Reads what stdin has, up to `n` bytes; waits for the first one.
+    fc zx_read_stdin(to: *u8, n: usize): isize
+    /// Reads up to `n` bytes of a line of stdin, including the
+    /// `\n`; zero at the end.
+    fc zx_read_line(to: *u8, n: usize): usize
+    /// Writes to stdout or stderr; negative on error.
+    fc zx_write_std(to_err: bool, from: *u8, n: usize): isize
+    fc zx_flush_stdout(): c_int
+    /// The description of an error.
+    fc zx_error_text(e: c_int, to: *u8, n: usize): usize
+    fc memchr(p: *u8, b: c_int, n: usize): *u8
+}
+
+/// Chunk size for reads.
+const PIECE: int = 64 * 1024
+
+// ---------------------------------------------------------------- errors
+
+/// An error from the operating system.
+pub type Failure: Error {
+    /// What failed, such as `cannot open a.txt`.
+    pub what: str
+    /// The system's error number.
+    pub code: int
+
+    pub fc message(self): str { "{self.what}: {why(self.code)}" }
+
+    /// No such file or directory.
+    pub fc not_found(self): bool { self.code == 2 }
+    /// It already exists.
+    pub fc exists(self): bool { self.code == 17 }
+    /// Permission denied.
+    pub fc denied(self): bool { self.code == 13 || self.code == 1 }
+    /// A timeout: `ETIMEDOUT` of macOS or Linux.
+    pub fc timed_out(self): bool { self.code == 60 || self.code == 110 }
+}
+
+fc why(e: int): str {
+    var t = text.new_text(0)
+    // SAFETY: there is room for that many bytes
+    unsafe {
+        fix p = t.reserve(256)
+        t.filled(zx_error_text(-e.to_i32(), p, 256).to_int())
+    }
+    t.finish()
+}
+
+/// Checks the byte count a `Reader` or `Writer` returned. It may be wrong,
+/// since any program can implement one.
+fc real(n: int, most: int): int! {
+    if n < 0 || n > most { fail error("a reader or writer said {n} of {most} bytes") }
+    n
+}
+
+// ------------------------------------------------------------ interfaces
+
+/// A source of bytes.
+pub interface Reader {
+    /// Reads at least one byte into `into` and returns how many; 0 is the end.
+    fc read(mut self, mut into: SliceMut<u8>): int!
+
+    /// Reads everything up to the end.
+    fc read_all(mut self): bytes! {
+        var t = text.new_text(0)
+        var piece = list.zeros(PIECE)
+        loop {
+            fix n = try real(try self.read(mut piece[..]), PIECE)
+            if n == 0 { break }
+            // SAFETY: `real` made sure that `n` is 0 to `PIECE`
+            unsafe { t.add_bytes(piece.ptr(), n) }
+        }
+        t.finish().to_bytes()
+    }
+
+    /// Reads everything up to the end, as a string.
+    fc read_str(mut self): str! {
+        fix b = try self.read_all()
+        try b.to_str()
+    }
+
+    /// Fills all of `into`. Reaching the end first is an error.
+    fc read_exact(mut self, mut into: SliceMut<u8>) ! {
+        var at = 0
+        fix all = into.len()
+        loop at < all {
+            var rest = into.slice(at, all)
+            fix n = try real(try self.read(mut rest), all - at)
+            if n == 0 { fail error("the end came after {at} of {all} bytes") }
+            at += n
+        }
+    }
+}
+
+/// A destination for bytes.
+pub interface Writer {
+    /// Writes at least one byte from the front of `data` and returns how many.
+    fc write(mut self, data: Slice<u8>): int!
+
+    /// Passes on anything buffered.
+    fc flush(mut self) !
+
+    /// Writes all of `data`.
+    fc write_all(mut self, data: Slice<u8>) ! {
+        var at = 0
+        fix all = data.len()
+        loop at < all {
+            fix n = try real(try self.write(data.slice(at, all)), all - at)
+            if n == 0 { fail error("cannot write more than {at} of {all} bytes") }
+            at += n
+        }
+    }
+
+    fc write_str(mut self, s: str) ! {
+        fix b = s.to_bytes()
+        try self.write_all(b.view())
+    }
+}
+
+// ------------------------------------------------------ standard streams
+
+pub type Stdin: Reader {
+    /// Starts with whatever `read_line` has left over.
+    pub fc read(mut self, mut into: SliceMut<u8>): int! {
+        // SAFETY: the slice has room for that many
+        fix n = unsafe { zx_read_stdin(into.ptr(), into.len().to_usize()).to_int() }
+        if n < 0 { fail Failure(what: "cannot read stdin", code: -n) }
+        n
+    }
+}
+
+/// Shares its buffer with `print`, so output stays in order. If it goes to a program
+/// that has stopped reading, such as `head`, this program ends, as it does with
+/// `print`; any other writer reports that as an error.
+pub type Stdout: Writer, Format {
+    pub fc write(mut self, data: Slice<u8>): int! {
+        // SAFETY: the slice has that many bytes
+        fix n = unsafe { zx_write_std(false, data.ptr(), data.len().to_usize()).to_int() }
+        if n < 0 { fail Failure(what: "cannot write to stdout", code: -n) }
+        n
+    }
+
+    pub fc flush(mut self) ! {
+        // SAFETY: it has no preconditions
+        fix e = unsafe { zx_flush_stdout().to_int() }
+        if e < 0 { fail Failure(what: "cannot write to stdout", code: -e) }
+    }
+
+    /// Like `print`, without the newline.
+    pub fc put(mut self, text: str) {
+        // SAFETY: a string has `len` bytes
+        unsafe { zx_write_std(false, text.ptr(), text.len().to_usize()) }
+    }
+}
+
+pub type Stderr: Writer, Format {
+    pub fc write(mut self, data: Slice<u8>): int! {
+        // SAFETY: the slice has that many bytes
+        fix n = unsafe { zx_write_std(true, data.ptr(), data.len().to_usize()).to_int() }
+        if n < 0 { fail Failure(what: "cannot write to stderr", code: -n) }
+        n
+    }
+
+    /// Nothing is buffered.
+    pub fc flush(mut self) ! {}
+
+    /// Like `eprint`, without the newline.
+    pub fc put(mut self, text: str) {
+        // SAFETY: a string has `len` bytes
+        unsafe { zx_write_std(true, text.ptr(), text.len().to_usize()) }
+    }
+}
+
+pub fc stdin(): Stdin { Stdin() }
+pub fc stdout(): Stdout { Stdout() }
+pub fc stderr(): Stderr { Stderr() }
+
+/// The next line of stdin without its line ending, or `none` at the end. Invalid UTF-8
+/// becomes U+FFFD, so such a line isn't mistaken for the end.
+@lang("io.read_line")
+pub fc read_line(): str? {
+    var t = text.new_text(0)
+    loop {
+        // SAFETY: there is room for that many bytes, and they are written
+        fix more = unsafe {
+            fix p = t.reserve(128)
+            fix n = zx_read_line(p, 128).to_int()
+            t.filled(n)
+            n == 128 && p.offset(127).read() != 10
+        }
+        if !more { break }
+    }
+    if t.len() == 0 { return none }
+    fix b = t.finish().to_bytes()
+    fix line = b.to_str() else lossy(b)
+    without_end(line)
+}
+
+/// A line without its trailing `\n` or `\r\n`.
+fc without_end(line: str): str {
+    if line.ends_with("\r\n") { return line.slice(0, line.len() - 2) }
+    if line.ends_with("\n") { return line.slice(0, line.len() - 1) }
+    line
+}
+
+// ------------------------------------------------------------ whole files
+
+type File: Drop {
+    number: c_int
+
+    fc drop(mut self) {
+        // SAFETY: the file is open, and nothing else closes it
+        unsafe { zx_close(self.number) }
+    }
+}
+
+fc open(path: str, to_write: bool, doing: str): File! {
+    if path.contains("\0") {
+        fail error("cannot {doing} {text.shown(path)}: file name contained an unexpected nul byte")
+    }
+    // SAFETY: the name ends with a zero byte and outlives the call
+    fix n = unsafe { zx_open(path.to_cstr().ptr(), to_write) }
+    if n < 0 { fail Failure(what: "cannot {doing} {text.shown(path)}", code: -n.to_int()) }
+    File(number: n)
+}
+
+pub fc read_bytes(path: str): bytes! {
+    fix file = try open(path, false, "read")
+    var t = text.new_text(0)
+    loop {
+        // SAFETY: there is room for that many bytes
+        fix n = unsafe { zx_read(file.number, t.reserve(PIECE), PIECE.to_usize()) }
+        if n < 0 { fail Failure(what: "cannot read {text.shown(path)}", code: -n.to_int()) }
+        if n == 0 { break }
+        // SAFETY: they were just written
+        unsafe { t.filled(n.to_int()) }
+    }
+    t.finish().to_bytes()
+}
+
+pub fc write_bytes(path: str, data: Slice<u8>) ! {
+    fix file = try open(path, true, "write")
+    // SAFETY: the slice has that many bytes
+    fix e = unsafe { zx_write(file.number, data.ptr(), data.len().to_usize()) }
+    if e < 0 { fail Failure(what: "cannot write {text.shown(path)}", code: -e.to_int()) }
+}
+
+@lang("io.read_file")
+pub fc read_file(path: str): str! {
+    fix b = try read_bytes(path)
+    b.to_str() else { fail error("{text.shown(path)}: file is not valid UTF-8") }
+}
+
+@lang("io.write_file")
+pub fc write_file(path: str, content: str) ! {
+    fix b = content.to_bytes()
+    try write_bytes(path, b.view())
+}
+
+// --------------------------------------------------------------- buffers
+
+/// A buffered reader on top of `inner`.
+pub type BufReader<R: Reader>: Reader {
+    inner: R
+    piece: [u8]
+    at: int = 0
+    end: int = 0
+
+    @lang("init")
+    pub fc new(own inner: R): BufReader<R> { BufReader<R>(inner: own inner, piece: list.zeros(PIECE)) }
+
+    /// Whether there are bytes left, refilling the buffer if it is empty.
+    fc more(mut self): bool! {
+        if self.at < self.end { return true }
+        self.at = 0
+        self.end = 0
+        self.end = try real(try self.inner.read(mut self.piece[..]), PIECE)
+        self.end > 0
+    }
+
+    pub fc read(mut self, mut into: SliceMut<u8>): int! {
+        if self.at == self.end && into.len() >= PIECE {
+            return real(try self.inner.read(mut into), into.len())
+        }
+        if !(try self.more()) { return 0 }
+        fix n = into.len().min(self.end - self.at)
+        // SAFETY: both have `n` bytes, in different places
+        unsafe { mem.copy(into.ptr(), self.piece.ptr().offset(self.at.to_isize()), n.to_usize()) }
+        self.at += n
+        n
+    }
+
+    /// Appends the bytes up to and including `b` to `t`; false at the end.
+    fc take(mut self, b: u8, mut t: text.Text): bool! {
+        var any = false
+        loop try self.more() {
+            any = true
+            fix n = self.end - self.at
+            // SAFETY: the bytes from `at` to `end` are in the buffer
+            fix found = unsafe {
+                fix p = self.piece.ptr().offset(self.at.to_isize())
+                fix q = memchr(p, b.to_i32(), n.to_usize())
+                fix k = if q.is_null() { n } else { (q.addr() - p.addr()).to_int() + 1 }
+                t.add_bytes(p, k)
+                self.at += k
+                !q.is_null()
+            }
+            if found { break }
+        }
+        any
+    }
+
+    /// The next line without its line ending, or `none` at the end.
+    pub fc read_line(mut self): str?! {
+        var t = text.new_text(0)
+        if !(try self.take(10, mut t)) { return none }
+        fix line = t.finish().to_bytes().to_str() else { fail error("the line is not valid UTF-8") }
+        fix l: str? = without_end(line)
+        l
+    }
+
+    /// The bytes up to and including `byte`, which may be missing from the
+    /// last ones; `none` at the end.
+    pub fc read_until(mut self, byte: u8): bytes?! {
+        var t = text.new_text(0)
+        if !(try self.take(byte, mut t)) { return none }
+        fix b: bytes? = t.finish().to_bytes()
+        b
+    }
+}
+
+/// A buffered writer on top of `inner`.
+pub type BufWriter<W: Writer>: Writer, Format, Drop {
+    inner: W
+    kept: [u8]
+    failed: Error? = none
+
+    @lang("init")
+    pub fc new(own inner: W): BufWriter<W> {
+        BufWriter<W>(inner: own inner, kept: list.with_room<u8>(PIECE))
+    }
+
+    fc pass(mut self) ! {
+        if self.kept.is_empty() { return }
+        defer self.kept.clear()
+        try self.inner.write_all(self.kept.view())
+    }
+
+    pub fc write(mut self, data: Slice<u8>): int! {
+        fix n = data.len()
+        if self.kept.len() + n > PIECE { try self.pass() }
+        if n >= PIECE { return real(try self.inner.write(data), n) }
+        // SAFETY: the slice has that many bytes
+        unsafe { list.append(mut self.kept, data.ptr(), n) }
+        n
+    }
+
+    /// Writes out the buffer. Also reports an error from an earlier `put`.
+    pub fc flush(mut self) ! {
+        fix e = mem.take(mut self.failed)
+        if e != none { fail e }
+        try self.pass()
+        try self.inner.flush()
+    }
+
+    pub fc put(mut self, text: str) {
+        if self.failed != none { return }
+        self.write_str(text) else { self.failed = own err }
+    }
+
+    /// Errors are lost here; call `flush` first.
+    fc drop(mut self) {
+        self.flush() else {}
+    }
+}
+
+/// Copies everything from `from` to `to` and returns how many bytes that was.
+pub fc copy<R: Reader, W: Writer>(mut from: R, mut to: W): int! {
+    var piece = list.zeros(PIECE)
+    var all = 0
+    loop {
+        fix n = try real(try from.read(mut piece[..]), PIECE)
+        if n == 0 { return all }
+        try to.write_all(piece[..n])
+        all += n
+    }
+}
+
+// ---------------------------------------------------------------- memory
+
+/// A reader over bytes in memory.
+pub type Bytes: Reader {
+    data: bytes
+    at: int = 0
+
+    @lang("init") pub fc new(data: bytes): Bytes { Bytes(data: data) }
+
+    pub fc read(mut self, mut into: SliceMut<u8>): int! {
+        fix n = into.len().min(self.data.len() - self.at)
+        // SAFETY: both have `n` bytes, in different places
+        unsafe { mem.copy(into.ptr(), self.data.ptr().offset(self.at.to_isize()), n.to_usize()) }
+        self.at += n
+        n
+    }
+}
+
+/// Discards everything written to it.
+pub type Sink: Writer {
+    pub fc write(mut self, data: Slice<u8>): int! { data.len() }
+    pub fc flush(mut self) ! {}
+}

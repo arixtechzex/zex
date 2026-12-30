@@ -1,0 +1,103 @@
+// Packs and unpacks with zlib through `zlib.zex`, which the test generates from the
+// machine's own header.
+import core.ptr
+
+import std.c.{c_char, c_int, c_uint, c_void}
+import std.mem
+
+import app.zlib
+
+extern "C" {
+    fc malloc(n: usize): *c_void
+    fc free(p: *c_void)
+}
+
+/// zlib's allocator: C calls Zex through fields of `z_stream`, and
+/// `count` is how many blocks there are.
+extern "C" fc give(count: *c_void, n: c_uint, size: c_uint): *c_void {
+    // SAFETY: `count` is what `stream` was given; zlib looks whether there is
+    // a block
+    unsafe {
+        fix count = count.cast<int>()
+        count.write(count.read() + 1)
+        malloc(n.to_usize() * size.to_usize())
+    }
+}
+
+extern "C" fc take(count: *c_void, block: *c_void) {
+    // SAFETY: as above; zlib gives back what it got, once
+    unsafe {
+        fix count = count.cast<int>()
+        count.write(count.read() - 1)
+        free(block)
+    }
+}
+
+type Mode {
+    | Pack
+    | Unpack
+}
+
+/// How many bytes of `out` are written, or what zlib says is wrong.
+fc run(mode: Mode, from: [u8; 100000], n: int, mut out: [u8; 100000]): int! {
+    var blocks = 0
+    // SAFETY: null is right for all pointers of a `z_stream`; `from`, `out` and
+    // `blocks` live longer than the stream, which is ended on every path
+    unsafe {
+        var z = mem.zeroed<zlib.z_stream>()
+        z.zalloc = give
+        z.zfree = take
+        z.opaque = ptr.of(mut blocks).cast<c_void>()
+        z.next_in = from.ptr()
+        z.avail_in = n.to_u32()
+        z.next_out = out.ptr()
+        z.avail_out = out.len().to_u32()
+        // `deflateInit` is a macro, which does this.
+        fix size = mem.size_of<zlib.z_stream>().to_i32()
+        fix code = match mode {
+            Pack -> {
+                fix level = zlib.Z_BEST_COMPRESSION
+                assert_eq(
+                    zlib.deflateInit_(ptr.of(mut z), level, zlib.zlibVersion(), size),
+                    zlib.Z_OK,
+                )
+                assert(blocks > 0)
+                fix code = zlib.deflate(ptr.of(mut z), zlib.Z_FINISH)
+                zlib.deflateEnd(ptr.of(mut z))
+                code
+            }
+            Unpack -> {
+                assert_eq(zlib.inflateInit_(ptr.of(mut z), zlib.zlibVersion(), size), zlib.Z_OK)
+                fix code = zlib.inflate(ptr.of(mut z), zlib.Z_FINISH)
+                zlib.inflateEnd(ptr.of(mut z))
+                code
+            }
+        }
+        assert_eq(blocks, 0)
+        if code != zlib.Z_STREAM_END { fail error(try str.from_cstr(zlib.zError(code))) }
+        z.total_out.to_int()
+    }
+}
+
+fc main() ! {
+    var plain: [u8; 100000] = [0; 100000]
+    loop i in 0..plain.len() { plain[i] = ((i % 251 + i / 1000) % 256).to_u8() }
+    var packed: [u8; 100000] = [0; 100000]
+    fix n = try run(Mode.Pack, plain, plain.len(), mut packed)
+    print("packed to less than a tenth: {n * 10 < plain.len()}")
+    var again: [u8; 100000] = [0; 100000]
+    print("unpacked: {try run(Mode.Unpack, packed, n, mut again)}, the same: {again == plain}")
+
+    // Corrupt input is an error and no more.
+    packed[0] = 0
+    run(Mode.Unpack, packed, n, mut again) else {
+        print("broken: {err.message()}")
+        0
+    }
+
+    // SAFETY: both arrays have as many bytes as is said
+    unsafe {
+        fix sum = zlib.crc32(0, c"123456789".cast<u8>(), 9)
+        print("crc32: {sum}, a version: {!zlib.ZLIB_VERSION.is_empty()}")
+    }
+}

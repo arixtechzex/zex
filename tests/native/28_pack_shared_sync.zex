@@ -1,0 +1,543 @@
+// Locks and the like that task P made, used by another task while P waits to read.
+//
+// Each cell: task P makes a value, gives it to Q, and waits to read from a connection, so
+// its stack may be packed (28_pack_cancel). Meanwhile Q uses the value and lets go of it, and
+// only then wakes P, which goes on with what it has. Q is a task or a thread, and either P
+// keeps a handle of its own or Q has the last one, unless the value moves. No `group`: it would pin the stack.
+// Each cell's name goes to stderr before it begins; `<program> <cell>` runs one alone,
+// and `<program> list` names them all.
+import std.env
+import std.fs
+import std.net
+import std.proc
+import std.sync.{Atomic, Barrier, Condition, Mutex, Once, RwLock, Semaphore}
+import std.thread
+import std.time
+
+/// Waits for the one byte with which Q wakes P.
+fc rest(mut c: net.Conn) {
+    var b: [u8; 1] = [0]
+    c.read_exact(mut b[..]) else { print("not woken: {err.message()}") }
+}
+
+fc wake(own far: net.Conn) {
+    var f = own far
+    f.write_str("!") else { print("cannot wake: {err.message()}") }
+}
+
+/// Long enough that P most likely waits.
+fc nap() { time.sleep(2ms) }
+
+type Q {
+    | OfTask(t: Task<str>)
+    | OfThread(t: thread.Thread<str>)
+
+    /// Q's result, once it has ended.
+    fc end(own self): str {
+        match own self {
+            OfTask(t) -> t.wait() else { "failed: {err.message()}" }
+            OfThread(t) -> t.join() else { "failed: {err.message()}" }
+        }
+    }
+}
+
+/// One value in a list. `own v` copies a handle such as `shared T`, and the old one lives
+/// until its block ends; taken out of a list, it is gone after the call that receives it.
+fc hold<T>(own v: T): [T] { var l: [T] = []; l.push(own v); l }
+
+/// Uses the value while P waits, drops it, and wakes P. `left`: how many are alive then.
+fc q<T: Send>(own held: [T], own far: net.Conn, alive: shared Atomic<int>, use: fc(own T): str): str {
+    var h = own held
+    nap()
+    fix said = "{use(h.remove(0))}, left {alive.load()}"
+    wake(own far)
+    said
+}
+
+/// Counts live instances.
+type Tok: Drop {
+    n: int
+    alive: shared Atomic<int>
+    fc drop(mut self) { self.alive.sub(1) }
+}
+
+fc tok(n: int, alive: shared Atomic<int>): Tok { alive.add(1); Tok(n: n, alive: alive) }
+
+/// Wakes P after a while, for the cells in which Q itself waits for P.
+fc later(own far: net.Conn) { nap(); nap(); wake(own far) }
+
+type Gate {
+    items: Mutex<[int]>
+    filled: Condition
+}
+
+/// A meeting point, and how many have come to it.
+type Meeting {
+    all: Barrier
+    came: Atomic<int>
+    tok: Tok
+}
+
+fc use_mutex(own v: shared Mutex<[Tok]>): str {
+    fix n = with xs = v.lock() { xs.push(tok(2, xs[0].alive)); xs.len() }
+    "{n}"
+}
+
+fc make_mutex(last: bool, alive: shared Atomic<int>): ([shared Mutex<[Tok]>], (shared Mutex<[Tok]>)?) {
+    fix v = shared Mutex([tok(1, alive)])
+    fix mine: (shared Mutex<[Tok]>)? = if last { none } else { v }
+    (hold(own v), own mine)
+}
+
+fc p_mutex(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (held, mine) = make_mutex(last, alive)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_mutex) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_mutex) })
+        }
+        rest(mut w)
+        fix said = q.end()
+        fix kept = if mine != none { "{mine.lock().len()}" } else { "-" }
+        all = "{said} | {kept}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_rwlock(own v: shared RwLock<[Tok]>): str {
+    with xs = v.write() { xs.push(tok(2, xs[0].alive)) }
+    with xs = v.read() { "{xs.len()} {xs[1].n}" }
+}
+
+fc make_rwlock(last: bool, alive: shared Atomic<int>): ([shared RwLock<[Tok]>], (shared RwLock<[Tok]>)?) {
+    fix v = shared RwLock([tok(1, alive)])
+    fix mine: (shared RwLock<[Tok]>)? = if last { none } else { v }
+    (hold(own v), own mine)
+}
+
+fc p_rwlock(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (held, mine) = make_rwlock(last, alive)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_rwlock) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_rwlock) })
+        }
+        rest(mut w)
+        fix said = q.end()
+        fix kept = if mine != none { with xs = mine.read() { "{xs.len()}" } } else { "-" }
+        all = "{said} | {kept}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_condition(own v: shared Gate): str {
+    v.items.lock().push(4)
+    v.filled.notify_all()
+    with xs = v.filled.wait(v.items, fc(xs) { !xs.is_empty() }) { "{xs[0]}" }
+}
+
+fc make_condition(last: bool, alive: shared Atomic<int>): ([shared Gate], (shared Gate)?) {
+    fix v = shared Gate(items: Mutex([]), filled: Condition())
+    fix mine: (shared Gate)? = if last { none } else { v }
+    (hold(own v), own mine)
+}
+
+fc p_condition(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (held, mine) = make_condition(last, alive)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_condition) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_condition) })
+        }
+        rest(mut w)
+        fix said = q.end()
+        fix kept = if mine != none { with xs = mine.filled.wait(mine.items, fc(xs) { !xs.is_empty() }) { "{xs.len()}" } } else { "-" }
+        all = "{said} | {kept}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_semaphore(own v: shared Semaphore): str {
+    with v.acquire() { with v.acquire() { } }
+    v.try_acquire() else { return "busy" }
+    "free"
+}
+
+fc make_semaphore(last: bool, alive: shared Atomic<int>): ([shared Semaphore], (shared Semaphore)?) {
+    fix v = shared Semaphore(permits: 2)
+    fix mine: (shared Semaphore)? = if last { none } else { v }
+    (hold(own v), own mine)
+}
+
+fc p_semaphore(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (held, mine) = make_semaphore(last, alive)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_semaphore) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_semaphore) })
+        }
+        rest(mut w)
+        fix said = q.end()
+        fix kept = if mine != none { with mine.acquire() { with mine.acquire() { "both" } } } else { "-" }
+        all = "{said} | {kept}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_barrier(own v: shared Meeting): str {
+    v.came.add(1)
+    "{v.all.wait()} {v.came.load()}"
+}
+
+fc make_barrier(last: bool, alive: shared Atomic<int>): ([shared Meeting], (shared Meeting)?) {
+    fix v = shared Meeting(all: Barrier(1), came: Atomic(0), tok: tok(1, alive))
+    fix mine: (shared Meeting)? = if last { none } else { v }
+    (hold(own v), own mine)
+}
+
+fc p_barrier(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (held, mine) = make_barrier(last, alive)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_barrier) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_barrier) })
+        }
+        rest(mut w)
+        fix said = q.end()
+        fix kept = if mine != none { "{mine.all.wait()} {mine.came.load()}" } else { "-" }
+        all = "{said} | {kept}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_once(own v: (shared Once<[Tok]>, shared Atomic<int>)): str {
+    fix (o, n) = own v
+    with xs = o.get(fc() { [tok(3, n)] }) { "{xs[0].n}" }
+}
+
+fc make_once(last: bool, alive: shared Atomic<int>): ([(shared Once<[Tok]>, shared Atomic<int>)], ((shared Once<[Tok]>, shared Atomic<int>))?) {
+    fix v = (shared Once<[Tok]>(), alive)
+    fix mine: ((shared Once<[Tok]>, shared Atomic<int>))? = if last { none } else { v }
+    (hold(own v), own mine)
+}
+
+fc p_once(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (held, mine) = make_once(last, alive)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_once) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_once) })
+        }
+        rest(mut w)
+        fix said = q.end()
+        fix kept = if mine != none { with xs = mine.0.get(fc() { [] }) { "{xs.len()}" } } else { "-" }
+        all = "{said} | {kept}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_atomic_flag(own v: shared Atomic<bool>): str {
+    "{v.swap(true)}"
+}
+
+fc make_atomic_flag(last: bool, alive: shared Atomic<int>): ([shared Atomic<bool>], (shared Atomic<bool>)?) {
+    fix v = shared Atomic(false)
+    fix mine: (shared Atomic<bool>)? = if last { none } else { v }
+    (hold(own v), own mine)
+}
+
+fc p_atomic_flag(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (held, mine) = make_atomic_flag(last, alive)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_atomic_flag) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_atomic_flag) })
+        }
+        rest(mut w)
+        fix said = q.end()
+        fix kept = if mine != none { "{mine.load()}" } else { "-" }
+        all = "{said} | {kept}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc locks(m: shared Mutex<[int]>): str { with xs = m.lock() { xs.push(3); "{xs}" } }
+
+// Q waits for a lock that P holds while it waits to read.
+fc p_mutex_that_P_holds(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix m = shared Mutex([1])
+        fix helper = spawn { later(own far) }
+        var q = Q.OfTask(t: spawn { "" })
+        with xs = m.lock() {
+            q = if th {
+                Q.OfThread(t: thread.spawn(own fc() { locks(m) }))
+            } else {
+                Q.OfTask(t: spawn { locks(m) })
+            }
+            rest(mut w)
+            xs.push(2)
+        }
+        all = q.end()
+        helper.wait() else { }
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc changes(m: shared RwLock<[int]>): str { with xs = m.write() { xs.push(3); "{xs}" } }
+
+fc p_rwlock_that_P_reads(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix m = shared RwLock([1])
+        fix helper = spawn { later(own far) }
+        var q = Q.OfTask(t: spawn { "" })
+        with xs = m.read() {
+            q = if th {
+                Q.OfThread(t: thread.spawn(own fc() { changes(m) }))
+            } else {
+                Q.OfTask(t: spawn { changes(m) })
+            }
+            rest(mut w)
+            all = "{xs.len()} "
+        }
+        all = "{all}{q.end()}"
+        helper.wait() else { }
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc permit(s: shared Semaphore, n: shared Atomic<int>): str { with s.acquire() { "after {n.load()}" } }
+
+fc p_permit_that_P_has(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (s, n) = (shared Semaphore(permits: 1), shared Atomic(0))
+        fix helper = spawn { later(own far) }
+        var q = Q.OfTask(t: spawn { "" })
+        with s.acquire() {
+            q = if th {
+                Q.OfThread(t: thread.spawn(own fc() { permit(s, n) }))
+            } else {
+                Q.OfTask(t: spawn { permit(s, n) })
+            }
+            rest(mut w)
+            n.store(7)
+        }
+        all = q.end()
+        helper.wait() else { }
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc filled(g: shared Gate): str {
+    with xs = g.filled.wait(g.items, fc(xs) { xs.len() == 2 }) { "{xs}" }
+}
+
+fc p_condition_that_waits_for_P(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix g = shared Gate(items: Mutex([1]), filled: Condition())
+        fix helper = spawn { later(own far) }
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { filled(g) }))
+        } else {
+            Q.OfTask(t: spawn { filled(g) })
+        }
+        rest(mut w)
+        g.items.lock().push(2)
+        g.filled.notify_all()
+        all = q.end()
+        helper.wait() else { }
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc comes(m: shared Meeting): str {
+    m.came.add(1)
+    fix _last = m.all.wait()
+    "{m.came.load()}"
+}
+
+fc p_barrier_that_waits_for_P(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix m = shared Meeting(all: Barrier(2), came: Atomic(0), tok: tok(1, alive))
+        fix helper = spawn { later(own far) }
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { comes(m) }))
+        } else {
+            Q.OfTask(t: spawn { comes(m) })
+        }
+        rest(mut w)
+        all = "{comes(m)} {q.end()}"
+        helper.wait() else { }
+    }
+    "{all}, alive {alive.load()}"
+}
+
+/// The last one to leave wakes P. By then both have let go of the barrier.
+fc meets(own held: [shared Meeting], done: shared Atomic<int>, far: shared Mutex<[net.Conn]>, alive: shared Atomic<int>): str {
+    var h = own held
+    nap()
+    comes_once(h.remove(0))
+    if done.add(1) == 0 { return "met" }
+    fix said = "met, left {alive.load()}"
+    with f = far.lock() { wake(f.remove(0)) }
+    said
+}
+
+fc comes_once(own m: shared Meeting) { m.came.add(1); fix _last = m.all.wait() }
+
+fc make_meeting(alive: shared Atomic<int>): ([shared Meeting], [shared Meeting]) {
+    fix m = shared Meeting(all: Barrier(2), came: Atomic(0), tok: tok(1, alive))
+    (hold(own m), hold(own m))
+}
+
+fc make_two(own far: net.Conn, th: bool, alive: shared Atomic<int>): (Q, Q) {
+    fix (one, two) = make_meeting(alive)
+    fix (done, f) = (shared Atomic(0), shared Mutex(hold(own far)))
+    fix a = Q.OfTask(t: spawn { meets(own one, done, f, alive) })
+    fix q = if th {
+        Q.OfThread(t: thread.spawn(own fc() { meets(own two, done, f, alive) }))
+    } else {
+        Q.OfTask(t: spawn { meets(own two, done, f, alive) })
+    }
+    (own a, own q)
+}
+
+fc p_barrier_of_two_others(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (a, b) = make_two(own far, th, alive)
+        rest(mut w)
+        fix (x, y) = (a.end(), b.end())
+        // Either of them can be the last.
+        all = if x.len() > y.len() { x } else { y }
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc asks(o: shared Once<str>): str { nap(); with s = o.get(fc() { "of Q" }) { s } }
+
+fc p_once_that_P_makes(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix o = shared Once<str>()
+        fix helper = spawn { later(own far) }
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { asks(o) }))
+        } else {
+            Q.OfTask(t: spawn { asks(o) })
+        }
+        // The initializer itself waits to read, with Q at the door.
+        with s = o.get(fc() { rest(mut w); "of P" }) { all = s }
+        all = "{all} {q.end()}"
+        helper.wait() else { }
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc run(cell: int, own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    match cell {
+        0 -> p_mutex(own c, own far, th, last)
+        1 -> p_rwlock(own c, own far, th, last)
+        2 -> p_condition(own c, own far, th, last)
+        3 -> p_semaphore(own c, own far, th, last)
+        4 -> p_barrier(own c, own far, th, last)
+        5 -> p_once(own c, own far, th, last)
+        6 -> p_atomic_flag(own c, own far, th, last)
+        7 -> p_mutex_that_P_holds(own c, own far, th, last)
+        8 -> p_rwlock_that_P_reads(own c, own far, th, last)
+        9 -> p_permit_that_P_has(own c, own far, th, last)
+        10 -> p_condition_that_waits_for_P(own c, own far, th, last)
+        11 -> p_barrier_that_waits_for_P(own c, own far, th, last)
+        12 -> p_barrier_of_two_others(own c, own far, th, last)
+        13 -> p_once_that_P_makes(own c, own far, th, last)
+        _ -> "no such cell"
+    }
+}
+
+fc main() ! {
+    fix only = env.args()
+    fix l = try net.listen("unix:{fs.temp_dir()}/zex-m-{proc.id()}.sock")
+    try (spawn { }).wait()
+    // `true`: who drops last can't vary, so there is one run per kind of Q.
+    fix cells = [
+        ("mutex", false),
+        ("rwlock", false),
+        ("condition", false),
+        ("semaphore", false),
+        ("barrier", false),
+        ("once", false),
+        ("atomic flag", false),
+        ("mutex that P holds", true),
+        ("rwlock that P reads", true),
+        ("permit that P has", true),
+        ("condition that waits for P", true),
+        ("barrier that waits for P", true),
+        ("barrier of two others", true),
+        ("once that P makes", true),
+    ]
+    loop cell in 0..cells.len() {
+        fix (short, once) = cells[cell]
+        loop way in 0..(if once { 2 } else { 4 }) {
+            fix (th, last) = (way % 2 == 1, way >= 2)
+            fix end = if once { "" } else if last { ", Q last" } else { ", P last" }
+            fix name = "{short}, {if th { "thread" } else { "task" }}{end}"
+            if !only.is_empty() && only[0] == "list" {
+                print(name)
+                continue
+            }
+            if !only.is_empty() && only[0] != short && only[0] != name { continue }
+            eprint(name)
+            fix c = try net.connect(l.addr(), timeout: 5s)
+            fix far = try l.accept()
+            fix p = spawn run(cell, own c, own far, th, last)
+            print("{name}: {p.wait() else err.message()}")
+        }
+    }
+}

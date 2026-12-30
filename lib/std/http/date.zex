@@ -1,0 +1,322 @@
+// Dates in HTTP headers, without a clock. `write` produces the form to send (IMF-fixdate,
+// RFC 9110 §5.6.7: `Sun, 06 Nov 1994 08:49:37 GMT`), `parse` reads the three forms a
+// recipient must accept, and `parse_loose` is the cookie date algorithm (RFC 6265
+// §5.1.1). Times are seconds since 1970-01-01 00:00:00 UTC without leap seconds, for the
+// years 1601 to 9999.
+//
+// Invariants:
+// - Times lie between `FIRST` and `LAST`, and `parse(write(t), now)` is `t` for every one of them.
+// - `parse` accounts for every byte of a string of at most 33: nothing is skipped and nothing may
+//   follow. A day its month doesn't have is not a date.
+// - A two-digit year is the latest year with those digits that is at most 50 years after `now`,
+//   day and time included.
+// - `parse_loose` looks at each token once and sets each part of the date once, from the first
+//   token that fits, trying time, day, month, year in that order.
+
+/// Why `write` failed.
+pub type DateError: Error {
+    /// The time is before the year 1601 or after 9999.
+    | OutOfRange(unix: int)
+
+    fc message(self): str {
+        match self {
+            OutOfRange(t) -> "date: the time {t} is outside the years 1601 to 9999"
+        }
+    }
+}
+
+/// 1601-01-01 00:00:00 UTC, the earliest time supported.
+pub const FIRST: int = -11644473600
+/// 9999-12-31 23:59:59 UTC, the latest.
+pub const LAST: int = 253402300799
+
+/// Formats `unix` as an IMF-fixdate, always 29 characters.
+pub fc write(unix: int): str ! DateError {
+    if unix < FIRST || unix > LAST { fail DateError.OutOfRange(unix: unix) }
+    var days = unix / 86400
+    var secs = unix - days * 86400
+    if secs < 0 {
+        secs += 86400
+        days -= 1
+    }
+    var wd = days % 7
+    if wd < 0 { wd += 7 }
+    fix z = days + 719468
+    fix era = z / 146097
+    fix doe = z - era * 146097
+    fix yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    fix doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    fix mp = (5 * doy + 2) / 153
+    fix d = doy - (153 * mp + 2) / 5 + 1
+    fix m = if mp < 10 { mp + 3 } else { mp - 9 }
+    fix y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    // Days since a Thursday.
+    fix name = DAYS.slice(wd * 3, wd * 3 + 3)
+    "{name}, {two(d)} {MONTH_NAMES.slice((m - 1) * 3, m * 3)} {y} {two(secs / 3600)}:{two((secs / 60) % 60)}:{two(secs % 60)} GMT"
+}
+
+/// The time of an HTTP-date (RFC 9110 §5.6.7), or `none` if `s` isn't one:
+///
+/// - `Sun, 06 Nov 1994 08:49:37 GMT` (IMF-fixdate);
+/// - `Sunday, 06-Nov-94 08:49:37 GMT` (RFC 850), taken as the last year with those
+///   two digits that is at most 50 years after `now`, by the calendar;
+/// - `Sun Nov  6 08:49:37 1994` (asctime).
+///
+/// Nothing else is accepted: letter case matters, spaces must be exactly where they are
+/// above, and nothing may follow. The day must exist in its month. The day name must be a
+/// real one but isn't checked against the date. Second 60 (a leap second) becomes the first
+/// second of the next minute.
+pub fc parse(s: str, now: int): int? {
+    fix b = s.to_bytes()
+    fix n = b.len()
+    // The RFC 850 form (`Sunday, 06-Nov-94`) has the longest day names.
+    if n > 33 || n < 24 { return none }
+    if byte_at(b, 3) == 32 { return asctime(b, n) }
+    if byte_at(b, 3) == 44 { return fixdate(b, n) }
+    rfc850(b, n, now)
+}
+
+/// The date of a cookie's Expires attribute by the algorithm of RFC 6265
+/// §5.1.1, or `none`. Accepts the three forms of `parse` and many broken
+/// ones (any separators, any order, no day name, no zone). For cookies
+/// only: in any other header such a date is an error. Two-digit years
+/// mean 1970 to 2069.
+pub fc parse_loose(s: str): int? {
+    fix b = s.to_bytes()
+    fix to = b.len()
+    var hour = -1
+    var minute = -1
+    var second = -1
+    var day = -1
+    var month = -1
+    var year = -1
+    var i = 0
+    loop i < to {
+        loop i < to && is_delim(byte_at(b, i)) { i += 1 }
+        if i >= to { break }
+        var j = i
+        loop j < to && !is_delim(byte_at(b, j)) { j += 1 }
+        // The token is b[i..j].
+        if hour < 0 {
+            fix (h, hd) = digits(b, i, j, 2)
+            if hd > 0 && byte_at(b, i + hd) == 58 && i + hd < j {
+                fix (m, md) = digits(b, i + hd + 1, j, 2)
+                fix k = i + hd + 1 + md
+                if md > 0 && k < j && byte_at(b, k) == 58 {
+                    fix (sv, sd) = digits(b, k + 1, j, 2)
+                    if sd > 0 && ends_number(b, k + 1 + sd, j) {
+                        hour = h
+                        minute = m
+                        second = sv
+                        i = j
+                        continue
+                    }
+                }
+            }
+        }
+        if day < 0 {
+            fix (v, d) = digits(b, i, j, 2)
+            if d > 0 && ends_number(b, i + d, j) {
+                day = v
+                i = j
+                continue
+            }
+        }
+        if month < 0 && j - i >= 3 {
+            fix mb = MONTHS.to_bytes()
+            var m = 0
+            loop m < 12 {
+                if lower_byte(byte_at(b, i)) == byte_at(mb, m * 3) && lower_byte(byte_at(b, i + 1)) == byte_at(mb, m * 3 + 1) && lower_byte(byte_at(b, i + 2)) == byte_at(mb, m * 3 + 2) {
+                    month = m + 1
+                    break
+                }
+                m += 1
+            }
+            if month > 0 {
+                i = j
+                continue
+            }
+        }
+        if year < 0 {
+            fix (v, d) = digits(b, i, j, 4)
+            if d >= 2 && ends_number(b, i + d, j) {
+                year = v
+                i = j
+                continue
+            }
+        }
+        i = j
+    }
+    if hour < 0 || day < 0 || month < 0 || year < 0 { return none }
+    if year >= 70 && year <= 99 { year += 1900 } else if year <= 69 { year += 2000 }
+    if second > 59 { return none }
+    time_of(year, month, day, hour, minute, second)
+}
+
+// ------------------------------------------------------------ inside
+
+const MONTHS: str = "janfebmaraprmayjunjulaugsepoctnovdec"
+const MONTH_NAMES: str = "JanFebMarAprMayJunJulAugSepOctNovDec"
+/// Short day names, starting from that of 1970-01-01.
+const DAYS: str = "ThuFriSatSunMonTueWed"
+const LONG_DAYS: [str] = ["Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"]
+
+fc byte_at(b: bytes, i: int): int {
+    fix x = b.get(i) else return -1
+    x.to_int()
+}
+
+fc is_digit(c: int): bool { c >= 48 && c <= 57 }
+
+fc lower_byte(c: int): int { if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+fc two(v: int): str { if v < 10 { "0{v}" } else { "{v}" } }
+
+/// `Sun, 06 Nov 1994 08:49:37 GMT`
+fc fixdate(b: bytes, n: int): int? {
+    if n != 29 || !short_day(b) || !at(b, 3, ", ") || !at(b, 7, " ") || !at(b, 11, " ") || !at(b, 16, " ") || !at(b, 25, " GMT") { return none }
+    fix (hour, minute, second) = try clock(b, 17)
+    time_of(try number(b, 12, 4), try month_at(b, 8), try number(b, 5, 2), hour, minute, second)
+}
+
+/// `Sun Nov  6 08:49:37 1994`
+fc asctime(b: bytes, n: int): int? {
+    if n != 24 || !short_day(b) || !at(b, 3, " ") || !at(b, 7, " ") || !at(b, 10, " ") || !at(b, 19, " ") { return none }
+    fix day = if byte_at(b, 8) == 32 { try number(b, 9, 1) } else { try number(b, 8, 2) }
+    fix (hour, minute, second) = try clock(b, 11)
+    time_of(try number(b, 20, 4), try month_at(b, 4), day, hour, minute, second)
+}
+
+/// `Sunday, 06-Nov-94 08:49:37 GMT`
+fc rfc850(b: bytes, n: int, now: int): int? {
+    fix p = n - 24
+    var named = false
+    loop d in LONG_DAYS {
+        if d.len() == p && at(b, 0, d) { named = true }
+    }
+    if !named || !at(b, p, ", ") || !at(b, p + 4, "-") || !at(b, p + 8, "-") || !at(b, p + 11, " ") || !at(b, p + 20, " GMT") { return none }
+    fix day = try number(b, p + 2, 2)
+    fix month = try month_at(b, p + 5)
+    fix short = try number(b, p + 9, 2)
+    fix (hour, minute, second) = try clock(b, p + 12)
+    // The last year with these digits that isn't later than the same day and time 50 years
+    // after `now`. Compare by calendar position, not in seconds: only one of the two years may
+    // have a 29 February.
+    fix from = if now < FIRST { FIRST } else if now > LAST { LAST } else { now }
+    fix this = year_of(from)
+    fix last = this + 50
+    var year = last / 100 * 100 + short
+    if year > last || (year == last && place(month, day, hour * 3600 + minute * 60 + second) > place_of(from - year_start(this), this)) { year -= 100 }
+    time_of(year, month, day, hour, minute, second)
+}
+
+/// Orders days and times within a year, regardless of leap years.
+fc place(month: int, day: int, second: int): int { (month * 100 + day) * 86400 + second }
+
+/// `place` of the time `t` seconds into year `y`.
+fc place_of(t: int, y: int): int {
+    var month = 1
+    var day = t / 86400
+    loop day >= month_days(y, month) {
+        day -= month_days(y, month)
+        month += 1
+    }
+    place(month, day + 1, t % 86400)
+}
+
+/// Whether `b` has `lit` at offset `i`.
+fc at(b: bytes, i: int, lit: str): bool {
+    fix l = lit.to_bytes()
+    loop k in 0..l.len() {
+        if byte_at(b, i + k) != l[k].to_int() { return false }
+    }
+    true
+}
+
+/// Whether `b` starts with a short day name.
+fc short_day(b: bytes): bool {
+    loop d in 0..7 {
+        if at(b, 0, DAYS.slice(d * 3, d * 3 + 3)) { return true }
+    }
+    false
+}
+
+/// The number at `i`, which must have exactly `count` digits.
+fc number(b: bytes, i: int, count: int): int? {
+    fix (v, d) = digits(b, i, b.len(), count)
+    if d != count { return none }
+    v
+}
+
+/// The month (from 1) whose short name is at `i`.
+fc month_at(b: bytes, i: int): int? {
+    loop m in 0..12 {
+        if at(b, i, MONTH_NAMES.slice(m * 3, m * 3 + 3)) { return m + 1 }
+    }
+    none
+}
+
+/// `08:49:37` at `i`.
+fc clock(b: bytes, i: int): (int, int, int)? {
+    if byte_at(b, i + 2) != 58 || byte_at(b, i + 5) != 58 { return none }
+    (try number(b, i, 2), try number(b, i + 3, 2), try number(b, i + 6, 2))
+}
+
+/// Delimiters of the cookie date algorithm (RFC 6265 §5.1.1).
+fc is_delim(c: int): bool {
+    c == 9 || (c >= 0x20 && c <= 0x2F) || (c >= 0x3B && c <= 0x40) || (c >= 0x5B && c <= 0x60) || (c >= 0x7B && c <= 0x7E)
+}
+
+/// The number at `b[i..to]`, at most `most` digits long: (value, digits).
+fc digits(b: bytes, i: int, to: int, most: int): (int, int) {
+    var v = 0
+    var d = 0
+    loop i + d < to && d < most && is_digit(byte_at(b, i + d)) {
+        v = v * 10 + (byte_at(b, i + d) - 48)
+        d += 1
+    }
+    (v, d)
+}
+
+/// Whether `k` is the end of the token `..j` or holds a non-digit.
+fc ends_number(b: bytes, k: int, j: int): bool { k >= j || !is_digit(byte_at(b, k)) }
+
+/// The time of a date, or `none` if there is no such day or time.
+fc time_of(year: int, month: int, day: int, hour: int, minute: int, second: int): int? {
+    if year < 1601 || year > 9999 || month < 1 || month > 12 || day < 1 || day > month_days(year, month) { return none }
+    if hour > 23 || minute > 59 || second > 60 { return none }
+    fix t = days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
+    if t > LAST { return none }
+    t
+}
+
+fc leap(y: int): bool { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
+
+fc month_days(y: int, m: int): int {
+    if m == 2 { return if leap(y) { 29 } else { 28 } }
+    if m == 4 || m == 6 || m == 9 || m == 11 { return 30 }
+    31
+}
+
+/// Days from 1970-01-01 to `y-m-d` (proleptic Gregorian), for y >= 1.
+fc days_from_civil(y: int, m: int, d: int): int {
+    fix yy = if m <= 2 { y - 1 } else { y }
+    fix era = yy / 400
+    fix yoe = yy - era * 400
+    fix mp = if m > 2 { m - 3 } else { m + 9 }
+    fix doy = (153 * mp + 2) / 5 + d - 1
+    fix doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// The first second of year `y`.
+fc year_start(y: int): int { days_from_civil(y, 1, 1) * 86400 }
+
+/// The year that contains `t`, for `t` from `FIRST` to `LAST`.
+fc year_of(t: int): int {
+    // 146097 days are 400 years: make a first guess, then step to the right year.
+    var y = 1970 + t / 31556952
+    loop year_start(y) > t { y -= 1 }
+    loop year_start(y + 1) <= t { y += 1 }
+    y
+}

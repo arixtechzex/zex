@@ -1,0 +1,117 @@
+// Spec §37.6 std.http.redirect: which responses are followed, with which method and
+// headers, and where a client refuses to go.
+import std.http
+import std.http.redirect
+import std.url
+
+fc at(s: str): url.Url { url.parse(s) else panic("{s}: {err.message()}") }
+
+fc shown(s: str): str { s.replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t").replace("\u{0}", "NUL") }
+
+fc reply(status: int, locations: [str]): http.Response {
+    var hs = [http.Header(name: "Server", value: "x")]
+    loop l in locations { hs.push(http.Header(name: "Location", value: l)) }
+    http.Response(minor: 1, status: status, reason: "", headers: http.Headers(list: own hs), body: http.Body.Empty)
+}
+
+fc said(s: redirect.Step? ! redirect.RedirectError): str {
+    fix x = s else return err.message()
+    fix y = x else return "the last answer"
+    "{y.method} {y.url.text() else panic(err.message())}{if y.content { ", content again" } else { "" }}{if y.same_origin { ", same origin" } else { "" }}"
+}
+
+fc go(from: str, to: str, status: int = 302, method: str = "GET", done: int = 0, rules: redirect.Rules = redirect.Rules()): str { said(redirect.next(at(from), method, reply(status, [to]), done, rules)) }
+
+fc main() {
+    fix home = "https://a.test/x/y?q"
+    print("--- RFC 9110 §15.4: status and method")
+    loop status in [200, 201, 300, 301, 302, 303, 304, 305, 306, 307, 308, 309, 399, 404] {
+        var out: [str] = []
+        loop m in ["GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "post"] {
+            fix s = redirect.next(at(home), m, reply(status, ["/n"]), 0) else panic(err.message())
+            fix t = s else {
+                out.push("{m}: -")
+                continue
+            }
+            out.push("{m}: {t.method}{if t.content { "+" } else { "" }}")
+        }
+        print("{status} {out.join(", ")}")
+    }
+    print("none: {said(redirect.next(at(home), "GET", reply(302, []), 0))}; empty: {go(home, "")}")
+    print("twice the same: {said(redirect.next(at(home), "GET", reply(302, ["/a", "/a"]), 0))}; two: {said(redirect.next(at(home), "GET", reply(302, ["/a", "/b"]), 0))}")
+    print("empty and one: {said(redirect.next(at(home), "GET", reply(302, ["", "/b"]), 0))}; one and empty: {said(redirect.next(at(home), "GET", reply(302, ["/b", ""]), 0))}; empty twice: {said(redirect.next(at(home), "GET", reply(302, ["", ""]), 0))}")
+
+    print("--- RFC 9110 §10.2.2")
+    print(go("http://www.example.org/~tim", "/People.html#tim", status: 303))
+    print(go("http://www.example.org/index.html#larry", "http://www.example.net/index.html", status: 301))
+    print(go("http://www.example.org/index.html#larry", "/x#moe"))
+    print("--- places")
+    loop to in [
+        "z", "../z", "/z", "?z", "#z", "//b.test/z", "https://a.test/z", "https://a.test:443/z", "https://A.TEST/z", "https://a.test:444/z", "https://b.a.test/z", "https://a.test./z", "HTTPS://b.test", "/a b", "/é?ü#ö", "/\u{1F600}", "/<\">\{|}^`", "/%41%2f", "/a%20b",
+    ] { print("<{to}>: {go(home, to)}") }
+    print("--- [ and ] behind the authority, and a % without two hex digits")
+    loop to in [
+        "/s?filter[a]=1", "/s?a[]=1&a[]=2", "/a[1].html", "/a#[b]", "[a]", "//b.test/[1]?[2]#[3]", "https://b.test?[a]", "https://b.test#[a]", "https://[::1]/[::1]", "/100%", "/s?q=50%&x", "/%zz", "/%4", "/%4g%41", "/%%41", "/%25", "/#%", "%", "/%\u{E9}",
+        "https://[::1", "https://::1]/", "https://a[b].com/", "https://b.test%/", "https://b.test%zz/", "https://b.test%41/", "//b%.com/x", "https:[a]", "http:%", "[::1]/x",
+    ] { print("<{to}>: {go(home, to)}") }
+    print("--- not there")
+    loop to in [
+        "http://a.test/x", "http://b.test/", "file:///etc/passwd", "ftp://a.test/", "javascript:alert(1)", "data:text/html,x", "ws://a.test/", "gopher://127.0.0.1:6379/_x", "https:a.test", "https:///a.test", "///a.test", "https://u@b.test/", "https://u:p@a.test/", "//a.test@evil.test/", "\\\\evil.test", "/\\evil.test", "https://evil.test\\.a.test/",
+        "https://evil.test .a.test/", "https://bücher.example/", "https://a.test%2eevil.test/", "https://a.test:99999/", "https://0177.1/", "/a\tb", "/a\u{0}", "/a\r\nSet-Cookie: x=1", ":", "1:2",
+    ] { print("<{shown(to)}>: {go(home, to)}") }
+    fix lax = redirect.Rules(downgrade: true)
+    print("with downgrade: {go(home, "http://a.test/x", rules: lax)}; {go(home, "ftp://a.test/x", rules: lax)}")
+    print("up: {go("http://a.test/", "https://a.test/")}; port 443 in http: {go("http://a.test:443/", "https://a.test/")}")
+    print("from ws: {go("ws://a.test/", "/x")}; from ftp: {go("ftp://a.test/", "https://a.test/")}")
+    print("a user name of the base: {go("https://u:p@a.test/", "/x")}; {go("https://u:p@a.test/", "https://a.test/x")}; {go("https://u:p@a.test/", "//b.test/x")}")
+
+    print("--- how many")
+    loop n in [0, 4, 5, 6] { print("{n} before: {go(home, "/z", done: n)}") }
+    loop n in [0, 1] { print("most {n}: {go(home, "/z", rules: redirect.Rules(redirects: n))}, after one {go(home, "/z", done: 1, rules: redirect.Rules(redirects: n))}") }
+    print("not a redirect, after 5: {go(home, "/z", status: 200, done: 5)}")
+    fix d = redirect.Rules()
+    print("defaults: {d.redirects} redirects, {d.bytes} bytes, downgrade {d.downgrade}")
+    fix small = redirect.Rules(bytes: 21)
+    loop to in ["/234567", "/2345678", "https://a.test/234567", "https://a.test/2345678", "/é", "/ééé"] { print("21 bytes <{to}>: {go("https://a.test/", to, rules: small)}") }
+    print("with the fragment: {go("https://a.test/#2", "/234", rules: small)}; {go("https://a.test/#23", "/2345", rules: small)}")
+
+    print("--- the header")
+    fix names = ["Host", "authorization", "COOKIE", "Proxy-Authorization", "Referer", "X-Api-Key", "Accept", "Content-Type", "content-length", "Transfer-Encoding", "Expect", "Digest", "Range", "If-None-Match", "Cookie", "Authorization-Info", "Origin", "TE", "Upgrade", "Keep-Alive", "Proxy-Connection", "Trailer", "X-Hop", "X-Hop2", "Content-Digest", "Repr-Digest", "Content-Location", "Want-Repr-Digest"]
+    var hs: [http.Header] = [http.Header(name: "CONNECTION", value: "x-hop ,, X-HOP2"), http.Header(name: "connection", value: "")]
+    loop n in names { hs.push(http.Header(name: n, value: "v")) }
+    fix rules = redirect.Rules(secret: ["x-API-key"])
+    loop (to, status) in [("/z", 307), ("/z", 303), ("//b.test/z", 307), ("//b.test/z", 303), ("https://a.test:8443/", 307)] {
+        fix s = redirect.next(at(home), "POST", reply(status, [to]), 0, rules) else panic(err.message())
+        fix t = s else continue
+        var out: [str] = []
+        loop h in redirect.headers(hs, t) { out.push(h.name) }
+        print("{status} {to}: {out.join(" ")}")
+        if to == "//b.test/z" && status == 307 {
+            // Back to the first server: headers that were removed don't come back.
+            fix u = redirect.next(t.url, "POST", reply(307, [home]), 1, rules) else panic(err.message())
+            fix v = u else continue
+            print("  and back: {redirect.headers(redirect.headers(hs, t), v).len()} fields, same origin {v.same_origin}")
+        }
+    }
+
+    print("--- every short Location")
+    fix letters = ["a", ".", "/", ":", "?", "#", "@", "\\", "%", " ", "é", "\u{0}", "http:", "https:"]
+    var tos = [""]
+    loop a in letters { tos.push(a) }
+    loop a in letters { loop b in letters { tos.push("{a}{b}") } }
+    loop a in letters { loop b in letters { loop c in letters { tos.push("{a}{b}{c}") } } }
+    loop a in letters { loop b in letters { loop c in letters { tos.push("https:{a}{b}{c}x") } } }
+    var gone = 0
+    var other = 0
+    loop to in tos {
+        fix s = redirect.next(at(home), "GET", reply(302, [to]), 0) else continue
+        fix t = s else continue
+        gone += 1
+        if t.url.scheme != "https" || t.url.userinfo != none { print("WRONG: {to}") }
+        fix again = url.parse(t.url.text() else panic(err.message())) else panic(err.message())
+        if again != t.url { print("ANOTHER: {to}") }
+        if t.same_origin != (t.url.host == "a.test") { print("ORIGIN: {to}") }
+        if !t.same_origin { other += 1 }
+    }
+    print("{tos.len()} texts, {gone} followed, {other} of them to another host")
+}

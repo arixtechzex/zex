@@ -1,0 +1,114 @@
+// std.ratelimit: many keys, and more keys than there is room for. An attacker
+// makes up the keys; what each key gets is checked against its rate. What an honest
+// new key sees during the attack is counted in 37_9_ratelimit_table_2 and _3.
+import std.ratelimit
+import std.ratelimit.{Limits, Rate, Table}
+
+fc rate(count: int, per: Duration, burst: int? = none): Rate {
+    ratelimit.rate(count, per, burst: burst) else panic(err.message())
+}
+
+fc ok(b: bool): str { if b { "ok" } else { "no" } }
+
+/// 1000 keys, in turn or at random, with room for 50, for 20 seconds.
+/// No key may get more than its burst and 20 seconds of its rate.
+fc attack(by_turns: bool) {
+    fix r = rate(1, 1s, burst: 5)
+    var t = ratelimit.table(r, limits: Limits(keys: 50))
+    var x = 7
+    var got: [int] = []
+    loop _ in 0..1000 { got.push(0) }
+    var asked = 0
+    loop ms in 0..20_000 {
+        x = (x * 1_103_515_245 + 12_345) % 0x8000_0000
+        fix k = if by_turns { ms % 1000 } else { x / 65536 % 1000 }
+        asked += 1
+        if t.take("k{k}", 1ms * ms).ok { got[k] += 1 }
+    }
+    var most = 0
+    var sum = 0
+    loop g in got {
+        most = most.max(g)
+        sum += g
+    }
+    print("  {asked} asked, {sum} let through, most for one key {most} (its rate allows 25), places {t.len()}, refused for a full table {t.refused_full()}")
+}
+
+/// 51 keys for 50 places, each asking until it is refused, then the next: a
+/// table that forgot the keys it evicts would let everything through.
+fc cycle() {
+    fix r = rate(1, 1s, burst: 5)
+    var t = ratelimit.table(r, limits: Limits(keys: 50))
+    var through = 0
+    loop _ in 0..100 {
+        loop k in 0..51 {
+            loop t.take("k{k}", 0s).ok { through += 1 }
+        }
+    }
+    print("  51 keys, 100 rounds at one moment: {through} let through (51 buckets of 5 are 255), refused for a full table {t.refused_full()}")
+}
+
+fc main() {
+    print("two keys do not share:")
+    var t = ratelimit.table(rate(1, 1s, burst: 2))
+    print("  a {ok(t.take("a", 0s).ok)} {ok(t.take("a", 0s).ok)} {ok(t.take("a", 0s).ok)}, b {ok(t.take("b", 0s).ok)}")
+    print("  a after 1s: {ok(t.take("a", 1s).ok)} {ok(t.take("a", 1s).ok)}, places {t.len()}")
+    t.forget("a", 1s)
+    t.forget("nobody", 1s)
+    print("  a forgotten: {ok(t.take("a", 1s).ok)} {ok(t.take("a", 1s).ok)} {ok(t.take("a", 1s).ok)}")
+
+    print("a place that is full again is used first:")
+    t = ratelimit.table(rate(1, 1s))
+    loop i in 0..1000 { t.take("k{i}", 1s * i) }
+    print("  1000 keys, one each second: places {t.len()}")
+
+    print("looking costs no place:")
+    t = ratelimit.table(rate(1, 1s))
+    fix seen = t.take("x", 0s, cost: 0)
+    print("  {ok(seen.ok)} left {seen.remaining}, places {t.len()}")
+    t.take("x", 0s, cost: 2)
+    print("  refused, places {t.len()}")
+
+    print("what is counted as refused for a full table:")
+    t = ratelimit.table(rate(1, 1s, burst: 2), limits: Limits(keys: 1))
+    t.take("a", 0s, cost: 2)
+    t.take("a", 0s)
+    print("  a refused in its own place: {t.refused_full()}")
+    print("  b, new, takes the place of a: {ok(t.take("b", 0s).ok)}, {t.refused_full()}")
+    print("  a refused without a place: {ok(t.take("a", 0s).ok)}, {t.refused_full()}")
+    print("  a cost that never fits: {ok(t.take("a", 0s, cost: 3).ok)}, {t.refused_full()}")
+    print("  a has a place after 1s: {ok(t.take("a", 1s).ok)}, and is refused there: {ok(t.take("a", 1s).ok)}, {t.refused_full()}")
+    print("  a was full since: {ok(t.take("a", 3s, cost: 2).ok)}, {ok(t.take("a", 3s).ok)}, {t.refused_full()}")
+
+    print("a key that had to go comes back no fuller, also when one that was fuller had to go after it:")
+    t = ratelimit.table(rate(1, 1s, burst: 5), limits: Limits(keys: 2))
+    t.take("a", 0s, cost: 5)
+    t.take("b", 0s, cost: 5)
+    print("  c takes the place of a: {ok(t.take("c", 1s).ok)}")
+    t.forget("b", 1s)
+    print("  b, forgotten: {ok(t.take("b", 1s).ok)}; d takes a place: {ok(t.take("d", 1s).ok)}")
+    print("  a has 1 after 1s, not 4: {ok(t.take("a", 1s, cost: 4).ok)} {ok(t.take("a", 1s).ok)}")
+
+    print("a key that is forgotten is the first to go:")
+    t = ratelimit.table(rate(1, 1s, burst: 5), limits: Limits(keys: 2))
+    t.take("a", 0s)
+    t.take("b", 0s, cost: 2)
+    t.forget("b", 0s)
+    t.take("c", 0s)
+    print("  c takes the place of b, and nobody had to go: a new key has {t.take("new", 0s, cost: 0).remaining} of 5")
+
+    print("long keys:")
+    t = ratelimit.table(rate(1, 1s), limits: Limits(keys: 10, key_bytes: 4))
+    fix long = "x".repeat(100_000)
+    print("  {ok(t.take(long, 0s).ok)} {ok(t.take(long, 0s).ok)}, another {ok(t.take("{long}y", 0s).ok)}, short {ok(t.take("xxxx", 0s).ok)}")
+
+    print("room for one key, and for less:")
+    t = ratelimit.table(rate(1, 1s, burst: 2), limits: Limits(keys: -3))
+    print("  a {ok(t.take("a", 0s).ok)}, b {ok(t.take("b", 0s).ok)}, a {ok(t.take("a", 0s).ok)}, places {t.len()}")
+
+    print("no key gets more than its rate:")
+    attack(true)
+    attack(false)
+    cycle()
+
+}

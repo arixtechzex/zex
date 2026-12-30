@@ -1,0 +1,115 @@
+// A read with a time limit, its stack packed: the limit expires, the error arrives, and the
+// task goes on with its variables and reads again.
+import std.fs
+import std.io.{Failure}
+import std.net
+import std.proc
+import std.sync.{Atomic}
+import std.time
+
+type Note: Drop {
+    name: str
+    fc drop(mut self) { print("  {self.name} is cleaned up") }
+}
+
+fc sum(xs: Slice<int>): int { var t = 0; loop x in xs { t += x }; t }
+fc until(at: shared Atomic<int>, n: int) { loop { if at.load() >= n { break }; time.sleep(100us) } }
+
+fc pair(l: net.Listener): (net.Conn, net.Conn)! {
+    fix a = try net.connect(l.addr(), timeout: 5s)
+    fix b = try l.accept()
+    (own a, own b)
+}
+
+/// Number of bytes read, or -1 on timeout.
+fc attempt(mut c: net.Conn, mut into: SliceMut<u8>): int! {
+    c.read(mut into) else {
+        fix f = err as Failure
+        if f == none || !f.timed_out() { fail err }
+        -1
+    }
+}
+
+fc reader(own conn: net.Conn, at: shared Atomic<int>) ! {
+    var c = own conn
+    var table: [int; 64] = [0; 64]
+    loop i in 0..64 { table[i] = i * i }
+    fix part = table[8..24]
+    fix word = "text {table[3]}"
+    var b: [u8; 16] = [9; 16]
+    c.set_read_timeout(10ms)
+    loop _ in 0..3 {
+        fix k = try attempt(mut c, mut b[2..10])
+        print("{k} {word} {sum(part)} {part.len()} {b[2]} {b[15]}")
+    }
+    // A limit on a whole call, which ends by unwinding through its frames.
+    fix r = time.timeout(10ms, fc(): int! {
+        var inner: [int; 8] = [4; 8]
+        inner[1] = 5
+        fix _n = Note(name: "call {sum(inner[..])}")
+        c.set_read_timeout(5s)
+        try c.read(mut b[..])
+    }) else { print("  {err.message()}")
+        -2 }
+    print("{r} {word} {sum(part)}")
+    // Now something arrives, and then nothing again.
+    c.set_read_timeout(5s)
+    at.store(1)
+    fix k = try attempt(mut c, mut b[2..10])
+    print("{k} {word} {sum(part)} {b[1]} {b[2]} {b[6]} {b[15]}")
+    c.set_read_timeout(10ms)
+    print("{try attempt(mut c, mut b[..])} {word} {sum(part)} {b[2]}")
+    at.store(2)
+    c.set_read_timeout(5s)
+    print("{try attempt(mut c, mut b[..])} at the end")
+}
+
+/// Limit and data at about the same time: a read gives one or the other, and no byte
+/// is lost.
+fc close_ones(own conn: net.Conn, n: int): int! {
+    var c = own conn
+    c.set_read_timeout(500us)
+    var kept: [int; 8] = [0; 8]
+    var got = 0
+    var b: [u8; 8] = [0; 8]
+    loop got < n {
+        fix k = try attempt(mut c, mut b[..])
+        if k == 0 { fail error("the end came after {got}") }
+        if k > 0 {
+            loop i in 0..k { kept[(got + i) % 8] += b[i].to_int() }
+            got += k
+        }
+    }
+    sum(kept[..])
+}
+
+fc main() ! {
+    fix l = try net.listen("unix:{fs.temp_dir()}/zex-pack-{proc.id()}.sock")
+    fix at = shared Atomic(0)
+    fix (c, other) = try pair(l)
+    var far = own other
+    fix t = spawn reader(own c, at)
+    until(at, 1)
+    time.sleep(3ms)
+    try far.write_str("data!")
+    until(at, 2)
+    time.sleep(1ms)
+    try far.close()
+    try t.wait()
+
+    var fars: [net.Conn] = []
+    var ts: [Task<int>] = []
+    loop _ in 0..8 {
+        fix (mine, theirs) = try pair(l)
+        fars.push(own theirs)
+        ts.push(spawn close_ones(own mine, 100))
+    }
+    fix one: [u8; 1] = [3]
+    loop i in 0..100 {
+        loop f in mut fars { try f.write_all(one[..]) }
+        time.sleep(1us * (300 + i * 5))
+    }
+    var all = 0
+    loop t in own ts { all += try t.wait() }
+    print("close: {all}")
+}

@@ -1,0 +1,945 @@
+// Values used by another task or thread while the one that made them waits.
+//
+// Each cell: task P makes a value, gives it to Q, and waits to read from a connection, so
+// its stack may be packed (28_pack_cancel). Meanwhile Q uses the value and lets go of it, and
+// only then wakes P, which goes on with what it has. Q is a task or a thread, and either P
+// keeps a handle of its own or Q has the last one, unless the value moves. No `group`: it would pin the stack.
+// Each cell's name goes to stderr before it begins; `<program> <cell>` runs one alone,
+// and `<program> list` names them all.
+import std.c.{CString}
+import std.collections.{BitSet, Deque, Heap, Reverse, SortedMap}
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.net
+import std.proc
+import std.rand.{Rng}
+import std.sync.{Atomic, SyncMap}
+import std.text.{StrBuilder}
+import std.thread
+import std.time
+
+/// Waits for the one byte with which Q wakes P.
+fc rest(mut c: net.Conn) {
+    var b: [u8; 1] = [0]
+    c.read_exact(mut b[..]) else { print("not woken: {err.message()}") }
+}
+
+fc wake(own far: net.Conn) {
+    var f = own far
+    f.write_str("!") else { print("cannot wake: {err.message()}") }
+}
+
+/// Long enough that P most likely waits.
+fc nap() { time.sleep(2ms) }
+
+type Q {
+    | OfTask(t: Task<str>)
+    | OfThread(t: thread.Thread<str>)
+
+    /// Q's result, once it has ended.
+    fc end(own self): str {
+        match own self {
+            OfTask(t) -> t.wait() else { "failed: {err.message()}" }
+            OfThread(t) -> t.join() else { "failed: {err.message()}" }
+        }
+    }
+}
+
+/// One value in a list. `own v` copies a handle such as `shared T`, and the old one lives
+/// until its block ends; taken out of a list, it is gone after the call that receives it.
+fc hold<T>(own v: T): [T] { var l: [T] = []; l.push(own v); l }
+
+/// Uses the value while P waits, drops it, and wakes P. `left`: how many are alive then.
+fc q<T: Send>(own held: [T], own far: net.Conn, alive: shared Atomic<int>, use: fc(own T): str): str {
+    var h = own held
+    nap()
+    fix said = "{use(h.remove(0))}, left {alive.load()}"
+    wake(own far)
+    said
+}
+
+/// Counts live instances.
+type Tok: Drop {
+    n: int
+    alive: shared Atomic<int>
+    fc drop(mut self) { self.alive.sub(1) }
+}
+
+fc tok(n: int, alive: shared Atomic<int>): Tok { alive.add(1); Tok(n: n, alive: alive) }
+
+type Point { x: int; y: int }
+type Named { list: [str]; tok: Tok }
+
+unsafe interface Speaks: Send { fc speak(self): str }
+type Dog: unsafe Speaks { name: str; tok: Tok
+    fc speak(self): str { "{self.name} {self.tok.n}" } }
+
+type Chain {
+    | End
+    | Link(value: int, tok: Tok, next: Chain)
+    fc sum(self): int { match self { End -> 0; Link(v, t, next) -> v + t.n + next.sum() } }
+}
+
+type Parent { name: str; tok: Tok }
+fc only_weak(alive: shared Atomic<int>): weak Parent { fix p = shared Parent(name: "up", tok: tok(1, alive)); p.weak() }
+
+fc use_shared_plain(own v: shared Point): str {
+    "{v.x + v.y}"
+}
+
+fc make_shared_plain(last: bool, alive: shared Atomic<int>): ([shared Point], (shared Point)?) {
+    fix v = shared Point(x: 3, y: 4)
+    fix mine: (shared Point)? = if last { none } else { v }
+    (hold(own v), own mine)
+}
+
+fc p_shared_plain(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (held, mine) = make_shared_plain(last, alive)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_shared_plain) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_shared_plain) })
+        }
+        rest(mut w)
+        fix said = q.end()
+        fix kept = if mine != none { "{mine.x * mine.y}" } else { "-" }
+        all = "{said} | {kept}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_shared_owner(own v: shared Named): str {
+    fix s = v.list.join("+")
+    "{s} {v.tok.n}"
+}
+
+fc make_shared_owner(last: bool, alive: shared Atomic<int>): ([shared Named], (shared Named)?) {
+    fix v = shared Named(list: ["a{alive.load()}", "b"], tok: tok(5, alive))
+    fix mine: (shared Named)? = if last { none } else { v }
+    (hold(own v), own mine)
+}
+
+fc p_shared_owner(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (held, mine) = make_shared_owner(last, alive)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_shared_owner) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_shared_owner) })
+        }
+        rest(mut w)
+        fix said = q.end()
+        fix kept = if mine != none { "{mine.list.len()} {mine.tok.alive.load()}" } else { "-" }
+        all = "{said} | {kept}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_weak(own v: (weak Parent, shared Parent)): str {
+    fix (down, up) = own v
+    fix a = down.get()
+    fix there = if a != none { a.name } else { "gone" }
+    "{there} {up.tok.n}"
+}
+
+fc make_weak(last: bool, alive: shared Atomic<int>): ([(weak Parent, shared Parent)], ((weak Parent, shared Parent))?) {
+    fix p = shared Parent(name: "up{alive.load()}", tok: tok(1, alive))
+    fix v = (p.weak(), p)
+    fix mine: ((weak Parent, shared Parent))? = if last { none } else { v }
+    (hold(own v), own mine)
+}
+
+fc p_weak(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (held, mine) = make_weak(last, alive)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_weak) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_weak) })
+        }
+        rest(mut w)
+        fix said = q.end()
+        fix kept = if mine != none { "{mine.0.get() != none}" } else { "-" }
+        all = "{said} | {kept}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_atomic(own v: shared Atomic<int>): str {
+    v.add(2)
+    "{v.load()}"
+}
+
+fc make_atomic(last: bool, alive: shared Atomic<int>): ([shared Atomic<int>], (shared Atomic<int>)?) {
+    fix v = shared Atomic(40)
+    fix mine: (shared Atomic<int>)? = if last { none } else { v }
+    (hold(own v), own mine)
+}
+
+fc p_atomic(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (held, mine) = make_atomic(last, alive)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_atomic) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_atomic) })
+        }
+        rest(mut w)
+        fix said = q.end()
+        fix kept = if mine != none { "{mine.add(1)}" } else { "-" }
+        all = "{said} | {kept}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_str(own v: str): str {
+    "{v.slice(5, 9)} {v.len()}"
+}
+
+fc make_str(last: bool, alive: shared Atomic<int>): ([str], (str)?) {
+    fix v = "text {alive.load()} of P"
+    fix mine: (str)? = if last { none } else { v }
+    (hold(own v), own mine)
+}
+
+fc p_str(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (held, mine) = make_str(last, alive)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_str) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_str) })
+        }
+        rest(mut w)
+        fix said = q.end()
+        fix kept = if mine != none { "{mine}" } else { "-" }
+        all = "{said} | {kept}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_list(own v: [Tok]): str {
+    var xs = own v
+    xs.push(tok(9, xs[0].alive))
+    "{xs.len()} {xs[1].n}"
+}
+
+fc p_list(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        var v = [tok(1, alive)]
+        v.push(tok(2, alive))
+        fix held = hold(own v)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_list) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_list) })
+        }
+        rest(mut w)
+        all = q.end()
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_map(own v: {str: [int]}): str {
+    var m = own v
+    m["more"] = [7]
+    fix gone = m.remove("k3")
+    "{m.len()} {gone != none}"
+}
+
+fc p_map(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        var v: {str: [int]} = {}
+        loop i in 0..20 { v["k{i}"] = [i, i + 1] }
+        fix held = hold(own v)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_map) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_map) })
+        }
+        rest(mut w)
+        all = q.end()
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_set(own v: Set<str>): str {
+    "{v.len()} {v.contains("k7")}"
+}
+
+fc p_set(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        var v = Set<str>()
+        loop i in 0..20 { v.add("k{i}") }
+        fix held = hold(own v)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_set) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_set) })
+        }
+        rest(mut w)
+        all = q.end()
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_deque(own v: Deque<Tok>): str {
+    var d = own v
+    fix a = d.pop_back()
+    "{d.len()} {a != none}"
+}
+
+fc p_deque(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        var v = Deque<Tok>()
+        loop i in 0..9 { v.push_front(tok(i, alive)) }
+        fix held = hold(own v)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_deque) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_deque) })
+        }
+        rest(mut w)
+        all = q.end()
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_heap_of_collections(own v: Heap<str>): str {
+    var h = own v
+    "{h.pop() else "-"} {h.len()}"
+}
+
+fc p_heap_of_collections(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        var v = Heap<str>()
+        loop i in 0..9 { v.push("n{i}") }
+        fix held = hold(own v)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_heap_of_collections) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_heap_of_collections) })
+        }
+        rest(mut w)
+        all = q.end()
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_sorted_map(own v: SortedMap<str, [int]>): str {
+    var m = own v
+    fix gone = m.remove("k5")
+    "{m.len()} {gone != none}"
+}
+
+fc p_sorted_map(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        var v = SortedMap<str, [int]>()
+        loop i in 0..40 { v.set("k{i}", [i]) }
+        fix held = hold(own v)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_sorted_map) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_sorted_map) })
+        }
+        rest(mut w)
+        all = q.end()
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_bit_set(own v: BitSet): str {
+    var b = own v
+    b.add(1000)
+    "{b.len()} {b.contains(60)}"
+}
+
+fc p_bit_set(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        var v = BitSet()
+        loop i in 0..9 { v.add(i * 30) }
+        fix held = hold(own v)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_bit_set) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_bit_set) })
+        }
+        rest(mut w)
+        all = q.end()
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_text(own v: StrBuilder): str {
+    var b = own v
+    b.add("end")
+    b.to_str()
+}
+
+fc p_text(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        var v = StrBuilder()
+        loop i in 0..9 { v.add("{i},") }
+        fix held = hold(own v)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_text) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_text) })
+        }
+        rest(mut w)
+        all = q.end()
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_c_string(own v: CString): str {
+    // SAFETY: the text is there as long as `v`
+    fix s = unsafe { str.from_cstr(v.ptr()) } else "-"
+    s
+}
+
+fc p_c_string(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix v = "of C {alive.load()}".to_cstr()
+        fix held = hold(own v)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_c_string) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_c_string) })
+        }
+        rest(mut w)
+        all = q.end()
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_bytes(own v: bytes): str {
+    "{v.len()} {v[0]}"
+}
+
+fc make_bytes(last: bool, alive: shared Atomic<int>): ([bytes], (bytes)?) {
+    fix v = "bytes {alive.load()}".to_bytes()
+    fix mine: (bytes)? = if last { none } else { v }
+    (hold(own v), own mine)
+}
+
+fc p_bytes(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (held, mine) = make_bytes(last, alive)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_bytes) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_bytes) })
+        }
+        rest(mut w)
+        fix said = q.end()
+        fix kept = if mine != none { "{mine[6]}" } else { "-" }
+        all = "{said} | {kept}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_interface(own v: Speaks): str {
+    v.speak()
+}
+
+fc p_interface(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix v: Speaks = Dog(name: "dog{alive.load()}", tok: tok(4, alive))
+        fix held = hold(own v)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_interface) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_interface) })
+        }
+        rest(mut w)
+        all = q.end()
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_shared_interface(own v: shared Speaks): str {
+    v.speak()
+}
+
+fc make_shared_interface(last: bool, alive: shared Atomic<int>): ([shared Speaks], (shared Speaks)?) {
+    fix v: shared Speaks = shared Dog(name: "dog{alive.load()}", tok: tok(4, alive))
+    fix mine: (shared Speaks)? = if last { none } else { v }
+    (hold(own v), own mine)
+}
+
+fc p_shared_interface(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (held, mine) = make_shared_interface(last, alive)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_shared_interface) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_shared_interface) })
+        }
+        rest(mut w)
+        fix said = q.end()
+        fix kept = if mine != none { mine.speak() } else { "-" }
+        all = "{said} | {kept}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_chain_of_nodes(own v: Chain): str {
+    "{v.sum()}"
+}
+
+fc p_chain_of_nodes(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        var v = Chain.End
+        loop i in 0..5 { v = Chain.Link(value: i, tok: tok(1, alive), next: own v) }
+        fix held = hold(own v)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_chain_of_nodes) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_chain_of_nodes) })
+        }
+        rest(mut w)
+        all = q.end()
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_sync_map(own v: shared SyncMap<str, str>): str {
+    v.set("k1", "of Q")
+    v.set("new", "one")
+    fix gone = v.remove("k2")
+    v.update("k3", "", fc(mut s) { s = "{s}!" })
+    "{v.len()} {gone else "-"}"
+}
+
+fc make_sync_map(last: bool, alive: shared Atomic<int>): ([shared SyncMap<str, str>], (shared SyncMap<str, str>)?) {
+    fix v = shared SyncMap<str, str>()
+    loop i in 0..9 { v.set("k{i}", "v{i}") }
+    fix mine: (shared SyncMap<str, str>)? = if last { none } else { v }
+    (hold(own v), own mine)
+}
+
+fc p_sync_map(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (held, mine) = make_sync_map(last, alive)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_sync_map) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_sync_map) })
+        }
+        rest(mut w)
+        fix said = q.end()
+        fix kept = if mine != none { "{mine.get("k1") else "-"} {mine.get("k3") else "-"} {mine.len()}" } else { "-" }
+        all = "{said} | {kept}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_file(own v: fs.File): str {
+    var f = own v
+    f.write_str("four") else { return err.message() }
+    "{f.size() else -1}"
+}
+
+fc p_file(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix name = "{fs.temp_dir()}/zex-m-{proc.id()}.txt"
+        var v = fs.create(name) else { return "no file" }
+        defer { fs.remove(name) else { } }
+        fix held = hold(own v)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_file) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_file) })
+        }
+        rest(mut w)
+        all = q.end()
+        all = "{all}: {fs.read_str(name) else "-"}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_reader(own v: io.BufReader<io.Bytes>): str {
+    var r = own v
+    fix a = r.read_line() else { return err.message() }
+    "{a else "-"}"
+}
+
+fc p_reader(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix v = io.BufReader(io.Bytes("one\ntwo\n".to_bytes()))
+        fix held = hold(own v)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_reader) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_reader) })
+        }
+        rest(mut w)
+        all = q.end()
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_writer(own v: io.BufWriter<fs.File>): str {
+    var o = own v
+    o.write_str("of Q") else { return err.message() }
+    "written"
+}
+
+fc p_writer(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix name = "{fs.temp_dir()}/zex-m-{proc.id()}.txt"
+        fix f = fs.create(name) else { return "no file" }
+        defer { fs.remove(name) else { } }
+        var v = io.BufWriter(own f)
+        v.write_str("of P, ") else { return err.message() }
+        fix held = hold(own v)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_writer) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_writer) })
+        }
+        rest(mut w)
+        all = q.end()
+        all = "{all}: {fs.read_str(name) else "-"}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_several_in_one(own v: ([Tok; 2], str?, Reverse<str>, Rng)): str {
+    var (two, maybe, back, dice) = own v
+    "{two[1].n} {maybe else "-"} {back.value} {dice.int(3..=3)}"
+}
+
+fc p_several_in_one(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix maybe: str? = "maybe {alive.load()}"
+        fix two: [Tok; 2] = [tok(1, alive), tok(2, alive)]
+        fix v = (own two, maybe, Reverse(value: "r{alive.load()}"), Rng(seed: 7))
+        fix held = hold(own v)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_several_in_one) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_several_in_one) })
+        }
+        rest(mut w)
+        all = q.end()
+    }
+    "{all}, alive {alive.load()}"
+}
+
+// With only a `weak` there is nothing to find: the last `shared` went before P waits.
+fc use_weak_alone(own v: weak Parent): str {
+    fix a = v.get()
+    if a != none { a.name } else { "gone" }
+}
+
+fc make_weak_alone(last: bool, alive: shared Atomic<int>): ([weak Parent], (weak Parent)?) {
+    fix v = only_weak(alive)
+    fix mine: (weak Parent)? = if last { none } else { v }
+    (hold(own v), own mine)
+}
+
+fc p_weak_alone(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (held, mine) = make_weak_alone(last, alive)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_weak_alone) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_weak_alone) })
+        }
+        rest(mut w)
+        fix said = q.end()
+        fix kept = if mine != none { "{mine.get() != none}" } else { "-" }
+        all = "{said} | {kept}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_listener(own v: shared net.Listener): str {
+    fix a = net.connect(v.addr(), timeout: 5s) else { return err.message() }
+    var (x, y) = (own a, v.accept() else { return err.message() })
+    x.write_str("abc") else { return err.message() }
+    var b: [u8; 3] = [0; 3]
+    y.read_exact(mut b[..]) else { return err.message() }
+    "{b[2]}"
+}
+
+fc make_listener(last: bool, alive: shared Atomic<int>): ([shared net.Listener], (shared net.Listener)?) {
+    fix v = shared (net.listen("unix:{fs.temp_dir()}/zex-n-{proc.id()}.sock") else { panic("no listener: {err.message()}") })
+    fix mine: (shared net.Listener)? = if last { none } else { v }
+    (hold(own v), own mine)
+}
+
+fc p_listener(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (held, mine) = make_listener(last, alive)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_listener) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_listener) })
+        }
+        rest(mut w)
+        fix said = q.end()
+        fix kept = if mine != none { "{mine.addr().ends_with(".sock")}" } else { "-" }
+        all = "{said} | {kept}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_two_connections(own v: (net.Conn, net.Conn)): str {
+    var (x, y) = own v
+    x.write_str("abc") else { return err.message() }
+    var b: [u8; 3] = [0; 3]
+    y.read_exact(mut b[..]) else { return err.message() }
+    "{b[2]}"
+}
+
+fc p_two_connections(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix l = net.listen("unix:{fs.temp_dir()}/zex-n-{proc.id()}.sock") else { return "no listener" }
+        fix x = net.connect(l.addr(), timeout: 5s) else { return err.message() }
+        fix v = (own x, l.accept() else { return err.message() })
+        fix held = hold(own v)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_two_connections) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_two_connections) })
+        }
+        rest(mut w)
+        all = q.end()
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_program(own v: proc.Child): str {
+    var p = own v
+    var to = mem.take(mut p.stdin) else return "no input"
+    to.write_str("meow") else { return err.message() }
+    p.stdin = own to
+    fix o = p.output() else { return err.message() }
+    "{o.stdout.len()} {o.code}"
+}
+
+fc p_program(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        var c = proc.Command("/bin/cat")
+        c.stdin(proc.Stdio.Pipe)
+        c.stdout(proc.Stdio.Pipe)
+        fix v = c.start() else { return err.message() }
+        fix held = hold(own v)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_program) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_program) })
+        }
+        rest(mut w)
+        all = q.end()
+    }
+    "{all}, alive {alive.load()}"
+}
+
+type Odd: Error { name: str; tok: Tok; fc message(self): str { "{self.name} is odd, {self.tok.n}" } }
+fc odd(alive: shared Atomic<int>): Error { Odd(name: "it{alive.load()}", tok: tok(1, alive)) }
+fc says_it(own e: Error): str { e.message() }
+
+// An `Error` can go to a job, but not through the generic `q`.
+fc p_error(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix e = odd(alive)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() {
+                nap()
+                fix said = "{says_it(own e)}, left {alive.load()}"
+                wake(own far)
+                said
+            }))
+        } else {
+            Q.OfTask(t: spawn {
+                nap()
+                fix said = "{says_it(own e)}, left {alive.load()}"
+                wake(own far)
+                said
+            })
+        }
+        rest(mut w)
+        all = q.end()
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc run(cell: int, own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    match cell {
+        0 -> p_shared_plain(own c, own far, th, last)
+        1 -> p_shared_owner(own c, own far, th, last)
+        2 -> p_weak(own c, own far, th, last)
+        3 -> p_atomic(own c, own far, th, last)
+        4 -> p_str(own c, own far, th, last)
+        5 -> p_list(own c, own far, th, last)
+        6 -> p_map(own c, own far, th, last)
+        7 -> p_set(own c, own far, th, last)
+        8 -> p_deque(own c, own far, th, last)
+        9 -> p_heap_of_collections(own c, own far, th, last)
+        10 -> p_sorted_map(own c, own far, th, last)
+        11 -> p_bit_set(own c, own far, th, last)
+        12 -> p_text(own c, own far, th, last)
+        13 -> p_c_string(own c, own far, th, last)
+        14 -> p_bytes(own c, own far, th, last)
+        15 -> p_interface(own c, own far, th, last)
+        16 -> p_shared_interface(own c, own far, th, last)
+        17 -> p_chain_of_nodes(own c, own far, th, last)
+        18 -> p_sync_map(own c, own far, th, last)
+        19 -> p_file(own c, own far, th, last)
+        20 -> p_reader(own c, own far, th, last)
+        21 -> p_writer(own c, own far, th, last)
+        22 -> p_several_in_one(own c, own far, th, last)
+        23 -> p_weak_alone(own c, own far, th, last)
+        24 -> p_listener(own c, own far, th, last)
+        25 -> p_two_connections(own c, own far, th, last)
+        26 -> p_program(own c, own far, th, last)
+        27 -> p_error(own c, own far, th, last)
+        _ -> "no such cell"
+    }
+}
+
+fc main() ! {
+    fix only = env.args()
+    fix l = try net.listen("unix:{fs.temp_dir()}/zex-m-{proc.id()}.sock")
+    try (spawn { }).wait()
+    // `true`: who drops last can't vary, so there is one run per kind of Q.
+    fix cells = [
+        ("shared plain", false),
+        ("shared owner", false),
+        ("weak", false),
+        ("atomic", false),
+        ("str", false),
+        ("list", true),
+        ("map", true),
+        ("set", true),
+        ("deque", true),
+        ("heap of collections", true),
+        ("sorted map", true),
+        ("bit set", true),
+        ("text", true),
+        ("c string", true),
+        ("bytes", false),
+        ("interface", true),
+        ("shared interface", false),
+        ("chain of nodes", true),
+        ("sync map", false),
+        ("file", true),
+        ("reader", true),
+        ("writer", true),
+        ("several in one", true),
+        ("weak alone", false),
+        ("listener", false),
+        ("two connections", true),
+        ("program", true),
+        ("error", true),
+    ]
+    loop cell in 0..cells.len() {
+        fix (short, once) = cells[cell]
+        loop way in 0..(if once { 2 } else { 4 }) {
+            fix (th, last) = (way % 2 == 1, way >= 2)
+            fix end = if once { "" } else if last { ", Q last" } else { ", P last" }
+            fix name = "{short}, {if th { "thread" } else { "task" }}{end}"
+            if !only.is_empty() && only[0] == "list" {
+                print(name)
+                continue
+            }
+            if !only.is_empty() && only[0] != short && only[0] != name { continue }
+            eprint(name)
+            fix c = try net.connect(l.addr(), timeout: 5s)
+            fix far = try l.accept()
+            fix p = spawn run(cell, own c, own far, th, last)
+            print("{name}: {p.wait() else err.message()}")
+        }
+    }
+}

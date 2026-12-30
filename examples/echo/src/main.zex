@@ -1,0 +1,61 @@
+// An echo server: one task per connection, and every byte is sent back. On `kill` or Ctrl+C
+// it stops accepting, waits up to 5 seconds for open connections, and exits with code 0.
+//
+//     zex run examples/echo -- 127.0.0.1:9000
+import std.env
+import std.net
+import std.proc
+import std.proc.{Signal}
+import std.sync.{Atomic}
+import std.time
+
+/// Sends back what it receives, until the other side closes or is silent for a minute.
+fc serve(own conn: net.Conn) ! {
+    var c = own conn
+    c.set_read_timeout(60s)
+    c.set_write_timeout(60s)
+    var b: [u8; 4096] = [0; 4096]
+    loop {
+        fix n = try c.read(mut b[..])
+        if n == 0 { return }
+        try c.write_all(b[0..n])
+    }
+}
+
+/// Accepts connections, each in its own task, until this task is cancelled.
+fc accept_all(l: net.Listener, live: shared Atomic<int>, total: shared Atomic<int>) {
+    loop {
+        fix c = l.accept() else {
+            // Usually the limit on open files: wait for some connections to close.
+            eprint(err.message())
+            time.sleep(50ms)
+            continue
+        }
+        total.add(1)
+        live.add(1)
+        spawn {
+            defer live.sub(1)
+            serve(own c) else { }
+        }
+    }
+}
+
+fc main() ! {
+    fix args = env.args()
+    fix l = try net.listen(if args.is_empty() { "127.0.0.1:9000" } else { args[0] })
+    fix stop = proc.signals([Signal.Terminate, Signal.Interrupt])
+    print("listening at {l.addr()}")
+
+    fix live = shared Atomic(0)
+    fix total = shared Atomic(0)
+    fix door = spawn accept_all(own l, live, total)
+    stop.recv()
+    door.cancel()
+    print("stopping, {live.load()} open")
+    loop _ in 0..500 {
+        if live.load() == 0 { break }
+        time.sleep(10ms)
+    }
+    // When `main` returns, the remaining tasks are cancelled and their connections close.
+    print("served {total.load()} connections, {live.load()} closed while open")
+}

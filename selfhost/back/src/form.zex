@@ -1,0 +1,1518 @@
+// A function as the second borrow check sees it. Whatever lowering took apart (variables captured
+// by a body, pointers of a region, pointers into a table) is resolved to what it stands for. Also
+// computes what a body does to each captured variable. Covers `Cx::form` and `Cx::caps` in
+// `borrow.rs`, `borrow/entries.rs`, and the first half of `borrow/gives.rs`.
+
+import app.asks.{
+    Cx,
+    carries,
+    facts,
+    is_fn,
+    is_mut_ptr,
+    is_raw,
+    keeps_code,
+    may_hold,
+    mut_paths,
+    opens,
+    ptr_to,
+    tuple_of,
+    type_of,
+    ways,
+}
+import app.flow.{edges, rvalue_operands, rvalue_places, term_operands}
+import app.ir.{
+    Callee,
+    Func,
+    FuncId,
+    FuncKind,
+    ItemMode,
+    LocalDecl,
+    LocalId,
+    LocalKind,
+    Module,
+    Operand,
+    Place,
+    Proj,
+    Projs,
+    Root,
+    Rvalue,
+    Stmt,
+    Ty,
+    TyId,
+}
+import app.limits.{pay}
+import app.loans.{
+    Cap,
+    CellAt,
+    Closures,
+    Def,
+    Form,
+    SOME,
+    Way,
+    copied,
+    derefs,
+    has_deref,
+    is_whole,
+    last_line,
+    place_of,
+    rest,
+    whole,
+}
+import app.places.{map_stmt, map_term}
+
+const USED: Cap = Cap(used: true)
+const CHANGED: Cap = Cap(used: true, changed: true)
+/// For a value read out, and for one moved out.
+const READ_OUT: Cap = Cap(used: true, flows: true)
+const MOVED_OUT: Cap = Cap(used: true, changed: true, flows: true)
+const WORST: Cap = Cap(used: true, changed: true, filled: true)
+const ALL: Cap = Cap(used: true, changed: true, filled: true, lent: true, flows: true, handed: true)
+
+fc local(i: int): LocalId { LocalId(n: i) }
+
+pub fc defs(f: Func): [Def] {
+    var d = f.locals.map(fc(_l) { Def.None })
+    loop i in 0..d.len().min(f.params + 1) { d[i] = Def.Many }
+    loop b in f.blocks {
+        loop s in b.stmts {
+            match s {
+                Assign(p, r) -> {
+                    fix l = p.root_local() else { continue }
+                    if has_deref(p.proj) { continue }
+                    d[l.n] = if d[l.n] == Def.None && p.proj.is_empty() {
+                        Def.One(r: r)
+                    } else {
+                        Def.Many
+                    }
+                }
+                _ -> {}
+            }
+        }
+        match b.term {
+            Call(c) -> {
+                fix l = c.dest.root_local() else { continue }
+                if !has_deref(c.dest.proj) { d[l.n] = Def.Many }
+            }
+            _ -> {}
+        }
+    }
+    d
+}
+
+fc made(d: [Def], l: LocalId): Rvalue? {
+    match d[l.n] {
+        One(r) -> r
+        _ -> none
+    }
+}
+
+/// The function an operand names.
+pub fc named_fn(o: Operand): FuncId? {
+    match o {
+        Const(Func(g), _) -> g
+        _ -> none
+    }
+}
+
+/// Whether `p` points to an environment with variables that others have as well.
+fc lends(m: Module, f: Func, p: Place): bool {
+    fix l = p.as_local() else { return false }
+    fix t = ptr_to(m, f.locals[l.n].ty) else { return false }
+    fix ts = tuple_of(m, t) else { return false }
+    ts.each().any(fc(t) { ptr_to(m, t) != none })
+}
+
+/// Whether `l` always holds a closure that borrows what it uses.
+fc lent_fn(d: [Def], of: LocalId): bool {
+    var l = of
+    loop _i in 0..d.len() {
+        pay(1)
+        fix r = made(d, l) else { return false }
+        match r {
+            MakeFn(_, _, own_env) -> return !own_env
+            Use(Move(p)) -> {
+                fix q = p.as_local() else { return false }
+                l = q
+            }
+            _ -> return false
+        }
+    }
+    false
+}
+
+/// The source line on entry to each block, taken from where control comes from.
+fc lines(f: Func): [(int, int)] {
+    // Functions without a source location have none.
+    var out = f.blocks.map(fc(_b) { (4294967295, 0) })
+    var seen = f.blocks.map(fc(_b) { false })
+    seen[0] = true
+    var work = [0]
+    pay(f.weight())
+    var k = 0
+    loop k < work.len() {
+        fix b = work[k]
+        k += 1
+        fix end = last_line(f.blocks[b].stmts, f.blocks[b].stmts.len()) else out[b]
+        loop (to, _u) in edges(f.blocks[b].term) {
+            if !seen[to.n] {
+                seen[to.n] = true
+                out[to.n] = end
+                work.push(to.n)
+            }
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------- the function
+
+/// The pointers of a function that always lead to the same local.
+view type Back {
+    d: [Def]
+    /// `_p = &mut _room`: the slot of an owner that a region modifies.
+    carried: {LocalId: LocalId}
+    /// The environments: tuples of pointers.
+    envs: {LocalId: [LocalId]}
+
+    /// Where pointer `l` leads, if that is an environment.
+    fc env_of(self, of: LocalId): LocalId? {
+        var l = of
+        loop _i in 0..self.d.len() + 1 {
+            fix r = made(self.d, l) else { return none }
+            match r {
+                Ref(p, _) -> {
+                    fix t = p.as_local() else { return none }
+                    return if self.envs.contains(t) { t } else { none }
+                }
+                Use(Copy(p)) -> {
+                    fix q = p.as_local() else { return none }
+                    l = q
+                }
+                _ -> return none
+            }
+        }
+        none
+    }
+
+    /// Rewrites `p` to name what it reaches through such pointers directly.
+    fc place(self, of: Place, depth: int): Place {
+        var p = of
+        loop {
+            fix l = p.root_local() else { return p }
+            fix a = p.proj.get(0) else { return p }
+            match a {
+                Deref -> {
+                    fix room = self.carried.get(l)
+                    fix to = if room != none { room } else { self.env_of(l) }
+                    if to == none { return p }
+                    p = Place(root: Root.Local(l: to), proj: rest(p.proj, 1))
+                }
+                Field(i) -> {
+                    if !derefs(p.proj, 1) || !self.envs.contains(l) { return p }
+                    fix ptr = self.envs[l].get(i) else { return p }
+                    fix r = made(self.d, ptr) else { return p }
+                    var q = match r {
+                        Ref(q, _) -> q
+                        _ -> return p
+                    }
+                    if depth < self.d.len() { q = self.place(q, depth + 1) }
+                    if !q.proj.each().all(is_field) { return p }
+                    var ps: [Proj] = []
+                    loop x in q.proj.each() { ps.push(x) }
+                    loop x in rest(p.proj, 2).each() { ps.push(x) }
+                    p = q
+                    p.proj = Projs.of(own ps)
+                }
+                _ -> return p
+            }
+        }
+    }
+}
+
+/// The environments still in use once pointers are resolved. An environment that is only created,
+/// pointed to, and has that pointer copied is not. Missing one here would hide a use from the
+/// check: `rooms` does not ask whether the targets of an unused environment's pointers are still
+/// alive.
+fc used_envs(f: Func, back: Back): Set<LocalId> {
+    var used: Set<LocalId> = Set()
+    loop b in f.blocks {
+        loop s in b.stmts {
+            match s {
+                Assign(p, r) -> {
+                    fix l = p.as_local()
+                    // A pointer to an environment, or a copy of one. Whether the environment is
+                    // used depends on what is done with it.
+                    if l != none && back.env_of(l) != none { continue }
+                    // Creating an environment does not use it. What goes into it is used, though:
+                    // if that were a pointer to another environment, the other one would be.
+                    if l == none || !back.envs.contains(l) { see_env(p, back, mut used) }
+                    loop q in rvalue_places(r) { see_env(q, back, mut used) }
+                    loop o in rvalue_operands(r) { see_env_of(o, back, mut used) }
+                }
+                // The others are not uses: `forget` and `init` only say whether a local has a value
+                // from here on and read nothing.
+                _ -> {}
+            }
+        }
+        // A closure called here that was not inlined gets its environment in the call, and nothing
+        // else may name it.
+        match b.term {
+            Call(c) -> see_env(c.dest, back, mut used)
+            Drop(d) -> see_env(d.place, back, mut used)
+            _ -> {}
+        }
+        loop o in term_operands(b.term) { see_env_of(o, back, mut used) }
+    }
+    used
+}
+
+/// Marks the environment that `p` is a place in, or that its pointer leads to, as used. The root
+/// local is all that matters; an index in the place is an `int`.
+fc see_env(p: Place, back: Back, mut used: Set<LocalId>) {
+    fix l = p.root_local() else { return }
+    fix t = if back.envs.contains(l) { l } else { back.env_of(l) }
+    if t != none { used.add(t) }
+}
+
+fc see_env_of(o: Operand, back: Back, mut used: Set<LocalId>) {
+    match o {
+        Copy(p) | Move(p) -> see_env(p, back, mut used)
+        Const(..) -> {}
+    }
+}
+
+fc forget(mut s: Set<LocalId>, p: Place) {
+    fix l = p.root_local()
+    if l != none { s.remove(l) }
+}
+
+fc is_field(x: Proj): bool {
+    match x {
+        Field(_) -> true
+        _ -> false
+    }
+}
+
+/// Turns `_1.*.i.*` in a body into a local of its own that stands for the captured variable.
+/// Returns those captured as `&T`.
+fc name_outer(m: Module, mut f: Func): Set<LocalId> {
+    var fixed: Set<LocalId> = Set()
+    if f.params < 1 { return fixed }
+    fix t = ptr_to(m, f.locals[1].ty) else { return fixed }
+    fix ts = tuple_of(m, t) else { return fixed }
+    if f.kind == FuncKind.Closure && !ts.each().all(fc(t) { ptr_to(m, t) != none }) { return fixed }
+    fix base = f.locals.len()
+    pay(f.weight() + ts.len())
+    var muts: [bool] = []
+    loop (i, t) in ts.enumerate() {
+        fix to = ptr_to(m, t)
+        fix read = to != none && !is_mut_ptr(m, t)
+        if read { fixed.add(local(base + i)) }
+        muts.push(!read)
+        f.locals.push(LocalDecl(
+            ty: if to != none { to } else { t },
+            kind: LocalKind.Owner,
+            name: none,
+        ))
+    }
+    fix env = Root.Local(l: local(1))
+    fix name = fc(p: Place): Place {
+        if p.root != env || !derefs(p.proj, 0) || !derefs(p.proj, 2) { return p }
+        fix x = p.proj.get(1) else { return p }
+        match x {
+            Field(i) -> Place(root: Root.Local(l: local(base + i)), proj: rest(p.proj, 3))
+            _ -> p
+        }
+    }
+    /// `_1.*.i` itself, i.e. the pointer to the variable.
+    fix whole_one = fc(p: Place): int? {
+        if p.root != env || p.proj.len() != 2 || !derefs(p.proj, 0) { return none }
+        fix x = p.proj.get(1) else { return none }
+        match x {
+            Field(i) -> i
+            _ -> none
+        }
+    }
+    loop b in 0..f.blocks.len() {
+        loop k in 0..f.blocks[b].stmts.len() {
+            var s = map_stmt(f.blocks[b].stmts[k], name)
+            match s {
+                Assign(p, Use(Copy(q))) -> {
+                    fix i = whole_one(q)
+                    if i != none {
+                        s = Stmt.Assign(
+                            p: p,
+                            r: Rvalue.Ref(p: Place.local(local(base + i)), m: muts[i]),
+                        )
+                    }
+                }
+                _ -> {}
+            }
+            f.blocks[b].stmts[k] = s
+        }
+        f.blocks[b].term = map_term(f.blocks[b].term, name)
+    }
+    fixed
+}
+
+/// Builds the function as the check sees it.
+pub fc form(cx: Cx, id: FuncId): shared Form {
+    fix have = cx.k.forms.read().get(id)
+    if have != none { return have }
+    fix m = cx.m
+    pay(2 * m.funcs[id.n].weight())
+    var f = m.funcs[id.n].clone()
+    fix outer = f.locals.len()
+    var fixed: Set<LocalId> = Set()
+    if f.kind == FuncKind.Body || f.kind == FuncKind.Closure { fixed = name_outer(m, mut f) }
+    fix at = lines(f)
+    fix (table, views) = entries(m, mut f, at)
+    var kept: LocalId? = none
+    if f.kind == FuncKind.Closure && may_hold(cx, f.locals[0].ty) {
+        kept = local(f.locals.len())
+        f.locals.push(LocalDecl(
+            ty: f.locals[0].ty,
+            kind: LocalKind.Plain,
+            name: "the result of an earlier call",
+        ))
+    }
+    fix d = defs(f)
+    var carried: {LocalId: LocalId} = {}
+    var envs: {LocalId: [LocalId]} = {}
+    loop (i, l) in f.locals.enumerate() {
+        fix r = made(d, local(i)) else { continue }
+        match r {
+            Ref(p, true) if l.name == none -> {
+                fix r = p.as_local() else { continue }
+                fix room = f.locals[r.n]
+                fix coll = match d[r.n] {
+                    One(Aggregate(Coll, _)) -> true
+                    _ -> false
+                }
+                if room.kind == LocalKind.Plain && r.n > f.params && m.needs_drop(room.ty) &&
+                        !coll {
+                    carried[local(i)] = r
+                }
+            }
+            Aggregate(Tuple, os) if !os.is_empty() -> {
+                var ptrs: [LocalId] = []
+                loop o in os.each() {
+                    fix l = copied(o) else { break }
+                    match d[l.n] {
+                        One(Ref(..)) -> ptrs.push(l)
+                        _ -> break
+                    }
+                }
+                if ptrs.len() == os.len() { envs[local(i)] = own ptrs }
+            }
+            _ -> {}
+        }
+    }
+    fix back = Back(d: d, carried: carried, envs: envs)
+    var in_env: Set<LocalId> = Set()
+    loop (_t, ps) in envs { loop p in ps { in_env.add(p) } }
+    fix put_back = fc(p: Place): Place { back.place(p, 0) }
+    loop b in 0..f.blocks.len() {
+        loop k in 0..f.blocks[b].stmts.len() {
+            var s = map_stmt(f.blocks[b].stmts[k], put_back)
+            // A body that gets such a pointer works on its target.
+            match s {
+                Assign(p, Ref(q, mt)) -> {
+                    fix l = p.as_local()
+                    fix q = q.as_local()
+                    if l != none && q != none && in_env.contains(l) {
+                        fix r = carried.get(q)
+                        if r != none {
+                            s = Stmt.Assign(p: p, r: Rvalue.Ref(p: Place.local(r), m: mt))
+                        }
+                    }
+                }
+                _ -> {}
+            }
+            f.blocks[b].stmts[k] = s
+        }
+        f.blocks[b].term = map_term(f.blocks[b].term, put_back)
+    }
+    // For the walks below over closures, bodies, cells and environment pointers.
+    pay(5 * f.weight())
+    fix used = used_envs(f, back)
+    var seqs: Set<LocalId> = Set()
+    // What the bodies that get an environment do with it.
+    var bodies: {LocalId: [FuncId]} = {}
+    var lost: [int] = []
+    fix gets = fc(b: int, g: FuncId, o: Operand) {
+        if m.funcs[g.n].kind != FuncKind.Body { return }
+        fix p = match o {
+            Copy(p) -> p
+            _ -> return
+        }
+        fix l = p.as_local()
+        fix t = if l != none { back.env_of(l) } else { none }
+        if t == none {
+            if lends(m, f, p) { lost.push(b) }
+            return
+        }
+        if !bodies.contains(t) { bodies[t] = [] }
+        if !bodies[t].contains(g) { bodies[t].push(g) }
+    }
+    loop (n, b) in f.blocks.enumerate() {
+        loop s in b.stmts {
+            match s {
+                Assign(to, MakeFn(code, e, _)) -> {
+                    fix l = whole(e)
+                    fix env = if l != none { back.env_of(l) } else { none }
+                    if env != none {
+                        fix l = to.as_local()
+                        if l != none {
+                            match m.ty(f.locals[l.n].ty) {
+                                Seq(..) -> { seqs.add(env) }
+                                _ -> {}
+                            }
+                        }
+                    }
+                    fix g = named_fn(code)
+                    if g != none { gets(n, g, e) }
+                }
+                _ -> {}
+            }
+        }
+        match b.term {
+            Call(c) -> {
+                fix g = match c.callee {
+                    Func(g) | Known(g) -> g
+                    _ -> continue
+                }
+                fix o = c.args.get(0)
+                if o != none { gets(n, g, o) }
+            }
+            _ -> {}
+        }
+    }
+    var lent_fns: Set<LocalId> = Set()
+    loop i in 0..f.locals.len() { if lent_fn(d, local(i)) { lent_fns.add(local(i)) } }
+    var quiets = quiet(f)
+    loop l in quiet_names(cx, f) { quiets.add(l) }
+    var rooms: {LocalId: LocalId} = {}
+    loop (p, r) in carried { rooms[r] = p }
+    fix heads = elems(m, f)
+    fix now = defs(f)
+    var form = Form(
+        f: own f,
+        outer: outer,
+        kept: kept,
+        idle_ptrs: Set(),
+        rooms: own rooms,
+        lent_fns: own lent_fns,
+        closures: Closures(locals: Set(), envs: Set()),
+        elems: own heads,
+        quiet: own quiets,
+        edits: Set(),
+        ends: Set(),
+        d: own now,
+        seqs: own seqs,
+        fixed: own fixed,
+        entries: own table,
+        views: own views,
+        lost: own lost,
+        lines: own at,
+        runs_of: Cell({}),
+        made_of: Cell({}),
+        graph: Cell(none),
+    )
+    find_cells(mut form)
+    // Each of `envs` is one of three cases, decided by who receives it, not by what its pointers
+    // may do: in a closure, a loop has what the closure only reads by `&`, next to its own by
+    // `&mut`.
+    //  1. A body of this function (`bodies`): the caps say what it does through each pointer.
+    //  2. Nobody (`used`): the body or closure was inlined, all its uses were resolved, and the
+    //     pointers do nothing.
+    //  3. Other code, namely a closure's: its pointers are ordinary borrows.
+    loop (t, ptrs) in envs {
+        if !bodies.contains(t) {
+            if !used.contains(t) { loop p in ptrs { form.idle_ptrs.add(p) } }
+            continue
+        }
+        var what = ptrs.map(fc(_p) { Cap() })
+        loop g in bodies[t] {
+            fix cs = caps(cx, g)
+            loop i in 0..what.len().min(cs.len()) { what[i] = what[i].or(cs[i]) }
+        }
+        var v: [(LocalId, Cap)] = []
+        loop (i, p) in ptrs.enumerate() {
+            form.env_ptrs[p] = what[i]
+            v.push((p, what[i]))
+        }
+        form.envs[t] = own v
+    }
+    loop b in form.f.blocks {
+        loop s in b.stmts {
+            match s {
+                Assign(p, Ref(q, _)) -> {
+                    fix l = p.as_local()
+                    if l != none && form.env_ptrs.contains(l) { form.to[l] = q }
+                }
+                _ -> {}
+            }
+        }
+    }
+    form.bodies = own bodies
+    form.closures = closures_made_here(m, form)
+    fix out: shared Form = shared own form
+    cx.k.forms.edit()[id] = out
+    out
+}
+
+/// Finds the borrows of cell contents that start and end, and the assertions.
+fc find_cells(mut form: Form) {
+    var cells: {int: CellAt} = {}
+    var checks: {int: CellAt} = {}
+    loop (b, blk) in form.f.blocks.enumerate() {
+        fix c = match blk.term {
+            Call(c) -> c
+            _ -> continue
+        }
+        fix name = match c.callee {
+            Intrinsic(name, _) -> name
+            _ -> continue
+        }
+        fix (begin, check, all) = match name {
+            "cell.begin_read" | "cell.begin_edit" -> (true, false, false)
+            "cell.end_read" | "cell.end_edit" -> (false, false, false)
+            "cell.check_edit" -> (false, true, true)
+            "cell.check_read" -> (false, true, false)
+            _ -> continue
+        }
+        if name == "cell.begin_edit" { form.edits.add(b) }
+        fix o = c.args.get(0) else { continue }
+        fix l = copied(o) else { continue }
+        // As currently written, with pointers resolved.
+        fix of = pointer(blk.stmts, l)
+        if of != none {
+            if check {
+                checks[b] = CellAt(on: all, cell: of)
+                continue
+            }
+            cells[b] = CellAt(on: begin, cell: of)
+        }
+        if !begin { form.ends.add(l) }
+    }
+    form.cells = own cells
+    form.checks = own checks
+}
+
+/// What `l` points to after the statements.
+fc pointer(stmts: [Stmt], l: LocalId): Place? {
+    var i = stmts.len()
+    loop i > 0 {
+        i -= 1
+        match stmts[i] {
+            Assign(p, Ref(q, _)) if is_whole(p, l) -> return q
+            _ -> {}
+        }
+    }
+    none
+}
+
+// ---------------------------------------------------- what a body does with it
+
+/// Whether `q` starts at one of `hot` or uses one of them as an index.
+fc names(hot: Set<LocalId>, q: Place): bool {
+    fix l = q.root_local()
+    if l != none && hot.contains(l) { return true }
+    q.proj.each().any(fc(x) {
+        match x {
+            Index(i) -> hot.contains(i)
+            _ -> false
+        }
+    })
+}
+
+/// Whether a user function keeps none of its arguments, which holds unless it is given unknown code
+/// that does (`keeps_code`). For an interface method, `recv` is the data of each implementing type,
+/// with whether the method may modify it.
+fc plain(cx: Cx, f: Func, args: [Operand], g: FuncId, recv: (TyId, bool)?): bool {
+    match cx.m.funcs[g.n].kind {
+        User | Test | Glue -> {}
+        Closure | Body | Generator -> return false
+    }
+    loop (i, o) in args.enumerate() {
+        fix q = place_of(o) else { continue }
+        if recv != none && i == 0 {
+            if keeps_code(cx, recv.0, recv.1) { return false }
+        } else if keeps_code(cx, type_of(cx, f, q), false) {
+            return false
+        }
+    }
+    true
+}
+
+/// Where the pointer `l` created by a body goes, along with anything read through it. `none` if it
+/// may outlive the call it is passed to or goes somewhere it is not tracked. Tracked are the locals
+/// of the body that receive it or a value made with it (a borrow of a part, a view, a tuple) and
+/// the results of calls that can hold it. It may be passed to a user or C function that is given no
+/// code able to keep it (`keeps_code`, including behind pointers), to an interface method if every
+/// implementing type passes that test, and to the call of a function value: none of these keep an
+/// argument except in their result. `true` if it is passed to a function value, whose code may
+/// store its own data there (a body lending it to the one it runs).
+fc short(cx: Cx, form: shared Form, l: LocalId): bool? {
+    fix f = form.f
+    var hot: Set<LocalId> = Set()
+    hot.add(l)
+    var handed = false
+    // The local that receives it, if it is allowed to go there.
+    fix fit = fc(p: Place): LocalId? {
+        fix r = p.root_local() else { return none }
+        if r.n == 0 || r.n >= form.outer || has_deref(p.proj) { return none }
+        r
+    }
+    loop {
+        pay(f.weight())
+        fix n = hot.len()
+        loop b in f.blocks {
+            loop s in b.stmts {
+                fix (p, r) = match s {
+                    Assign(p, r) -> (p, r)
+                    _ -> continue
+                }
+                fix made = match r {
+                    Ref(..) -> {
+                        if is_whole(p, l) { continue }
+                        false
+                    }
+                    MakeFn(..) | MakeDyn(..) | BoxNew(..) | SharedNew(..) -> true
+                    _ -> false
+                }
+                fix reads = rvalue_places(r).each().any(fc(q) { names(hot, q) }) ||
+                    rvalue_operands(r).each().any(fc(o) {
+                        fix q = place_of(o)
+                        q != none && names(hot, q)
+                    })
+                if !reads || !carries(cx, type_of(cx, f, p)) { continue }
+                fix x = fit(p)
+                if x == none || made { return none }
+                hot.add(x)
+            }
+            fix c = match b.term {
+                Call(c) -> c
+                _ -> {
+                    match b.term {
+                        Drop(d) -> {
+                            if names(hot, d.place) &&
+                                    facts(cx, type_of(cx, f, d.place)).drop_looks {
+                                return none
+                            }
+                        }
+                        _ -> {}
+                    }
+                    loop o in term_operands(b.term) {
+                        fix q = place_of(o) else { continue }
+                        if names(hot, q) && carries(cx, type_of(cx, f, q)) { return none }
+                    }
+                    continue
+                }
+            }
+            fix args = term_operands(b.term)
+            var at: [int] = []
+            loop (i, o) in args.enumerate() {
+                fix q = place_of(o) else { continue }
+                if names(hot, q) && carries(cx, type_of(cx, f, q)) { at.push(i) }
+            }
+            if at.is_empty() { continue }
+            fix ok = match c.callee {
+                Value -> {
+                    if at.each().any(fc(i) { i > 0 }) { handed = true }
+                    true
+                }
+                Known(_) -> {
+                    if at.contains(0) {
+                        false
+                    } else {
+                        handed = true
+                        true
+                    }
+                }
+                C(_) -> args.each().all(fc(o) {
+                    fix q = place_of(o)
+                    q == none || !keeps_code(cx, type_of(cx, f, q), false)
+                })
+                Func(g) -> plain(cx, f, args, g, none)
+                // The module is the whole program, so every implementing type has its vtable here.
+                // If in doubt, it is kept.
+                Virtual(i, k) -> {
+                    var under_mut = true
+                    if i.n < cx.m.ifaces.len() {
+                        fix x = cx.m.ifaces[i.n].methods.get(k)
+                        if x != none { under_mut = x.recv == ItemMode.Mut }
+                    }
+                    var some = false
+                    var good = true
+                    loop v in cx.m.vtables {
+                        if v.iface != i { continue }
+                        fix g = v.methods.get(k)
+                        if g == none {
+                            good = false
+                            break
+                        }
+                        some = true
+                        if good && !plain(cx, f, args, g, (v.ty, under_mut)) { good = false }
+                    }
+                    some && good
+                }
+                CValue | Intrinsic(..) -> false
+            }
+            if !ok { return none }
+            if carries(cx, type_of(cx, f, c.dest)) {
+                fix x = fit(c.dest) else { return none }
+                hot.add(x)
+            }
+        }
+        if hot.len() == n { return handed }
+    }
+}
+
+/// What is known so far about a body.
+type Seen {
+    out: [Cap]
+    /// Something that holds borrows is stored behind a `&mut` that is not a captured variable.
+    fills_behind: bool = false
+}
+
+/// Records what `form` does to `p`.
+fc see(cx: Cx, form: shared Form, mut seen: Seen, p: Place, how: Cap) {
+    fix w = ways(cx, form.f, p)
+    fix t = type_of(cx, form.f, p)
+    fix l = p.root_local()
+    fix i = if l != none { l.n - form.outer } else { -1 }
+    if i < 0 || i >= seen.out.len() {
+        if how.filled && w.contains(Way.Mut) && carries(cx, t) { seen.fills_behind = true }
+        return
+    }
+    var c = seen.out[i]
+    c.used = true
+    if how.changed && !w.contains(Way.Read) && !w.contains(Way.Raw) && !w.contains(Way.Cell) {
+        c.changed = true
+    }
+    if how.filled && carries(cx, t) { c.filled = true }
+    // Borrowing through a pointer in it means borrowing what it holds.
+    fix behind = w.contains(Way.Read) || w.contains(Way.Mut)
+    if how.lent && !behind { c.lent = true }
+    if how.lent && behind || how.flows && carries(cx, t) { c.flows = true }
+    // A value read out that leads to memory goes somewhere untracked.
+    if how.handed || how.lent {
+        c.handed = true
+    } else if how.flows {
+        fix o = opens(cx, t)
+        if !o.kept.is_empty() || o.cell { c.handed = true }
+    }
+    seen.out[i] = c
+}
+
+/// Whether the value holds no borrow beyond what its type names: built from call results (`fresh`)
+/// and from values that hold none.
+fc no_borrow(cx: Cx, f: Func, r: Rvalue, fresh: Set<LocalId>): bool {
+    match r {
+        Use(_) | Aggregate(..) -> {}
+        _ -> return false
+    }
+    loop o in rvalue_operands(r) {
+        fix q = place_of(o) else { continue }
+        if !carries(cx, type_of(cx, f, q)) { continue }
+        fix l = q.as_local()
+        if l == none || !fresh.contains(l) { return false }
+    }
+    true
+}
+
+/// What a body does to each captured variable.
+pub fc caps(cx: Cx, g: FuncId): shared [Cap] {
+    fix have = cx.k.caps.read().get(g)
+    if have != none { return have }
+    var n = 0
+    if cx.m.funcs[g.n].locals.len() > 1 {
+        fix t = ptr_to(cx.m, cx.m.funcs[g.n].locals[1].ty)
+        if t != none {
+            fix ts = tuple_of(cx.m, t)
+            if ts != none { n = ts.len() }
+        }
+    }
+    // If it ever refers to itself, assume the worst.
+    var all: [Cap] = []
+    var none_yet: [Cap] = []
+    loop _i in 0..n {
+        all.push(ALL)
+        none_yet.push(Cap())
+    }
+    cx.k.caps.edit()[g] = shared own all
+    fix form = form(cx, g)
+    fix f = form.f
+    var seen = Seen(out: own none_yet)
+    pay(f.weight())
+    // A call result holds no borrow beyond what its type names, as in `set_dest` (unless it is a
+    // function value). Neither does anything built from such values.
+    var fresh: Set<LocalId> = Set()
+    loop i in f.params + 1..f.locals.len() {
+        if !may_hold(cx, f.locals[i].ty) { fresh.add(local(i)) }
+    }
+    loop {
+        fix n = fresh.len()
+        loop b in f.blocks {
+            loop s in b.stmts {
+                match s {
+                    Assign(p, r) -> {
+                        fix l = p.root_local()
+                        if l != none && fresh.contains(l) && !no_borrow(cx, f, r, fresh) {
+                            fresh.remove(l)
+                        }
+                        // Others may store something in it.
+                        match r {
+                            Ref(q, true) -> {
+                                fix l = q.root_local()
+                                if l != none { fresh.remove(l) }
+                            }
+                            _ -> {}
+                        }
+                    }
+                    _ -> {}
+                }
+            }
+        }
+        if fresh.len() == n { break }
+    }
+    loop b in f.blocks {
+        loop s in b.stmts {
+            fix (p, r) = match s {
+                Assign(p, r) -> (p, r)
+                _ -> continue
+            }
+            see(cx, form, mut seen, p, if no_borrow(cx, f, r, fresh) { CHANGED } else { WORST })
+            // A refcounted copy and the data of an interface value hold whatever the place
+            // holds.
+            var out = false
+            match r {
+                Ref(q, mt) -> {
+                    fix how = lent_as(cx, form, p.as_local(), mt)
+                    if how.used { see(cx, form, mut seen, q, how) }
+                    continue
+                }
+                Retain(_) | DynData(..) -> { out = true }
+                _ -> {}
+            }
+            loop q in rvalue_places(r) {
+                see(cx, form, mut seen, q, if out { READ_OUT } else { USED })
+            }
+            loop o in rvalue_operands(r) { read_out(cx, form, mut seen, o) }
+        }
+        loop o in term_operands(b.term) { read_out(cx, form, mut seen, o) }
+        match b.term {
+            // A closure returned by a call may have come from one of its arguments.
+            Call(c) -> {
+                fix holds = may_hold(cx, type_of(cx, f, c.dest))
+                see(cx, form, mut seen, c.dest, if holds { WORST } else { CHANGED })
+            }
+            Drop(d) -> see(cx, form, mut seen, d.place, CHANGED)
+            _ -> {}
+        }
+    }
+    if seen.fills_behind {
+        loop i in 0..seen.out.len() {
+            if seen.out[i].changed && carries(cx, f.locals[form.outer + i].ty) {
+                seen.out[i].filled = true
+            }
+        }
+    }
+    fix out: shared [Cap] = shared seen.out.clone()
+    cx.k.caps.edit()[g] = out
+    out
+}
+
+fc read_out(cx: Cx, form: shared Form, mut seen: Seen, o: Operand) {
+    match o {
+        Copy(q) -> see(cx, form, mut seen, q, READ_OUT)
+        Move(q) -> see(cx, form, mut seen, q, MOVED_OUT)
+        Const(..) -> {}
+    }
+}
+
+/// What creating pointer `l` to a place does to the place.
+fc lent_as(cx: Cx, form: shared Form, l: LocalId?, mt: bool): Cap {
+    fix plain = if mt { CHANGED } else { USED }
+    if l == none { return plain.or(Cap(lent: true, handed: true)) }
+    // A pointer in an environment does whatever its body does.
+    fix c = form.env_ptrs.get(l)
+    if c != none { return c }
+    if form.elems.contains(l) || form.ends.contains(l) { return USED }
+    // A pointer that only goes to calls that keep nothing lends nothing beyond them.
+    fix handed = short(cx, form, l)
+    if handed == none { return plain.or(Cap(lent: true, handed: true)) }
+    plain.or(Cap(handed: handed))
+}
+
+// ------------------------------------------------- pointers that change nothing
+
+/// Names for a view with `mut` fields through which nothing is modified: in `let w = v`, both only
+/// read.
+fc quiet_names(cx: Cx, f: Func): [LocalId] {
+    var out: Set<LocalId> = Set()
+    loop b in f.blocks {
+        loop s in b.stmts {
+            match s {
+                Assign(p, Use(Copy(_))) -> {
+                    fix l = p.as_local() else { continue }
+                    if l.n > f.params && f.locals[l.n].name != none && !out.contains(l) {
+                        if !mut_paths(cx, f.locals[l.n].ty).is_empty() { out.add(l) }
+                    }
+                }
+                _ -> {}
+            }
+        }
+    }
+    if out.is_empty() { return [] }
+    fix all = out.clone()
+    // A name for another name.
+    var again: [(LocalId, LocalId)] = []
+    fix gone = fc(p: Place) { forget(mut out, p) }
+    fix given = fc(o: Operand) {
+        match o {
+            Copy(p) -> { if carries(cx, type_of(cx, f, p)) { gone(p) } }
+            Move(p) -> gone(p)
+            Const(..) -> {}
+        }
+    }
+    loop b in f.blocks {
+        loop s in b.stmts {
+            match s {
+                Assign(p, r) -> {
+                    fix l = p.as_local()
+                    fix from = match r {
+                        Use(Copy(q)) -> q
+                        Ref(q, true) -> {
+                            gone(q)
+                            none
+                        }
+                        _ -> none
+                    }
+                    if l == none || from == none { gone(p) }
+                    if l != none && from != none && all.contains(l) {
+                        fix q = from.root_local()
+                        if q != none { again.push((l, q)) }
+                        continue
+                    }
+                    loop o in rvalue_operands(r) { given(o) }
+                }
+                _ -> {}
+            }
+        }
+        match b.term {
+            Call(c) -> gone(c.dest)
+            Drop(d) -> gone(d.place)
+            _ -> {}
+        }
+        loop o in term_operands(b.term) { given(o) }
+    }
+    loop {
+        var more = false
+        loop (l, q) in again {
+            if !out.contains(l) && out.contains(q) {
+                out.remove(q)
+                more = true
+            }
+        }
+        if !more { break }
+        pay(again.len() / 2)
+    }
+    var ls: [LocalId] = []
+    loop l in out { ls.push(l) }
+    ls
+}
+
+/// The `&mut` pointers through which nothing is modified. A name in a `match own` pattern is one
+/// too, even if it stands for something behind a `&`.
+fc quiet(f: Func): Set<LocalId> {
+    var out: Set<LocalId> = Set()
+    loop b in f.blocks {
+        loop s in b.stmts {
+            match s {
+                Assign(p, Ref(_, true)) -> {
+                    fix l = p.as_local()
+                    if l != none && l.n > f.params { out.add(l) }
+                }
+                _ -> {}
+            }
+        }
+    }
+    fix change = fc(p: Place) { forget(mut out, p) }
+    fix used = fc(o: Operand) {
+        match o {
+            Copy(p) -> { if p.proj.is_empty() { change(p) } }
+            Move(p) -> change(p)
+            Const(..) -> {}
+        }
+    }
+    loop b in f.blocks {
+        loop s in b.stmts {
+            match s {
+                Assign(p, r) -> {
+                    match r {
+                        Ref(q, true) -> {
+                            if p.as_local() == none { change(p) }
+                            change(q)
+                        }
+                        _ -> change(p)
+                    }
+                    loop o in rvalue_operands(r) { used(o) }
+                }
+                _ -> {}
+            }
+        }
+        match b.term {
+            Call(c) -> change(c.dest)
+            Drop(d) -> change(d.place)
+            _ -> {}
+        }
+        loop o in term_operands(b.term) { used(o) }
+    }
+    out
+}
+
+/// The pointers to a whole array (`&a`, `&mut a`) that are only used as the address of its first
+/// element, with whether that goes into a list header.
+fc elems(m: Module, f: Func): {LocalId: bool} {
+    var ptrs: Set<LocalId> = Set()
+    var raw: {LocalId: LocalId} = {}
+    var heads: Set<LocalId> = Set()
+    loop b in f.blocks {
+        loop s in b.stmts {
+            match s {
+                Assign(p, r) -> {
+                    fix l = p.as_local()
+                    match r {
+                        Ref(_, mt) -> {
+                            if l != none && (mt || to_array(m, f.locals[l.n].ty)) { ptrs.add(l) }
+                        }
+                        Cast(Copy(q), _) -> {
+                            fix q = q.as_local()
+                            if l != none && q != none { raw[l] = q }
+                        }
+                        Aggregate(Coll, os) -> {
+                            loop o in os.each() {
+                                fix q = copied(o)
+                                if q != none { heads.add(q) }
+                            }
+                        }
+                        _ -> {}
+                    }
+                }
+                _ -> {}
+            }
+        }
+    }
+    var out: {LocalId: bool} = {}
+    loop (r, p) in raw {
+        if !ptrs.contains(p) { continue }
+        fix old = out.get(p) else false
+        out[p] = old || heads.contains(r)
+    }
+    // Only those with no other use.
+    fix used = fc(p: Place) {
+        fix l = p.root_local() else { return }
+        if out.contains(l) { drop_key(mut out, l) }
+    }
+    loop b in f.blocks {
+        loop s in b.stmts {
+            match s {
+                Assign(_, Cast(..)) -> {}
+                Assign(_, r) -> {
+                    loop p in rvalue_places(r) { used(p) }
+                    loop o in rvalue_operands(r) {
+                        fix p = place_of(o)
+                        if p != none { used(p) }
+                    }
+                }
+                _ -> {}
+            }
+        }
+        loop o in term_operands(b.term) {
+            fix p = place_of(o)
+            if p != none { used(p) }
+        }
+    }
+    out
+}
+
+fc drop_key(mut m: {LocalId: bool}, l: LocalId) { m.remove(l) }
+
+fc to_array(m: Module, t: TyId): bool {
+    fix a = ptr_to(m, t) else { return false }
+    match m.ty(a) {
+        Array(..) -> true
+        _ -> false
+    }
+}
+
+// ------------------------------------------------------ pointers into a table
+
+/// Pointers into a table that a library function returns as a `*T`. The code for `m[k]`, and what
+/// the library lends with `yield`, uses such a pointer as a place, so here it is treated as a `&mut
+/// T` that borrows the table, mutably if something is modified through it.
+///
+/// Gives these pointers a borrow type and returns them, together with the values made from them,
+/// such as strings whose bytes belong to something else.
+fc entries(m: Module, mut f: Func, lines: [(int, int)]): (Set<LocalId>, Set<LocalId>) {
+    var out: Set<LocalId> = Set()
+    var seen: Set<LocalId> = Set()
+    // They own the entries. A user module may be called `alloc.map` as well, hence `is_lib`.
+    if f.is_lib() && f.name.starts_with("alloc.map.") { return (own out, own seen) }
+    // The owner of the memory may do what it likes with its pointers. What it hands out with
+    // `yield` is used by others.
+    fix lent = f.kind == FuncKind.Generator || f.kind == FuncKind.Body
+    fix in_lib = f.is_lib()
+    fix owner = in_lib && !lent
+    fix of_lib = fc(file: int): bool {
+        if file < m.files.len() { m.lib_files.contains(file) } else { in_lib }
+    }
+    fix raw = fc(l: LocalId): bool { l.n > f.params && is_raw(m, f.locals[l.n].ty) }
+    // Which other pointer each one comes from, with `true` if that one is a
+    // borrow.
+    var from: {LocalId: [(LocalId, bool)]} = {}
+    var no: Set<LocalId> = Set()
+    var views: [(LocalId, LocalId)] = []
+    pay(2 * f.weight())
+    loop (b, blk) in f.blocks.enumerate() {
+        var mine = !owner && of_lib(lines[b].0)
+        loop s in blk.stmts {
+            fix (p, r) = match s {
+                Line(file, _) -> {
+                    mine = !owner && of_lib(file)
+                    continue
+                }
+                Assign(p, r) -> (p, r)
+                _ -> continue
+            }
+            fix l = p.as_local() else { continue }
+            fix q = match r {
+                Use(o) -> whole(o)
+                Cast(o, _) if mine -> copied(o)
+                _ -> none
+            }
+            if q == none {
+                no.add(l)
+                continue
+            }
+            fix borrow = ptr_to(m, f.locals[q.n].ty) != none
+            if raw(l) && (raw(q) || borrow) {
+                if !from.contains(l) { from[l] = [] }
+                from[l].push((q, borrow))
+            } else if m.needs_drop(f.locals[l.n].ty) {
+                views.push((l, q))
+            } else {
+                no.add(l)
+            }
+        }
+        fix c = match blk.term {
+            Call(c) -> c
+            _ -> continue
+        }
+        fix l = c.dest.as_local() else { continue }
+        fix o = c.args.get(0)
+        fix q = if o != none { copied(o) } else { none }
+        if q == none {
+            no.add(l)
+            continue
+        }
+        fix of = ptr_to(m, f.locals[q.n].ty)
+        fix table = of != none && is_table(m, of)
+        fix lib = match c.callee {
+            Func(g) -> m.funcs[g.n].is_lib()
+            Intrinsic(..) -> true
+            _ -> false
+        }
+        if raw(l) && (table || mine && lib && (of != none || raw(q))) {
+            if !from.contains(l) { from[l] = [] }
+            from[l].push((q, of != none))
+        } else {
+            no.add(l)
+            if mine && lib && raw(q) && m.needs_drop(f.locals[l.n].ty) { views.push((l, q)) }
+        }
+    }
+    // All of them except those that also come from elsewhere.
+    var those: Set<LocalId> = Set()
+    loop (l, _q) in from { if !no.contains(l) { those.add(l) } }
+    loop {
+        pay(1 + those.len() / 4 + from.len() / 4)
+        var gone: [LocalId] = []
+        loop l in those {
+            if from[l].each().any(fc(x) { !x.1 && !those.contains(x.0) }) { gone.push(l) }
+        }
+        if gone.is_empty() { break }
+        loop l in gone { those.remove(l) }
+    }
+    loop {
+        pay(1 + views.len() / 4)
+        fix n = seen.len()
+        loop (l, q) in views { if those.contains(q) || seen.contains(q) { seen.add(l) } }
+        if seen.len() == n { break }
+    }
+    loop l in those {
+        match m.ty(f.locals[l.n].ty) {
+            Raw(t) -> {
+                f.locals[l.n].ty = m.ty_map[Ty.Ptr(t: t, m: true)]
+                out.add(l)
+            }
+            _ -> {}
+        }
+    }
+    if !out.is_empty() { borrow_to_change(m, mut f, out) }
+    (own out, own seen)
+}
+
+fc is_table(m: Module, t: TyId): bool {
+    match m.ty(t) {
+        Map(..) | Set(_) -> true
+        _ -> false
+    }
+}
+
+fc is_map(m: Module, t: TyId): bool {
+    match m.ty(t) {
+        Map(..) -> true
+        _ -> false
+    }
+}
+
+/// `&table` becomes `&mut table` in calls whose returned pointer is written through.
+fc borrow_to_change(m: Module, mut f: Func, table: Set<LocalId>) {
+    fix quiets = quiet(f)
+    // Three passes over the function, plus one per round below.
+    pay(6 * f.weight())
+    var hot: Set<LocalId> = Set()
+    var copies: [(LocalId, LocalId)] = []
+    // For each entry, the pointer to its table and which half it is in.
+    var tables: [(LocalId, LocalId)] = []
+    var half: {LocalId: bool} = {}
+    var both: Set<LocalId> = Set()
+    // A pointer with any further use refers to the whole table.
+    var uses: {LocalId: int} = {}
+    {
+        fix change = fc(p: Place) {
+            if !has_deref(p.proj) { return }
+            fix l = p.root_local()
+            if l != none { hot.add(l) }
+        }
+        fix taken = fc(o: Operand) {
+            match o {
+                Move(q) -> change(q)
+                _ -> {}
+            }
+        }
+        loop b in f.blocks {
+            loop s in b.stmts {
+                match s {
+                    Assign(p, r) -> {
+                        change(p)
+                        fix l = p.as_local()
+                        match r {
+                            Ref(q, true) -> { if l == none || !quiets.contains(l) { change(q) } }
+                            Use(Copy(q)) | Cast(Copy(q), _) -> {
+                                fix q = q.as_local()
+                                if l != none && q != none { copies.push((l, q)) }
+                            }
+                            _ -> {}
+                        }
+                        loop o in rvalue_operands(r) { taken(o) }
+                    }
+                    _ -> {}
+                }
+            }
+            loop o in term_operands(b.term) { taken(o) }
+            match b.term {
+                Call(c) -> change(c.dest)
+                Drop(d) -> change(d.place)
+                _ -> {}
+            }
+        }
+    }
+    loop b in f.blocks {
+        match b.term {
+            Call(c) -> {
+                fix e = c.dest.as_local() else { continue }
+                if !table.contains(e) { continue }
+                fix o = c.args.get(0) else { continue }
+                fix t = copied(o) else { continue }
+                tables.push((e, t))
+                fix g = match c.callee {
+                    Func(g) -> g
+                    _ -> continue
+                }
+                fix of = ptr_to(m, f.locals[t.n].ty) else { continue }
+                fix is_key = m.funcs[g.n].name.ends_with(".key")
+                if !half.contains(t) { half[t] = is_key }
+                if !is_map(m, of) || half[t] != is_key { both.add(t) }
+            }
+            _ -> {}
+        }
+    }
+    {
+        fix used = fc(p: Place) {
+            fix r = p.root_local()
+            fix l = if r != none { r } else { SOME }
+            fix n = uses.get(l) else 0
+            uses[l] = n + 1
+        }
+        loop b in f.blocks {
+            loop s in b.stmts {
+                match s {
+                    Assign(p, r) -> {
+                        if !p.proj.is_empty() { used(p) }
+                        loop q in rvalue_places(r) { used(q) }
+                        loop o in rvalue_operands(r) {
+                            fix q = place_of(o)
+                            if q != none { used(q) }
+                        }
+                    }
+                    _ -> {}
+                }
+            }
+            loop o in term_operands(b.term) {
+                fix q = place_of(o)
+                if q != none { used(q) }
+            }
+        }
+    }
+    loop (l, _k) in half { if (uses.get(l) else 0) != 1 { both.add(l) } }
+    var flip: Set<LocalId> = Set()
+    loop {
+        pay(f.weight() + (copies.len() + tables.len()) / 4)
+        fix before = (hot.len(), flip.len())
+        loop (to, q) in copies { if hot.contains(to) { hot.add(q) } }
+        loop (e, t) in tables { if hot.contains(e) { flip.add(t) } }
+        loop b in f.blocks {
+            loop s in b.stmts {
+                match s {
+                    Assign(p, Ref(q, _)) if has_deref(q.proj) -> {
+                        fix l = p.as_local()
+                        fix r = q.root_local()
+                        if l != none && r != none && flip.contains(l) { hot.add(r) }
+                    }
+                    _ -> {}
+                }
+            }
+        }
+        if before == (hot.len(), flip.len()) { break }
+    }
+    loop b in 0..f.blocks.len() {
+        loop k in 0..f.blocks[b].stmts.len() {
+            fix (p, q, mt) = match f.blocks[b].stmts[k] {
+                Assign(p, Ref(q, mt)) -> (p, q, mt)
+                _ -> continue
+            }
+            fix l = p.as_local() else { continue }
+            fix key = half.get(l)
+            var to = q
+            if key != none && !both.contains(l) {
+                to = q.plus(Proj.ConstIndex(k: if key { 0 } else { 1 }))
+            }
+            fix turn = flip.contains(l)
+            f.blocks[b].stmts[k] = Stmt.Assign(p: p, r: Rvalue.Ref(p: to, m: mt || turn))
+            if turn {
+                fix t = ptr_to(m, f.locals[l.n].ty)
+                if t != none { f.locals[l.n].ty = m.ty_map[Ty.Ptr(t: t, m: true)] }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------- closures (gives.rs)
+
+/// The locals that always hold a borrowing closure created in this function, or a named function:
+/// every value they receive is one or a whole copy of one, and nobody has a `&mut` to them through
+/// which another value could arrive, apart from the environment pointer of a body that does not
+/// modify them. Computed by elimination until stable, since a loop may copy one into another.
+/// Locals from `form.outer` on are captured variables, so not created here.
+fc closures_made_here(m: Module, form: Form): Closures {
+    fix f = form.f
+    var here: Set<LocalId> = Set()
+    loop i in f.params + 1..form.outer { if is_fn(m, f.locals[i].ty) { here.add(local(i)) } }
+    var envs: Set<LocalId> = Set()
+    loop {
+        var no: Set<LocalId> = Set()
+        loop b in f.blocks {
+            loop s in b.stmts {
+                pay(1)
+                fix (p, r) = match s {
+                    Assign(p, r) -> (p, r)
+                    _ -> continue
+                }
+                match r {
+                    Ref(q, true) -> {
+                        fix root = q.root_local()
+                        if root != none && !for_body(form, p) { no.add(root) }
+                    }
+                    _ -> {}
+                }
+                fix l = p.root_local() else { continue }
+                if !here.contains(l) { continue }
+                fix env = match r {
+                    MakeFn(code, e, false) -> closure_env(m, form, code, e)
+                    _ -> none
+                }
+                if env != none { envs.add(env) }
+                fix copy = match r {
+                    Use(o) -> {
+                        fix q = whole(o)
+                        q != none && here.contains(q)
+                    }
+                    _ -> false
+                }
+                fix named = match r {
+                    MakeFn(code, e, false) -> is_named(m, code, e)
+                    _ -> false
+                }
+                if !p.proj.is_empty() || !copy && !named && env == none { no.add(l) }
+            }
+            match b.term {
+                Call(c) -> {
+                    fix l = c.dest.root_local()
+                    if l != none { no.add(l) }
+                }
+                _ -> {}
+            }
+        }
+        fix before = here.len()
+        loop l in no { here.remove(l) }
+        if here.len() == before { return Closures(locals: own here, envs: own envs) }
+    }
+}
+
+/// Whether `p` is a pointer in the environment of a body that does not modify its target.
+fc for_body(form: Form, p: Place): bool {
+    fix l = p.as_local() else { return false }
+    if form.idle_ptrs.contains(l) { return true }
+    fix c = form.env_ptrs.get(l) else { return false }
+    !c.changed
+}
+
+/// Whether a function value made of `code` and `e` is a named function (`thunk_value`):
+/// compiler-generated code that ignores its environment and gets the empty static string instead.
+/// There is nothing it could lead to.
+fc is_named(m: Module, code: Operand, e: Operand): bool {
+    fix g = named_fn(code) else { return false }
+    fix none_there = match e {
+        Const(CStr(s), _) -> s.is_empty()
+        _ -> false
+    }
+    none_there && m.funcs[g.n].kind == FuncKind.Glue
+}
+
+/// The environment of a function value made of `code` and `e` that borrows. A loop body that
+/// captures nothing has `()`; its code is not a `Closure`.
+fc closure_env(m: Module, form: Form, code: Operand, e: Operand): LocalId? {
+    fix g = named_fn(code) else { return none }
+    fix l = whole(e) else { return none }
+    fix t = match form.d[l.n] {
+        One(Ref(q, false)) -> q.as_local()
+        _ -> none
+    }
+    if t == none { return none }
+    fix ts = tuple_of(m, form.f.locals[t.n].ty) else { return none }
+    if m.funcs[g.n].kind == FuncKind.Closure || ts.is_empty() { t } else { none }
+}

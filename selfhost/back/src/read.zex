@@ -1,0 +1,1040 @@
+// Reads the ZIR dump written by `zex dump-zir` of the Rust compiler. Neither that command nor the
+// script that generates the part between the two markers is in this repository.
+//
+//     fix r = Reader.open(path)
+//     loop {
+//         fix path = r.program() else { break }
+//         loop {
+//             fix s = r.state() else { break }     // its name, and whether there is a module
+//             if s.1 { fix m = module(mut r) }
+//         }
+//     }
+//
+// Malformed input ends the program with its position: this is for tests only.
+
+import std.fs
+import std.mem
+
+import base.wide.{Wide}
+
+import app.ir.{
+    AdtDef,
+    AdtId,
+    AdtKind,
+    AggKind,
+    BinOp,
+    Block,
+    BlockId,
+    CFunc,
+    CFuncId,
+    CallTerm,
+    Callee,
+    Const,
+    Data,
+    DropTerm,
+    FieldDef,
+    Func,
+    FuncId,
+    FuncKind,
+    Global,
+    GlobalId,
+    GlueKind,
+    Hint,
+    IfaceDef,
+    IfaceId,
+    IfaceMethod,
+    IntK,
+    ItemMode,
+    Layout,
+    LocalDecl,
+    LocalId,
+    LocalKind,
+    Module,
+    Operand,
+    PanicTerm,
+    Place,
+    Proj,
+    Projs,
+    Root,
+    Rvalue,
+    Stmt,
+    Terminator,
+    TestEntry,
+    Ty,
+    TyId,
+    UnOp,
+    VariantDef,
+    Vtable,
+    VtableId,
+}
+import app.limits.{Span}
+
+const FORM: int = 1
+
+pub type Reader {
+    data: bytes
+    /// Start of the next word, or of the whitespace before it.
+    pos: int = 0
+
+    /// Opens the file and checks its first line.
+    pub fc open(path: str): Reader! {
+        var r = Reader(data: try fs.read(path))
+        r.name("zir")
+        fix form = r.int()
+        fix shape = r.word()
+        if form != FORM || shape != SHAPE {
+            fail error("{path} is of another version of the compiler (form {form}, types {shape})")
+        }
+        r
+    }
+
+    /// The path of the next program, `none` at end of file.
+    pub fc program(mut self): str? {
+        if self.is_next("end") { return none }
+        self.name("program")
+        self.text()
+    }
+
+    /// The next state of the program and whether it has a module, which must then be read. `none`
+    /// after the last state.
+    pub fc state(mut self): (str, bool)? {
+        if !self.is_next("state") { return none }
+        self.name("state")
+        fix s = self.text()
+        (s, self.flag())
+    }
+
+    /// Whether the program has another state.
+    pub fc state_follows(mut self): bool { self.is_next("state") }
+
+    pub fc bad(self, what: str): never {
+        panic("the ZIR file is wrong before byte {self.pos}: {what}")
+    }
+
+    fc skip(mut self) {
+        loop self.pos < self.data.len() &&
+                (self.data[self.pos] == 32 || self.data[self.pos] == 10) {
+            self.pos += 1
+        }
+    }
+
+    fc is_next(mut self, s: str): bool {
+        self.skip()
+        fix end = self.pos + s.len()
+        end <= self.data.len() && self.data.slice(self.pos, end) == s.to_bytes()
+    }
+
+    fc word(mut self): str {
+        self.skip()
+        fix from = self.pos
+        loop self.pos < self.data.len() && self.data[self.pos] > 32 { self.pos += 1 }
+        self.data.slice(from, self.pos).to_str() else { self.bad("a word is no text") }
+    }
+
+    fc name(mut self, s: str) {
+        fix w = self.word()
+        if w != s { self.bad("`{w}` instead of `{s}`") }
+    }
+
+    fc u64(mut self): u64 {
+        self.skip()
+        fix from = self.pos
+        var n: u64 = 0
+        loop self.pos < self.data.len() {
+            fix c = self.data[self.pos]
+            if c < 48 || c > 57 { break }
+            n = n * 10 + (c - 48).to_u64()
+            self.pos += 1
+        }
+        if self.pos == from { self.bad("a number was expected") }
+        n
+    }
+
+    fc int(mut self): int {
+        self.skip()
+        if self.pos < self.data.len() && self.data[self.pos] == 45 {
+            self.pos += 1
+            // The minimum has no positive counterpart.
+            fix n = self.u64()
+            return if n == 0 { 0 } else { -(n - 1).to_int() - 1 }
+        }
+        self.u64().to_int()
+    }
+
+    fc wide(mut self): Wide {
+        fix hi = self.u64()
+        Wide.of_bits(hi, self.u64())
+    }
+
+    fc flag(mut self): bool {
+        match self.int() {
+            0 -> false
+            1 -> true
+            n -> self.bad("{n} is no `bool`")
+        }
+    }
+
+    fc char(mut self): char {
+        fix n = self.int()
+        n.to_char() else { self.bad("{n} is no character") }
+    }
+
+    fc float(mut self): f64 {
+        fix n = self.u64()
+        // SAFETY: both are 64 bits wide and every bit pattern is valid for both types
+        unsafe { mem.transmute<u64, f64>(n) }
+    }
+
+    fc raw(mut self): bytes {
+        fix n = self.int()
+        if self.pos >= self.data.len() || self.data[self.pos] != 58 {
+            self.bad("a text was expected")
+        }
+        fix from = self.pos + 1
+        if n > self.data.len() - from { self.bad("the text is longer than the file") }
+        self.pos = from + n
+        self.data.slice(from, self.pos)
+    }
+
+    fc text(mut self): str { self.raw().to_str() else { self.bad("a text is not UTF-8") } }
+}
+
+fc list<T>(mut r: Reader, f: fc(mut Reader): T): [T] {
+    fix n = r.int()
+    var out: [T] = []
+    loop _i in 0..n { out.push(f(mut r)) }
+    out
+}
+
+fc maybe<T>(mut r: Reader, f: fc(mut Reader): T): T? { if r.flag() { f(mut r) } else { none } }
+
+fc map<K: Hash + Eq + Copy, V>(
+    mut r: Reader,
+    key: fc(mut Reader): K,
+    value: fc(mut Reader): V,
+): {K: V} {
+    fix n = r.int()
+    var out: {K: V} = {}
+    loop _i in 0..n {
+        fix k = key(mut r)
+        out[k] = value(mut r)
+    }
+    out
+}
+
+fc set<T: Hash + Eq>(mut r: Reader, f: fc(mut Reader): T): Set<T> {
+    fix n = r.int()
+    var out: Set<T> = Set()
+    loop _i in 0..n { out.add(f(mut r)) }
+    out
+}
+
+// ---------------------------------------- written: begin
+pub const SHAPE: str = "8e9569e344c56f6f"
+
+fc read_ty_id(mut r: Reader): TyId { TyId(n: r.int()) }
+
+fc read_adt_id(mut r: Reader): AdtId { AdtId(n: r.int()) }
+
+fc read_iface_id(mut r: Reader): IfaceId { IfaceId(n: r.int()) }
+
+fc read_vtable_id(mut r: Reader): VtableId { VtableId(n: r.int()) }
+
+fc read_func_id(mut r: Reader): FuncId { FuncId(n: r.int()) }
+
+fc read_global_id(mut r: Reader): GlobalId { GlobalId(n: r.int()) }
+
+fc read_c_func_id(mut r: Reader): CFuncId { CFuncId(n: r.int()) }
+
+fc read_local_id(mut r: Reader): LocalId { LocalId(n: r.int()) }
+
+fc read_block_id(mut r: Reader): BlockId { BlockId(n: r.int()) }
+
+fc read_item_mode(mut r: Reader): ItemMode {
+    match r.int() {
+        0 -> ItemMode.Read
+        1 -> ItemMode.Mut
+        2 -> ItemMode.Own
+        n -> r.bad("ItemMode has no variant {n}")
+    }
+}
+
+fc read_ty(mut r: Reader): Ty {
+    match r.int() {
+        0 -> Ty.Void
+        1 -> Ty.Never
+        2 -> Ty.Bool
+        3 -> Ty.Char
+        4 -> {
+            fix a0 = read_int_k(mut r)
+            Ty.Int(k: a0)
+        }
+        5 -> Ty.F32
+        6 -> Ty.F64
+        7 -> Ty.Str
+        8 -> Ty.Bytes
+        9 -> Ty.Duration
+        10 -> Ty.Size
+        11 -> {
+            fix a0 = shared list(mut r, fc(mut r) { read_ty_id(mut r) })
+            Ty.Tuple(ts: a0)
+        }
+        12 -> {
+            fix a0 = read_adt_id(mut r)
+            Ty.Adt(a: a0)
+        }
+        13 -> {
+            fix a0 = read_ty_id(mut r)
+            Ty.Opt(t: a0)
+        }
+        14 -> {
+            fix a0 = read_ty_id(mut r)
+            fix a1 = read_ty_id(mut r)
+            Ty.Res(t: a0, e: a1)
+        }
+        15 -> {
+            fix a0 = read_ty_id(mut r)
+            Ty.List(t: a0)
+        }
+        16 -> {
+            fix a0 = read_ty_id(mut r)
+            fix a1 = read_ty_id(mut r)
+            Ty.Map(k: a0, v: a1)
+        }
+        17 -> {
+            fix a0 = read_ty_id(mut r)
+            Ty.Set(t: a0)
+        }
+        18 -> {
+            fix a0 = read_ty_id(mut r)
+            Ty.Range(t: a0)
+        }
+        19 -> {
+            fix a0 = read_ty_id(mut r)
+            fix a1 = r.int()
+            Ty.Array(t: a0, n: a1)
+        }
+        20 -> {
+            fix a0 = read_ty_id(mut r)
+            Ty.Shared(t: a0)
+        }
+        21 -> {
+            fix a0 = read_ty_id(mut r)
+            Ty.Weak(t: a0)
+        }
+        22 -> {
+            fix a0 = read_ty_id(mut r)
+            Ty.Cell(t: a0)
+        }
+        23 -> {
+            fix a0 = read_ty_id(mut r)
+            fix a1 = r.flag()
+            Ty.Ptr(t: a0, m: a1)
+        }
+        24 -> {
+            fix a0 = read_ty_id(mut r)
+            Ty.Raw(t: a0)
+        }
+        25 -> {
+            fix a0 = read_ty_id(mut r)
+            Ty.Box(t: a0)
+        }
+        26 -> {
+            fix a0 = shared list(mut r, fc(mut r) { read_ty_id(mut r) })
+            fix a1 = read_ty_id(mut r)
+            Ty.Fn(ps: a0, r: a1)
+        }
+        27 -> {
+            fix a0 = shared list(mut r, fc(mut r) { read_ty_id(mut r) })
+            fix a1 = read_ty_id(mut r)
+            Ty.FnPtr(ps: a0, r: a1)
+        }
+        28 -> {
+            fix a0 = shared list(mut r, fc(mut r) { read_ty_id(mut r) })
+            fix a1 = read_ty_id(mut r)
+            Ty.CFn(ps: a0, r: a1)
+        }
+        29 -> {
+            fix a0 = read_iface_id(mut r)
+            Ty.Dyn(i: a0)
+        }
+        30 -> {
+            fix a0 = read_ty_id(mut r)
+            fix a1 = read_item_mode(mut r)
+            Ty.Seq(t: a0, m: a1)
+        }
+        n -> r.bad("Ty has no variant {n}")
+    }
+}
+
+fc read_field_def(mut r: Reader): FieldDef {
+    fix a0 = r.text()
+    fix a1 = read_ty_id(mut r)
+    FieldDef(name: a0, ty: a1)
+}
+
+fc read_variant_def(mut r: Reader): VariantDef {
+    fix a0 = r.text()
+    fix a1 = r.wide()
+    fix a2 = shared list(mut r, fc(mut r) { read_field_def(mut r) })
+    VariantDef(name: a0, value: a1, fields: a2)
+}
+
+fc read_adt_kind(mut r: Reader): AdtKind {
+    match r.int() {
+        0 -> {
+            fix a0 = shared list(mut r, fc(mut r) { read_field_def(mut r) })
+            AdtKind.Record(fs: a0)
+        }
+        1 -> {
+            fix a0 = shared list(mut r, fc(mut r) { read_variant_def(mut r) })
+            AdtKind.Choice(vs: a0)
+        }
+        n -> r.bad("AdtKind has no variant {n}")
+    }
+}
+
+fc read_adt_def(mut r: Reader): AdtDef {
+    r.name("AdtDef")
+    fix a0 = r.text()
+    fix a1 = read_adt_kind(mut r)
+    fix a2 = read_layout(mut r)
+    fix a3 = maybe(mut r, fc(mut r) { read_func_id(mut r) })
+    fix a4 = r.flag()
+    fix a5 = r.flag()
+    fix a6 = r.flag()
+    AdtDef(name: a0, kind: a1, layout: a2, user_drop: a3, own_clone: a4, lib: a5, view: a6)
+}
+
+fc read_iface_method(mut r: Reader): IfaceMethod {
+    fix a0 = r.text()
+    fix a1 = shared list(mut r, fc(mut r) { read_ty_id(mut r) })
+    fix a2 = read_ty_id(mut r)
+    fix a3 = read_item_mode(mut r)
+    fix a4 = r.flag()
+    IfaceMethod(name: a0, params: a1, ret: a2, recv: a3, up: a4)
+}
+
+fc read_iface_def(mut r: Reader): IfaceDef {
+    r.name("IfaceDef")
+    fix a0 = r.text()
+    fix a1 = list(mut r, fc(mut r) { read_iface_method(mut r) })
+    IfaceDef(name: a0, methods: own a1)
+}
+
+fc read_vtable(mut r: Reader): Vtable {
+    r.name("Vtable")
+    fix a0 = read_iface_id(mut r)
+    fix a1 = read_ty_id(mut r)
+    fix a2 = list(mut r, fc(mut r) { read_func_id(mut r) })
+    fix a3 = read_func_id(mut r)
+    Vtable(iface: a0, ty: a1, methods: own a2, free: a3)
+}
+
+fc read_global(mut r: Reader): Global {
+    r.name("Global")
+    fix a0 = r.text()
+    fix a1 = read_ty_id(mut r)
+    fix a2 = r.flag()
+    fix a3 = r.flag()
+    fix a4 = maybe(mut r, fc(mut r) { r.int() })
+    fix a5 = maybe(mut r, fc(mut r) { read_data(mut r) })
+    fix a6 = r.flag()
+    Global(name: a0, ty: a1, mutable: a2, per_thread: a3, align: a4, data: a5, lib: a6)
+}
+
+fc read_data(mut r: Reader): Data {
+    match r.int() {
+        0 -> {
+            fix a0 = read_const(mut r)
+            Data.One(c: a0)
+        }
+        1 -> {
+            fix a0 = shared list(mut r, fc(mut r) { read_data(mut r) })
+            Data.Many(ds: a0)
+        }
+        2 -> {
+            fix a0 = shared read_data(mut r)
+            Data.Repeat(d: a0)
+        }
+        3 -> {
+            fix a0 = shared list(mut r, fc(mut r) { read_data(mut r) })
+            Data.Fields(ds: a0)
+        }
+        4 -> {
+            fix a0 = r.int()
+            fix a1 = shared list(mut r, fc(mut r) { read_data(mut r) })
+            Data.Variant(v: a0, ds: a1)
+        }
+        5 -> {
+            fix a0 = maybe(mut r, fc(mut r) { shared read_data(mut r) })
+            Data.Opt(d: a0)
+        }
+        6 -> {
+            fix a0 = r.u64()
+            Data.Addr(a: a0)
+        }
+        n -> r.bad("Data has no variant {n}")
+    }
+}
+
+fc read_local_kind(mut r: Reader): LocalKind {
+    match r.int() {
+        0 -> LocalKind.Ret
+        1 -> LocalKind.Owner
+        2 -> LocalKind.Plain
+        3 -> LocalKind.Flag
+        n -> r.bad("LocalKind has no variant {n}")
+    }
+}
+
+fc read_local_decl(mut r: Reader): LocalDecl {
+    fix a0 = read_ty_id(mut r)
+    fix a1 = read_local_kind(mut r)
+    fix a2 = maybe(mut r, fc(mut r) { r.text() })
+    LocalDecl(ty: a0, kind: a1, name: a2)
+}
+
+fc read_proj(mut r: Reader): Proj {
+    match r.int() {
+        0 -> {
+            fix a0 = r.int()
+            Proj.Field(i: a0)
+        }
+        1 -> {
+            fix a0 = r.int()
+            Proj.Variant(v: a0)
+        }
+        2 -> {
+            fix a0 = read_local_id(mut r)
+            Proj.Index(l: a0)
+        }
+        3 -> {
+            fix a0 = r.int()
+            Proj.ConstIndex(k: a0)
+        }
+        4 -> Proj.Deref
+        n -> r.bad("Proj has no variant {n}")
+    }
+}
+
+fc read_root(mut r: Reader): Root {
+    match r.int() {
+        0 -> {
+            fix a0 = read_local_id(mut r)
+            Root.Local(l: a0)
+        }
+        1 -> {
+            fix a0 = read_global_id(mut r)
+            Root.Global(g: a0)
+        }
+        n -> r.bad("Root has no variant {n}")
+    }
+}
+
+fc read_place(mut r: Reader): Place {
+    fix a0 = read_root(mut r)
+    fix a1 = Projs.of(list(mut r, fc(mut r) { read_proj(mut r) }))
+    Place(root: a0, proj: a1)
+}
+
+fc read_const(mut r: Reader): Const {
+    match r.int() {
+        0 -> Const.Void
+        1 -> {
+            fix a0 = r.flag()
+            Const.Bool(b: a0)
+        }
+        2 -> {
+            fix a0 = r.char()
+            Const.Char(c: a0)
+        }
+        3 -> {
+            fix a0 = r.wide()
+            fix a1 = read_int_k(mut r)
+            Const.Int(v: a0, k: a1)
+        }
+        4 -> {
+            fix a0 = r.float()
+            fix a1 = r.flag()
+            Const.Float(x: a0, single: a1)
+        }
+        5 -> {
+            fix a0 = r.text()
+            Const.Str(s: a0)
+        }
+        6 -> {
+            fix a0 = r.raw()
+            Const.Bytes(b: a0)
+        }
+        7 -> {
+            fix a0 = r.int()
+            Const.Duration(n: a0)
+        }
+        8 -> {
+            fix a0 = r.int()
+            Const.Size(n: a0)
+        }
+        9 -> {
+            fix a0 = read_func_id(mut r)
+            Const.Func(f: a0)
+        }
+        10 -> {
+            fix a0 = read_c_func_id(mut r)
+            Const.CFunc(c: a0)
+        }
+        11 -> {
+            fix a0 = r.text()
+            Const.CStr(s: a0)
+        }
+        n -> r.bad("Const has no variant {n}")
+    }
+}
+
+fc read_operand(mut r: Reader): Operand {
+    match r.int() {
+        0 -> {
+            fix a0 = read_place(mut r)
+            Operand.Copy(p: a0)
+        }
+        1 -> {
+            fix a0 = read_place(mut r)
+            Operand.Move(p: a0)
+        }
+        2 -> {
+            fix a0 = read_const(mut r)
+            fix a1 = read_ty_id(mut r)
+            Operand.Const(c: a0, t: a1)
+        }
+        n -> r.bad("Operand has no variant {n}")
+    }
+}
+
+fc read_bin_op(mut r: Reader): BinOp {
+    match r.int() {
+        0 -> BinOp.Add
+        1 -> BinOp.Sub
+        2 -> BinOp.Mul
+        3 -> BinOp.Div
+        4 -> BinOp.Rem
+        5 -> BinOp.BitAnd
+        6 -> BinOp.BitOr
+        7 -> BinOp.BitXor
+        8 -> BinOp.Shl
+        9 -> BinOp.Shr
+        10 -> BinOp.Eq
+        11 -> BinOp.Ne
+        12 -> BinOp.Lt
+        13 -> BinOp.Le
+        14 -> BinOp.Gt
+        15 -> BinOp.Ge
+        n -> r.bad("BinOp has no variant {n}")
+    }
+}
+
+fc read_un_op(mut r: Reader): UnOp {
+    match r.int() {
+        0 -> UnOp.Neg
+        1 -> UnOp.Not
+        2 -> UnOp.BitNot
+        n -> r.bad("UnOp has no variant {n}")
+    }
+}
+
+fc read_agg_kind(mut r: Reader): AggKind {
+    match r.int() {
+        0 -> AggKind.Tuple
+        1 -> {
+            fix a0 = read_adt_id(mut r)
+            fix a1 = maybe(mut r, fc(mut r) { r.int() })
+            AggKind.Adt(a: a0, v: a1)
+        }
+        2 -> AggKind.Opt
+        3 -> {
+            fix a0 = r.flag()
+            AggKind.Res(err: a0)
+        }
+        4 -> AggKind.Range
+        5 -> AggKind.Array
+        6 -> AggKind.Coll
+        n -> r.bad("AggKind has no variant {n}")
+    }
+}
+
+fc read_rvalue(mut r: Reader): Rvalue {
+    match r.int() {
+        0 -> {
+            fix a0 = read_operand(mut r)
+            Rvalue.Use(o: a0)
+        }
+        1 -> {
+            fix a0 = read_place(mut r)
+            Rvalue.Retain(p: a0)
+        }
+        2 -> {
+            fix a0 = read_place(mut r)
+            fix a1 = r.flag()
+            Rvalue.Ref(p: a0, m: a1)
+        }
+        3 -> {
+            fix a0 = read_bin_op(mut r)
+            fix a1 = read_operand(mut r)
+            fix a2 = read_operand(mut r)
+            Rvalue.BinOp(op: a0, a: a1, b: a2)
+        }
+        4 -> {
+            fix a0 = read_bin_op(mut r)
+            fix a1 = read_operand(mut r)
+            fix a2 = read_operand(mut r)
+            Rvalue.CheckedBinOp(op: a0, a: a1, b: a2)
+        }
+        5 -> {
+            fix a0 = read_un_op(mut r)
+            fix a1 = read_operand(mut r)
+            Rvalue.UnOp(op: a0, a: a1)
+        }
+        6 -> {
+            fix a0 = read_operand(mut r)
+            fix a1 = read_ty_id(mut r)
+            Rvalue.Cast(o: a0, t: a1)
+        }
+        7 -> {
+            fix a0 = read_agg_kind(mut r)
+            fix a1 = shared list(mut r, fc(mut r) { read_operand(mut r) })
+            Rvalue.Aggregate(k: a0, os: a1)
+        }
+        8 -> {
+            fix a0 = read_place(mut r)
+            Rvalue.Discriminant(p: a0)
+        }
+        9 -> {
+            fix a0 = read_place(mut r)
+            Rvalue.Len(p: a0)
+        }
+        10 -> {
+            fix a0 = read_operand(mut r)
+            fix a1 = read_operand(mut r)
+            Rvalue.BoxNew(a: a0, b: a1)
+        }
+        11 -> {
+            fix a0 = read_operand(mut r)
+            fix a1 = read_vtable_id(mut r)
+            Rvalue.MakeDyn(o: a0, v: a1)
+        }
+        12 -> {
+            fix a0 = read_place(mut r)
+            fix a1 = read_vtable_id(mut r)
+            Rvalue.DynIs(p: a0, v: a1)
+        }
+        13 -> {
+            fix a0 = read_place(mut r)
+            fix a1 = read_vtable_id(mut r)
+            Rvalue.DynData(p: a0, v: a1)
+        }
+        14 -> {
+            fix a0 = read_operand(mut r)
+            fix a1 = read_operand(mut r)
+            fix a2 = r.flag()
+            Rvalue.MakeFn(a: a0, b: a1, owned: a2)
+        }
+        15 -> {
+            fix a0 = read_operand(mut r)
+            fix a1 = read_operand(mut r)
+            Rvalue.SharedNew(a: a0, b: a1)
+        }
+        n -> r.bad("Rvalue has no variant {n}")
+    }
+}
+
+fc read_stmt(mut r: Reader): Stmt {
+    match r.int() {
+        0 -> {
+            fix a0 = read_place(mut r)
+            fix a1 = read_rvalue(mut r)
+            Stmt.Assign(p: a0, r: a1)
+        }
+        1 -> {
+            fix a0 = read_local_id(mut r)
+            Stmt.Forget(l: a0)
+        }
+        2 -> {
+            fix a0 = read_local_id(mut r)
+            Stmt.Init(l: a0)
+        }
+        3 -> {
+            fix a0 = r.int()
+            fix a1 = r.int()
+            Stmt.Line(file: a0, n: a1)
+        }
+        n -> r.bad("Stmt has no variant {n}")
+    }
+}
+
+fc read_callee(mut r: Reader): Callee {
+    match r.int() {
+        0 -> {
+            fix a0 = read_func_id(mut r)
+            Callee.Func(f: a0)
+        }
+        1 -> {
+            fix a0 = read_c_func_id(mut r)
+            Callee.C(c: a0)
+        }
+        2 -> Callee.CValue
+        3 -> {
+            fix a0 = r.text()
+            fix a1 = shared list(mut r, fc(mut r) { read_ty_id(mut r) })
+            Callee.Intrinsic(name: a0, ts: a1)
+        }
+        4 -> Callee.Value
+        5 -> {
+            fix a0 = read_func_id(mut r)
+            Callee.Known(f: a0)
+        }
+        6 -> {
+            fix a0 = read_iface_id(mut r)
+            fix a1 = r.int()
+            Callee.Virtual(i: a0, k: a1)
+        }
+        n -> r.bad("Callee has no variant {n}")
+    }
+}
+
+fc read_terminator(mut r: Reader): Terminator {
+    match r.int() {
+        0 -> {
+            fix a0 = read_block_id(mut r)
+            Terminator.Goto(b: a0)
+        }
+        1 -> {
+            fix a0 = read_operand(mut r)
+            fix a1 = read_block_id(mut r)
+            fix a2 = read_block_id(mut r)
+            Terminator.Branch(c: a0, a: a1, b: a2)
+        }
+        2 -> {
+            fix a0 = read_operand(mut r)
+            fix a1 = shared list(mut r, fc(mut r) {
+                fix p0 = r.wide()
+                fix p1 = read_block_id(mut r)
+                (p0, p1)
+            })
+            fix a2 = read_block_id(mut r)
+            Terminator.Switch(v: a0, cases: a1, other: a2)
+        }
+        3 -> {
+            fix a0 = read_callee(mut r)
+            fix a1 = shared list(mut r, fc(mut r) { read_operand(mut r) })
+            fix a2 = read_place(mut r)
+            fix a3 = maybe(mut r, fc(mut r) { read_block_id(mut r) })
+            fix a4 = maybe(mut r, fc(mut r) { read_block_id(mut r) })
+            Terminator.Call(c: CallTerm(callee: a0, args: a1, dest: a2, target: a3, unwind: a4))
+        }
+        4 -> {
+            fix a0 = read_place(mut r)
+            fix a1 = maybe(mut r, fc(mut r) { read_local_id(mut r) })
+            fix a2 = read_block_id(mut r)
+            fix a3 = maybe(mut r, fc(mut r) { read_block_id(mut r) })
+            Terminator.Drop(d: DropTerm(place: a0, flag: a1, target: a2, unwind: a3))
+        }
+        5 -> Terminator.Return
+        6 -> {
+            fix a0 = read_operand(mut r)
+            fix a1 = r.text()
+            fix a2 = r.flag()
+            fix a3 = maybe(mut r, fc(mut r) { read_block_id(mut r) })
+            Terminator.Panic(p: PanicTerm(msg: a0, loc: a1, never_said: a2, unwind: a3))
+        }
+        7 -> Terminator.Resume
+        8 -> Terminator.Unreachable
+        n -> r.bad("Terminator has no variant {n}")
+    }
+}
+
+fc read_block(mut r: Reader): Block {
+    r.name("Block")
+    fix a0 = list(mut r, fc(mut r) { read_stmt(mut r) })
+    fix a1 = read_terminator(mut r)
+    fix a2 = r.flag()
+    Block(stmts: own a0, term: a1, cleanup: a2)
+}
+
+fc read_func_kind(mut r: Reader): FuncKind {
+    match r.int() {
+        0 -> FuncKind.User
+        1 -> FuncKind.Test
+        2 -> FuncKind.Closure
+        3 -> FuncKind.Body
+        4 -> FuncKind.Generator
+        5 -> FuncKind.Glue
+        n -> r.bad("FuncKind has no variant {n}")
+    }
+}
+
+fc read_func(mut r: Reader): Func {
+    r.name("Func")
+    fix a0 = r.text()
+    fix a1 = read_func_kind(mut r)
+    fix a2 = r.int()
+    fix a3 = list(mut r, fc(mut r) { read_local_decl(mut r) })
+    fix a4 = list(mut r, fc(mut r) { read_block(mut r) })
+    fix a5 = r.text()
+    fix a6 = r.flag()
+    fix a7 = r.flag()
+    fix a8 = r.flag()
+    fix a9 = r.flag()
+    fix a10 = read_hint(mut r)
+    Func(
+        name: a0,
+        kind: a1,
+        params: a2,
+        locals: own a3,
+        blocks: own a4,
+        loc: a5,
+        lib: a6,
+        fresh: a7,
+        pure: a8,
+        cleaning: a9,
+        hint: a10,
+    )
+}
+
+fc read_hint(mut r: Reader): Hint {
+    match r.int() {
+        0 -> Hint.None
+        1 -> Hint.Inline
+        2 -> Hint.Noinline
+        3 -> Hint.Cold
+        n -> r.bad("Hint has no variant {n}")
+    }
+}
+
+fc read_c_func(mut r: Reader): CFunc {
+    r.name("CFunc")
+    fix a0 = maybe(mut r, fc(mut r) { r.text() })
+    fix a1 = r.text()
+    fix a2 = list(mut r, fc(mut r) { read_ty_id(mut r) })
+    fix a3 = r.flag()
+    fix a4 = read_ty_id(mut r)
+    fix a5 = maybe(mut r, fc(mut r) { read_func_id(mut r) })
+    fix a6 = r.flag()
+    CFunc(link: a0, name: a1, params: own a2, variadic: a3, ret: a4, body: a5, lib: a6)
+}
+
+fc read_glue_kind(mut r: Reader): GlueKind {
+    match r.int() {
+        0 -> GlueKind.Drop
+        1 -> GlueKind.Parts
+        2 -> GlueKind.Free
+        3 -> GlueKind.ToStr
+        4 -> GlueKind.Eq
+        5 -> GlueKind.Cmp
+        6 -> GlueKind.Hash
+        7 -> GlueKind.Clone
+        8 -> GlueKind.Rehome
+        9 -> GlueKind.Move
+        n -> r.bad("GlueKind has no variant {n}")
+    }
+}
+
+fc read_test_entry(mut r: Reader): TestEntry {
+    r.name("TestEntry")
+    fix a0 = r.text()
+    fix a1 = r.text()
+    fix a2 = read_func_id(mut r)
+    fix a3 = read_func_id(mut r)
+    fix a4 = r.text()
+    fix a5 = maybe(mut r, fc(mut r) { r.text() })
+    TestEntry(name: a0, module: a1, func: a2, start: a3, loc: a4, skip: a5)
+}
+
+pub fc module(mut r: Reader): Module {
+    r.name("Module")
+    fix a0 = list(mut r, fc(mut r) { read_ty(mut r) })
+    fix a1 = map(mut r, fc(mut r) { read_ty(mut r) }, fc(mut r) { read_ty_id(mut r) })
+    fix a2 = list(mut r, fc(mut r) { read_adt_def(mut r) })
+    fix a3 = list(mut r, fc(mut r) { read_iface_def(mut r) })
+    fix a4 = list(mut r, fc(mut r) { read_vtable(mut r) })
+    fix a5 = list(mut r, fc(mut r) { read_global(mut r) })
+    fix a6 = list(mut r, fc(mut r) { read_c_func(mut r) })
+    fix a7 = list(mut r, fc(mut r) { r.text() })
+    fix a8 = list(mut r, fc(mut r) { read_func(mut r) })
+    fix a9 = map(
+        mut r,
+        fc(mut r) {
+            fix p0 = read_ty_id(mut r)
+            fix p1 = read_glue_kind(mut r)
+            (p0, p1)
+        },
+        fc(mut r) { read_func_id(mut r) },
+    )
+    fix a10 = map(mut r, fc(mut r) { read_ty_id(mut r) }, fc(mut r) {
+        shared list(mut r, fc(mut r) { read_field_def(mut r) })
+    })
+    fix a11 = maybe(mut r, fc(mut r) { read_func_id(mut r) })
+    fix a12 = maybe(mut r, fc(mut r) { read_func_id(mut r) })
+    fix a13 = maybe(mut r, fc(mut r) { read_func_id(mut r) })
+    fix a14 = maybe(mut r, fc(mut r) { read_func_id(mut r) })
+    fix a15 = list(mut r, fc(mut r) { read_test_entry(mut r) })
+    fix a16 = list(mut r, fc(mut r) { r.text() })
+    fix a17 = set(mut r, fc(mut r) { r.int() })
+    fix a18 = set(mut r, fc(mut r) { read_func_id(mut r) })
+    fix a19 = list(mut r, fc(mut r) { read_span(mut r) })
+    fix a20 = r.int()
+    var m = Module.new()
+    m.tys = own a0
+    m.ty_map = own a1
+    m.adts = own a2
+    m.ifaces = own a3
+    m.vtables = own a4
+    m.globals = own a5
+    m.cfuncs = own a6
+    m.links = own a7
+    m.funcs = own a8
+    m.glue = own a9
+    m.colls = own a10
+    m.main = a11
+    m.start = a12
+    m.init = a13
+    m.keep = a14
+    m.tests = own a15
+    m.files = own a16
+    m.lib_files = own a17
+    m.quiet = own a18
+    m.spans = own a19
+    m.bytes = a20
+    m
+}
+
+fc read_layout(mut r: Reader): Layout {
+    fix a0 = r.flag()
+    fix a1 = maybe(mut r, fc(mut r) { read_int_k(mut r) })
+    fix a2 = r.flag()
+    fix a3 = maybe(mut r, fc(mut r) { r.int() })
+    Layout(c: a0, int: a1, packed: a2, align: a3)
+}
+
+fc read_int_k(mut r: Reader): IntK {
+    match r.int() {
+        0 -> IntK.Int
+        1 -> IntK.I8
+        2 -> IntK.I16
+        3 -> IntK.I32
+        4 -> IntK.I64
+        5 -> IntK.U8
+        6 -> IntK.U16
+        7 -> IntK.U32
+        8 -> IntK.U64
+        9 -> IntK.Isize
+        10 -> IntK.Usize
+        n -> r.bad("IntK has no variant {n}")
+    }
+}
+
+fc read_span(mut r: Reader): Span {
+    fix a0 = r.int()
+    fix a1 = r.int()
+    fix a2 = r.int()
+    Span(file: a0, lo: a1, hi: a2)
+}
+// ---------------------------------------- written: end

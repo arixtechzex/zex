@@ -1,0 +1,558 @@
+// HTTP cookies, RFC 6265 (spec §37.6, as `http.Cookie`), with the SameSite attribute
+// and the `__Host-` and `__Secure-` name prefixes of RFC 6265bis. `parse` reads a
+// `Cookie` request header (server side), `parse_set_cookie` a `Set-Cookie` header
+// (client side), `write` turns a `Cookie` into a `Set-Cookie` value and `header` builds
+// a `Cookie` request header.
+//
+// Input is untrusted: header size, number of cookies and number of
+// attributes are limited (`Limits`), and bad input is an error or a
+// skipped pair, never a panic. In both directions names must be tokens
+// and values cookie-octets (RFC 6265 §4.1.1), so no CR, LF, `;`, `,`,
+// space or control byte is ever written into a header. A `Cookie` built
+// from just a name and a value is safe by default: Secure, HttpOnly,
+// SameSite=Lax and Path=/.
+//
+// Invariants:
+// - A parsed name is a non-empty token. A value contains no control byte and no `;`; without
+//   `raw` it is cookie-octets only.
+// - Only `;` splits a header into pieces, and no name or value can contain one. So a bad piece of
+//   a `Cookie` header has no effect on how the others are read.
+// - Every non-empty piece is either a pair or counted in `skipped`.
+// - A `Cookie` returned by `parse_set_cookie` or accepted by `write` obeys the rules for its
+//   prefix (`__Host-`, `__Secure-`) and for SameSite=None. One function checks both directions.
+// - Output contains no CR, LF or control byte, and `;` only between attributes.
+
+import alloc.list
+import std.http.date
+
+/// Limits for one call.
+pub type Limits {
+    /// Most bytes in ONE cookie: a `name=value` in a `Cookie` header, a
+    /// parsed `Set-Cookie` header, or a written `Set-Cookie` value.
+    /// RFC 6265 §6.1 asks browsers to keep 4096 per cookie, and they may
+    /// drop a bigger one. Attributes count too, as that section says.
+    /// Browsers may count only name and value, and so keep a cookie that is
+    /// an error here.
+    pub bytes: int = 4096
+    /// Longest `Cookie` header in bytes; the default is the line limit of `std.http`.
+    pub header_bytes: int = 8192
+    /// Most cookies in one `Cookie` header, skipped pieces included.
+    pub cookies: int = 200
+    /// Most attributes in one `Set-Cookie` header. Eight are known; unknown ones are
+    /// ignored but still count.
+    pub attributes: int = 16
+}
+
+/// What went wrong. `at` is the byte offset in the header, from 0. The message never
+/// copies the input.
+pub type CookieError: Error {
+    /// The header isn't a cookie in the syntax of RFC 6265.
+    | Syntax(at: int, what: str)
+    /// A limit in `Limits` was exceeded.
+    | TooBig(what: str)
+    /// The cookie breaks a safety rule: a name prefix, SameSite=None without Secure, or a byte that
+    /// must not be written.
+    | Refused(what: str)
+
+    fc message(self): str {
+        match self {
+            Syntax(at, what) -> "cookie: {what} at byte {at}"
+            TooBig(what) -> "cookie: too big: {what}"
+            Refused(what) -> "cookie: refused: {what}"
+        }
+    }
+}
+
+/// The SameSite attribute (RFC 6265bis §4.1.2.7).
+pub type SameSite {
+    | Strict
+    | Lax
+    | None
+
+    pub fc name(self): str {
+        match self {
+            Strict -> "Strict"
+            Lax -> "Lax"
+            None -> "None"
+        }
+    }
+}
+
+/// A cookie with its attributes, as carried by `Set-Cookie`. The defaults are
+/// the safe choice; loosen one by writing it out. `parse_set_cookie` sets every
+/// field from the header, so an attribute missing there is `false` or `none`,
+/// not the default.
+pub type Cookie {
+    pub name: str
+    /// Without the DQUOTEs, if there were any.
+    pub value: str = ""
+    /// Expires, in seconds since 1970-01-01 00:00:00 UTC.
+    pub expires: int? = none
+    /// Max-Age; `0s` deletes the cookie. When parsed it is capped at 400 days
+    /// (RFC 6265bis §5.6.2) and a negative value becomes `0s`. It is written in whole
+    /// seconds, rounded up, so that a short lifetime never turns into `0`, which would
+    /// delete the cookie.
+    pub max_age: Duration? = none
+    /// Lower case, no leading dot; `none` for a cookie that only goes back to the
+    /// host that set it.
+    pub domain: str? = none
+    pub path: str? = "/"
+    pub secure: bool = true
+    pub http_only: bool = true
+    /// `none`: no SameSite attribute (browsers then treat it as Lax).
+    pub same_site: SameSite? = SameSite.Lax
+}
+
+/// One name and value from a `Cookie` request header.
+pub type Pair {
+    pub name: str
+    pub value: str
+}
+
+/// The cookies of a `Cookie` request header, in order.
+pub type Cookies {
+    pub pairs: [Pair]
+    /// Number of pieces skipped: not a valid `name=value`, over `Limits.bytes`, or beyond the first
+    /// `Limits.cookies` pieces.
+    pub skipped: int = 0
+
+    /// The value of the FIRST cookie named `name` (names are case-sensitive).
+    /// Browsers send the cookie with the longest Path first (RFC 6265 §5.4). A
+    /// second cookie with the same name may have been set by another host of
+    /// the same site ("cookie tossing"). That can't happen to a name starting
+    /// with `__Host-`.
+    pub fc get(self, name: str): str? {
+        loop p in self.pairs {
+            if p.name == name { return p.value }
+        }
+        none
+    }
+
+    /// The values of all cookies named `name`, in order.
+    pub fc all(self, name: str): [str] {
+        var out: [str] = []
+        loop p in self.pairs {
+            if p.name == name { out.push(p.value) }
+        }
+        out
+    }
+}
+
+/// Parses a `Cookie` request header: `a=1; b="2"` (RFC 6265 §4.2.1). Pieces are separated
+/// by `;`, spaces and tabs around them are dropped (so `a=1;b=2` works too), and empty
+/// pieces are ignored. A piece that isn't a token, `=` and cookie-octets (with or without
+/// DQUOTEs), or that is over `limits.bytes`, is SKIPPED and counted in `skipped` rather
+/// than an error: one bad or huge cookie set by some other program on the same site must
+/// not lock a user out, and since no name or value can contain `;`, a skipped piece can't
+/// change how the others are read. Pieces beyond the first `limits.cookies` are skipped
+/// too. Values are returned without their DQUOTEs. Fails only if the header is over
+/// `limits.header_bytes`.
+pub fc parse(s: str, limits: Limits = Limits()): Cookies ! CookieError {
+    if s.len() > limits.header_bytes { fail CookieError.TooBig(what: "a header of more than {limits.header_bytes} bytes") }
+    fix b = s.to_bytes()
+    fix n = s.len()
+    var pairs: [Pair] = []
+    var skipped = 0
+    var count = 0
+    var i = 0
+    loop i <= n {
+        var j = find_byte(b, i, n, 59)
+        if j < 0 { j = n }
+        fix from = skip_ws(b, i, j)
+        fix to = back_ws(b, from, j)
+        if to > from {
+            count += 1
+            fix eq = find_byte(b, from, to, 61)
+            if count <= limits.cookies && to - from <= limits.bytes && eq > from && first_bad(b, from, eq, KIND_TOKEN) < 0 && bad_value(b, eq + 1, to) < 0 {
+                fix vf = if quoted(b, eq + 1, to) { eq + 2 } else { eq + 1 }
+                fix vt = if quoted(b, eq + 1, to) { to - 1 } else { to }
+                pairs.push(Pair(name: s.slice(from, eq), value: s.slice(vf, vt)))
+            } else {
+                skipped += 1
+            }
+        }
+        i = j + 1
+    }
+    Cookies(pairs: own pairs, skipped: skipped)
+}
+
+/// Parses a `Set-Cookie` header value following RFC 6265 §5.2, but more strictly
+/// where that is safer:
+///
+/// - a control byte (other than a tab) anywhere rejects the header
+///   (RFC 6265bis §5.6);
+/// - the name must be a token and the value cookie-octets, with or without DQUOTEs (which are
+///   dropped); spaces and tabs around them are dropped;
+/// - attribute names are case-insensitive, a repeated attribute replaces the earlier one (§5.3),
+///   and unknown attributes are ignored;
+/// - Expires uses the date algorithm of §5.1.1, which accepts the IMF-fixdate
+///   of RFC 9110 §5.6.7 and the older RFC 850 and asctime forms; an unreadable
+///   date is ignored;
+/// - Max-Age is digits with an optional `-`, otherwise ignored; see `Cookie`;
+/// - an empty Domain is ignored, as in RFC 6265 §5.2.3: `Domain=x.test; Domain=` keeps `x.test`,
+///   where a browser following RFC 6265bis ends up with none. Attributes of any length count,
+///   where RFC 6265bis skips those over 1024 bytes. One leading dot is dropped and the rest
+///   lower-cased. A Domain that isn't a host name (letters, digits, `-`, `_`, no empty label)
+///   rejects the header;
+/// - a Path that doesn't start with `/` means none (§5.2.4), and one with a non-ASCII byte
+///   rejects the header;
+/// - a SameSite value other than Strict, Lax or None (any case) means none.
+///
+/// A cookie that breaks the rule of its name prefix, or has SameSite=None without Secure, is
+/// `Refused`, just as a browser would drop it (RFC 6265bis §4.1.3).
+pub fc parse_set_cookie(s: str, limits: Limits = Limits()): Cookie ! CookieError { read_set_cookie(s, limits, false) }
+
+/// Like `parse_set_cookie`, for a client that stores the cookie and sends it back:
+/// the value is everything between `=` and `;`, as in RFC 6265 §5.2. It keeps its
+/// DQUOTEs, inner spaces, commas, `\` and non-ASCII characters, which servers do send
+/// although §4.1.1 forbids them; only surrounding spaces and tabs are removed. A
+/// control byte, or a tab inside, rejects the header. `write` and `header` refuse
+/// such a value. Building a `Cookie` header from it by hand is safe, since it can't
+/// contain CR, LF, NUL or `;`.
+pub fc parse_set_cookie_raw(s: str, limits: Limits = Limits()): Cookie ! CookieError { read_set_cookie(s, limits, true) }
+
+/// Writes the value of a `Set-Cookie` header (without `Set-Cookie: `):
+/// `name=value; Expires=...; Max-Age=N; Domain=d; Path=p; Secure; HttpOnly; SameSite=Lax`,
+/// with only the attributes that are set. Refuses a name that isn't a token, a
+/// value that isn't cookie-octets (DQUOTE included), a Domain that isn't a host
+/// name, a Path that doesn't start with `/` or contains `;`, a space or a byte
+/// outside printable ASCII, a negative Max-Age, an Expires outside the years
+/// 1601 to 9999, SameSite=None without Secure, a `__Secure-` cookie without
+/// Secure, a `__Host-` cookie without Secure, with a Domain or with a Path other
+/// than `/` (prefixes match in any case, RFC 6265bis §4.1.3), and a result
+/// longer than `limits.bytes`.
+pub fc write(c: Cookie, limits: Limits = Limits()): str ! CookieError {
+    try check_pair(c.name, c.value)
+    fix why = rule_broken(c)
+    if why != none { fail CookieError.Refused(what: why) }
+    var out: [str] = []
+    out.push(c.name)
+    out.push("=")
+    out.push(c.value)
+    fix ex = c.expires
+    if ex != none {
+        fix when = date.write(ex) else { fail CookieError.Refused(what: "an Expires outside the years 1601 to 9999") }
+        out.push("; Expires=")
+        out.push(when)
+    }
+    fix ma = c.max_age
+    if ma != none {
+        if ma < 0s { fail CookieError.Refused(what: "a negative Max-Age (0 deletes)") }
+        fix secs = ma.to_s()
+        out.push("; Max-Age={if ma > 1s * secs { secs + 1 } else { secs }}")
+    }
+    fix d = c.domain
+    if d != none {
+        fix db = d.to_bytes()
+        out.push("; Domain=")
+        fix dv = domain(db, 0, d.len()) else { fail CookieError.Refused(what: "a Domain that is not a host name (letters, digits, - and _ between dots)") }
+        out.push(dv)
+    }
+    fix p = c.path
+    if p != none {
+        fix pb = p.to_bytes()
+        if p.len() == 0 || byte_at(pb, 0) != 47 { fail CookieError.Refused(what: "a Path that does not start with /") }
+        fix bad = first_bad(pb, 0, p.len(), KIND_PATH_WRITE)
+        if bad >= 0 { fail CookieError.Refused(what: "a Path byte that may not be written (byte {bad} of the path)") }
+        out.push("; Path=")
+        out.push(p)
+    }
+    if c.secure { out.push("; Secure") }
+    if c.http_only { out.push("; HttpOnly") }
+    fix ss = c.same_site
+    if ss != none {
+        out.push("; SameSite=")
+        out.push(ss.name())
+    }
+    fix line = out.join("")
+    if line.len() > limits.bytes { fail CookieError.TooBig(what: "a Set-Cookie of more than {limits.bytes} bytes") }
+    line
+}
+
+/// A cookie that makes a browser delete `c`: same name, Domain and Path, an empty value, Max-Age=0,
+/// and an Expires in 1970 for old browsers.
+pub fc removal(c: Cookie): Cookie {
+    Cookie(name: c.name, value: "", expires: 0, max_age: 0s, domain: c.domain, path: c.path, secure: c.secure, http_only: c.http_only, same_site: c.same_site)
+}
+
+/// Builds a `Cookie` request header from pairs: `a=1; b=2`. Names and values are checked as in
+/// `write`. Fails if one cookie is over `limits.bytes`, or all together are over
+/// `limits.header_bytes` or `limits.cookies`.
+pub fc header(pairs: [Pair], limits: Limits = Limits()): str ! CookieError {
+    if pairs.len() > limits.cookies { fail CookieError.TooBig(what: "more than {limits.cookies} cookies") }
+    var out: [str] = []
+    var first = true
+    loop p in pairs {
+        try check_pair(p.name, p.value)
+        if p.name.len() + 1 + p.value.len() > limits.bytes { fail CookieError.TooBig(what: "a cookie of more than {limits.bytes} bytes") }
+        if !first { out.push("; ") }
+        first = false
+        out.push(p.name)
+        out.push("=")
+        out.push(p.value)
+    }
+    fix line = out.join("")
+    if line.len() > limits.header_bytes { fail CookieError.TooBig(what: "a header of more than {limits.header_bytes} bytes") }
+    line
+}
+
+// ------------------------------------------------------------ inside
+
+/// Implements `parse_set_cookie` and, with `raw`, `parse_set_cookie_raw`.
+fc read_set_cookie(s: str, limits: Limits, raw: bool): Cookie ! CookieError {
+    if s.len() > limits.bytes { fail CookieError.TooBig(what: "a header of more than {limits.bytes} bytes") }
+    fix b = s.to_bytes()
+    fix n = s.len()
+    var i = 0
+    loop i < n {
+        fix c = byte_at(b, i)
+        if (c < 0x20 && c != 9) || c == 0x7F { fail CookieError.Syntax(at: i, what: "a control byte") }
+        i += 1
+    }
+    var semi = find_byte(b, 0, n, 59)
+    if semi < 0 { semi = n }
+    fix eq = find_byte(b, 0, semi, 61)
+    if eq < 0 { fail CookieError.Syntax(at: semi, what: "a name-value pair without =") }
+    fix nf = skip_ws(b, 0, eq)
+    fix nt = back_ws(b, nf, eq)
+    if nt == nf { fail CookieError.Syntax(at: nf, what: "an empty name") }
+    fix badn = first_bad(b, nf, nt, KIND_TOKEN)
+    if badn >= 0 { fail CookieError.Syntax(at: badn, what: "a name byte that a token cannot have") }
+    var vf = skip_ws(b, eq + 1, semi)
+    var vt = back_ws(b, vf, semi)
+    fix badv = if raw { find_byte(b, vf, vt, 9) } else { bad_value(b, vf, vt) }
+    if badv >= 0 { fail CookieError.Syntax(at: badv, what: "a value byte that a cookie cannot have") }
+    if !raw && quoted(b, vf, vt) {
+        vf += 1
+        vt -= 1
+    }
+    var ck = Cookie(name: s.slice(nf, nt), value: s.slice(vf, vt), path: none, secure: false, http_only: false, same_site: none)
+    var count = 0
+    i = semi + 1
+    loop i <= n && semi < n {
+        var j = find_byte(b, i, n, 59)
+        if j < 0 { j = n }
+        var aeq = find_byte(b, i, j, 61)
+        fix af = skip_ws(b, i, if aeq < 0 { j } else { aeq })
+        fix at = back_ws(b, af, if aeq < 0 { j } else { aeq })
+        fix xf = if aeq < 0 { j } else { skip_ws(b, aeq + 1, j) }
+        fix xt = back_ws(b, xf, j)
+        if at > af {
+            count += 1
+            if count > limits.attributes { fail CookieError.TooBig(what: "more than {limits.attributes} attributes") }
+            if eq_ci(b, af, at, "expires") {
+                fix t = date.parse_loose(s.slice(xf, xt))
+                if t != none { ck.expires = t }
+            } else if eq_ci(b, af, at, "max-age") {
+                fix t = max_age(b, xf, xt)
+                if t != none { ck.max_age = 1s * t }
+            } else if eq_ci(b, af, at, "domain") {
+                if xt > xf { ck.domain = try domain(b, xf, xt) }
+            } else if eq_ci(b, af, at, "path") {
+                if xt > xf && byte_at(b, xf) == 47 {
+                    fix bad = first_bad(b, xf, xt, KIND_PATH_READ)
+                    if bad >= 0 { fail CookieError.Syntax(at: bad, what: "a Path byte outside ASCII") }
+                    ck.path = s.slice(xf, xt)
+                } else {
+                    ck.path = none
+                }
+            } else if eq_ci(b, af, at, "secure") {
+                ck.secure = true
+            } else if eq_ci(b, af, at, "httponly") {
+                ck.http_only = true
+            } else if eq_ci(b, af, at, "samesite") {
+                if eq_ci(b, xf, xt, "strict") {
+                    ck.same_site = SameSite.Strict
+                } else if eq_ci(b, xf, xt, "lax") {
+                    ck.same_site = SameSite.Lax
+                } else if eq_ci(b, xf, xt, "none") {
+                    ck.same_site = SameSite.None
+                } else {
+                    ck.same_site = none
+                }
+            }
+        }
+        i = j + 1
+    }
+    fix why = rule_broken(ck)
+    if why != none { fail CookieError.Refused(what: why) }
+    ck
+}
+
+/// 400 days, the cap on Max-Age (RFC 6265bis §5.6.2).
+const MAX_AGE_CAP: int = 34560000
+const KIND_TOKEN: int = 0
+const KIND_OCTET: int = 1
+const KIND_PATH_READ: int = 2
+const KIND_PATH_WRITE: int = 3
+
+fc byte_at(b: bytes, i: int): int {
+    fix x = b.get(i) else return -1
+    x.to_int()
+}
+
+/// The first `c` in `b[from..to]`, or -1.
+fc find_byte(b: bytes, from: int, to: int, c: int): int {
+    var i = from
+    loop i < to {
+        if byte_at(b, i) == c { return i }
+        i += 1
+    }
+    -1
+}
+
+/// The first offset in `b[from..to]` that isn't a space or tab, or `to`.
+fc skip_ws(b: bytes, from: int, to: int): int {
+    var i = from
+    loop i < to && (byte_at(b, i) == 32 || byte_at(b, i) == 9) { i += 1 }
+    i
+}
+
+/// Moves `to` back over spaces and tabs, but not before `from`.
+fc back_ws(b: bytes, from: int, to: int): int {
+    var i = to
+    loop i > from && (byte_at(b, i - 1) == 32 || byte_at(b, i - 1) == 9) { i -= 1 }
+    i
+}
+
+fc is_digit(c: int): bool { c >= 48 && c <= 57 }
+
+fc lower_byte(c: int): int { if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+/// Token bytes (RFC 9110 §5.6.2): printable ASCII except the separators
+/// `()<>@,;:\"/[]?={}`.
+fc is_token(c: int): bool {
+    if c <= 32 || c >= 127 { return false }
+    !(c == 40 || c == 41 || c == 60 || c == 62 || c == 64 || c == 44 || c == 59 || c == 58 || c == 92 || c == 34 || c == 47 || c == 91 || c == 93 || c == 63 || c == 61 || c == 123 || c == 125)
+}
+
+/// Cookie-octets (RFC 6265 §4.1.1): printable ASCII except space, `"`,
+/// `,`, `;` and `\`.
+fc is_octet(c: int): bool {
+    c == 0x21 || (c >= 0x23 && c <= 0x2B) || (c >= 0x2D && c <= 0x3A) || (c >= 0x3C && c <= 0x5B) || (c >= 0x5D && c <= 0x7E)
+}
+
+/// The first byte of `b[from..to]` not allowed by `kind`, or -1.
+fc first_bad(b: bytes, from: int, to: int, kind: int): int {
+    var i = from
+    loop i < to {
+        fix c = byte_at(b, i)
+        var ok = false
+        if kind == KIND_TOKEN {
+            ok = is_token(c)
+        } else if kind == KIND_OCTET {
+            ok = is_octet(c)
+        } else if kind == KIND_PATH_READ {
+            ok = c < 0x80
+        } else {
+            ok = c > 32 && c < 127 && c != 59
+        }
+        if !ok { return i }
+        i += 1
+    }
+    -1
+}
+
+/// Whether `b[from..to]` is in DQUOTEs: at least two bytes, `"` at both ends.
+fc quoted(b: bytes, from: int, to: int): bool {
+    to - from >= 2 && byte_at(b, from) == 34 && byte_at(b, to - 1) == 34
+}
+
+/// The first bad byte of a cookie-value `b[from..to]` (cookie-octets, with or
+/// without DQUOTEs), or -1.
+fc bad_value(b: bytes, from: int, to: int): int {
+    if quoted(b, from, to) { return first_bad(b, from + 1, to - 1, KIND_OCTET) }
+    first_bad(b, from, to, KIND_OCTET)
+}
+
+/// Whether `b[from..to]` equals `lit` (lower-case ASCII), ignoring case.
+fc eq_ci(b: bytes, from: int, to: int, lit: str): bool {
+    if to - from != lit.len() { return false }
+    fix l = lit.to_bytes()
+    var i = 0
+    loop i < lit.len() {
+        if lower_byte(byte_at(b, from + i)) != byte_at(l, i) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Validates a name and value about to be written.
+fc check_pair(name: str, value: str) ! CookieError {
+    if name.len() == 0 { fail CookieError.Refused(what: "an empty name") }
+    fix nb = name.to_bytes()
+    fix bn = first_bad(nb, 0, name.len(), KIND_TOKEN)
+    if bn >= 0 { fail CookieError.Refused(what: "a name byte that a token cannot have (byte {bn} of the name)") }
+    fix vb = value.to_bytes()
+    fix bv = first_bad(vb, 0, value.len(), KIND_OCTET)
+    if bv >= 0 { fail CookieError.Refused(what: "a value byte that a cookie cannot have (byte {bv} of the value)") }
+}
+
+/// Which rule of RFC 6265bis §4.1.3 and §5.6.7 a cookie breaks, or none.
+fc rule_broken(c: Cookie): str? {
+    fix nb = c.name.to_bytes()
+    fix n = c.name.len()
+    if n >= 9 && eq_ci(nb, 0, 9, "__secure-") && !c.secure { return "a __Secure- cookie without Secure" }
+    if n >= 7 && eq_ci(nb, 0, 7, "__host-") {
+        if !c.secure { return "a __Host- cookie without Secure" }
+        if c.domain != none { return "a __Host- cookie with a Domain" }
+        fix p = c.path else { return "a __Host- cookie without Path=/" }
+        if p != "/" { return "a __Host- cookie with a Path other than /" }
+    }
+    fix ss = c.same_site
+    if ss != none && !c.secure {
+        match ss {
+            None -> { return "SameSite=None without Secure" }
+            _ -> {}
+        }
+    }
+    none
+}
+
+/// Parses a non-empty Domain `b[from..to]`: drops one leading dot, then expects labels of letters,
+/// digits, `-` and `_` between single dots. Lower case.
+fc domain(b: bytes, from: int, to: int): str ! CookieError {
+    var f = from
+    if byte_at(b, f) == 46 { f += 1 }
+    if f == to { fail CookieError.Syntax(at: from, what: "a Domain that is only a dot") }
+    var out: [u8] = []
+    var prev = 46
+    var i = f
+    loop i < to {
+        fix c = lower_byte(byte_at(b, i))
+        fix ok = (c >= 97 && c <= 122) || is_digit(c) || c == 45 || c == 95 || (c == 46 && prev != 46)
+        if !ok { fail CookieError.Syntax(at: i, what: "a Domain that is not a host name") }
+        out.push(c.to_u8())
+        prev = c
+        i += 1
+    }
+    if prev == 46 { fail CookieError.Syntax(at: to - 1, what: "a Domain that ends with a dot") }
+    text_of(own out)
+}
+
+/// `b` as a string; it is ASCII or made of whole characters.
+fc text_of(own b: [u8]): str {
+    list.bytes_of(own b).to_str() else panic("cookie: the text written is not UTF-8")
+}
+
+/// Parses Max-Age `b[from..to]` into seconds (RFC 6265 §5.2.2): an optional `-`, then digits. None
+/// if malformed, 0 if negative, at most 400 days.
+fc max_age(b: bytes, from: int, to: int): int? {
+    var i = from
+    var neg = false
+    if i < to && byte_at(b, i) == 45 {
+        neg = true
+        i += 1
+    }
+    if i >= to { return none }
+    var v = 0
+    loop i < to {
+        fix c = byte_at(b, i)
+        if !is_digit(c) { return none }
+        if v < MAX_AGE_CAP { v = v * 10 + (c - 48) }
+        i += 1
+    }
+    if neg { return 0 }
+    if v > MAX_AGE_CAP { return MAX_AGE_CAP }
+    v
+}

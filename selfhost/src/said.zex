@@ -1,0 +1,170 @@
+// A command's messages about the source: for people on stderr, or with `zex check --format json` as
+// one JSON object per line on stdout (spec §39.4). Port of zex_cli's `said.rs`.
+
+import std.io
+import std.text.{StrBuilder}
+
+import base.lists
+
+import app.codes
+import app.diag.{Diagnostic, Diags, plain}
+import app.span.{FileId, SourceFile}
+import app.sys
+import app.trust
+
+/// More than anyone reads; a generated file can produce millions.
+pub const MOST: int = 1000
+
+@thread_local static var JSON: bool = false
+
+fc is_json(): bool {
+    // SAFETY: thread-local
+    unsafe { JSON }
+}
+
+/// A file name for display, since it can contain anything.
+pub fc name(p: str): str { trust.name(sys.shown(p)) }
+
+/// Writes to stdout and flushes, so that later output on stderr also appears later if both go to
+/// the same place.
+pub fc put(text: str) {
+    var out = io.stdout()
+    out.put(text)
+    out.flush() else {}
+}
+
+/// Writes to stderr without adding a newline.
+pub fc put_err(text: str) {
+    var out = io.stderr()
+    out.put(text)
+}
+
+/// Removes `--format <how>` from the arguments of `zex check`. Returns an error message, if any.
+pub fc take_format(mut args: [str]): str? {
+    loop {
+        fix i = lists.position(args, fc(a) { a == "--format" }) else { return none }
+        fix json = match args.get(i + 1) else "" {
+            "json" -> true
+            "text" -> false
+            _ -> return "`--format` takes `json` or `text`"
+        }
+        // SAFETY: thread-local
+        unsafe { JSON = json }
+        args.remove(i)
+        args.remove(i)
+    }
+}
+
+/// Shows them and returns what was shown. `file` supplies the files.
+pub fc show(file: fc(FileId): shared SourceFile, diags: Diags): str {
+    if is_json() {
+        loop d in diags.list { put(json(file(d.span.file), d)) }
+        return ""
+    }
+    var s = StrBuilder()
+    fix n = diags.list.len()
+    loop i in 0..n.min(MOST) {
+        fix d = diags.list[i]
+        s.add(d.render_at(file(d.span.file)))
+    }
+    if n > MOST { s.add("note: {n - MOST} more are not shown\n") }
+    fix all = s.to_str()
+    put_err(all)
+    all
+}
+
+/// Prints the number of errors, which JSON does not need.
+pub fc count(diags: Diags) {
+    if !is_json() { put_err(summary(diags)) }
+}
+
+/// The last lines: the number of errors, including those not shown. `summary` in
+/// `main.rs`.
+pub fc summary(diags: Diags): str {
+    var n = diags.more
+    loop d in diags.list { if d.is_error() { n += 1 } }
+    fix s = if n == 1 { "" } else { "s" }
+    fix more = if diags.more == 0 { "" } else { "error: {diags.more} more errors are not shown\n" }
+    "{more}error: could not compile: {n} error{s}\n"
+}
+
+/// An error without a source location (`error` in `said.rs`, a name the language uses).
+pub fc fault(code: str?, message: str, help: str?) {
+    if is_json() {
+        put("\{\"level\":\"error\",\"code\":{opt(code)},\"message\":{text(message)},\"help\":{opt(help)}}\n")
+        return
+    }
+    match code {
+        none -> eprint("error: {plain(message)}")
+        c -> eprint("error[{c}]: {codes.title(c)}\n   = note: {plain(message)}")
+    }
+    if help != none { eprint("   = help: {plain(help)}") }
+}
+
+/// Ends a command early with an exit code; the reason has been reported.
+pub type Ended: Error, Copy {
+    pub code: int
+
+    pub fc message(self): str { "exit code {self.code}" }
+}
+
+/// The exit code for features this version lacks. No command of `zex` returns it otherwise.
+pub const MISSING: int = 70
+
+/// Reports a missing feature.
+pub fc not_here(what: str): Ended {
+    fault(none, "{what} not in this version", none)
+    Ended(code: MISSING)
+}
+
+fc json(file: shared SourceFile, d: Diagnostic): str {
+    fix (l0, c0) = file.line_col(d.span.lo)
+    fix (l1, c1) = file.line_col(d.span.hi)
+    fix level = if d.is_error() { "error" } else { "warning" }
+    fix notes = d.notes.map(fc(n) { text(n) }).join(",")
+    var o = StrBuilder()
+    o.add("\{\"level\":\"{level}\",\"code\":\"{d.code}\",\"message\":{text(codes.title(d.code))}")
+    o.add(",\"label\":{text(d.label)},\"file\":{text(file.name)}")
+    o.add(",\"line\":{l0},\"column\":{c0},\"end_line\":{l1},\"end_column\":{c1}")
+    o.add(",\"notes\":[{notes}],\"help\":{opt(d.help)}}\n")
+    o.to_str()
+}
+
+fc opt(s: str?): str { if s == none { "null" } else { text(s) } }
+
+fc text(s: str): str {
+    var out = StrBuilder()
+    out.add_char('"')
+    loop c in s.chars() {
+        match c {
+            '"' -> out.add("\\\"")
+            '\\' -> out.add("\\\\")
+            '\n' -> out.add("\\n")
+            // `plain` never changes these, so skip the call.
+            _ if c >= ' ' && c <= '~' -> out.add_char(c)
+            // Everything `plain` replaces is below U+10000.
+            _ if c == '\t' || plain("{c}") == "\u{fffd}" -> out.add("\\u{c.to_int():04x}")
+            _ -> out.add_char(c)
+        }
+    }
+    out.add_char('"')
+    out.to_str()
+}
+
+test "text of JSON" {
+    assert_eq(text("a\"b\\c\nd\te"), "\"a\\\"b\\\\c\\nd\\u0009e\"")
+    assert_eq(text("\u{202e}\u{e9}\u{1f600}"), "\"\\u202e\u{e9}\u{1f600}\"")
+    assert_eq(opt(none), "null")
+}
+
+test "`--format` is taken out" {
+    var args = ["--format", "text", "a.zex", "--format", "json"]
+    assert(take_format(mut args) == none)
+    assert_eq(args, ["a.zex"])
+    assert(is_json())
+    args = ["--format", "text"]
+    assert(take_format(mut args) == none)
+    assert(!is_json())
+    args = ["--format", "xml"]
+    assert(take_format(mut args) != none)
+}

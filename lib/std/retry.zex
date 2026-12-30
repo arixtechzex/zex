@@ -1,0 +1,259 @@
+// Whether and when to retry. No clock, no RNG and no sockets: the caller passes `now` (see
+// `std.steady`) and a random number.
+//
+// - `may_repeat` says whether a request may be sent again at all (RFC 9110 §9.2.2): one
+//   that may already have been carried out is only repeated if doing it twice has the same
+//   effect as doing it once.
+// - `Tries` says how long to wait: a time picked uniformly between 0 and a
+//   bound that doubles each time ("full jitter"), so that callers which failed
+//   together don't come back together. After a `Retry-After` that wait is
+//   added to the one the server asked for. Attempts, single waits and total
+//   time are all limited.
+// - `Budget` holds back retries across many calls. When a service is
+//   down every call fails, and three attempts each would triple the load
+//   at the worst moment.
+//
+// Invariants:
+// - `Tries.next` returns `Wait` at most `attempts - 1` times, and only a `Wait` takes from the
+//   budget, exactly one retry.
+// - A wait is never below 0, above its bound or shorter than what `Retry-After` asked for, and it
+//   ends before `Policy.total`.
+// - `Budget.units` is between 0 and `most`, at most 10^17. Time and calls add to it, only `spend`
+//   subtracts, so over any stretch of time the three sources together bound the retries.
+// - A request that isn't idempotent is only sent again if it definitely wasn't carried out.
+
+import std.steady
+import std.steady.{Steady}
+import std.http.date
+
+/// How often and how long to try. Durations below 0 count as `0s`.
+pub type Policy {
+    /// Most attempts, including the first. RFC 9110 §9.2.2 advises a single retry
+    /// (`attempts: 2`) when nobody is there to look at the failure; the budget keeps more
+    /// than that in bounds.
+    pub attempts: int = 3
+    /// Bound of the first wait. It doubles for each further one.
+    pub base: Duration = 100ms
+    /// Largest bound of a wait, not counting `Retry-After`.
+    pub max_delay: Duration = 10s
+    /// No attempt starts this long after the first, or later.
+    pub total: Duration = 30s
+    /// The longest `Retry-After` worth waiting for. If the server asks for more there is no further
+    /// attempt, since coming back sooner is what it asked us not to do.
+    pub retry_after_most: Duration = 60s
+}
+
+/// Why there is no further attempt.
+pub type Why {
+    /// `Policy.attempts` have been made.
+    | Attempts
+    /// It would start after `Policy.total`.
+    | Time
+    /// The server asks for a longer wait than `Policy.retry_after_most`.
+    | RetryAfter
+    /// The budget is used up.
+    | Budget
+
+    pub fc name(self): str {
+        match self {
+            Attempts -> "no attempts left"
+            Time -> "no time left"
+            RetryAfter -> "the server asks for a longer wait"
+            Budget -> "too many retries"
+        }
+    }
+}
+
+/// Result of `next`.
+pub type Next {
+    /// Try again after this long.
+    | Wait(delay: Duration)
+    | Stop(why: Why)
+}
+
+/// Cap on the bound of a wait in calculations: about 146 years.
+const LONGEST: int = 0x4000_0000_0000_0000
+
+/// A single call and its attempts. Created by `start`.
+pub type Tries {
+    policy: Policy
+    clock: Steady
+    made: int = 1
+
+    /// Call this after an attempt failed in a way that may be retried. `random` is a
+    /// fresh number from 0 to 1 each time (`rand.f64()`); anything else counts as 1.
+    /// `retry_after` is what the server asked for. Only the answer `Wait` takes
+    /// something from the budget.
+    pub fc next(mut self, mut budget: Budget, now: Duration, random: f64, retry_after: Duration? = none): Next {
+        fix t = self.clock.read(now)
+        if self.made >= self.policy.attempts { return Next.Stop(why: Why.Attempts) }
+        fix most = self.policy.max_delay.to_ns().max(0).min(LONGEST)
+        var bound = self.policy.base.to_ns().max(0)
+        var i = 1
+        loop i < self.made && bound > 0 && bound < most {
+            bound = bound.saturating_mul(2)
+            i += 1
+        }
+        bound = bound.min(most)
+        // NaN fails every comparison, and so counts as 1.
+        fix part = if random == 0.0 || (random > 0.0 && random < 1.0) { random } else { 1.0 }
+        // Any of 0..=bound; with `random` at 1 the product is one too large.
+        var delay = ((bound.to_f64() + 1.0) * part).to_int().min(bound)
+        if retry_after != none {
+            if retry_after.to_ns() > self.policy.retry_after_most.to_ns().max(0) { return Next.Stop(why: Why.RetryAfter) }
+            delay = delay.saturating_add(retry_after.to_ns().max(0))
+        }
+        if t.saturating_add(delay) >= self.policy.total.to_ns() { return Next.Stop(why: Why.Time) }
+        if !budget.spend(now) { return Next.Stop(why: Why.Budget) }
+        self.made += 1
+        Next.Wait(delay: 1ns * delay)
+    }
+
+    /// The number of attempts, including the one the last `Wait` announced.
+    pub fc attempts(self): int { self.made }
+}
+
+/// Starts a call whose first attempt begins at `now`.
+pub fc start(policy: Policy, now: Duration): Tries {
+    var clock = steady.steady()
+    clock.read(now)
+    Tries(policy: policy.clone(), clock: own clock)
+}
+
+// ---------------------------------------------------------------- budget
+
+/// Units per retry. A call adds `percent` times 10^9 of them, a nanosecond
+/// `per_second` times 100.
+const RETRY: int = 100_000_000_000
+
+/// Caps the retries of all calls to a service together. Over any stretch of
+/// time there are at most `percent` per 100 calls, plus `per_second` for each
+/// second, plus `most`.
+pub type Budget {
+    percent: int
+    per_second: int
+    /// Most units.
+    most: int
+    units: int
+    clock: Steady
+    last: int = 0
+    bound: bool = true
+
+    /// Call this for every call, before its first attempt.
+    pub fc call(mut self, now: Duration) {
+        self.fill(now)
+        self.units = (self.units + self.percent * 1_000_000_000).min(self.most)
+    }
+
+    /// Takes one retry; returns whether there was one. Called by `Tries.next`.
+    pub fc spend(mut self, now: Duration): bool {
+        if !self.bound { return true }
+        self.fill(now)
+        if self.units < RETRY { return false }
+        self.units -= RETRY
+        true
+    }
+
+    /// The number of retries available now. Meaningless for a budget
+    /// from `no_budget`.
+    pub fc left(mut self, now: Duration): int {
+        self.fill(now)
+        self.units / RETRY
+    }
+
+    fc fill(mut self, now: Duration) {
+        fix t = self.clock.read(now)
+        fix gone = t - self.last
+        self.last = t
+        fix each = self.per_second * 100
+        if each == 0 { return }
+        if gone > self.most / each {
+            self.units = self.most
+        } else {
+            self.units = (self.units + gone * each).min(self.most)
+        }
+    }
+}
+
+/// A budget for one service, full at first. `percent` is clamped to 0 to 1000, `per_second` to 0 to
+/// 1,000,000 and `most` to 1 to 1,000,000.
+pub fc budget(percent: int = 10, per_second: int = 1, most: int = 10): Budget {
+    fix all = most.max(1).min(1_000_000) * RETRY
+    Budget(
+        percent: percent.max(0).min(1000),
+        per_second: per_second.max(0).min(1_000_000),
+        most: all,
+        units: all,
+        clock: steady.steady(),
+    )
+}
+
+/// An unlimited budget, for a tool that makes a single call. In a server it lets retries
+/// multiply an outage.
+pub fc no_budget(): Budget {
+    var b = budget()
+    b.bound = false
+    b
+}
+
+// ----------------------------------------------------------- what may be
+
+/// How an attempt ended.
+pub type Outcome {
+    /// Nothing of the request was sent: no address, no connection.
+    | NotSent
+    /// It was sent, at least in part, and no complete response came back.
+    | Lost
+    /// A response with this status.
+    | Status(code: int)
+}
+
+/// Whether a request may be sent again after `outcome`.
+///
+/// Statuses worth retrying: 408, 425, 429, 502, 503 and 504. Not 500, which comes from the service
+/// itself and will mostly repeat.
+///
+/// A method whose effect adds up when sent repeatedly (POST, PATCH, and any unknown one) is only retried
+/// if the request definitely wasn't carried out: nothing was sent, or the status is 425, with which a
+/// server declines to start (RFC 8470 §5.2; the repeated request must not go out as TLS early data).
+/// `idempotent` declares that this request can be repeated anyway, for example because it has a key by
+/// which the server recognizes it.
+pub fc may_repeat(method: str, outcome: Outcome, idempotent: bool = false): bool {
+    fix safe = idempotent || is_idempotent(method)
+    match outcome {
+        NotSent -> true
+        Lost -> safe
+        Status(code) -> code == 425 || (safe && (code == 408 || code == 429 || code == 502 || code == 503 || code == 504))
+    }
+}
+
+/// The idempotent methods of RFC 9110 §9.2.2. Methods are case-sensitive.
+pub fc is_idempotent(method: str): bool {
+    method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "TRACE" || method == "PUT" || method == "DELETE"
+}
+
+/// Cap on the seconds of a `Retry-After`: about 31 years.
+const MOST_SECONDS: int = 1_000_000_000
+
+/// Parses the value of `Retry-After` (RFC 9110 §10.2.3): seconds, or a date, for which
+/// `unix_now` is the current time in seconds since 1970 (a date in the past gives `0s`).
+/// `none` if it is neither, or longer than 64 bytes even if all digits. Nothing is then
+/// known about what the server wants, and a retry may come sooner than it asked. Dates can
+/// have any of the three forms of §5.6.7, all of which a recipient must accept
+/// (`http.date.parse`), and are in GMT.
+pub fc read_retry_after(value: str, unix_now: int): Duration? {
+    fix n = value.len()
+    if n == 0 || n > 64 { return none }
+    fix b = value.to_bytes()
+    var digits = true
+    loop i in 0..n { if b[i] < 48 || b[i] > 57 { digits = false } }
+    var s = 0
+    if digits {
+        loop i in 0..n { s = (s * 10 + (b[i].to_int() - 48)).min(MOST_SECONDS) }
+    } else {
+        fix at = date.parse(value, unix_now) else return none
+        s = at.saturating_sub(unix_now).max(0).min(MOST_SECONDS)
+    }
+    fix d: Duration? = 1s * s
+    d
+}

@@ -1,0 +1,1007 @@
+// A query builder for conditions, sort orders and pages known only at run time, plus handling of
+// the `?` in SQL text (spec §37.6). Supports PostgreSQL, MySQL and MariaDB, and SQLite. Nothing
+// here talks to a database.
+//
+// Two rules, with no way around them:
+//
+// - A value is always a parameter and never written into the SQL text: the text has a `?` and
+//   `Built.args` has the value.
+// - A name consists of letters, digits and `_`, with at most three such pieces joined by `.`,
+//   and is always quoted for its database. If a name comes from outside, look it up in a list
+//   supplied by the program (`names`), so that only those columns can be requested, under names
+//   the program chose.
+//
+//     var q = sql.select("users", ["id", "name"])
+//     q.filter(own sql.all([sql.eq("active", Value.Bool(value: true)), sql.contains("name", text)]))
+//     q.sort_by(own try allowed.orders(order))        // "-created,name"
+//     q.limit(20)
+//     fix b = try q.build(Dialect.Postgres)           // pool.query_dyn<User>(b.sql, b.args)
+//
+// The SQL text uses `?` for every database. `placeholders` turns it into `$1`, `$2` for PostgreSQL
+// and leaves anything that isn't a parameter alone.
+//
+// Where the databases differ, and how that is handled:
+//
+// - NULL: `eq` and `not_in` do what a reader expects, not what SQL does with `= null`. Everywhere
+//   else a row whose column is NULL matches no comparison, `ne` included, and no `none_of` around
+//   one either; that is SQL.
+// - LIKE: `contains`, `starts_with` and `ends_with` escape `%`, `_` and the escape
+//   character, which is `!` because `\` means different things. SQLite ignores case (ASCII
+//   only), MySQL does so depending on the collation, and PostgreSQL is case-sensitive
+//   unless `any_case` is set. SQLite reads patterns and stored text only up to a NUL:
+//   searching for text that contains one is refused, and anything stored after one isn't
+//   found. In a LIKE, SQLite also reads U+FFFE and U+FFFF as U+FFFD, so searching for text
+//   with either of the two is refused for SQLite, and searching for text with U+FFFD finds
+//   all three in the table.
+// - Position of NULLs in a sort: first in SQLite and MySQL, last in PostgreSQL (ascending).
+//   `Nulls.First` and `Nulls.Last` make it explicit.
+// - SQLite reads `"name"` as a string if there is no such column, so names are quoted with
+//   backticks there, which it doesn't treat that way.
+//
+// Invariants of a finished query:
+// - Its text consists of constants from this file and quoted names. A name only contains letters,
+//   digits and `_`, so it can't close its quotes.
+// - There is one `?` per element of `args`, in the same order, all written by `param`.
+// - Each condition is a single operand: a comparison, a `not (...)`, or something in parentheses.
+// - No `Cond` is nested more than `MOST_DEPTH` groups deep, so building and dropping one is safe.
+// In `placeholders`: whenever the main loop looks at `i`, it is outside any string, quoted name or
+// comment, as the database reads them. Anything that two modes or versions of one database read
+// differently is an error, never a guess. Except for PostgreSQL the text isn't changed.
+
+import alloc.text
+import std.db.value.{Value}
+import std.http
+
+pub type Dialect: Copy {
+    | Postgres
+    | MySql
+    | Sqlite
+}
+
+/// Upper limits for a query, so that a filter assembled by a visitor stays small enough
+/// for the database.
+pub type Limits: Copy {
+    /// Comparisons and groups, counted together.
+    pub conditions: int = 200
+    /// Nesting of groups, capped at `MOST_DEPTH` whatever larger
+    /// number is given.
+    pub depth: int = 8
+    /// Parameters in the whole query. SQLite before 3.32 accepts 999.
+    pub params: int = 999
+    /// Values in a single `in_list` or `not_in`.
+    pub list: int = 500
+    /// Bytes of the text searched for by `contains`, `starts_with` and `ends_with`.
+    pub like_bytes: int = 1024
+    /// Columns to sort by.
+    pub sorts: int = 8
+    /// Columns to read.
+    pub columns: int = 200
+    /// Rows in a page.
+    pub rows: int = 1000
+    /// Rows skipped with an offset; the database reads them all. To get
+    /// further, use `after`.
+    pub offset: int = 100_000
+}
+
+/// Upper bound for `Limits.depth`. Task stacks don't grow: they have 256
+/// KiB in a release build and 1 MiB in a debug build, and more than half
+/// of that stays free when conditions of this depth are built, copied,
+/// written and dropped. Bytes used on Linux x86-64: gcc 13.3 release
+/// 107,631 (fits 2.4 times, the tightest) and debug 196,183; clang 18
+/// release 79,199 and debug 241,423.
+pub const MOST_DEPTH: int = 48
+
+/// Longest piece of a name in bytes. PostgreSQL truncates anything longer, which could make
+/// two names the same.
+pub const NAME_BYTES: int = 63
+
+/// Most parameters that both servers can count.
+const MOST_PARAMS: int = 65535
+
+/// What went wrong. Messages show at most 64 characters of a name.
+pub type SqlError: Error {
+    /// Not a valid name.
+    | BadName(name: str)
+    /// A name that isn't in the program's list.
+    | Unknown(name: str)
+    /// Over a limit.
+    | TooBig(what: str)
+    /// Something that means nothing, or not what it seems to.
+    | Usage(what: str)
+    /// SQL text that `placeholders` can't read; `at` is a byte offset from 0.
+    | Syntax(at: int, what: str)
+
+    fc message(self): str {
+        match self {
+            BadName(name) -> "sql: {text.shown(name)} is not a name"
+            Unknown(name) -> "sql: there is no {text.shown(name)} to ask for"
+            TooBig(what) -> "sql: too big: {what}"
+            Usage(what) -> "sql: cannot {what}"
+            Syntax(at, what) -> "sql: {what} at byte {at}"
+        }
+    }
+}
+
+/// SQL text with one `?` per element of `args`, in order.
+pub type Built {
+    pub sql: str
+    pub args: [Value]
+}
+
+// -------------------------------------------------------- conditions
+
+type Op: Copy {
+    | Eq
+    | Ne
+    | Lt
+    | Le
+    | Gt
+    | Ge
+
+    fc sign(self): str {
+        match self {
+            Eq -> "="
+            Ne -> "<>"
+            Lt -> "<"
+            Le -> "<="
+            Gt -> ">"
+            Ge -> ">="
+        }
+    }
+}
+
+/// Where the text has to be in a LIKE.
+type Place: Copy {
+    | Inside
+    | Start
+    | End
+}
+
+type Node {
+    | Compare(column: str, op: Op, value: Value)
+    | Missing(column: str, yes: bool)
+    | Between(column: str, low: Value, high: Value)
+    | Within(column: str, values: [Value], yes: bool)
+    | Like(column: str, look: str, place: Place, any_case: bool)
+    | All(conds: [Cond])
+    | Any(conds: [Cond])
+    | NoneOf(conds: [Cond])
+    /// Groups nested past `MOST_DEPTH`; their contents are gone.
+    | TooDeep
+}
+
+/// A condition in a query. Names and limits are checked when the query is built. Groups can
+/// be nested without worrying about depth: past `MOST_DEPTH` nothing of them is kept, and
+/// the query is refused.
+pub type Cond {
+    node: Node
+    /// How many levels of groups are nested in here.
+    depth: int = 0
+}
+
+fc compare(column: str, op: Op, own v: Value): Cond { Cond(node: Node.Compare(column: column, op: op, value: own v)) }
+
+/// `column = value`; for `Value.Null`, `column is null`.
+pub fc eq(column: str, own v: Value): Cond { compare(column, Op.Eq, own v) }
+
+/// `column <> value`, which excludes rows where the column is NULL; for `Value.Null`,
+/// `column is not null`.
+pub fc ne(column: str, own v: Value): Cond { compare(column, Op.Ne, own v) }
+
+pub fc lt(column: str, own v: Value): Cond { compare(column, Op.Lt, own v) }
+pub fc le(column: str, own v: Value): Cond { compare(column, Op.Le, own v) }
+pub fc gt(column: str, own v: Value): Cond { compare(column, Op.Gt, own v) }
+pub fc ge(column: str, own v: Value): Cond { compare(column, Op.Ge, own v) }
+
+pub fc is_null(column: str): Cond { Cond(node: Node.Missing(column: column, yes: true)) }
+pub fc not_null(column: str): Cond { Cond(node: Node.Missing(column: column, yes: false)) }
+
+/// From `low` to `high`, both included.
+pub fc between(column: str, own low: Value, own high: Value): Cond {
+    Cond(node: Node.Between(column: column, low: own low, high: own high))
+}
+
+/// The column is one of `values`; an empty list matches no row. A `Value.Null` in the list matches
+/// rows where the column is NULL.
+pub fc in_list(column: str, own values: [Value]): Cond {
+    Cond(node: Node.Within(column: column, values: own values, yes: true))
+}
+
+/// The column is none of `values`; an empty list matches every row. As with `ne`, any
+/// other list excludes rows where the column is NULL. (In plain SQL, `not in (1, null)`
+/// matches no row at all.)
+pub fc not_in(column: str, own values: [Value]): Cond {
+    Cond(node: Node.Within(column: column, values: own values, yes: false))
+}
+
+/// The column contains `look`, with `%` and `_` in it taken literally. With
+/// `any_case` PostgreSQL ignores case; the other two follow their collation whether
+/// it is set or not.
+pub fc contains(column: str, look: str, any_case: bool = false): Cond {
+    Cond(node: Node.Like(column: column, look: look, place: Place.Inside, any_case: any_case))
+}
+
+/// Like `contains`, with `look` at the start of the column.
+pub fc starts_with(column: str, look: str, any_case: bool = false): Cond {
+    Cond(node: Node.Like(column: column, look: look, place: Place.Start, any_case: any_case))
+}
+
+/// Like `contains`, with `look` at the end of the column.
+pub fc ends_with(column: str, look: str, any_case: bool = false): Cond {
+    Cond(node: Node.Like(column: column, look: look, place: Place.End, any_case: any_case))
+}
+
+/// The depth of a group of `conds`, or -1 if it would exceed `MOST_DEPTH`. In that case
+/// they are dropped, so no tree ever gets deeper than that. Dropping a tree recurses as
+/// deep as the tree.
+fc depth_over(conds: [Cond]): int {
+    var most = 0
+    loop c in conds { most = most.max(c.depth) }
+    if most >= MOST_DEPTH { -1 } else { most + 1 }
+}
+
+fc too_deep(): Cond { Cond(node: Node.TooDeep, depth: MOST_DEPTH) }
+
+/// All of them hold; an empty list matches every row.
+pub fc all(own conds: [Cond]): Cond {
+    fix n = depth_over(conds)
+    if n < 0 { return too_deep() }
+    Cond(node: Node.All(conds: own conds), depth: n)
+}
+
+/// At least one of them holds; an empty list matches no row.
+pub fc any(own conds: [Cond]): Cond {
+    fix n = depth_over(conds)
+    if n < 0 { return too_deep() }
+    Cond(node: Node.Any(conds: own conds), depth: n)
+}
+
+/// None of them holds; an empty list matches every row. A row for which a comparison is undecided
+/// because its column is NULL doesn't match.
+pub fc none_of(own conds: [Cond]): Cond {
+    fix n = depth_over(conds)
+    if n < 0 { return too_deep() }
+    Cond(node: Node.NoneOf(conds: own conds), depth: n)
+}
+
+// ------------------------------------------------------------- order
+
+pub type Dir: Copy {
+    | Asc
+    | Desc
+}
+
+/// Where rows with NULL in the column go.
+pub type Nulls: Copy {
+    /// Wherever the database puts them.
+    | Any
+    | First
+    | Last
+}
+
+/// A column to sort by.
+pub type Order {
+    pub column: str
+    pub dir: Dir = Dir.Asc
+    pub nulls: Nulls = Nulls.Any
+}
+
+/// The names that can be requested from outside, and the column behind each.
+pub type Names {
+    known: {str: str}
+
+    /// The column for `name`; an error if it isn't in the list.
+    pub fc column(self, name: str): str ! SqlError {
+        fix c = self.known.get(name) else fail SqlError.Unknown(name: name)
+        c
+    }
+
+    /// Parses a sort order as a visitor writes it: names separated by `,`, with a `-` in front of
+    /// descending ones, as in `-created,name`. An empty string means no order. Repeated columns are
+    /// refused, and so are more than `most`.
+    pub fc orders(self, s: str, most: int = 8): [Order] ! SqlError {
+        var out: [Order] = []
+        if s == "" { return out }
+        // Don't scan more than could possibly be valid.
+        if s.len() > 4096 { fail SqlError.TooBig(what: "an order of more than 4096 bytes") }
+        loop part in s.split(",") {
+            if out.len() >= most { fail SqlError.TooBig(what: "an order of more than {most} columns") }
+            fix down = part.starts_with("-")
+            fix c = try self.column(if down { part.slice(1, part.len()) } else { part })
+            loop o in out {
+                if o.column == c { fail SqlError.Usage(what: "sort by {text.shown(c)} twice") }
+            }
+            out.push(Order(column: c, dir: if down { Dir.Desc } else { Dir.Asc }))
+        }
+        out
+    }
+}
+
+/// The program's list: `names([("created", "users.created_at"), ...])`, public name first. A
+/// public name can't be empty, start with `-` or contain a `,`. Each occurs once, and each column
+/// must be a valid name.
+pub fc names(pairs: [(str, str)]): Names ! SqlError {
+    var known: {str: str} = {}
+    loop (name, column) in pairs {
+        if name == "" || name.starts_with("-") || name.contains(",") { fail SqlError.BadName(name: name) }
+        if known.contains(name) { fail SqlError.Usage(what: "give the name {text.shown(name)} twice") }
+        try check_name(column)
+        known[name] = column
+    }
+    Names(known: own known)
+}
+
+// ------------------------------------------------------------ select
+
+/// A query on one table.
+pub type Select {
+    table: str
+    /// The columns to read; `whole` reads all of them.
+    columns: [str]
+    whole: bool = false
+    conds: [Cond] = []
+    orders: [Order] = []
+    most: int? = none
+    every: bool = false
+    skip: int = 0
+    from: [Value] = []
+    paged: bool = false
+
+    /// Keeps only rows that match `c`, in addition to earlier filters.
+    pub fc filter(mut self, own c: Cond) { self.conds.push(own c) }
+
+    /// Sorts by `column`, after any columns from earlier calls.
+    pub fc sort(mut self, column: str, dir: Dir = Dir.Asc, nulls: Nulls = Nulls.Any) {
+        self.orders.push(Order(column: column, dir: dir, nulls: nulls))
+    }
+
+    /// Adds several sort columns at once.
+    pub fc sort_by(mut self, own orders: [Order]) {
+        loop o in own orders { self.orders.push(own o) }
+    }
+
+    /// At most `n` rows. Every query needs this or `all_rows`.
+    pub fc limit(mut self, n: int) {
+        self.most = n
+        self.every = false
+    }
+
+    /// No limit on the number of rows.
+    pub fc all_rows(mut self) {
+        self.most = none
+        self.every = true
+    }
+
+    /// Skips the first `n` rows. Needs an order and a limit.
+    pub fc offset(mut self, n: int) { self.skip = n }
+
+    /// Only rows after the one with these values in the sort columns, normally the
+    /// last row of the previous page. No row is seen twice when others are added or
+    /// removed. With an index on the sort columns, in their order, a late page costs
+    /// as much as the first: the database starts at the first column's value and only
+    /// passes over the rows of earlier pages that share it. That isn't so if the first
+    /// column is sorted with `Nulls.Last`, where it may read all the earlier pages.
+    /// The last column must tell all rows apart, like `id`. A column that can be NULL
+    /// must be sorted with `Nulls.First` or `Nulls.Last`, or its NULL rows appear on
+    /// no page. Don't page by a float column that can be NaN: a page that ends with
+    /// one has no next page.
+    pub fc after(mut self, own values: [Value]) {
+        self.from = own values
+        self.paged = true
+    }
+
+    /// Builds the query.
+    pub fc build(self, dialect: Dialect, limits: Limits = Limits()): Built ! SqlError {
+        fix n = self.orders.len()
+        if self.columns.len() > limits.columns { fail SqlError.TooBig(what: "{self.columns.len()} columns, more than {limits.columns}") }
+        if n > limits.sorts { fail SqlError.TooBig(what: "{n} columns to sort by, more than {limits.sorts}") }
+        var w = Writer(dialect: dialect, lim: limits)
+        w.put("select ")
+        if self.whole { w.put("*") } else if self.columns.is_empty() { fail SqlError.Usage(what: "read no columns: name them, or say select_all(table) for every one") }
+        loop (i, c) in self.columns.enumerate() {
+            if i > 0 { w.put(", ") }
+            try w.name(c)
+        }
+        w.put(" from ")
+        try w.name(self.table)
+        try self.conditions(mut w, self.paged)
+        loop (i, o) in self.orders.enumerate() {
+            w.put(if i == 0 { " order by " } else { ", " })
+            try w.order(o)
+        }
+        fix most = self.most
+        if most == none {
+            if !self.every { fail SqlError.Usage(what: "read without a limit: say limit(n), or all_rows() for every row") }
+            if self.skip != 0 { fail SqlError.Usage(what: "leave rows out in front without a limit") }
+        } else {
+            if most < 0 { fail SqlError.Usage(what: "read {most} rows") }
+            if most > limits.rows { fail SqlError.TooBig(what: "a page of {most} rows, more than {limits.rows}") }
+            w.put(" limit ")
+            try w.param(Value.Int(value: most))
+        }
+        if self.skip < 0 { fail SqlError.Usage(what: "leave {self.skip} rows out") }
+        if self.skip > 0 {
+            if self.skip > limits.offset { fail SqlError.TooBig(what: "{self.skip} rows left out in front, more than {limits.offset}") }
+            if self.paged { fail SqlError.Usage(what: "leave rows out in front of a page that begins after a row") }
+            if n == 0 { fail SqlError.Usage(what: "leave rows out in front without an order") }
+            w.put(" offset ")
+            try w.param(Value.Int(value: self.skip))
+        }
+        w.built()
+    }
+
+    /// Counts the matching rows over all pages: `select count(*)`.
+    pub fc count(self, dialect: Dialect, limits: Limits = Limits()): Built ! SqlError {
+        var w = Writer(dialect: dialect, lim: limits)
+        w.put("select count(*) from ")
+        try w.name(self.table)
+        try self.conditions(mut w, false)
+        w.built()
+    }
+
+    fc conditions(self, mut w: Writer, paged: bool) ! SqlError {
+        var some = false
+        loop c in self.conds {
+            w.put(if some { " and " } else { " where " })
+            some = true
+            try w.cond(c, 1)
+        }
+        if !paged { return }
+        w.put(if some { " and " } else { " where " })
+        try w.after(self.orders, self.from)
+    }
+}
+
+/// Reads `columns` of `table`. An empty list doesn't build: a list that the program narrowed down
+/// to nothing must not turn into every column.
+pub fc select(table: str, columns: [str]): Select { Select(table: table, columns: columns.clone()) }
+
+/// Reads every column of `table`, including any added later.
+pub fc select_all(table: str): Select { Select(table: table, columns: [], whole: true) }
+
+/// Just the condition, to embed in the program's own SQL text:
+/// `"select ... where shop = ? and {f.sql}"`, with `f.args` after the others.
+/// Parenthesized where necessary.
+pub fc fragment(c: Cond, dialect: Dialect, limits: Limits = Limits()): Built ! SqlError {
+    var w = Writer(dialect: dialect, lim: limits)
+    try w.cond(c, 1)
+    w.built()
+}
+
+/// Quotes `name` for its database, piece by piece: `"users"."id"`. The only way for a name that
+/// isn't a constant to get into SQL text.
+pub fc quote_name(name: str, dialect: Dialect): str ! SqlError {
+    try check_name(name)
+    fix q = match dialect {
+        Postgres -> "\""
+        MySql | Sqlite -> "`"
+    }
+    "{q}{name.replace(".", "{q}.{q}")}{q}"
+}
+
+// -------------------------------------------------------- the writer
+
+type Writer {
+    dialect: Dialect
+    lim: Limits
+    parts: [str] = []
+    args: [Value] = []
+    conds: int = 0
+
+    fc put(mut self, s: str) { self.parts.push(s) }
+
+    fc built(self): Built { Built(sql: self.parts.join(""), args: self.args.clone()) }
+
+    fc name(mut self, name: str) ! SqlError { self.put(try quote_name(name, self.dialect)) }
+
+    fc param(mut self, v: Value) ! SqlError {
+        if self.args.len() >= self.lim.params { fail SqlError.TooBig(what: "more than {self.lim.params} parameters") }
+        match v {
+            Float(x) if x.is_nan() -> fail SqlError.Usage(what: "compare with NaN")
+            _ -> {}
+        }
+        self.args.push(v.clone())
+        self.put("?")
+    }
+
+    /// `column sign ?`
+    fc compared(mut self, column: str, sign: str, v: Value) ! SqlError {
+        try self.name(column)
+        self.put(" {sign} ")
+        try self.param(v)
+    }
+
+    fc missing(mut self, column: str, yes: bool) ! SqlError {
+        try self.name(column)
+        self.put(if yes { " is null" } else { " is not null" })
+    }
+
+    /// Writes `c`, in parentheses if it has more than one piece. `depth` is 1 for a condition
+    /// that isn't nested.
+    fc cond(mut self, c: Cond, depth: int) ! SqlError {
+        self.conds += 1
+        if self.conds > self.lim.conditions { fail SqlError.TooBig(what: "more than {self.lim.conditions} conditions") }
+        match c.node {
+            Compare(column, op, v) -> {
+                if !v.is_null() { return try self.compared(column, op.sign(), v) }
+                match op {
+                    Eq -> try self.missing(column, true)
+                    Ne -> try self.missing(column, false)
+                    _ -> fail SqlError.Usage(what: "compare with null: nothing is before or after it")
+                }
+            }
+            Missing(column, yes) -> try self.missing(column, yes)
+            Between(column, low, high) -> {
+                if low.is_null() || high.is_null() { fail SqlError.Usage(what: "compare with null: nothing is before or after it") }
+                try self.name(column)
+                self.put(" between ")
+                try self.param(low)
+                self.put(" and ")
+                try self.param(high)
+            }
+            Within(column, values, yes) -> try self.within(column, values, yes)
+            Like(column, look, place, any_case) -> try self.like(column, look, place, any_case)
+            All(conds) -> try self.group(conds, " and ", "1 = 1", depth)
+            Any(conds) -> try self.group(conds, " or ", "1 = 0", depth)
+            NoneOf(conds) -> {
+                if conds.is_empty() { return self.put("1 = 1") }
+                self.put("not (")
+                try self.group(conds, " or ", "", depth)
+                self.put(")")
+            }
+            TooDeep -> fail self.too_deep()
+        }
+    }
+
+    fc too_deep(self): SqlError { SqlError.TooBig(what: "more than {self.lim.depth.min(MOST_DEPTH)} groups of conditions inside each other") }
+
+    fc group(mut self, conds: [Cond], between: str, empty: str, depth: int) ! SqlError {
+        if depth > self.lim.depth.min(MOST_DEPTH) { fail self.too_deep() }
+        if conds.is_empty() { return self.put(empty) }
+        if conds.len() == 1 { return try self.cond(conds[0], depth + 1) }
+        self.put("(")
+        loop (i, c) in conds.enumerate() {
+            if i > 0 { self.put(between) }
+            try self.cond(c, depth + 1)
+        }
+        self.put(")")
+    }
+
+    fc within(mut self, column: str, values: [Value], yes: bool) ! SqlError {
+        if values.len() > self.lim.list { fail SqlError.TooBig(what: "a list of {values.len()} values, more than {self.lim.list}") }
+        var nulls = 0
+        loop v in values {
+            if v.is_null() { nulls += 1 }
+        }
+        if values.is_empty() {
+            // Check the name anyway, or the error would only show up once the
+            // list isn't empty.
+            try check_name(column)
+            return self.put(if yes { "1 = 0" } else { "1 = 1" })
+        }
+        if nulls == values.len() { return try self.missing(column, yes) }
+        if nulls > 0 { self.put("(") }
+        try self.name(column)
+        self.put(if yes { " in (" } else { " not in (" })
+        var some = false
+        loop v in values {
+            if v.is_null() { continue }
+            if some { self.put(", ") }
+            some = true
+            try self.param(v)
+        }
+        self.put(")")
+        if nulls > 0 {
+            self.put(if yes { " or " } else { " and " })
+            try self.missing(column, yes)
+            self.put(")")
+        }
+    }
+
+    fc like(mut self, column: str, look: str, place: Place, any_case: bool) ! SqlError {
+        if look.contains("\u{0}") { fail SqlError.Usage(what: "look for a text with a NUL") }
+        if look.contains("\u{FFFE}") || look.contains("\u{FFFF}") {
+            match self.dialect {
+                Sqlite -> fail SqlError.Usage(what: "look for U+FFFE or U+FFFF in SQLite, which takes them for U+FFFD")
+                _ -> {}
+            }
+        }
+        if look.len() > self.lim.like_bytes { fail SqlError.TooBig(what: "a text of {look.len()} bytes to look for, more than {self.lim.like_bytes}") }
+        fix t = look.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        fix pattern = match place {
+            Inside -> "%{t}%"
+            Start -> "{t}%"
+            End -> "%{t}"
+        }
+        fix sign = match self.dialect {
+            Postgres -> if any_case { "ilike" } else { "like" }
+            MySql | Sqlite -> "like"
+        }
+        try self.compared(column, sign, Value.Text(value: pattern))
+        self.put(" escape '!'")
+    }
+
+    fc order(mut self, o: Order) ! SqlError {
+        fix down = match o.dir {
+            Asc -> ""
+            Desc -> " desc"
+        }
+        fix nulls = match o.nulls {
+            Any -> ""
+            First -> " nulls first"
+            Last -> " nulls last"
+        }
+        match self.dialect {
+            MySql -> {
+                // No `nulls last` here; false sorts before true.
+                if nulls != "" {
+                    try self.name(o.column)
+                    self.put(if nulls == " nulls last" { " is null, " } else { " is not null, " })
+                }
+                try self.name(o.column)
+                self.put(down)
+            }
+            Postgres | Sqlite -> {
+                try self.name(o.column)
+                self.put(down)
+                self.put(nulls)
+            }
+        }
+    }
+
+    /// The rows after the one with the values `from`: past it in the first column, or equal there
+    /// and past it in the next, and so on.
+    fc after(mut self, orders: [Order], from: [Value]) ! SqlError {
+        fix n = orders.len()
+        if n == 0 { fail SqlError.Usage(what: "begin after a row without an order") }
+        if from.len() != n { fail SqlError.Usage(what: "begin after a row by {from.len()} values, when it is sorted by {n} columns") }
+        self.put("(")
+        // Gives the index a starting point: no database derives one from the `or` below, and would
+        // read all the earlier pages. The `or` implies this condition, so no row is lost.
+        fix last = match orders[0].nulls {
+            Last -> true
+            _ -> false
+        }
+        fix lead = n > 1 && !last && !from[0].is_null()
+        if lead {
+            fix sign = match orders[0].dir {
+                Asc -> ">="
+                Desc -> "<="
+            }
+            try self.compared(orders[0].column, sign, from[0])
+            self.put(" and (")
+        }
+        loop i in 0..n {
+            try self.past(orders[i], from[i])
+            if i < n - 1 {
+                self.put(" or (")
+                fix column = orders[i].column
+                if from[i].is_null() { try self.missing(column, true) } else { try self.compared(column, "=", from[i]) }
+                self.put(" and (")
+            }
+        }
+        self.put("))".repeat(n - 1))
+        if lead { self.put(")") }
+        self.put(")")
+    }
+
+    /// The column is past `v` in its order.
+    fc past(mut self, o: Order, v: Value) ! SqlError {
+        fix sign = match o.dir {
+            Asc -> ">"
+            Desc -> "<"
+        }
+        if v.is_null() {
+            match o.nulls {
+                Any -> fail SqlError.Usage(what: "begin after a row with a null in a column that does not say where nulls come")
+                First -> try self.missing(o.column, false)
+                Last -> {
+                    try check_name(o.column)
+                    self.put("1 = 0")
+                }
+            }
+            return
+        }
+        match o.nulls {
+            Any | First -> try self.compared(o.column, sign, v)
+            Last -> {
+                self.put("(")
+                try self.compared(o.column, sign, v)
+                self.put(" or ")
+                try self.missing(o.column, true)
+                self.put(")")
+            }
+        }
+    }
+}
+
+/// One to three pieces separated by `.`. A piece is at most 63 bytes: letters (of any script, but
+/// only characters that take one UTF-16 unit, as MySQL requires), digits 0 to 9 and `_`, not
+/// starting with a digit.
+fc check_name(name: str) ! SqlError {
+    if name.len() > 3 * NAME_BYTES + 2 { fail SqlError.BadName(name: name) }
+    var pieces = 1
+    var chars = 0
+    var size = 0
+    loop c in name.chars() {
+        fix k = c.to_int()
+        if c == '.' {
+            pieces += 1
+            if chars == 0 || pieces > 3 { fail SqlError.BadName(name: name) }
+            chars = 0
+            size = 0
+            continue
+        }
+        fix digit = k >= 48 && k <= 57
+        fix good = (k >= 65 && k <= 90) || (k >= 97 && k <= 122) || c == '_' || (digit && chars > 0) || (k >= 128 && k < 0x10000 && c.is_alpha())
+        size += if k < 128 { 1 } else if k < 0x800 { 2 } else { 3 }
+        if !good || size > NAME_BYTES { fail SqlError.BadName(name: name) }
+        chars += 1
+    }
+    if chars == 0 { fail SqlError.BadName(name: name) }
+}
+
+// ------------------------------------------------------ placeholders
+
+/// SQL text in the form its database expects.
+pub type Placed {
+    pub sql: str
+    /// The number of parameters.
+    pub count: int
+}
+
+/// Rewrites the `?` in `sql` the way the database wants them (`$1`, `$2` for
+/// PostgreSQL, unchanged for the other two) and counts them. A `?` inside a string, a
+/// quoted name, a comment or a dollar-quoted string doesn't count. For PostgreSQL,
+/// write `??` for the `jsonb` operator `?`, and `??|`, `??&`, `@??` for the operators
+/// that contain one.
+///
+/// Refuses anything whose meaning isn't certain: an unterminated string, name or comment; a
+/// numbered or named parameter (`?5`; `$1` except for MySQL, where that is a name and stays
+/// one; `:id` in SQLite); and a NUL. For MySQL it also refuses what would read differently
+/// between its modes, ANSI_QUOTES included, or versions: the comments `/*! ... */` that it
+/// executes; a `\` right before the quote of a string, which ends the string or not depending
+/// on the mode NO_BACKSLASH_ESCAPES; `$$` and `$tag$`, which start a string in new versions
+/// and a name in old ones; and a `?` directly followed by a name character, which isn't a
+/// parameter there. For PostgreSQL the setting `standard_conforming_strings` is assumed to be
+/// on, which it is unless changed; where it may not be, run
+/// `set standard_conforming_strings = on`.
+pub fc placeholders(sql: str, dialect: Dialect, most: int = 1024 * 1024): Placed ! SqlError {
+    if sql.len() > most { fail SqlError.TooBig(what: "an SQL text of {sql.len()} bytes, more than {most}") }
+    var s = Scan(b: sql.to_bytes(), dialect: dialect)
+    try s.run()
+    match dialect {
+        Postgres -> {
+            fix out = http.bytes_of(s.out[..]).to_str() else fail SqlError.Syntax(at: 0, what: "a text that is not UTF-8")
+            Placed(sql: out, count: s.count)
+        }
+        MySql | Sqlite -> Placed(sql: sql, count: s.count)
+    }
+}
+
+type Scan {
+    b: bytes
+    dialect: Dialect
+    i: int = 0
+    /// PostgreSQL only: the text so far, covering `b` up to `copied`.
+    out: [u8] = []
+    copied: int = 0
+    count: int = 0
+
+    /// The byte at `i`, or -1 past the end.
+    fc at(self, i: int): int { if i < self.b.len() { self.b[i].to_int() } else { -1 } }
+
+    fc copy(mut self, to: int) {
+        loop k in self.copied..to { self.out.push(self.b[k]) }
+        self.copied = to
+    }
+
+    fc run(mut self) ! SqlError {
+        fix n = self.b.len()
+        loop i in 0..n {
+            if self.b[i] == 0 { fail SqlError.Syntax(at: i, what: "a NUL") }
+        }
+        fix pg = self.dialect == Dialect.Postgres
+        fix my = self.dialect == Dialect.MySql
+        fix lite = self.dialect == Dialect.Sqlite
+        loop self.i < n {
+            fix i = self.i
+            fix c = self.at(i)
+            fix d = self.at(i + 1)
+            if starts_word(c) {
+                var j = i + 1
+                loop in_word(self.at(j)) { j += 1 }
+                self.i = j
+                if pg && j == i + 1 && (c == 69 || c == 101) && self.at(j) == 39 { try self.escaped(j) }
+            } else if c == 39 {
+                try self.quoted(i, my)
+            } else if c == 34 {
+                try self.quoted(i, my)
+            } else if c == 96 && !pg {
+                try self.quoted(i, false)
+            } else if c == 91 && lite {
+                var j = i + 1
+                loop self.at(j) >= 0 && self.at(j) != 93 { j += 1 }
+                if self.at(j) < 0 { fail SqlError.Syntax(at: i, what: "a quoted name that does not end") }
+                self.i = j + 1
+            } else if c == 45 && d == 45 && (!my || self.at(i + 2) <= 32 || self.at(i + 2) == 127) {
+                self.line_comment(pg)
+            } else if c == 35 && my {
+                self.line_comment(false)
+            } else if c == 47 && d == 42 {
+                try self.comment(i)
+            } else if c == 36 && pg {
+                try self.dollars(i)
+            } else if c == 36 && my {
+                var j = i + 1
+                loop in_word(self.at(j)) && self.at(j) != 36 { j += 1 }
+                if self.at(j) == 36 { fail SqlError.Syntax(at: i, what: "a $ that begins a text in some versions of MySQL and a name in others") }
+                self.i = j
+            } else if lite && (c == 36 || c == 64 || c == 58 || c == 35) && in_word(d) {
+                fail SqlError.Syntax(at: i, what: "a parameter with a name: write ?")
+            } else if c == 63 {
+                try self.mark(i, d)
+            } else {
+                self.i = i + 1
+            }
+        }
+        if pg { self.copy(n) }
+    }
+
+    /// Handles a `?` at `i` followed by `d`.
+    fc mark(mut self, i: int, d: int) ! SqlError {
+        fix pg = self.dialect == Dialect.Postgres
+        if pg && d == 63 {
+            self.copy(i + 1)
+            self.copied = i + 2
+            self.i = i + 2
+            return
+        }
+        if d >= 48 && d <= 57 { fail SqlError.Syntax(at: i, what: "a parameter with a number: write ?") }
+        if self.dialect == Dialect.MySql && in_word(d) { fail SqlError.Syntax(at: i, what: "a parameter with a name right behind it: put a space between them") }
+        if self.count >= MOST_PARAMS { fail SqlError.TooBig(what: "more than {MOST_PARAMS} parameters") }
+        self.count += 1
+        self.i = i + 1
+        if !pg { return }
+        self.copy(i)
+        self.copied = i + 1
+        // `limit?` is two words, but `limit$1` would be one.
+        if i > 0 && in_word(self.at(i - 1)) { self.out.push(32) }
+        self.out.push(36)
+        fix digits = self.count.to_str().to_bytes()
+        loop k in 0..digits.len() { self.out.push(digits[k]) }
+        if in_word(d) { self.out.push(32) }
+    }
+
+    /// Skips a string or name from the quote at `i`; a doubled quote stands for one inside it. With
+    /// `slash`, a `\` before a quote is refused (MySQL).
+    fc quoted(mut self, i: int, slash: bool) ! SqlError {
+        fix q = self.at(i)
+        var j = i + 1
+        var slashes = 0
+        loop {
+            fix c = self.at(j)
+            if c < 0 { fail SqlError.Syntax(at: i, what: if q == 39 { "a text that does not end" } else { "a quoted name that does not end" }) }
+            if c == q {
+                if slash && slashes % 2 == 1 { fail SqlError.Syntax(at: j - 1, what: "a \\ in front of a quote, which some modes of MySQL read as the end: write the quote twice, or use a parameter,") }
+                if self.at(j + 1) != q {
+                    self.i = j + 1
+                    return
+                }
+                j += 2
+                slashes = 0
+                continue
+            }
+            slashes = if c == 92 { slashes + 1 } else { 0 }
+            j += 1
+        }
+    }
+
+    /// Skips a PostgreSQL `E'...'` string from its quote at `i`, where `\` escapes the next
+    /// byte. The string continues after whitespace and comments that contain a newline, still
+    /// as this kind. On the same line it doesn't: what follows is a separate string in which
+    /// `\` means nothing.
+    fc escaped(mut self, i: int) ! SqlError {
+        var j = i + 1
+        loop {
+            fix c = self.at(j)
+            if c < 0 { fail SqlError.Syntax(at: i, what: "a text that does not end") }
+            if c == 92 {
+                if self.at(j + 1) < 0 { fail SqlError.Syntax(at: i, what: "a text that does not end") }
+                j += 2
+                continue
+            }
+            j += 1
+            if c != 39 { continue }
+            if self.at(j) == 39 {
+                j += 1
+                continue
+            }
+            self.i = j
+            var k = j
+            var line = false
+            loop {
+                fix x = self.at(k)
+                if x == 32 || (x >= 9 && x <= 13) {
+                    line = line || x == 10 || x == 13
+                    k += 1
+                } else if x == 45 && self.at(k + 1) == 45 {
+                    loop self.at(k) >= 0 && self.at(k) != 10 && self.at(k) != 13 { k += 1 }
+                } else {
+                    break
+                }
+            }
+            if !line || self.at(k) != 39 { return }
+            j = k + 1
+        }
+    }
+
+    /// Skips to the end of the line; for PostgreSQL a CR ends it too.
+    fc line_comment(mut self, cr: bool) {
+        var j = self.i
+        loop self.at(j) >= 0 && self.at(j) != 10 && !(cr && self.at(j) == 13) { j += 1 }
+        self.i = j
+    }
+
+    /// Skips `/* ... */` from `i`. Only PostgreSQL nests them.
+    fc comment(mut self, i: int) ! SqlError {
+        fix c = self.at(i + 2)
+        if self.dialect == Dialect.MySql && (c == 33 || (c == 77 && self.at(i + 3) == 33)) {
+            fail SqlError.Syntax(at: i, what: "a comment that MySQL runs")
+        }
+        var depth = 1
+        var j = i + 2
+        loop depth > 0 {
+            fix x = self.at(j)
+            if x < 0 { fail SqlError.Syntax(at: i, what: "a comment that does not end") }
+            if x == 42 && self.at(j + 1) == 47 {
+                depth -= 1
+                j += 2
+            } else if x == 47 && self.at(j + 1) == 42 && self.dialect == Dialect.Postgres {
+                depth += 1
+                j += 2
+            } else {
+                j += 1
+            }
+        }
+        self.i = j
+    }
+
+    /// Handles a PostgreSQL `$` that isn't part of a word: `$tag$ ... $tag$`, or `$1`.
+    fc dollars(mut self, i: int) ! SqlError {
+        fix d = self.at(i + 1)
+        if d >= 48 && d <= 57 { fail SqlError.Syntax(at: i, what: "a parameter with a number: write ?") }
+        var t = i + 1
+        if starts_word(d) {
+            loop in_word(self.at(t)) && self.at(t) != 36 { t += 1 }
+        }
+        if self.at(t) != 36 {
+            self.i = i + 1
+            return
+        }
+        // The tag has no `$` between its two, so a comparison started at one position ends at the
+        // next `$`: linear in the length of the text.
+        fix size = t + 1 - i
+        var j = t + 1
+        loop {
+            fix x = self.at(j)
+            if x < 0 { fail SqlError.Syntax(at: i, what: "a text between dollars that does not end") }
+            if x == 36 {
+                var k = 1
+                loop k < size && self.at(j + k) == self.at(i + k) { k += 1 }
+                if k == size {
+                    self.i = j + size
+                    return
+                }
+            }
+            j += 1
+        }
+    }
+}
+
+/// A byte that starts a word: a letter, `_`, or part of a non-ASCII character, which all three
+/// databases treat as a letter.
+fc starts_word(c: int): bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c >= 128 }
+
+/// A byte that continues a word or a number.
+fc in_word(c: int): bool { starts_word(c) || (c >= 48 && c <= 57) || c == 36 }

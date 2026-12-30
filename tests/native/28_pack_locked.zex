@@ -1,0 +1,146 @@
+// The system won't take back stack memory that the program has locked. From then on the
+// runtime packs no stack, and the task keeps its own, even if part of it was already gone.
+// A whole program does this with `mlockall`, but few are allowed to; here a few tasks lock
+// one page of their own stack, which the system refuses in the same way. macOS does take
+// locked memory back, but refuses a stack containing a page nobody may write, so there it is
+// a page far below what the task uses.
+// The first 8 waits of these tasks may pack a stack, and none after them: when shuffling,
+// at most 8 are counted in a run (`packed` in the lines of ZEX_RT_COUNTS).
+import std.c.{c_int}
+import std.fs
+import std.net
+import std.proc
+import std.sync.{Atomic}
+import std.time
+
+const BEFORE: int = 8
+const HOLDERS: int = 4
+const AFTER: int = 40
+const ROUNDS: int = 8
+
+extern "C" {
+    fc mlock(at: usize, n: usize): c_int
+    fc munlock(at: usize, n: usize): c_int
+    fc mprotect(at: usize, n: usize, how: c_int): c_int
+}
+
+fc sum(xs: Slice<int>): int { var t = 0; loop x in xs { t += x }; t }
+
+/// Makes the system refuse the page at `at` from now on, or stops that.
+@if(build.os == "macos")
+fc keep(at: usize, on: bool): bool {
+    // SAFETY: the page is far below what the task uses until it is restored (PROT_READ is 1)
+    unsafe { mprotect(at, 16384, if on { 1 } else { 3 }) } == 0
+}
+
+@if(build.os != "macos")
+fc keep(at: usize, on: bool): bool {
+    // SAFETY: a locked page can be used as before
+    unsafe { if on { mlock(at, 1) } else { munlock(at, 1) } } == 0
+}
+
+/// A page at least 60 KB below `room` in the stack; the waiting frames take less than 20.
+/// Computed from the address, because an array in a called function may end up in the
+/// caller's frame.
+@if(build.os == "macos")
+fc place(room: Slice<u8>): usize { (room.ptr().addr() - 80000) / 16384 * 16384 }
+
+/// A page in `room`, with the waiting frames below it.
+@if(build.os != "macos")
+fc place(room: Slice<u8>): usize { room.slice(room.len() - 100, room.len()).ptr().addr() }
+
+/// Waits for a byte a few calls deep, with values in each frame.
+fc deep(n: int, mut c: net.Conn, i: int, there: shared Atomic<int>): int! {
+    var room: [int; 200] = [i + n + 1; 200]
+    room[n] = 1000
+    if n > 0 {
+        fix got = try deep(n - 1, mut c, i, there)
+        if sum(room[..]) != 199 * (i + n + 1) + 1000 { fail error("task {i} lost level {n}") }
+        return got
+    }
+    var b: [u8; 8] = [7; 8]
+    there.add(1)
+    try c.read_exact(mut b[3..4])
+    if b[2] + b[4] != 14 || sum(room[..]) != 199 * (i + 1) + 1000 { fail error("task {i} lost level 0") }
+    b[3].to_int()
+}
+
+fc plain(own conn: net.Conn, i: int, times: int, there: shared Atomic<int>): int! {
+    var c = own conn
+    var got = 0
+    loop _ in 0..times { got += try deep(3, mut c, i, there) }
+    got
+}
+
+fc holder(own conn: net.Conn, i: int, times: int, there: shared Atomic<int>): int! {
+    var c = own conn
+    var room: [u8; 20000] = [3; 20000]
+    fix at = place(room[..])
+    // Nothing would be tested then, so it's an error.
+    if !keep(at, true) { fail error("the system refuses to lock a page of the stack") }
+    defer { if !keep(at, false) { print("the page stays locked") } }
+    var got = 0
+    loop _ in 0..times { got += try deep(3, mut c, i, there) }
+    var all = 0
+    loop x in room { all += x.to_int() }
+    if all != 60000 { fail error("task {i} lost its room") }
+    got
+}
+
+fc until(there: shared Atomic<int>, n: int) {
+    loop { if there.load() == n { break }; time.sleep(50us) }
+    // By then most of them rest, and a round or two has gone by.
+    time.sleep(1ms)
+}
+
+fc wake(mut fars: [net.Conn], byte: int) ! {
+    fix b: [u8; 1] = [byte.to_u8()]
+    loop f in mut fars { try f.write_all(b[..]) }
+}
+
+fc main() ! {
+    // The runtime starts with the first task; 28_pack_early has a connection from before.
+    try (spawn { }).wait()
+    fix l = try net.listen("unix:{fs.temp_dir()}/zex-pack-{proc.id()}.sock")
+    fix there = shared Atomic(0)
+    var (fars, holds, last): ([net.Conn], [net.Conn], [net.Conn]) = ([], [], [])
+    var (ts, hs): ([Task<int>], [Task<int>]) = ([], [])
+    loop i in 0..BEFORE {
+        fix c = try net.connect(l.addr(), timeout: 5s)
+        fars.push(try l.accept())
+        ts.push(spawn plain(own c, i, 1, there))
+    }
+    var n = BEFORE
+    until(there, n)
+    try wake(mut fars, 1)
+    var before = 0
+    loop t in own ts { before += try t.wait() }
+    loop i in 0..HOLDERS {
+        fix c = try net.connect(l.addr(), timeout: 5s)
+        holds.push(try l.accept())
+        hs.push(spawn holder(own c, i, ROUNDS + 1, there))
+    }
+    loop r in 0..ROUNDS {
+        n += HOLDERS
+        until(there, n)
+        try wake(mut holds, r)
+    }
+    n += HOLDERS
+    ts = []
+    loop i in 0..AFTER {
+        fix c = try net.connect(l.addr(), timeout: 5s)
+        last.push(try l.accept())
+        ts.push(spawn plain(own c, i, ROUNDS, there))
+    }
+    loop r in 0..ROUNDS {
+        n += AFTER
+        until(there, n)
+        try wake(mut last, r + 1)
+    }
+    var after = 0
+    loop t in own ts { after += try t.wait() }
+    try wake(mut holds, 9)
+    var held = 0
+    loop t in own hs { held += try t.wait() }
+    print("before {before}, held {held}, after {after}")
+}

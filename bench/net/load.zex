@@ -1,0 +1,68 @@
+// Load for an echo server: `load <address> <connections> <seconds>`. Every connection
+// sends 64 bytes, waits until they are back, compares them, and begins again.
+import std.env
+import std.net
+import std.sync.{Atomic}
+import std.time
+
+extern "C" { fc zx_steady_ns(): int }
+/// Milliseconds of a clock that nobody sets: `time.now_ms` is the time of day, and the
+/// system may move it while the program runs.
+fc now_ms(): int {
+    // AN TOÀN VÌ: reads a clock
+    unsafe { zx_steady_ns() / 1_000_000 }
+}
+
+const SIZE: int = 64
+
+fc one(addr: str, i: int, until: int, gate: Channel<int>, open: Atomic<int>, trips: Atomic<int>) ! {
+    var c = try connected(addr, gate)
+    open.add(1)
+    c.set_read_timeout(30s)
+    c.set_write_timeout(30s)
+    var out: [u8; 64] = [0; 64]
+    var back: [u8; 64] = [0; 64]
+    var k = i
+    loop now_ms() < until {
+        loop j in 0..SIZE { out[j] = ((k * 31 + j) & 255).to_u8() }
+        try c.write_all(out[..])
+        try c.read_exact(mut back[..])
+        loop j in 0..SIZE { if out[j] != back[j] { fail error("connection {i} got other bytes") } }
+        k += 1
+        trips.add(1)
+    }
+    try c.close()
+}
+
+/// Not all at the same time: the queue of the system for new ones is short.
+fc connected(addr: str, gate: Channel<int>): net.Conn! {
+    try gate.send(0)
+    defer gate.recv()
+    net.connect(addr, timeout: 30s)
+}
+
+fc main() ! {
+    fix a = env.args()
+    if a.len() != 3 { fail error("load <address> <connections> <seconds>") }
+    fix n = try a[1].to_int()
+    fix seconds = try a[2].to_int()
+    fix addr = a[0]
+    fix gate = Channel<int>(capacity: 64)
+    fix open = Atomic(0)
+    fix trips = Atomic(0)
+    fix failed = Atomic(0)
+    fix from = now_ms()
+    fix until = from + seconds * 1000
+    group {
+        loop i in 0..n {
+            spawn {
+                one(addr, i, until, gate, open, trips) else {
+                    if failed.add(1) < 5 { eprint(err.message()) }
+                }
+            }
+        }
+    }
+    fix ms = now_ms() - from
+    print("{open.load()} of {n} connections, {failed.load()} failed, {trips.load()} round trips in {ms} ms: {trips.load() * 1000 / ms.max(1)} per s")
+    if failed.load() > 0 || open.load() != n { fail error("not without errors") }
+}

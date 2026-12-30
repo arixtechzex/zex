@@ -1,0 +1,478 @@
+// Jobs, their results, and what they inherit, while task P that started them waits to read.
+//
+// Each cell: task P makes a value, gives it to Q, and waits to read from a connection, so
+// its stack may be packed (28_pack_cancel). Meanwhile Q uses the value and lets go of it, and
+// only then wakes P, which goes on with what it has. Q is a task or a thread, and either P
+// keeps a handle of its own or Q has the last one, unless the value moves. No `group`: it would pin the stack.
+// Each cell's name goes to stderr before it begins; `<program> <cell>` runs one alone,
+// and `<program> list` names them all.
+import std.env
+import std.fs
+import std.net
+import std.proc
+import std.rt.{TaskLocal}
+import std.rt
+import std.sync.{Atomic}
+import std.thread
+import std.time
+
+/// Waits for the one byte with which Q wakes P.
+fc rest(mut c: net.Conn) {
+    var b: [u8; 1] = [0]
+    c.read_exact(mut b[..]) else { print("not woken: {err.message()}") }
+}
+
+fc wake(own far: net.Conn) {
+    var f = own far
+    f.write_str("!") else { print("cannot wake: {err.message()}") }
+}
+
+/// Long enough that P most likely waits.
+fc nap() { time.sleep(2ms) }
+
+type Q {
+    | OfTask(t: Task<str>)
+    | OfThread(t: thread.Thread<str>)
+
+    /// Q's result, once it has ended.
+    fc end(own self): str {
+        match own self {
+            OfTask(t) -> t.wait() else { "failed: {err.message()}" }
+            OfThread(t) -> t.join() else { "failed: {err.message()}" }
+        }
+    }
+}
+
+/// One value in a list. `own v` copies a handle such as `shared T`, and the old one lives
+/// until its block ends; taken out of a list, it is gone after the call that receives it.
+fc hold<T>(own v: T): [T] { var l: [T] = []; l.push(own v); l }
+
+/// Uses the value while P waits, drops it, and wakes P. `left`: how many are alive then.
+fc q<T: Send>(own held: [T], own far: net.Conn, alive: shared Atomic<int>, use: fc(own T): str): str {
+    var h = own held
+    nap()
+    fix said = "{use(h.remove(0))}, left {alive.load()}"
+    wake(own far)
+    said
+}
+
+/// Counts live instances.
+type Tok: Drop {
+    n: int
+    alive: shared Atomic<int>
+    fc drop(mut self) { self.alive.sub(1) }
+}
+
+fc tok(n: int, alive: shared Atomic<int>): Tok { alive.add(1); Tok(n: n, alive: alive) }
+
+/// Wakes P when it is dropped, even after a panic. Declared first, so it goes last.
+type Waker: Drop {
+    far: net.Conn
+    fc drop(mut self) { self.far.write_str("!") else { print("cannot wake: {err.message()}") } }
+}
+
+/// Wakes P when nobody is left.
+fc when_gone(own far: net.Conn, alive: shared Atomic<int>) {
+    nap()
+    loop alive.load() > 0 { time.sleep(100us) }
+    wake(own far)
+}
+
+static REQUEST: TaskLocal<str> = TaskLocal()
+static HELD: TaskLocal<Both> = TaskLocal()
+
+/// A value that is cloned for each `get`.
+type Both: Clone {
+    names: [str]
+    tok: Tok
+    fc clone(self): Both { Both(names: self.names.clone(), tok: tok(self.tok.n, self.tok.alive)) }
+}
+
+fc held(): str {
+    fix b = HELD.get() else return "none"
+    "{b.names.join("+")} {b.tok.n}"
+}
+
+fc gives(own far: net.Conn, alive: shared Atomic<int>): [Tok] {
+    fix _w = Waker(far: own far)
+    nap()
+    [tok(1, alive), tok(2, alive)]
+}
+
+fc p_result_that_P_takes(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        if th {
+            fix t = thread.spawn(own fc() { gives(own far, alive) })
+            rest(mut w)
+            fix xs = t.join() else []
+            all = "{xs.len()} {alive.load()}"
+        } else {
+            fix t = spawn gives(own far, alive)
+            rest(mut w)
+            fix xs = t.wait() else []
+            all = "{xs.len()} {alive.load()}"
+        }
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc hears_of(own t: Task<[Tok]>, own far: net.Conn): str {
+    nap()
+    fix said = result_of(own t)
+    wake(own far)
+    said
+}
+
+fc result_of(own t: Task<[Tok]>): str { fix xs = t.wait() else []; "{xs.len()} {xs[0].alive.load()}" }
+
+// P started the job; Q waits for it and keeps its result.
+fc p_task_that_Q_waits_for(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix list = ["a{alive.load()}", "b"]
+        fix t = spawn { nap(); nap(); [tok(list.len(), alive)] }
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { hears_of(own t, own far) }))
+        } else {
+            Q.OfTask(t: spawn { hears_of(own t, own far) })
+        }
+        rest(mut w)
+        all = q.end()
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc joins(own t: thread.Thread<[Tok]>, own far: net.Conn): str {
+    nap()
+    fix said = joined(own t)
+    wake(own far)
+    said
+}
+
+fc joined(own t: thread.Thread<[Tok]>): str { fix xs = t.join() else []; "{xs.len()} {xs[0].alive.load()}" }
+
+fc p_thread_that_Q_waits_for(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix list = ["a{alive.load()}", "b"]
+        fix t = thread.spawn(own fc() { nap(); nap(); [tok(list.len(), alive)] })
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { joins(own t, own far) }))
+        } else {
+            Q.OfTask(t: spawn { joins(own t, own far) })
+        }
+        rest(mut w)
+        all = q.end()
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc alone(own t: Tok, own far: net.Conn, said: shared Atomic<int>) { nap(); said.store(t.n); goes(own t); wake(own far) }
+fc goes(own _t: Tok) { }
+
+// P lets go of the handle at once.
+fc p_job_without_a_handle(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (said, t) = (shared Atomic(0), tok(6, alive))
+        if th { fix _t = thread.spawn(own fc() { alone(own t, own far, said) }) } else { fix _t = spawn alone(own t, own far, said) }
+        rest(mut w)
+        all = "{said.load()} {alive.load()}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc breaks(own t: Tok, own far: net.Conn): str {
+    fix _w = Waker(far: own far)
+    nap()
+    fix mine = own t
+    fix xs = [mine.n]
+    "{xs[xs.len() + mine.n]}"
+}
+
+fc p_job_that_panics(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix t = tok(1, alive)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { breaks(own t, own far) }))
+        } else {
+            Q.OfTask(t: spawn { breaks(own t, own far) })
+        }
+        rest(mut w)
+        fix left = alive.load()
+        fix said = q.end()
+        all = "{said.starts_with("failed: ")} {left}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+type Odd: Error { name: str; n: int; fc message(self): str { "{self.name} is {self.n}" } }
+
+fc fails(own t: Tok, own far: net.Conn): str! {
+    fix _w = Waker(far: own far)
+    nap()
+    fix mine = own t
+    if mine.n > 0 { fail Odd(name: "the job", n: mine.n) }
+    "fine"
+}
+
+fc p_job_that_fails(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix t = tok(3, alive)
+        if th {
+            fix h = thread.spawn(own fc() { fails(own t, own far) })
+            rest(mut w)
+            all = h.join() else err.message()
+        } else {
+            fix h = spawn fails(own t, own far)
+            rest(mut w)
+            all = h.wait() else err.message()
+        }
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc sleeps(own t: Tok, begun: shared Atomic<int>): str { begun.store(1); time.sleep(1h); "awake {t.n}" }
+
+// Only a task can be cancelled, so both kinds of Q do the same here.
+fc p_job_that_is_cancelled(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (t, begun) = (tok(1, alive), shared Atomic(0))
+        fix h = spawn sleeps(own t, begun)
+        loop begun.load() == 0 { time.sleep(100us) }
+        h.cancel()
+        fix helper = spawn when_gone(own far, alive)
+        rest(mut w)
+        all = h.wait() else err.message()
+        helper.wait() else { }
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc end_of(own _t: [Tok]) { }
+
+// What the job's closure captured comes from P, and goes with the job.
+fc p_closure(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (name, list, toks, map) = ("name {alive.load()}", ["x", "y"], [tok(1, alive), tok(2, alive)], {"one": [1]})
+        fix many = shared ["s{alive.load()}"]
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() {
+                nap()
+                fix inner = fc(i: int): str { "{name} {list[i]} {toks.len()} {map["one"].len()}" }
+                fix said = inner(1)
+                fix mine = own toks
+                fix end = "{said} {many[0]} {mine[1].n}"
+                end_of(own mine)
+                wake(own far)
+                end
+            }))
+        } else {
+            Q.OfTask(t: spawn {
+                nap()
+                fix inner = fc(i: int): str { "{name} {list[i]} {toks.len()} {map["one"].len()}" }
+                fix said = inner(1)
+                fix mine = own toks
+                fix end = "{said} {many[0]} {mine[1].n}"
+                end_of(own mine)
+                wake(own far)
+                end
+            })
+        }
+        rest(mut w)
+        fix left = alive.load()
+        all = "{q.end()} {many[0]} {left}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc asks(own far: net.Conn): str {
+    nap()
+    fix inner = spawn { "{REQUEST.get() else "-"} {held()}" }
+    fix said = "{REQUEST.get() else "-"} {held()}, {inner.wait() else "?"}"
+    wake(own far)
+    said
+}
+
+// P waits inside `run`, and Q reads what it inherited.
+fc p_task_local(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        var fars = hold(own far)
+        all = REQUEST.run("request {alive.load()}", fc() {
+            HELD.run(Both(names: ["a", "b"], tok: tok(5, alive)), fc() {
+                fix far = fars.remove(0)
+                fix q = if th {
+                    Q.OfThread(t: thread.spawn(own fc() { asks(own far) }))
+                } else {
+                    Q.OfTask(t: spawn { asks(own far) })
+                }
+                rest(mut w)
+                "{q.end()}, {REQUEST.get() else "-"} {held()} {alive.load()}"
+            })
+        })
+        all = "{all}, {REQUEST.get() else "-"}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc asks_last(own far: net.Conn, alive: shared Atomic<int>): str {
+    nap()
+    fix said = "{REQUEST.get() else "-"} {held()} {alive.load()}"
+    fix other = REQUEST.run("own", fc() { REQUEST.get() else "-" })
+    wake(own far)
+    "{said}, {other}"
+}
+
+// Q alone has the values: P has left `run`.
+fc p_task_local_after_its_run(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        var fars = hold(own far)
+        fix q = REQUEST.run("request {alive.load()}", fc() {
+            HELD.run(Both(names: ["a", "b"], tok: tok(5, alive)), fc() {
+                fix far = fars.remove(0)
+                fix q = if th {
+                    Q.OfThread(t: thread.spawn(own fc() { asks_last(own far, alive) }))
+                } else {
+                    Q.OfTask(t: spawn { asks_last(own far, alive) })
+                }
+                q
+            })
+        })
+        rest(mut w)
+        all = "{q.end()}, {held()}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc asks_within(own far: net.Conn): str { nap(); fix said = REQUEST.get() else "-"; wake(own far); said }
+
+fc p_task_local_of_a_run_within(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        var fars = hold(own far)
+        all = REQUEST.run("outer", fc() {
+            fix q = REQUEST.run("inner {alive.load()}", fc() {
+                fix far = fars.remove(0)
+                fix q = if th {
+                    Q.OfThread(t: thread.spawn(own fc() { asks_within(own far) }))
+                } else {
+                    Q.OfTask(t: spawn { asks_within(own far) })
+                }
+                q
+            })
+            rest(mut w)
+            "{q.end()} {REQUEST.get() else "-"}"
+        })
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc blocks(own v: [str], own far: net.Conn): str {
+    nap()
+    fix said = rt.blocking(fc() { v.join("+") })
+    wake(own far)
+    said
+}
+
+fc p_blocking(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix v = ["a{alive.load()}", "b"]
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { blocks(own v, own far) }))
+        } else {
+            Q.OfTask(t: spawn { blocks(own v, own far) })
+        }
+        rest(mut w)
+        all = q.end()
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc run(cell: int, own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    match cell {
+        0 -> p_result_that_P_takes(own c, own far, th, last)
+        1 -> p_task_that_Q_waits_for(own c, own far, th, last)
+        2 -> p_thread_that_Q_waits_for(own c, own far, th, last)
+        3 -> p_job_without_a_handle(own c, own far, th, last)
+        4 -> p_job_that_panics(own c, own far, th, last)
+        5 -> p_job_that_fails(own c, own far, th, last)
+        6 -> p_job_that_is_cancelled(own c, own far, th, last)
+        7 -> p_closure(own c, own far, th, last)
+        8 -> p_task_local(own c, own far, th, last)
+        9 -> p_task_local_after_its_run(own c, own far, th, last)
+        10 -> p_task_local_of_a_run_within(own c, own far, th, last)
+        11 -> p_blocking(own c, own far, th, last)
+        _ -> "no such cell"
+    }
+}
+
+fc main() ! {
+    fix only = env.args()
+    fix l = try net.listen("unix:{fs.temp_dir()}/zex-m-{proc.id()}.sock")
+    try (spawn { }).wait()
+    // `true`: who drops last can't vary, so there is one run per kind of Q.
+    fix cells = [
+        ("result that P takes", true),
+        ("task that Q waits for", true),
+        ("thread that Q waits for", true),
+        ("job without a handle", true),
+        ("job that panics", true),
+        ("job that fails", true),
+        ("job that is cancelled", true),
+        ("closure", true),
+        ("task local", true),
+        ("task local after its run", true),
+        ("task local of a run within", true),
+        ("blocking", true),
+    ]
+    loop cell in 0..cells.len() {
+        fix (short, once) = cells[cell]
+        loop way in 0..(if once { 2 } else { 4 }) {
+            fix (th, last) = (way % 2 == 1, way >= 2)
+            fix end = if once { "" } else if last { ", Q last" } else { ", P last" }
+            fix name = "{short}, {if th { "thread" } else { "task" }}{end}"
+            if !only.is_empty() && only[0] == "list" {
+                print(name)
+                continue
+            }
+            if !only.is_empty() && only[0] != short && only[0] != name { continue }
+            eprint(name)
+            fix c = try net.connect(l.addr(), timeout: 5s)
+            fix far = try l.accept()
+            fix p = spawn run(cell, own c, own far, th, last)
+            print("{name}: {p.wait() else err.message()}")
+        }
+    }
+}

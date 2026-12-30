@@ -1,0 +1,113 @@
+// Small messages at many moments, including just while the reader's stack is being
+// packed. A checksum and counts in the reader's frame live across all reads.
+import std.fs
+import std.net
+import std.proc
+import std.rt
+import std.time
+
+const MESSAGES: int = 200
+const PAIRS: int = 4
+
+fc pair(l: net.Listener, addr: str): (net.Conn, net.Conn)! {
+    fix a = try net.connect(addr, timeout: 5s)
+    fix b = try l.accept()
+    (own a, own b)
+}
+
+/// The next value of an order-dependent checksum.
+fc add(h: int, b: u8): int { (h * 31 + b.to_int() + 1) % 1_000_000_007 }
+
+fc pause(i: int) {
+    match i % 7 {
+        0 -> time.sleep(1us * (i % 5 * 40))
+        2 | 5 -> rt.yield_now()
+        _ -> { }
+    }
+}
+
+fc send(own conn: net.Conn, seed: int): (int, int)! {
+    var c = own conn
+    var h = 7
+    var n = 0
+    var b: [u8; 64] = [0; 64]
+    loop i in 0..MESSAGES {
+        fix size = 1 + (i * 37 + seed) % 64
+        loop k in 0..size {
+            b[k] = ((i * 7 + k * 3 + seed) % 251).to_u8()
+            h = add(h, b[k])
+        }
+        n += size
+        try c.write_all(b[0..size])
+        pause(i + seed)
+    }
+    try c.close()
+    (h, n)
+}
+
+fc receive(own conn: net.Conn): (int, int)! {
+    var c = own conn
+    c.set_read_timeout(10s)
+    var h = 7
+    var counts: [int; 16] = [0; 16]
+    var ring: [u8; 256] = [0; 256]
+    var at = 0
+    loop {
+        fix n = try c.read(mut ring[at..at + 50])
+        if n == 0 { break }
+        loop k in at..at + n { h = add(h, ring[k]); counts[k % 16] += 1 }
+        // What earlier reads left in the buffer must stay as well.
+        at = (at + n) % 200
+    }
+    var n = 0
+    loop k in counts { n += k }
+    (h, n)
+}
+
+/// Both ends wait for each other in turns.
+fc ping(own conn: net.Conn, first: bool): int! {
+    var c = own conn
+    c.set_read_timeout(10s)
+    var all: [int; 4] = [0; 4]
+    var b: [u8; 4] = [1; 4]
+    if first { try c.write_all(b[..]) }
+    loop i in 0..200 {
+        try c.read_exact(mut b[..])
+        all[i % 4] += b[i % 4].to_int()
+        b[(i + 1) % 4] = (i % 100).to_u8()
+        // Nobody reads the last one.
+        if !(first && i == 199) { try c.write_all(b[..]) }
+    }
+    all[0] + all[1] + all[2] + all[3]
+}
+
+fc over(l: net.Listener, addr: str, what: str) ! {
+    var from: [Task<(int, int)>] = []
+    var to: [Task<(int, int)>] = []
+    loop i in 0..PAIRS {
+        fix (a, b) = try pair(l, addr)
+        to.push(spawn receive(own b))
+        from.push(spawn send(own a, i))
+    }
+    var bytes = 0
+    var same = 0
+    loop _ in 0..PAIRS {
+        fix (h, n) = try from.remove(0).wait()
+        fix (h2, n2) = try to.remove(0).wait()
+        if h == h2 && n == n2 { same += 1 }
+        bytes += n2
+    }
+    print("{what}: {same} of {PAIRS}, {bytes} bytes")
+    fix (a, b) = try pair(l, addr)
+    fix x = spawn ping(own a, true)
+    fix y = spawn ping(own b, false)
+    print("{what}: ping {try x.wait()} {try y.wait()}")
+}
+
+fc main() ! {
+    fix l = try net.listen("127.0.0.1:0")
+    try over(l, l.addr(), "tcp")
+    fix path = "unix:{fs.temp_dir()}/zex-pack-{proc.id()}.sock"
+    fix u = try net.listen(path)
+    try over(u, path, "unix")
+}

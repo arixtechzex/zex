@@ -1,0 +1,94 @@
+// The stamp of an output directory, and its copy in `ZEX_HOME/targets`. Port of `stamp_copy` to
+// `trim_targets` in zex_build's `lib.rs`.
+
+import app.paths
+import app.sys
+import app.trust
+
+/// The file in the output directory proving that zex created its contents for this user: 32
+/// random bytes. `ZEX_HOME/targets` keeps a copy, along with the directory's device and inode at
+/// the time it was stamped, so that a `target/` that was removed and comes back as a copy is not
+/// accepted.
+pub const STAMP: str = ".zex-stamp"
+
+/// A directory's device and inode, as stored with the copy of its stamp, and its creation time in
+/// nanoseconds. ext4 gives the inode of a removed directory to the next one created, so a copy
+/// put in its place could have the same inode. If the file system doesn't know the time, it is
+/// `-`.
+pub fc dir_id(p: str): str? {
+    fix m = sys.link_metadata(p) else { return none }
+    if !m.is_dir() { return none }
+    fix born = sys.born(p)
+    if born == none { "{m.dev} {m.ino} -" } else { "{m.dev} {m.ino} {born}" }
+}
+
+/// The contents of a file in `ZEX_HOME/targets`: the stamp, the directory's `dir_id` on a line, and
+/// the directory.
+pub type Copied {
+    pub stamp: bytes
+    pub id: str
+    /// The bytes of its path.
+    pub at: bytes
+}
+
+/// What `ZEX_HOME/targets` stores about the stamp of `real`. Includes the path, so that copies for
+/// removed directories can be found (`trim_targets`).
+pub fc stamp_copy(stamp: bytes, id: str, real: str): bytes {
+    sys.joined([stamp, "{id}\n".to_bytes(), sys.raw(real)])
+}
+
+pub fc read_copy(b: bytes): Copied? {
+    if b.len() < 32 { return none }
+    var end = 32
+    loop end < b.len() && b[end] != 10 { end += 1 }
+    if end == b.len() { return none }
+    fix id = b.slice(32, end).to_str() else { return none }
+    Copied(stamp: b.slice(0, 32), id: id, at: b.slice(end + 1, b.len()))
+}
+
+/// Whether a copy in `ZEX_HOME/targets` belongs to a directory that still exists, is the same one,
+/// and has that stamp.
+fc still_stamped(b: bytes): bool {
+    fix c = read_copy(b) else { return false }
+    fix at = sys.path_of(c.at)
+    fix here = trust.read_trusted(paths.join(at, STAMP)) else { return false }
+    fix id = dir_id(at) else { return false }
+    here == c.stamp && id == c.id
+}
+
+/// Removes the copies in `targets` whose directory is gone or has another stamp. Otherwise
+/// `ZEX_HOME/targets` would grow with every project and every `zex clean`. Runs when
+/// `ZEX_HOME/build` is trimmed and when a stamp is created. A copy that another zex rewrites at the
+/// same time stays. Removing one too early costs one full rebuild of its `target/`.
+pub fc trim_targets(targets: str) {
+    fix names = sys.list(targets) else { return }
+    loop name in names {
+        // Only remove our own, whatever else is there.
+        if !is_hash(name) { continue }
+        fix p = paths.join(targets, name)
+        fix b = trust.read_trusted(p) else { continue }
+        if still_stamped(b) { continue }
+        fix again = trust.read_trusted(p) else { continue }
+        if again == b { sys.remove(p) else {} }
+    }
+}
+
+/// 64 hexadecimal digits.
+pub fc is_hash(name: str): bool {
+    fix b = name.to_bytes()
+    if b.len() != 64 { return false }
+    loop i in 0..64 {
+        match b[i].to_int() {
+            48..=57 | 65..=70 | 97..=102 -> {}
+            _ -> { return false }
+        }
+    }
+    true
+}
+
+test "the copy of a stamp" {
+    fix stamp = "0123456789abcdef0123456789abcde\n".to_bytes()
+    fix c = read_copy(stamp_copy(stamp, "1 2 3", "/a b\nc")) else panic("it is one")
+    assert(c.stamp == stamp && c.id == "1 2 3" && c.at == "/a b\nc".to_bytes())
+    assert(read_copy(stamp) == none && read_copy("x".to_bytes()) == none)
+}

@@ -1,0 +1,225 @@
+// Text in HTML (spec §37.4): `escape` makes text safe to put into a page, and `unescape` decodes
+// character references as the HTML standard describes (§13.2.5.72 to §13.2.5.80, the character
+// reference states).
+//
+// Where the result of `escape` is safe, whoever wrote the text:
+// - the content of an element: `<p>HERE</p>`;
+// - the value of a quoted attribute, single or double: `title="HERE"`. JSON for
+//   a `data-` attribute needs it too, since `json.encode` leaves `"` alone, even
+//   with `html: true`.
+// Where it is NOT safe, because references aren't decoded there, or because the decoded value is
+// then interpreted again as something else:
+// - in `<script>` and `<style>`; for data in a script use
+//   `json.encode(value, html: true)`;
+// - in `on...` attributes and in `style`, whose value is code, and in `srcdoc`, whose
+//   value is a page: text in it has to be escaped twice, once for that page and once
+//   for the attribute;
+// - as a URL or the START of one (`href`, `src`, `action`, `formaction` and
+//   others): `javascript:alert(1)//` has nothing to escape, whatever comes after it.
+//   Parse the whole URL with `url.parse`, allow only the schemes `http` and `https`,
+//   then escape it. A URL without a scheme gives `""`; `//evil.example/x` is one, and
+//   it leads to another host;
+// - in an unquoted attribute, where a space ends the value;
+// - as the name of an element or attribute, and in a comment.
+//
+// There is no template engine that escapes automatically yet; this module is for
+// pages assembled by hand.
+//
+// Invariants:
+// - The output of `escape` has no `<`, `>`, `"` or `'`, and every `&` in it starts one of the
+//   five references it writes. So the text can neither open a tag nor end a quoted value.
+// - `unescape` reads each `&` once and never rescans its output: `&amp;lt;` gives `&lt;`.
+// - Without `keep`, a reference that a browser would decode is never silently passed over.
+// - `unescape(escape(s))` is `s`, and `unescape` never makes text longer.
+
+import alloc.list
+
+/// What `unescape` can't decode.
+pub type HtmlError: Error {
+    /// The `&` at `at` (counted from 0) starts a named reference that isn't one of the six known
+    /// ones, or is missing its `;`.
+    | Unknown(at: int)
+
+    pub fc message(self): str {
+        match self {
+            Unknown(i) -> "html: the & at {i} starts a character reference that is not known"
+        }
+    }
+}
+
+/// Escapes `&`, `<`, `>`, `"` and `'` in `s` as `&amp;`, `&lt;`, `&gt;`, `&quot;`
+/// and `&#x27;`. One function covers both places where the result is safe, so you
+/// can't pick the wrong one; the top of this module lists them, and the places
+/// where it isn't. All other characters are kept, control characters included; a
+/// browser reads U+0000 as nothing or as U+FFFD, and CR as LF. The result is at
+/// most 6 times as long as `s`.
+pub fc escape(s: str): str {
+    fix b = s.to_bytes()
+    var out = list.with_room<u8>(b.len())
+    loop i in 0..b.len() {
+        match b[i].to_int() {
+            38 -> list.append_str(mut out, "&amp;")
+            60 -> list.append_str(mut out, "&lt;")
+            62 -> list.append_str(mut out, "&gt;")
+            34 -> list.append_str(mut out, "&quot;")
+            39 -> list.append_str(mut out, "&#x27;")
+            _ -> out.push(b[i])
+        }
+    }
+    text_of(own out)
+}
+
+/// Decodes the character references in `s`, the content of an element or the value of an
+/// attribute. It understands:
+/// - numeric references, `&#233;` and `&#xE9;`, the way a browser does: the `;` may be missing;
+///   0, surrogate halves and numbers past U+10FFFF become U+FFFD; and 128 to 159 are the
+///   characters of windows-1252;
+/// - `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;` and `&nbsp;`, in lowercase
+///   and with their `;`.
+///
+/// The standard has over 2000 more names, and some of them, `&lt` included, work
+/// without a `;`. This module doesn't know them. So a `&` before a letter that doesn't
+/// start one of the six is an error: text that still contains `&colon;` isn't what a
+/// browser shows, and a filter looking for `javascript:` in it would be fooled. With
+/// `keep` such a reference stays in the text unchanged; use that only if nothing
+/// depends on the text. Any other `&` (before a space, a digit, the end) is just a
+/// `&`, as in a browser.
+///
+/// The result is never longer than `s`, and `unescape(escape(s))` is `s`.
+/// The result isn't HTML: escape it again before it goes into a page.
+/// Tags are ignored.
+pub fc unescape(s: str, keep: bool = false): str ! HtmlError {
+    fix b = s.to_bytes()
+    fix n = b.len()
+    var out = list.with_room<u8>(n)
+    var i = 0
+    loop i < n {
+        if b[i].to_int() != 38 {
+            out.push(b[i])
+            i += 1
+            continue
+        }
+        fix c = at(b, i + 1)
+        if c == 35 {
+            fix end = numeric(b, i + 2, mut out)
+            if end > 0 {
+                i = end
+                continue
+            }
+        } else if is_letter(c) {
+            fix end = named(b, i + 1, mut out)
+            if end > 0 {
+                i = end
+                continue
+            }
+            if !keep { fail HtmlError.Unknown(at: i) }
+        }
+        out.push(b[i])
+        i += 1
+    }
+    text_of(own out)
+}
+
+// ------------------------------------------------------------ inside
+
+/// The byte at `i`, or -1 past the end.
+fc at(b: bytes, i: int): int { if i < b.len() { b[i].to_int() } else { -1 } }
+
+fc is_letter(c: int): bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+/// Reads the number of `&#...` from `from`, after the `#`, and adds its character to `out`. Returns
+/// the position after it, or 0 if there is no digit.
+fc numeric(b: bytes, from: int, mut out: [u8]): int {
+    fix x = at(b, from)
+    fix base = if x == 120 || x == 88 { 16 } else { 10 }
+    fix start = if base == 16 { from + 1 } else { from }
+    var i = start
+    var v = 0
+    loop {
+        fix d = digit(at(b, i), base)
+        if d < 0 { break }
+        // All numbers past the last character are treated alike.
+        if v <= 0x10FFFF { v = v * base + d }
+        i += 1
+    }
+    if i == start { return 0 }
+    push_char(mut out, character(v))
+    if at(b, i) == 59 { i + 1 } else { i }
+}
+
+/// The value of a digit, or -1.
+fc digit(c: int, base: int): int {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if base == 16 {
+        if c >= 97 && c <= 102 { return c - 87 }
+        if c >= 65 && c <= 70 { return c - 55 }
+    }
+    -1
+}
+
+/// What 0x80 to 0x9F stand for in a numeric reference (HTML §13.2.5.80); 0 means
+/// the number itself.
+const WINDOWS: [int; 32] = [
+    0x20AC, 0, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017D, 0,
+    0, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0, 0x017E, 0x0178,
+]
+
+/// The code point that a reference with number `v` stands for.
+fc character(v: int): int {
+    if v == 0 || v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF) { return 0xFFFD }
+    if v >= 0x80 && v <= 0x9F {
+        fix w = WINDOWS[v - 0x80]
+        return if w == 0 { v } else { w }
+    }
+    v
+}
+
+/// Reads the name of `&name;` from `from` and adds its character to `out`. Returns the position
+/// after it, or 0 if it isn't one of the six.
+fc named(b: bytes, from: int, mut out: [u8]): int {
+    if is_at(b, from, "amp;") {
+        out.push(38)
+        return from + 4
+    }
+    if is_at(b, from, "lt;") {
+        out.push(60)
+        return from + 3
+    }
+    if is_at(b, from, "gt;") {
+        out.push(62)
+        return from + 3
+    }
+    if is_at(b, from, "quot;") {
+        out.push(34)
+        return from + 5
+    }
+    if is_at(b, from, "apos;") {
+        out.push(39)
+        return from + 5
+    }
+    if is_at(b, from, "nbsp;") {
+        push_char(mut out, 0xA0)
+        return from + 5
+    }
+    0
+}
+
+fc is_at(b: bytes, from: int, name: str): bool {
+    fix m = name.to_bytes()
+    if b.len() - from < m.len() { return false }
+    loop i in 0..m.len() {
+        if b[from + i] != m[i] { return false }
+    }
+    true
+}
+
+/// Adds the UTF-8 encoding of code point `c`, which must be valid.
+fc push_char(mut out: [u8], c: int) {
+    fix x = c.to_char() else panic("html: {c} is no character")
+    list.append_str(mut out, x.to_str())
+}
+
+/// `b` as text: it holds whole characters of the input and those from `push_char`.
+fc text_of(own b: [u8]): str {
+    list.bytes_of(own b).to_str() else panic("html: the text written is not UTF-8")
+}

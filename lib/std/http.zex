@@ -1,0 +1,1172 @@
+// HTTP/1.1 messages, RFC 9112 and RFC 9110 (spec §37.6): syntax only, no
+// sockets. `parse_request` and `parse_response` parse a head (start line and
+// header fields) at the front of a buffer and report how many bytes it took,
+// or that more are needed. When the head arrives in pieces, use
+// `request_reader` and `response_reader`, which look at each byte once. The
+// head says how the body is framed (`Body`); `read_content` or a
+// `BodyReader` then reads it: Content-Length, chunked (RFC 9112 §7.1), or
+// until the connection closes. `response_head` and `request_head` write the
+// head of a message.
+//
+// All input is assumed hostile. Every part has a limit (`Limits`) that is
+// checked before the part has fully arrived, and bad input is an error, never
+// a panic. Anything two readers could take for two different messages
+// (request smuggling) is refused: two Content-Length values that differ,
+// Content-Length together with Transfer-Encoding, a transfer coding other
+// than a single `chunked`, Transfer-Encoding in HTTP/1.0, whitespace between
+// a field name and its colon, a folded line (obs-fold), a line end that isn't
+// CRLF (bare CR or bare LF), NUL, CR, LF or any other control byte in a field
+// value, a Content-Length with a sign, a non-digit or more than 18 digits, a
+// chunk size that overflows, and an HTTP/1.1 request with no Host or more
+// than one. Case-insensitive comparisons fold ASCII letters only. Error
+// messages never copy the input.
+//
+// Invariants of a message that was accepted:
+// - CR appears only before LF, and LF only after CR. So every reader sees the head end at the same
+//   place, and each field is one line with a token for a name.
+// - The body has exactly one framing: `chunked` once, or one length, or none (a request then has no
+//   body, a response runs until the connection closes). Anything else is an error.
+// - Limits are checked as bytes arrive, before they are stored. Any `int` is a valid limit.
+// - No reader continues after an error: there's no telling where the next message begins.
+// - The host is the target's if it names one, otherwise that of Host; `authority` is the only place
+//   that decides. Both have been validated the way a URL's host is.
+// - The writers follow the same rules, so `parse_request` accepts whatever `request_head` produces,
+//   provided its limits allow the length.
+//
+// Deliberately stricter than the RFCs: an empty element in Transfer-Encoding or Content-Length
+// (`, chunked`) is an error, and so are a field value that isn't UTF-8 and a folded line in a
+// response, which RFC 9112 §5.2 would have a client join.
+// Left to the caller: no Transfer-Encoding to an HTTP/1.0 client, neither that nor Content-Length
+// in a 2xx answer to CONNECT (RFC 9112 §6.1, RFC 9110 §8.6), and a Host that matches the target
+// when a request to a proxy carries a full URL (RFC 9112 §3.2.2).
+
+import alloc.list
+import std.url
+// `http.Cookie` is for responses; `http.cookie.parse` reads a request's header.
+pub import std.cookie
+pub import std.cookie.{Cookie, SameSite}
+
+/// Limits on what the parsers accept.
+pub type Limits {
+    /// Longest line in a head (the start line or a single field line), in bytes,
+    /// without its CRLF.
+    pub line_bytes: int = 8192
+    /// Largest head in bytes, line ends and empty lines included. The trailer section of a chunked
+    /// body has the same limit.
+    pub head_bytes: int = 16 * 1024
+    /// Most field lines in a head; also the limit for the trailer section.
+    pub headers: int = 100
+    /// Largest body in bytes, counting data and not chunk framing.
+    pub body_bytes: int = 1024 * 1024
+    /// Most chunks in a chunked body, including the last one (size 0).
+    pub chunks: int = 16384
+    /// Longest chunk-size line in bytes, extensions included,
+    /// without its CRLF.
+    pub chunk_line_bytes: int = 1024
+}
+
+/// What went wrong. `status()` is the status code a server should answer with.
+pub type HttpError: Error {
+    /// Not valid HTTP/1.1 syntax. `at` is the offset of the byte, from 0, in the bytes passed
+    /// to the call (400).
+    | Syntax(at: int, what: str)
+    /// A head whose body could be framed in two ways, or a body that ends
+    /// too early (400).
+    | Framing(what: str)
+    /// Over a limit; `status` is 413, 414 or 431.
+    | TooBig(what: str, status: int)
+    /// An HTTP version other than 1.0 or 1.1 (505).
+    | Version(what: str)
+    /// A transfer coding other than chunked (501).
+    | Unsupported(what: str)
+    /// A head that `response_head` refuses to write.
+    | Usage(what: str)
+
+    fc message(self): str {
+        match self {
+            Syntax(at, what) -> "http: {what} at byte {at}"
+            Framing(what) -> "http: {what}"
+            TooBig(what, _) -> "http: too big: {what}"
+            Version(what) -> "http: {what}"
+            Unsupported(what) -> "http: {what}"
+            Usage(what) -> "http: cannot {what}"
+        }
+    }
+
+    /// The status code to answer this error with.
+    pub fc status(self): int {
+        match self {
+            Syntax(_, _) -> 400
+            Framing(_) -> 400
+            TooBig(_, status) -> status
+            Version(_) -> 505
+            Unsupported(_) -> 501
+            Usage(_) -> 500
+        }
+    }
+}
+
+/// One field line: the name as it was received (`Headers.get` ignores case) and the value with
+/// surrounding whitespace removed.
+pub type Header {
+    pub name: str
+    pub value: str
+}
+
+/// The fields of a head, in order.
+pub type Headers {
+    pub list: [Header] = []
+
+    /// The value of the first field named `name`, ignoring case, or `none`.
+    pub fc get(self, name: str): str? {
+        loop h in self.list {
+            if same_ci(h.name, name) {
+                fix v: str? = h.value
+                return v
+            }
+        }
+        none
+    }
+
+    /// The values of all fields named `name`, ignoring case, in order.
+    pub fc get_all(self, name: str): [str] {
+        var out: [str] = []
+        loop h in self.list {
+            if same_ci(h.name, name) { out.push(h.value) }
+        }
+        out
+    }
+
+    /// The number of fields named `name`, ignoring case.
+    pub fc count(self, name: str): int { self.get_all(name).len() }
+
+    /// The number of field lines.
+    pub fc len(self): int { self.list.len() }
+
+    /// Whether `token` is in the comma-separated list of a field named `name`, ignoring case
+    /// (`Connection: keep-alive, Upgrade`).
+    pub fc has_token(self, name: str, token: str): bool {
+        loop v in self.get_all(name) {
+            loop part in split_list(v) {
+                if same_ci(part, token) { return true }
+            }
+        }
+        false
+    }
+}
+
+/// How the body of a message is framed (RFC 9112 §6.3).
+pub type Body {
+    /// No body.
+    | Empty
+    /// `n` bytes (Content-Length).
+    | Length(n: int)
+    /// The length isn't known up front: the framing of the version ends the
+    /// body. In HTTP/1.1 this is Transfer-Encoding: chunked; in HTTP/2 the frame
+    /// that ends the stream.
+    | Chunked
+    /// Runs until the connection closes: a response with neither Content-Length nor
+    /// Transfer-Encoding.
+    | UntilClose
+
+    pub fc name(self): str {
+        match self {
+            Empty -> "empty"
+            Length(n) -> "length {n}"
+            Chunked -> "chunked"
+            UntilClose -> "until close"
+        }
+    }
+}
+
+/// The head of a request.
+pub type Request {
+    /// A token with its case kept: methods are case-sensitive.
+    pub method: str
+    /// The request-target as received: `/path?query`, `http://host/path`, `host:port` (CONNECT) or
+    /// `*` (OPTIONS). A `/path?query` may contain characters that RFC 3986 allows in no URL, since
+    /// browsers send them (`/s?q={a}`). `url.query` and `url.decode` accept the pieces, but
+    /// `std.url` won't parse the whole as a URL.
+    pub target: str
+    /// 1 for HTTP/1.1 and HTTP/1.0, 2 for HTTP/2.
+    pub major: int = 1
+    /// 1 for HTTP/1.1, 0 for HTTP/1.0 and HTTP/2.
+    pub minor: int
+    pub headers: Headers
+    pub body: Body
+
+    /// Whether the connection stays open after this message. For HTTP/1 the version
+    /// and fields decide (RFC 9112 §9.3). Always true for HTTP/2, where no message
+    /// ends the connection.
+    pub fc keep_alive(self): bool { self.major > 1 || keeps(self.minor, self.headers) }
+
+    /// The host and port this request is for, by RFC 9112 §3.2.2 and §3.3: an
+    /// absolute-form or CONNECT target decides, and Host is then IGNORED;
+    /// otherwise Host does. `none` when neither names a host. A proxy in front may
+    /// route by the target while the program looks at Host, so every decision
+    /// based on host name (which site, which tenant, who gets in) must use this
+    /// and never `headers.get("host")`. The value is what the client sent, and
+    /// proves nothing.
+    pub fc authority(self): Authority? ! HttpError {
+        if self.method == "CONNECT" {
+            fix a: Authority? = try authority_of(self.target)
+            return a
+        }
+        if !self.target.starts_with("/") && self.target != "*" {
+            fix a: Authority? = try absolute(self.target)
+            return a
+        }
+        fix h = self.headers.get("host") else { return none }
+        if h == "" { return none }
+        fix a: Authority? = try authority_of(h)
+        a
+    }
+}
+
+/// The head of a response.
+pub type Response {
+    /// 1 for HTTP/1.1 and HTTP/1.0, 2 for HTTP/2.
+    pub major: int = 1
+    /// 1 for HTTP/1.1, 0 for HTTP/1.0 and HTTP/2.
+    pub minor: int
+    /// 100 to 599.
+    pub status: int
+    /// The reason phrase; `""` when it is empty or not UTF-8 (clients should ignore
+    /// it, RFC 9112 §4).
+    pub reason: str
+    pub headers: Headers
+    pub body: Body
+
+    /// Whether the connection stays open after this message. For HTTP/1 the version,
+    /// body and fields decide (RFC 9112 §9.3). Always true for HTTP/2, where no message
+    /// ends the connection.
+    pub fc keep_alive(self): bool {
+        if self.major > 1 { return true }
+        match self.body {
+            UntilClose -> false
+            _ -> keeps(self.minor, self.headers)
+        }
+    }
+}
+
+/// Result of `parse_request`.
+pub type RequestHead {
+    /// A complete head and the number of bytes it took, final CRLF included.
+    | Done(request: Request, used: int)
+    /// The data ends inside the head; more is needed. Not an error.
+    | More
+}
+
+/// Result of `parse_response`.
+pub type ResponseHead {
+    /// A complete head and the number of bytes it took, final CRLF included.
+    | Done(response: Response, used: int)
+    /// The data ends inside the head; more is needed. Not an error.
+    | More
+}
+
+/// Parses request heads that arrive in pieces. Create one with `request_reader`.
+pub type RequestReader {
+    scan: HeadScan
+
+    /// Takes the next piece. `Done` when the piece contains the end of the head:
+    /// `used` is how many bytes of THIS piece belong to the head, the rest is body,
+    /// and the reader is ready for the next request. `More` when the whole piece was
+    /// consumed and the head continues. Each byte is looked at once, so a head that
+    /// trickles in one byte at a time costs no more than one that arrives whole. After
+    /// an error the reader accepts nothing further, since the start of the next
+    /// message is unknown: close the connection. Offsets in errors count from the
+    /// start of the head.
+    pub fc feed(mut self, data: bytes): RequestHead ! HttpError {
+        fix used = try self.scan.feed(data)
+        if used < 0 { return RequestHead.More }
+        fix head = self.scan.take()
+        self.scan.broken = true
+        fix got = try parse_request(head, self.scan.lim)
+        match own got {
+            Done(request, all) -> {
+                if all != head.len() { fail HttpError.Framing(what: "a head that ends in two places") }
+                self.scan.broken = false
+                RequestHead.Done(request: own request, used: used)
+            }
+            More -> fail HttpError.Framing(what: "a head that ends in two places")
+        }
+    }
+
+    /// Whether part of a head has arrived, so that closing the connection now would truncate
+    /// it. Empty lines before a request don't count (RFC 9112 §2.2: some old clients send
+    /// one after a POST).
+    pub fc inside(self): bool { self.scan.lines > 0 || self.scan.buf.len() > self.scan.line }
+}
+
+/// Parses response heads that arrive in pieces. Create one with `response_reader`.
+pub type ResponseReader {
+    scan: HeadScan
+
+    /// Like `RequestReader.feed`. `method` is the method of the request being answered, as
+    /// in `parse_response`.
+    pub fc feed(mut self, data: bytes, method: str = "GET"): ResponseHead ! HttpError {
+        fix used = try self.scan.feed(data)
+        if used < 0 { return ResponseHead.More }
+        fix head = self.scan.take()
+        self.scan.broken = true
+        fix got = try parse_response(head, method, self.scan.lim)
+        match own got {
+            Done(response, all) -> {
+                if all != head.len() { fail HttpError.Framing(what: "a head that ends in two places") }
+                self.scan.broken = false
+                ResponseHead.Done(response: own response, used: used)
+            }
+            More -> fail HttpError.Framing(what: "a head that ends in two places")
+        }
+    }
+
+    /// Whether part of a head has arrived, so that closing the connection now would truncate it.
+    /// (An empty line before a response is an error, reported by `feed`.)
+    pub fc inside(self): bool { self.scan.lines > 0 || self.scan.buf.len() > self.scan.line }
+}
+
+/// A `RequestReader`, for servers.
+pub fc request_reader(limits: Limits = Limits()): RequestReader {
+    RequestReader(scan: HeadScan(lim: limits.clone(), request: true))
+}
+
+/// A `ResponseReader`, for clients.
+pub fc response_reader(limits: Limits = Limits()): ResponseReader {
+    ResponseReader(scan: HeadScan(lim: limits.clone(), request: false))
+}
+
+/// The host and port a request is for.
+pub type Authority {
+    /// Lower case, never empty. An IPv6 address comes without its `[ ]`.
+    pub host: str
+    /// `none` when the request gives no port, meaning the scheme's default.
+    pub port: int? = none
+}
+
+/// Parses a request head at the front of `data` (RFC 9112 §3, §5). Empty
+/// lines (CRLF) before the request line are skipped (§2.2). The method is
+/// a token. The request-target may only contain URI characters (RFC 3986
+/// §2, without `#`), needs two hex digits after every `%`, and has one of
+/// the four forms of §3.2. The version is exactly `HTTP/1.1` or
+/// `HTTP/1.0`, and every line ends in CRLF. An HTTP/1.1 request has
+/// exactly one Host, an HTTP/1.0 request at most one, validated the way
+/// `std.url` validates a URL's host. An absolute-form target must be an
+/// `http` or `https` URL with a host and no user information. The body is
+/// framed by §6.3, see `Body`; with neither Content-Length nor
+/// Transfer-Encoding there is none. Equal Content-Length values (`42, 42`,
+/// or two field lines with the same number) count as one (§6.3 rule 5),
+/// different ones are refused. Every call starts over at byte 0; use
+/// `request_reader` for a head that arrives in pieces.
+pub fc parse_request(data: bytes, limits: Limits = Limits()): RequestHead ! HttpError {
+    fix h = try read_head(data, limits, true)
+    if !h.done { return RequestHead.More }
+    fix b = data
+    // method SP request-target SP HTTP-version
+    fix s = h.start
+    fix e = h.start_end
+    var i = s
+    loop i < e && is_tchar(byte_at(b, i)) { i += 1 }
+    if i == s { fail HttpError.Syntax(at: s, what: "a request line that does not start with a method") }
+    if i >= e || byte_at(b, i) != 32 { fail HttpError.Syntax(at: i, what: "a method that is not a token, or no space after it") }
+    fix method = text_of(b, s, i)
+    fix ts = i + 1
+    var j = ts
+    loop j < e && byte_at(b, j) != 32 { j += 1 }
+    if j == ts { fail HttpError.Syntax(at: ts, what: "an empty request-target (or two spaces)") }
+    if j >= e { fail HttpError.Syntax(at: e, what: "a request line without a version") }
+    try check_target(b, ts, j, method, true)
+    fix target = text_of(b, ts, j)
+    fix minor = try version(b, j + 1, e)
+    // Host (RFC 9112 §3.2).
+    fix hosts = h.headers.get_all("host")
+    if hosts.len() > 1 { fail HttpError.Framing(what: "a request with more than one Host") }
+    if hosts.len() == 0 && minor == 1 { fail HttpError.Framing(what: "an HTTP/1.1 request without Host") }
+    if hosts.len() == 1 && hosts[0] != "" {
+        fix _ = authority_of(hosts[0]) else { fail HttpError.Framing(what: "a Host that is not a host and a port") }
+    }
+    fix body = try framing(h.headers, minor, true, limits)
+    RequestHead.Done(request: Request(method: method, target: target, minor: minor, headers: h.headers.clone(), body: own body), used: h.used)
+}
+
+/// Parses a response head at the front of `data` (RFC 9112 §4, §5). `method` is
+/// the method of the request being answered: a response to HEAD, a 1xx, 204 or
+/// 304, and a 2xx to CONNECT have no body whatever their fields say (§6.3 rules
+/// 1 and 2), though their Content-Length and Transfer-Encoding are still
+/// validated. A status line without the space after the code (`HTTP/1.1 200`)
+/// has an empty reason.
+pub fc parse_response(data: bytes, method: str = "GET", limits: Limits = Limits()): ResponseHead ! HttpError {
+    fix h = try read_head(data, limits, false)
+    if !h.done { return ResponseHead.More }
+    fix b = data
+    fix s = h.start
+    fix e = h.start_end
+    var i = s
+    loop i < e && byte_at(b, i) != 32 { i += 1 }
+    fix minor = try version(b, s, i)
+    if i >= e { fail HttpError.Syntax(at: e, what: "a status line without a status code") }
+    fix c = i + 1
+    if c + 3 > e || !is_digit(byte_at(b, c)) || !is_digit(byte_at(b, c + 1)) || !is_digit(byte_at(b, c + 2)) {
+        fail HttpError.Syntax(at: c, what: "a status code that is not three digits")
+    }
+    fix status = (byte_at(b, c) - 48) * 100 + (byte_at(b, c + 1) - 48) * 10 + (byte_at(b, c + 2) - 48)
+    if status < 100 || status > 599 { fail HttpError.Syntax(at: c, what: "a status code out of 100 to 599") }
+    var reason = ""
+    if c + 3 < e {
+        if byte_at(b, c + 3) != 32 { fail HttpError.Syntax(at: c + 3, what: "a status code that is not three digits") }
+        var k = c + 4
+        loop k < e {
+            fix x = byte_at(b, k)
+            if x == 0 { fail HttpError.Syntax(at: k, what: "a NUL in the reason phrase") }
+            if (x < 32 && x != 9) || x == 127 { fail HttpError.Syntax(at: k, what: "a control byte in the reason phrase") }
+            k += 1
+        }
+        reason = b.slice(c + 4, e).to_str() else { "" }
+    }
+    // No body whatever the fields say (RFC 9112 §6.3). A length over the limit is then no
+    // reason to refuse the response, it's what a GET would have returned. The fields still
+    // have to be valid.
+    fix no_body = method == "HEAD" || status < 200 || status == 204 || status == 304 || (method == "CONNECT" && status < 300)
+    var lim = limits.clone()
+    if no_body { lim.body_bytes = 999_999_999_999_999_999 }
+    var body = try framing(h.headers, minor, false, lim)
+    if no_body { body = Body.Empty }
+    ResponseHead.Done(response: Response(minor: minor, status: status, reason: reason, headers: h.headers.clone(), body: own body), used: h.used)
+}
+
+/// Result of `read_content`.
+pub type Got {
+    /// The whole body, the number of bytes it took (chunk framing and trailers included),
+    /// and the trailer fields of a chunked body. Trailers are not merged into the head
+    /// (RFC 9110 §6.5.1).
+    | Done(data: bytes, used: int, trailers: Headers)
+    /// The data ends inside the body; at least `need` more bytes are
+    /// needed. Not an error.
+    | More(need: int)
+}
+
+/// Reads a whole body framed as `body` from the front of `data`. `closed` means the
+/// connection has closed and `data` is all there will be: that is where an `UntilClose`
+/// body ends, and any other body that is still incomplete is an error. Every call
+/// starts over at the beginning of `data`. To read a body as it arrives without
+/// rescanning, use a `BodyReader`.
+pub fc read_content(data: bytes, body: Body, closed: bool = false, limits: Limits = Limits()): Got ! HttpError {
+    var r = try content_reader(body, limits)
+    fix f = try r.feed(data, closed)
+    match f {
+        Done(used) -> Got.Done(data: r.content(), used: used, trailers: r.trailers())
+        More(_, need) -> Got.More(need: need)
+    }
+}
+
+/// Result of `BodyReader.feed`.
+pub type Fed {
+    /// The body is complete; `used` bytes of this call's data were consumed.
+    | Done(used: int)
+    /// `used` bytes were consumed. Keep the rest, it is the start of a line that
+    /// hasn't fully arrived. At least `need` more bytes must follow the end of
+    /// this call's data.
+    | More(used: int, need: int)
+}
+
+/// Reads a body as it arrives. Pass each piece to `feed`, prefixed with whatever it
+/// left unconsumed last time. Data is consumed right away; a chunk-size line, the
+/// CRLF after a chunk and a trailer line only once they are complete. The part of a
+/// line already scanned is not scanned again, so the data is read once however
+/// small the pieces are.
+pub type BodyReader {
+    kind: Body
+    lim: Limits
+    /// 0 chunk-size line, 1 data, 2 CRLF after a chunk, 3
+    /// trailers, 4 done.
+    state: int = 0
+    /// Bytes left in a Length body or in the current chunk.
+    left: int = 0
+    got: [u8] = []
+    /// Bytes already handed out by `take`.
+    taken: int = 0
+    chunks: int = 0
+    trailer_list: Headers = Headers()
+    trailer_bytes: int = 0
+    /// Bytes at the front of the next data that were already searched for the end of an
+    /// incomplete line.
+    seen: int = 0
+    /// Set by an error: nothing more is read.
+    broken: bool = false
+
+    /// Consumes what it can of `data`. `closed` means the connection has closed
+    /// and nothing follows `data`. After an error, `take` still returns the part
+    /// of the body that came before it, and every further `feed` is an error too:
+    /// close the connection.
+    pub fc feed(mut self, data: bytes, closed: bool = false): Fed ! HttpError {
+        if self.broken { fail HttpError.Usage(what: "read on after an error: the connection must be closed") }
+        self.broken = true
+        fix f = try self.read(data, closed)
+        self.broken = false
+        f
+    }
+
+    fc read(mut self, data: bytes, closed: bool): Fed ! HttpError {
+        fix n = data.len()
+        if self.state == 4 { return Fed.Done(used: 0) }
+        fix kind = self.kind.clone()
+        match kind {
+            Empty -> {
+                self.state = 4
+                return Fed.Done(used: 0)
+            }
+            UntilClose -> {
+                // Take what fits first, the same as if the body came in smaller pieces.
+                fix room = self.lim.body_bytes - self.taken - self.got.len()
+                loop i in 0..(if n < room { n } else { room }) { self.got.push(data[i]) }
+                if n > room { fail too_big("a body of more than {self.lim.body_bytes} bytes", 413) }
+                if closed {
+                    self.state = 4
+                    return Fed.Done(used: n)
+                }
+                return Fed.More(used: n, need: 1)
+            }
+            Length(len) -> {
+                fix take = if n < self.left { n } else { self.left }
+                loop i in 0..take { self.got.push(data[i]) }
+                self.left -= take
+                if self.left == 0 {
+                    self.state = 4
+                    return Fed.Done(used: take)
+                }
+                if closed { fail HttpError.Framing(what: "the connection closed after {self.taken + self.got.len()} of the {len} bytes of a body") }
+                return Fed.More(used: take, need: self.left)
+            }
+            Chunked -> {}
+        }
+        var p = 0
+        fix seen = self.seen
+        self.seen = 0
+        loop self.state != 4 {
+            if self.state == 0 {
+                fix lf = try next_line(data, p, self.lim.chunk_line_bytes, if p == 0 { seen } else { 0 })
+                if lf == -2 { fail too_big("a chunk-size line of more than {self.lim.chunk_line_bytes} bytes", 413) }
+                if lf < 0 {
+                    self.seen = n - p
+                    return try short(p, 1, closed)
+                }
+                fix size = try chunk_size(data, p, lf - 1)
+                self.chunks += 1
+                if self.chunks > self.lim.chunks { fail too_big("more than {self.lim.chunks} chunks", 413) }
+                if size > self.lim.body_bytes - self.taken - self.got.len() { fail too_big("a body of more than {self.lim.body_bytes} bytes", 413) }
+                p = lf + 1
+                if size == 0 {
+                    self.state = 3
+                } else {
+                    self.left = size
+                    self.state = 1
+                }
+            } else if self.state == 1 {
+                fix avail = n - p
+                fix take = if avail < self.left { avail } else { self.left }
+                loop i in p..(p + take) { self.got.push(data[i]) }
+                p += take
+                self.left -= take
+                if self.left > 0 { return try short(p, self.left.saturating_add(2), closed) }
+                self.state = 2
+            } else if self.state == 2 {
+                if n - p >= 1 && byte_at(data, p) != 13 { fail HttpError.Syntax(at: p, what: "chunk data not followed by CRLF") }
+                if n - p >= 2 && byte_at(data, p + 1) != 10 { fail HttpError.Syntax(at: p + 1, what: "chunk data not followed by CRLF") }
+                if n - p < 2 { return try short(p, 2 - (n - p), closed) }
+                p += 2
+                self.state = 0
+            } else {
+                // Trailer section (RFC 9112 §7.1.2): field lines, then an
+                // empty line.
+                fix lf = try next_line(data, p, self.lim.line_bytes, if p == 0 { seen } else { 0 })
+                if lf == -2 { fail too_big("a trailer line of more than {self.lim.line_bytes} bytes", 431) }
+                if lf < 0 {
+                    if self.trailer_bytes + (n - p) > self.lim.head_bytes { fail too_big("a trailer section of more than {self.lim.head_bytes} bytes", 431) }
+                    self.seen = n - p
+                    return try short(p, 1, closed)
+                }
+                self.trailer_bytes += lf + 1 - p
+                if self.trailer_bytes > self.lim.head_bytes { fail too_big("a trailer section of more than {self.lim.head_bytes} bytes", 431) }
+                if lf - 1 == p {
+                    p = lf + 1
+                    self.state = 4
+                } else {
+                    if self.trailer_list.len() >= self.lim.headers { fail too_big("more than {self.lim.headers} trailer fields", 431) }
+                    fix f = try field(data, p, lf - 1)
+                    self.trailer_list.list.push(own f)
+                    p = lf + 1
+                }
+            }
+        }
+        Fed.Done(used: p)
+    }
+
+    /// Whether the body is complete.
+    pub fc done(self): bool { self.state == 4 }
+
+    /// How many bytes the line being read (in a chunked body) may have before its
+    /// CRLF; past that `feed` fails without waiting for the end of the line. 0
+    /// when not in a line.
+    pub fc line_limit(self): int {
+        if self.state == 0 { return self.lim.chunk_line_bytes }
+        if self.state != 3 { return 0 }
+        fix left = self.lim.head_bytes - self.trailer_bytes
+        if left < self.lim.line_bytes { left } else { self.lim.line_bytes }
+    }
+
+    /// The body so far; all of it once `feed` has returned `Done`.
+    pub fc content(self): bytes { bytes_of(self.got[..]) }
+
+    /// Returns the body data received since the last `take` and drops it. Call it
+    /// after each `feed` to process a body without holding it in memory. `content`
+    /// then only has what `take` hasn't returned yet. `body_bytes` still applies
+    /// to the whole body.
+    pub fc take(mut self): bytes {
+        if self.got.is_empty() { return "".to_bytes() }
+        fix part = bytes_of(self.got[..])
+        self.taken += part.len()
+        self.got.clear()
+        part
+    }
+
+    /// The trailer fields of a chunked body (none until the body is complete).
+    pub fc trailers(self): Headers { self.trailer_list.clone() }
+}
+
+/// A `BodyReader` for a body framed as `body`. A `Length` over `limits.body_bytes` fails
+/// right here, before any of it is read: these limits may be tighter than the ones the
+/// head was parsed with.
+pub fc content_reader(body: Body, limits: Limits = Limits()): BodyReader ! HttpError {
+    match body {
+        Length(n) -> {
+            if n < 0 { fail HttpError.Usage(what: "read a body of less than 0 bytes") }
+            if n > limits.body_bytes { fail too_big("a body of more than {limits.body_bytes} bytes", 413) }
+            BodyReader(kind: Body.Length(n: n), lim: limits.clone(), state: if n == 0 { 4 } else { 1 }, left: n)
+        }
+        Chunked -> BodyReader(kind: Body.Chunked, lim: limits.clone())
+        Empty -> BodyReader(kind: Body.Empty, lim: limits.clone(), state: 4)
+        UntilClose -> BodyReader(kind: Body.UntilClose, lim: limits.clone(), state: 1)
+    }
+}
+
+/// Builds a response head: `HTTP/1.1 status reason`, the fields and an empty
+/// line, each line ending in CRLF. Refuses anything that would let an outside
+/// value add a line or a field (header injection): a status outside 100 to 599,
+/// a CR, LF, NUL or other control byte (HTAB is allowed) in the reason or a
+/// value, a name that isn't a token, whitespace around a value, and a head
+/// whose body could be framed in two ways (Content-Length with
+/// Transfer-Encoding, two of either, a Content-Length that isn't 1 to 18
+/// digits, a Transfer-Encoding that isn't exactly `chunked`, or either one with
+/// a status that has no body: 1xx and 204). It does not add Content-Length or
+/// Transfer-Encoding for you.
+pub fc response_head(status: int, reason: str, headers: [Header]): str ! HttpError {
+    if status < 100 || status > 599 { fail HttpError.Usage(what: "write the status {status}, which is not 100 to 599") }
+    fix rb = reason.to_bytes()
+    loop i in 0..rb.len() {
+        fix x = byte_at(rb, i)
+        if (x < 32 && x != 9) || x == 127 { fail HttpError.Usage(what: "write a reason with a control byte (CR, LF, NUL or another) at byte {i}") }
+    }
+    fix lengths = try check_fields(headers)
+    if lengths > 0 && (status < 200 || status == 204) { fail HttpError.Usage(what: "write a Content-Length or a Transfer-Encoding with the status {status}, which has no body") }
+    fix lines = try field_lines(headers)
+    "HTTP/1.1 {status} {reason}\r\n{lines}"
+}
+
+/// Builds a request head, for clients: `METHOD target HTTP/1.1`, the fields and an
+/// empty line, each line ending in CRLF. Fields are checked as in `response_head`,
+/// and whatever `parse_request` would refuse is refused here: a method that isn't a
+/// token, a target with a space, a control byte, a `#`, a non-ASCII byte or a `%`
+/// without two hex digits, a target in none of the four forms (RFC 9112 §3.2), and
+/// a head without exactly one Host. It does not add Content-Length,
+/// Transfer-Encoding or Host for you.
+pub fc request_head(method: str, target: str, headers: [Header]): str ! HttpError {
+    fix mb = method.to_bytes()
+    if mb.len() == 0 { fail HttpError.Usage(what: "write an empty method") }
+    loop i in 0..mb.len() {
+        if !is_tchar(byte_at(mb, i)) { fail HttpError.Usage(what: "write a method with a byte that is not a token character, at byte {i}") }
+    }
+    fix tb = target.to_bytes()
+    if tb.len() == 0 { fail HttpError.Usage(what: "write an empty request-target") }
+    check_target(tb, 0, tb.len(), method, false) else { fail HttpError.Usage(what: "write a request-target that is not valid ({err.message()})") }
+    fix _ = try check_fields(headers)
+    var hosts = 0
+    loop h in headers {
+        if !same_ci(h.name, "host") { continue }
+        hosts += 1
+        if h.value == "" { continue }
+        fix _ = authority_of(h.value) else { fail HttpError.Usage(what: "write a Host that is not a host and a port") }
+    }
+    if hosts != 1 { fail HttpError.Usage(what: "write a request with {hosts} Host fields, not one") }
+    fix lines = try field_lines(headers)
+    "{method} {target} HTTP/1.1\r\n{lines}"
+}
+
+/// Field lines followed by the empty line, for the end of a head or for the
+/// trailer section of a chunked body (RFC 9112 §7.1.2). Same checks as
+/// `response_head`.
+pub fc field_lines(headers: [Header]): str ! HttpError {
+    fix _ = try check_fields(headers)
+    var out: [str] = []
+    loop h in headers { out.push("{h.name}: {h.value}\r\n") }
+    out.push("\r\n")
+    out.join("")
+}
+
+// ------------------------------------------------------------ inside
+
+/// Validates fields about to be written; returns how many of them frame a body.
+fc check_fields(headers: [Header]): int ! HttpError {
+    var lens = 0
+    var tes = 0
+    loop h in headers {
+        fix nb = h.name.to_bytes()
+        if nb.len() == 0 { fail HttpError.Usage(what: "write a field with an empty name") }
+        loop i in 0..nb.len() {
+            if !is_tchar(byte_at(nb, i)) { fail HttpError.Usage(what: "write a field name with a byte that is not a token character, at byte {i}") }
+        }
+        fix vb = h.value.to_bytes()
+        fix vn = vb.len()
+        loop i in 0..vn {
+            fix x = byte_at(vb, i)
+            if (x < 32 && x != 9) || x == 127 { fail HttpError.Usage(what: "write a field value with a control byte (CR, LF, NUL or another) at byte {i}") }
+        }
+        if vn > 0 && (is_ows(byte_at(vb, 0)) || is_ows(byte_at(vb, vn - 1))) { fail HttpError.Usage(what: "write a field value with whitespace around it") }
+        if same_ci(h.name, "content-length") {
+            lens += 1
+            if vn == 0 || vn > 18 || !all_digits(vb, 0, vn) { fail HttpError.Usage(what: "write a Content-Length that is not 1 to 18 digits") }
+        }
+        if same_ci(h.name, "transfer-encoding") {
+            tes += 1
+            if !same_ci(h.value, "chunked") { fail HttpError.Usage(what: "write a Transfer-Encoding other than chunked") }
+        }
+    }
+    if lens > 1 { fail HttpError.Usage(what: "write two Content-Length fields") }
+    if tes > 1 { fail HttpError.Usage(what: "write two Transfer-Encoding fields") }
+    if lens > 0 && tes > 0 { fail HttpError.Usage(what: "write both Content-Length and Transfer-Encoding") }
+    lens + tes
+}
+
+/// Finds the end of a head that arrives in pieces, buffering it on the way. Each byte is
+/// looked at once. Limits and line ends are checked as bytes arrive, everything else once
+/// the head is complete.
+type HeadScan {
+    lim: Limits
+    request: bool
+    buf: [u8] = []
+    /// Start of the current line in `buf`.
+    line: int = 0
+    /// Complete lines, not counting empty ones before a request line.
+    lines: int = 0
+    /// Set by an error: nothing more is read.
+    broken: bool = false
+
+    /// How many bytes of `data` complete the head, or -1 if all were taken
+    /// and it continues.
+    fc feed(mut self, data: bytes): int ! HttpError {
+        if self.broken { fail HttpError.Usage(what: "read on after an error: the connection must be closed") }
+        self.broken = true
+        loop k in 0..data.len() {
+            fix c = byte_at(data, k)
+            fix at = self.buf.len()
+            if at >= self.lim.head_bytes { fail too_big("a head of more than {self.lim.head_bytes} bytes", 431) }
+            fix after_cr = at > self.line && self.buf[at - 1].to_int() == 13
+            if c == 10 && !after_cr { fail HttpError.Syntax(at: at, what: "a LF without a CR before it (lines end in CRLF)") }
+            if c != 10 && after_cr { fail HttpError.Syntax(at: at - 1, what: "a CR not followed by LF") }
+            // A line of `most` bytes has its CR at `most` and its LF one further.
+            fix most = self.lim.line_bytes
+            if at - self.line - (if c == 10 { 1 } else { 0 }) > most {
+                if self.lines > 0 { fail too_big("a field line of more than {most} bytes", 431) }
+                if self.request { fail too_big("a request line of more than {most} bytes", 414) }
+                fail too_big("a status line of more than {most} bytes", 431)
+            }
+            self.buf.push(data[k])
+            if c != 10 { continue }
+            fix empty = at - 1 == self.line
+            self.line = at + 1
+            if !empty {
+                self.lines += 1
+                if self.lines - 1 > self.lim.headers { fail too_big("more than {self.lim.headers} fields", 431) }
+            } else if self.lines > 0 {
+                self.broken = false
+                return k + 1
+            } else if !self.request {
+                fail HttpError.Syntax(at: at - 1, what: "an empty start line")
+            }
+        }
+        self.broken = false
+        -1
+    }
+
+    /// Returns the finished head and resets for the next one.
+    fc take(mut self): bytes {
+        fix head = bytes_of(self.buf[..])
+        self.buf = []
+        self.line = 0
+        self.lines = 0
+        head
+    }
+}
+
+/// Where the start line and fields of a head are.
+type RawHead {
+    done: bool = false
+    start: int = 0
+    start_end: int = 0
+    headers: Headers = Headers()
+    used: int = 0
+}
+
+fc too_big(what: str, status: int): HttpError { HttpError.TooBig(what: what, status: status) }
+
+/// `More`, or an error if the connection has closed.
+fc short(used: int, need: int, closed: bool): Fed ! HttpError {
+    if closed { fail HttpError.Framing(what: "the connection closed inside a chunked body") }
+    Fed.More(used: used, need: need)
+}
+
+fc byte_at(b: bytes, i: int): int {
+    fix x = b.get(i) else return -1
+    x.to_int()
+}
+
+fc is_digit(c: int): bool { c >= 48 && c <= 57 }
+
+fc is_alpha(c: int): bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+fc is_hex(c: int): bool { is_digit(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) }
+
+fc hex_value(c: int): int {
+    if is_digit(c) { return c - 48 }
+    if c >= 97 { return c - 87 }
+    c - 55
+}
+
+fc is_ows(c: int): bool { c == 32 || c == 9 }
+
+/// tchar (RFC 9110 §5.6.2): ``!#$%&'*+-.^_`|~``, digits and letters.
+fc is_tchar(c: int): bool {
+    is_alpha(c) || is_digit(c) || c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 || c == 42 || c == 43 || c == 45 || c == 46 || c == 94 || c == 95 || c == 96 || c == 124 || c == 126
+}
+
+fc all_digits(b: bytes, from: int, to: int): bool {
+    var i = from
+    loop i < to {
+        if !is_digit(byte_at(b, i)) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Whether `a` and `b` are equal with `A` to `Z` folded to lower case. Nothing else is folded: the
+/// Kelvin sign does not match `k`.
+fc same_ci(a: str, b: str): bool {
+    fix x = a.to_bytes()
+    fix y = b.to_bytes()
+    if x.len() != y.len() { return false }
+    loop i in 0..x.len() {
+        var c = byte_at(x, i)
+        var d = byte_at(y, i)
+        if c >= 65 && c <= 90 { c += 32 }
+        if d >= 65 && d <= 90 { d += 32 }
+        if c != d { return false }
+    }
+    true
+}
+
+/// Splits a comma-separated list (RFC 9110 §5.6.1), trimming SP and HTAB, and only those, around
+/// each element. Empty elements are kept. Not for fields whose elements may be quoted strings,
+/// since those can contain commas.
+pub fc split_list(v: str): [str] {
+    fix b = v.to_bytes()
+    fix n = b.len()
+    var out: [str] = []
+    var i = 0
+    loop i <= n {
+        var j = i
+        loop j < n && byte_at(b, j) != 44 { j += 1 }
+        var s = i
+        var e = j
+        loop s < e && is_ows(byte_at(b, s)) { s += 1 }
+        loop e > s && is_ows(byte_at(b, e - 1)) { e -= 1 }
+        out.push(b.slice(s, e).to_str() else { "" })
+        i = j + 1
+    }
+    out
+}
+
+/// `b[from..to]` as a string; the caller has checked that it is ASCII.
+fc text_of(b: bytes, from: int, to: int): str { b.slice(from, to).to_str() else { "" } }
+
+/// Finds the LF that ends the line starting at `from`. Returns -1 if it hasn't
+/// arrived and -2 if the line has more than `most` bytes before its CRLF. A bare
+/// LF, or a CR not followed by LF, is reported as soon as it is seen, except
+/// that a line already too long is reported as that first, since it is known
+/// before the byte after the CR. The first `seen` bytes hold no LF: an earlier
+/// call searched them.
+fc next_line(b: bytes, from: int, most: int, seen: int): int ! HttpError {
+    fix n = b.len()
+    // Look at the last seen byte again: it may be a CR.
+    var i = if seen > 1 && from + seen <= n { from + seen - 1 } else { from }
+    loop i < n {
+        fix c = byte_at(b, i)
+        if c == 10 {
+            if i == from || byte_at(b, i - 1) != 13 { fail HttpError.Syntax(at: i, what: "a LF without a CR before it (lines end in CRLF)") }
+            if i - 1 - from > most { return -2 }
+            return i
+        }
+        if i - from > most { return -2 }
+        if c == 13 && i + 1 < n && byte_at(b, i + 1) != 10 { fail HttpError.Syntax(at: i, what: "a CR not followed by LF") }
+        i += 1
+    }
+    -1
+}
+
+/// Splits a head into its start line and fields.
+fc read_head(b: bytes, lim: Limits, request: bool): RawHead ! HttpError {
+    fix n = b.len()
+    var p = 0
+    // Skip empty lines before a request line (RFC 9112 §2.2).
+    if request {
+        loop p + 1 < n && byte_at(b, p) == 13 && byte_at(b, p + 1) == 10 {
+            p += 2
+            if p > lim.head_bytes { fail too_big("a head of more than {lim.head_bytes} bytes", 431) }
+        }
+    }
+    var h = RawHead()
+    fix lf = try next_line(b, p, lim.line_bytes, 0)
+    if lf == -2 {
+        if request { fail too_big("a request line of more than {lim.line_bytes} bytes", 414) }
+        fail too_big("a status line of more than {lim.line_bytes} bytes", 431)
+    }
+    if lf < 0 {
+        if n > lim.head_bytes { fail too_big("a head of more than {lim.head_bytes} bytes", 431) }
+        return h
+    }
+    if lf - 1 == p { fail HttpError.Syntax(at: p, what: "an empty start line") }
+    h.start = p
+    h.start_end = lf - 1
+    p = lf + 1
+    loop {
+        if p > lim.head_bytes { fail too_big("a head of more than {lim.head_bytes} bytes", 431) }
+        fix e = try next_line(b, p, lim.line_bytes, 0)
+        if e == -2 { fail too_big("a field line of more than {lim.line_bytes} bytes", 431) }
+        if e < 0 {
+            if n > lim.head_bytes { fail too_big("a head of more than {lim.head_bytes} bytes", 431) }
+            return RawHead()
+        }
+        if e - 1 == p {
+            p = e + 1
+            break
+        }
+        if h.headers.len() >= lim.headers { fail too_big("more than {lim.headers} fields", 431) }
+        fix f = try field(b, p, e - 1)
+        h.headers.list.push(own f)
+        p = e + 1
+    }
+    if p > lim.head_bytes { fail too_big("a head of more than {lim.head_bytes} bytes", 431) }
+    h.done = true
+    h.used = p
+    h
+}
+
+/// Parses one field line `b[from..to]`, without its CRLF (RFC 9112 §5).
+fc field(b: bytes, from: int, to: int): Header ! HttpError {
+    if is_ows(byte_at(b, from)) { fail HttpError.Syntax(at: from, what: "a line folded onto the one before (obs-fold), which is refused") }
+    var i = from
+    loop i < to && is_tchar(byte_at(b, i)) { i += 1 }
+    if i == to { fail HttpError.Syntax(at: from, what: "a field line without a colon") }
+    fix c = byte_at(b, i)
+    if c != 58 {
+        if is_ows(c) { fail HttpError.Syntax(at: i, what: "whitespace between a field name and its colon") }
+        fail HttpError.Syntax(at: i, what: "a field name with a byte that is not a token character")
+    }
+    if i == from { fail HttpError.Syntax(at: from, what: "an empty field name") }
+    fix name = text_of(b, from, i)
+    var s = i + 1
+    var e = to
+    loop s < e && is_ows(byte_at(b, s)) { s += 1 }
+    loop e > s && is_ows(byte_at(b, e - 1)) { e -= 1 }
+    var k = s
+    loop k < e {
+        fix x = byte_at(b, k)
+        if x == 0 { fail HttpError.Syntax(at: k, what: "a NUL in a field value") }
+        if x == 13 || x == 10 { fail HttpError.Syntax(at: k, what: "a CR or LF in a field value") }
+        if (x < 32 && x != 9) || x == 127 { fail HttpError.Syntax(at: k, what: "a control byte in a field value") }
+        k += 1
+    }
+    fix value = b.slice(s, e).to_str() else fail HttpError.Syntax(at: s, what: "a field value that is not UTF-8")
+    Header(name: name, value: value)
+}
+
+/// Parses `HTTP/1.1` or `HTTP/1.0` in `b[from..to]` and returns the minor version. Any other
+/// `HTTP/d.d` is a `Version` error (505), anything else a `Syntax` error.
+fc version(b: bytes, from: int, to: int): int ! HttpError {
+    fix name = "HTTP/".to_bytes()
+    var ok = to - from == 8
+    if ok {
+        loop k in 0..5 {
+            if byte_at(b, from + k) != byte_at(name, k) { ok = false }
+        }
+    }
+    if !ok || !is_digit(byte_at(b, from + 5)) || byte_at(b, from + 6) != 46 || !is_digit(byte_at(b, from + 7)) {
+        fail HttpError.Syntax(at: from, what: "a version that is not HTTP/digit.digit")
+    }
+    if byte_at(b, from + 5) != 49 || byte_at(b, from + 7) > 49 { fail HttpError.Version(what: "a version of HTTP other than 1.0 and 1.1") }
+    byte_at(b, from + 7) - 48
+}
+
+/// Bytes allowed in a URI (RFC 3986 §2): unreserved, `%`, sub-delims, and gen-delims except `#`
+/// (fragments are never sent, RFC 9112 §3.2).
+fc in_target(c: int): bool {
+    is_alpha(c) || is_digit(c) || c == 45 || c == 46 || c == 95 || c == 126 || c == 37 ||
+        c == 33 || c == 36 || c == 38 || c == 39 || c == 40 || c == 41 || c == 42 || c == 43 || c == 44 || c == 59 || c == 61 ||
+        c == 58 || c == 47 || c == 63 || c == 91 || c == 93 || c == 64
+}
+
+/// Validates the request-target `b[from..to]` (RFC 9112 §3.2): origin-form (`/...`),
+/// absolute-form (`http://...`), authority-form (`host:port`, CONNECT only) or
+/// asterisk-form (`*`, OPTIONS only). Origin-form accepts `[` and `]` even though RFC 3986
+/// has neither in a path, because browsers send them. They send more, following the URL
+/// standard: `^`, `` ` ``, `{`, `|`, `}` and `\` in a query, `^` and `|` in a path. With
+/// `is_read` those are accepted too, in origin-form only, where there is no host they could
+/// change. They are never written.
+fc check_target(b: bytes, from: int, to: int, method: str, is_read: bool) ! HttpError {
+    fix origin = is_read && byte_at(b, from) == 47
+    var query = false
+    var i = from
+    loop i < to {
+        fix c = byte_at(b, i)
+        if c == 35 { fail HttpError.Syntax(at: i, what: "a # in a request-target") }
+        if c == 63 { query = true }
+        fix raw = origin && (c == 94 || c == 124 || (query && (c == 92 || c == 96 || c == 123 || c == 125)))
+        if !in_target(c) && !raw { fail HttpError.Syntax(at: i, what: "a byte that a request-target cannot have") }
+        if c == 37 && (i + 2 >= to || !is_hex(byte_at(b, i + 1)) || !is_hex(byte_at(b, i + 2))) {
+            fail HttpError.Syntax(at: i, what: "a % without two hex digits")
+        }
+        i += 1
+    }
+    fix first = byte_at(b, from)
+    if method == "CONNECT" {
+        fix a = authority_of(text_of(b, from, to)) else fail HttpError.Syntax(at: from, what: "a CONNECT request-target that is not host:port")
+        if a.port == none { fail HttpError.Syntax(at: from, what: "a CONNECT request-target that is not host:port") }
+        return
+    }
+    if first == 42 && to - from == 1 {
+        if method != "OPTIONS" { fail HttpError.Syntax(at: from, what: "a request-target * with a method other than OPTIONS") }
+        return
+    }
+    if first == 47 { return }
+    if !is_alpha(first) { fail HttpError.Syntax(at: from, what: "a request-target that is none of the four forms") }
+    fix _ = absolute(text_of(b, from, to)) else { fail HttpError.Syntax(at: from, what: "a request-target that is not a path or an http URL") }
+}
+
+/// The authority of an absolute-form target: an `http` or `https` URL without user information
+/// (which RFC 9110 §4.2.4 says to treat as an error).
+fc absolute(target: str): Authority ! HttpError {
+    fix u = url.parse(target, limits: url.Limits(bytes: target.len())) else { fail HttpError.Framing(what: "a target that is not a URL") }
+    if (u.scheme != "http" && u.scheme != "https") || u.userinfo != none { fail HttpError.Framing(what: "a target that is not an http URL") }
+    Authority(host: u.host, port: u.port)
+}
+
+/// `uri-host [":" port]` (RFC 9110 §7.2), validated the way a URL's host is.
+fc authority_of(v: str): Authority ! HttpError {
+    fix b = v.to_bytes()
+    loop i in 0..b.len() {
+        fix c = byte_at(b, i)
+        // These would end the host early in the URL built below.
+        if c == 47 || c == 63 || c == 35 || c == 64 { fail HttpError.Framing(what: "a host with a character that ends it") }
+    }
+    absolute("http://{v}/")
+}
+
+/// Parses the size from a chunk-size line `b[from..to]` (RFC 9112 §7.1): hex
+/// digits, then extensions (`;...`), which are checked for control bytes and
+/// otherwise ignored.
+fc chunk_size(b: bytes, from: int, to: int): int ! HttpError {
+    var i = from
+    var v = 0
+    loop i < to && is_hex(byte_at(b, i)) {
+        if v > 576460752303423487 { fail HttpError.Syntax(at: i, what: "a chunk size that overflows") }
+        v = v * 16 + hex_value(byte_at(b, i))
+        i += 1
+    }
+    if i == from { fail HttpError.Syntax(at: from, what: "a chunk-size line that does not start with a hex digit") }
+    var k = i
+    loop k < to && is_ows(byte_at(b, k)) { k += 1 }
+    if k == to {
+        if k > i { fail HttpError.Syntax(at: i, what: "whitespace after a chunk size, with no extension") }
+        return v
+    }
+    if byte_at(b, k) != 59 { fail HttpError.Syntax(at: k, what: "a chunk size that is not hex, or an extension without ;") }
+    loop k < to {
+        fix x = byte_at(b, k)
+        if (x < 32 && x != 9) || x == 127 { fail HttpError.Syntax(at: k, what: "a control byte in a chunk extension") }
+        k += 1
+    }
+    v
+}
+
+/// Works out the body framing from Content-Length and Transfer-Encoding (RFC
+/// 9112 §6.1, §6.3).
+fc framing(hs: Headers, minor: int, request: bool, lim: Limits): Body ! HttpError {
+    fix tes = hs.get_all("transfer-encoding")
+    fix cls = hs.get_all("content-length")
+    if tes.len() > 0 {
+        if minor == 0 { fail HttpError.Framing(what: "Transfer-Encoding in an HTTP/1.0 message") }
+        if cls.len() > 0 { fail HttpError.Framing(what: "both Content-Length and Transfer-Encoding") }
+        var codings: [str] = []
+        loop v in tes {
+            loop part in split_list(v) {
+                if part == "" { fail HttpError.Framing(what: "an empty element in Transfer-Encoding") }
+                codings.push(part)
+            }
+        }
+        fix last = codings.len() - 1
+        loop k in 0..last {
+            if same_ci(codings[k], "chunked") { fail HttpError.Framing(what: "chunked that is not the last transfer coding, or more than once") }
+        }
+        if !same_ci(codings[last], "chunked") {
+            if request { fail HttpError.Framing(what: "a request whose Transfer-Encoding does not end in chunked") }
+            fail HttpError.Unsupported(what: "a transfer coding other than chunked")
+        }
+        if codings.len() > 1 { fail HttpError.Unsupported(what: "a transfer coding other than chunked") }
+        return Body.Chunked
+    }
+    if cls.len() == 0 {
+        if request { return Body.Empty }
+        return Body.UntilClose
+    }
+    var value = -1
+    loop v in cls {
+        loop part in split_list(v) {
+            fix pb = part.to_bytes()
+            fix pn = pb.len()
+            if pn == 0 { fail HttpError.Framing(what: "an empty Content-Length") }
+            fix c0 = byte_at(pb, 0)
+            if c0 == 43 || c0 == 45 { fail HttpError.Framing(what: "a Content-Length with a sign") }
+            if !all_digits(pb, 0, pn) { fail HttpError.Framing(what: "a Content-Length that is not digits") }
+            if pn > 18 { fail HttpError.Framing(what: "a Content-Length of more than 18 digits") }
+            var x = 0
+            loop k in 0..pn { x = x * 10 + (byte_at(pb, k) - 48) }
+            if value >= 0 && x != value { fail HttpError.Framing(what: "two Content-Length values that differ") }
+            value = x
+        }
+    }
+    if value > lim.body_bytes { fail too_big("a Content-Length of more than {lim.body_bytes}", 413) }
+    Body.Length(n: value)
+}
+
+/// RFC 9112 §9.3: `close` ends the connection. HTTP/1.1 keeps it open by default, HTTP/1.0 only
+/// with `keep-alive`.
+fc keeps(minor: int, hs: Headers): bool {
+    if hs.has_token("connection", "close") { return false }
+    if minor == 1 { return true }
+    hs.has_token("connection", "keep-alive")
+}
+
+/// Copies `data` into `bytes`, for a message built in a list.
+pub fc bytes_of(data: Slice<u8>): bytes {
+    var l: [u8] = []
+    loop b in data { l.push(b) }
+    list.bytes_of(own l)
+}

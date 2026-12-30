@@ -1,0 +1,113 @@
+// A task waits to read from a connection in the block of a `group` whose tasks use its
+// variables (§30.1), so its stack has to stay where it is. They read and change those
+// variables while it waits, and only then wake it.
+import std.net
+import std.rt
+import std.sync.{Atomic}
+import std.time
+
+fc sum(xs: Slice<int>): int { var t = 0; loop x in xs { t += x }; t }
+
+fc pair(l: shared net.Listener): (net.Conn, net.Conn)! {
+    fix a = try net.connect(l.addr(), timeout: 5s)
+    fix b = try l.accept()
+    (own a, own b)
+}
+
+/// Changes `xs` and reads `table` for a while; by now `who` most likely waits.
+fc work(mut xs: SliceMut<int>, table: Slice<int>, want: int): int {
+    var bad = 0
+    loop k in 0..30 {
+        if k % 10 == 0 { time.sleep(200us) } else { rt.yield_now() }
+        loop i in 0..xs.len() { xs.set(i, xs.get(i) + 1) }
+        if sum(table) != want { bad += 1 }
+    }
+    bad
+}
+
+/// Waits a few calls below the group's block.
+fc below(n: int, mut c: net.Conn): int! {
+    var room: [int; 8] = [n; 8]
+    if n > 0 { return (try below(n - 1, mut c)) + room[n] }
+    var b: [u8; 4] = [0; 4]
+    try c.read_exact(mut b[..])
+    room[0] + b[3].to_int()
+}
+
+/// Wakes the reader at the other end each time a task of a group is done with it.
+fc wakes(own conn: net.Conn, done: shared Atomic<int>, times: int) ! {
+    var far = own conn
+    loop i in 1..=times {
+        loop { if done.load() >= i { break }; time.sleep(50us) }
+        try far.write_str("done")
+    }
+}
+
+fc parent(l: shared net.Listener) ! {
+    fix (mine, far) = try pair(l)
+    var c = own mine
+    fix done = shared Atomic(0)
+    fix waker = spawn wakes(own far, done, 18)
+    var table: [int; 40] = [3; 40]
+    table[7] = 4
+    var xs: [int; 24] = [0; 24]
+    var (bad, got) = (0, 0)
+    loop _ in 0..12 {
+        group {
+            fix t = spawn {
+                fix b = work(mut xs[..], table[..], 121)
+                done.add(1)
+                b
+            }
+            got += try below(3, mut c)
+            bad += try t.wait()
+        }
+    }
+    print("group: {sum(xs[..])} {got}, bad {bad}")
+
+    // An inner group is over, and the outer one is still open.
+    var ys: [int; 24] = [0; 24]
+    got = 0
+    loop _ in 0..6 {
+        group {
+            fix t = spawn {
+                time.sleep(300us)
+                fix b = work(mut ys[..], table[..], 121)
+                done.add(1)
+                b
+            }
+            fix inner = group { fix q = spawn { sum(table[0..8]) }; try q.wait() }
+            got += inner + try below(2, mut c)
+            bad += try t.wait()
+        }
+    }
+    try waker.wait()
+    print("nested: {sum(ys[..])} {got}, bad {bad}")
+
+    // The group's task waits to read as well, and has a view of the parent.
+    got = 0
+    loop _ in 0..10 {
+        fix (a, b) = try pair(l)
+        var here = own a
+        group {
+            fix t = spawn {
+                var there = own b
+                fix view = table[4..12]
+                fix n = try below(1, mut there)
+                time.sleep(200us)
+                fix s = sum(view)
+                try there.write_str("back")
+                s + n
+            }
+            time.sleep(200us)
+            try here.write_str("go!!")
+            got += (try below(1, mut here)) + (try t.wait())
+        }
+    }
+    print("both: {got}")
+}
+
+fc main() ! {
+    fix l = shared (try net.listen("127.0.0.1:0"))
+    try (spawn parent(l)).wait()
+}

@@ -1,0 +1,316 @@
+// Command-line tools (spec §37.8): colors, tables, progress bars, prompts.
+// `cli.parse<T>()`, which reads arguments into a record type, needs `meta`, and
+// `cli.password` a runtime function that turns echo off; neither exists yet.
+//
+// What goes to the terminal may come from outside (file names, data,
+// arguments), and a terminal obeys control characters. So every function here
+// writes them as escapes, `\u{1b}`, never raw, and does the same with
+// characters that reverse the direction of text.
+
+import std.c.{c_int}
+import std.env
+import std.io
+import std.text
+
+extern "C" {
+    /// POSIX: 1 if `fd` is a terminal.
+    fc isatty(fd: c_int): c_int
+}
+
+/// What can go wrong at a prompt.
+pub type CliError: Error {
+    /// The input ended before an answer.
+    | Closed
+    | TooLong(most: int)
+    | Read(what: str)
+
+    fc message(self): str {
+        match self {
+            Closed -> "cli: the input ended before an answer"
+            TooLong(most) -> "cli: an answer of more than {most} bytes"
+            Read(what) -> "cli: {what}"
+        }
+    }
+}
+
+/// Longest answer, in bytes.
+const MOST_ANSWER: int = 4096
+
+/// Whether stdout is a terminal.
+pub fc is_terminal(): bool { tty(1) }
+
+fc tty(fd: int): bool {
+    // SAFETY: `isatty` only looks at the number passed to it
+    unsafe { isatty(fd.to_i32()) == 1 }
+}
+
+/// The terminal's width in columns: `COLUMNS` if it is a positive number, else 80.
+pub fc width(): int {
+    fix s = env.get("COLUMNS") else return 80
+    fix n = int.parse(s) else return 80
+    if n > 0 && n <= 10000 { n } else { 80 }
+}
+
+/// Whether the color functions emit colors: stdout is a terminal, `NO_COLOR` is unset
+/// or empty, and `TERM` isn't `dumb`.
+pub fc colors(): bool {
+    fix no = env.get("NO_COLOR") else ""
+    if !no.is_empty() { return false }
+    fix term = env.get("TERM") else ""
+    if term == "dumb" { return false }
+    is_terminal()
+}
+
+pub fc red(s: str): str { paint(s, "31") }
+pub fc green(s: str): str { paint(s, "32") }
+pub fc yellow(s: str): str { paint(s, "33") }
+pub fc bold(s: str): str { paint(s, "1") }
+pub fc dim(s: str): str { paint(s, "2") }
+
+fc paint(s: str, code: str): str {
+    fix t = clean_lines(s)
+    if !colors() { return t }
+    "\u{1b}[{code}m{t}\u{1b}[0m"
+}
+
+/// `s` with every control character escaped: C0 and C1 codes, DEL, also newline and
+/// tab, and the marks that change the direction of text.
+pub fc clean(s: str): str { cleaned(s, false) }
+
+/// Like `clean`, but keeps newlines and tabs.
+fc clean_lines(s: str): str { cleaned(s, true) }
+
+fc cleaned(s: str, lines: bool): str {
+    var bad = false
+    loop c in s.chars() {
+        if escaped(c.to_int(), lines) {
+            bad = true
+            break
+        }
+    }
+    if !bad { return s }
+    var b = text.StrBuilder()
+    loop c in s.chars() {
+        fix n = c.to_int()
+        if escaped(n, lines) {
+            b.add("\\u\{{hex(n)}}")
+        } else {
+            b.add_char(c)
+        }
+    }
+    b.to_str()
+}
+
+fc escaped(n: int, lines: bool): bool {
+    if lines && (n == 10 || n == 9) { return false }
+    n < 32 || (n >= 127 && n < 160) || (n >= 0x202A && n <= 0x202E) || (n >= 0x2066 && n <= 0x2069) || n == 0x200E || n == 0x200F || n == 0x061C
+}
+
+fc hex(n: int): str {
+    fix d = "0123456789abcdef"
+    var s = ""
+    var v = n
+    loop {
+        s = d.slice(v % 16, v % 16 + 1) + s
+        v /= 16
+        if v == 0 { break }
+    }
+    s
+}
+
+/// Rows as aligned columns two spaces apart, a newline after each row. Cells go
+/// through `clean`; widths count characters.
+pub fc table(rows: [[str]]): str {
+    var widths: [int] = []
+    var cells: [[str]] = []
+    loop row in rows {
+        var r: [str] = []
+        loop (i, cell) in row.enumerate() {
+            fix c = clean(cell)
+            fix w = c.chars().count()
+            if i >= widths.len() { widths.push(w) } else if w > widths[i] { widths[i] = w }
+            r.push(c)
+        }
+        cells.push(own r)
+    }
+    var b = text.StrBuilder()
+    loop row in cells {
+        var line = text.StrBuilder()
+        loop (i, c) in row.enumerate() {
+            if i > 0 { line.add("  ") }
+            line.add(c)
+            if i + 1 < row.len() {
+                loop _ in 0..widths[i] - c.chars().count() { line.add(" ") }
+            }
+        }
+        b.add(line.to_str())
+        b.add("\n")
+    }
+    b.to_str()
+}
+
+/// A progress bar on stderr, drawn only if stderr is a terminal.
+pub type Progress {
+    pub total: int
+    done: int = 0
+    note: str = ""
+    shown: int = -1
+    over: bool = false
+
+    @lang("init") pub fc new(total: int): Progress { Progress(total: total) }
+
+    pub fc advance(mut self, k: int) {
+        // Saturating: `done + k` past the largest int means a full bar, not a panic.
+        if k > 0 { self.done = self.done.saturating_add(k).min(self.total.max(0)) }
+        self.draw(false)
+    }
+
+    pub fc set_message(mut self, s: str) {
+        self.note = clean(s)
+        self.shown = -1
+        self.draw(false)
+    }
+
+    pub fc finish(mut self) {
+        if self.over { return }
+        self.done = self.total.max(0)
+        self.shown = -1
+        self.draw(true)
+        self.over = true
+    }
+
+    fc draw(mut self, last: bool) {
+        if self.over || !tty(2) { return }
+        fix pct = percent(self.done, self.total)
+        if pct == self.shown && !last { return }
+        self.shown = pct
+        fix room = (width() - 20).max(10).min(40)
+        fix full = pct * room / 100
+        var bar = text.StrBuilder()
+        loop _ in 0..full { bar.add("#") }
+        loop _ in full..room { bar.add("-") }
+        fix end = if last { "\n" } else { "" }
+        var err = io.stderr()
+        err.put("\r[{bar.to_str()}] {pct}% {self.note}\u{1b}[K{end}")
+    }
+}
+
+/// `done` of `total` in percent, 0 to 100, for any two ints: `done * 100` saturates,
+/// and when it does, `total` is large enough to divide first.
+fc percent(done: int, total: int): int {
+    if total <= 0 { return 100 }
+    fix d = done.max(0).min(total)
+    fix x = d.saturating_mul(100)
+    if x < 9223372036854775807 { x / total } else { d / (total / 100) }
+}
+
+/// A spinner with a message on stderr, drawn only on a terminal.
+pub type Spinner {
+    message: str
+    at: int = 0
+    over: bool = false
+
+    @lang("init") pub fc new(message: str): Spinner { Spinner(message: message) }
+
+    pub fc tick(mut self) {
+        if self.over || !tty(2) { return }
+        fix marks = "|/-\\"
+        fix k = self.at % 4
+        self.at += 1
+        var err = io.stderr()
+        err.put("\r{marks.slice(k, k + 1)} {clean(self.message)}\u{1b}[K")
+    }
+
+    pub fc finish(mut self) {
+        if self.over { return }
+        self.over = true
+        if !tty(2) { return }
+        var err = io.stderr()
+        err.put("\r{clean(self.message)}\u{1b}[K\n")
+    }
+}
+
+/// Prints `msg` and reads one line from stdin, without the line ending.
+pub fc prompt(msg: str): str ! CliError {
+    var out = io.stdout()
+    out.put("{clean_lines(msg)} ")
+    out.flush() else fail CliError.Read(what: err.message())
+    try answer()
+}
+
+/// Asks until the answer is yes or no (`y`, `yes`, `n`, `no`, in any case).
+pub fc confirm(msg: str): bool ! CliError {
+    loop {
+        fix a = (try prompt("{msg} [y/n]")).trim().to_lower()
+        if a == "y" || a == "yes" { return true }
+        if a == "n" || a == "no" { return false }
+    }
+}
+
+/// Lists the options, numbered from 1, and asks until the answer is one of those numbers.
+/// Returns the option's index, from 0.
+pub fc select(msg: str, options: [str]): int ! CliError {
+    var out = io.stdout()
+    out.put("{clean_lines(msg)}\n")
+    loop (i, o) in options.enumerate() { out.put("  {i + 1}) {clean(o)}\n") }
+    if options.is_empty() { fail CliError.Closed }
+    loop {
+        fix a = try prompt("[1-{options.len()}]")
+        fix n = int.parse(a.trim()) else continue
+        if n >= 1 && n <= options.len() { return n - 1 }
+    }
+}
+
+/// Reads one line of stdin, at most `MOST_ANSWER` bytes. One byte at a time, so
+/// nothing after the line is consumed.
+fc answer(): str ! CliError {
+    var input = io.stdin()
+    var one: [u8] = [0]
+    var got: [u8] = []
+    loop {
+        fix n = input.read(mut one[..]) else fail CliError.Read(what: err.message())
+        if n <= 0 {
+            if got.is_empty() { fail CliError.Closed }
+            break
+        }
+        if one[0] == 10 { break }
+        if got.len() >= MOST_ANSWER { fail CliError.TooLong(most: MOST_ANSWER) }
+        got.push(one[0])
+    }
+    if !got.is_empty() && got[got.len() - 1] == 13 { fix _ = got.pop() }
+    try utf8(got)
+}
+
+/// Decodes UTF-8 bytes.
+fc utf8(b: [u8]): str ! CliError {
+    var s = text.StrBuilder()
+    var i = 0
+    loop i < b.len() {
+        fix x = b[i].to_int()
+        var cp = x
+        var more = 0
+        if x >= 0xF0 && x <= 0xF4 {
+            cp = x & 0x07
+            more = 3
+        } else if x >= 0xE0 && x < 0xF0 {
+            cp = x & 0x0F
+            more = 2
+        } else if x >= 0xC2 && x < 0xE0 {
+            cp = x & 0x1F
+            more = 1
+        } else if x >= 0x80 {
+            fail CliError.Read(what: "an answer that is not UTF-8")
+        }
+        loop k in 1..more + 1 {
+            fix y = (b.get(i + k) else fail CliError.Read(what: "an answer that is not UTF-8")).to_int()
+            if (y & 0xC0) != 0x80 { fail CliError.Read(what: "an answer that is not UTF-8") }
+            cp = (cp << 6) | (y & 0x3F)
+        }
+        fix low = if more == 3 { 0x10000 } else if more == 2 { 0x800 } else if more == 1 { 0x80 } else { 0 }
+        if cp < low { fail CliError.Read(what: "an answer that is not UTF-8") }
+        fix ch = cp.to_char() else fail CliError.Read(what: "an answer that is not UTF-8")
+        s.add_char(ch)
+        i += more + 1
+    }
+    s.to_str()
+}

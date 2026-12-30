@@ -1,0 +1,128 @@
+// std.ratelimit: one bucket. Verdicts, exact times, the header values, a clock
+// that goes back, and what `rate` refuses.
+import std.ratelimit
+import std.ratelimit.{Bucket, Verdict}
+
+fc show(what: str, v: Verdict) {
+    fix wait = if v.retry_after == none { "never" } else { "{v.retry_after else 0s}" }
+    print("{what}: {if v.ok { "ok" } else { "no" }} left {v.remaining}/{v.limit} again in {wait} full in {v.reset_after}")
+}
+
+fc rate(count: int, per: Duration, burst: int? = none): ratelimit.Rate {
+    ratelimit.rate(count, per, burst: burst) else panic(err.message())
+}
+
+fc refused(count: int, per: Duration, burst: int? = none) {
+    fix r = ratelimit.rate(count, per, burst: burst) else {
+        print("rate({count}, {per}): {err.message()}")
+        return
+    }
+    var b = ratelimit.bucket(r)
+    print("rate({count}, {per}): {b.take(0s).policy_header()}")
+}
+
+fc main() {
+    print("60 a minute, one each second:")
+    var b = ratelimit.bucket(rate(60, 1m))
+    fix first = b.take(5s)
+    show("first", first)
+    print("  {first.policy_header()}  {first.ratelimit_header()}")
+    var through = 1
+    loop _ in 0..99 { if b.take(5s).ok { through += 1 } }
+    print("let through at once: {through} of 100")
+    fix v = b.take(5s)
+    show("then", v)
+    print("  Retry-After: {v.retry_after_header() else "-"}  {v.ratelimit_header("per minute")}")
+    show("999999999ns later", b.take(5s + 999_999_999ns))
+    show("1s later", b.take(6s))
+    show("and again", b.take(6s))
+    print("no Retry-After when let through: {b.take(8s).retry_after_header() else "-"}")
+    show("a minute later", b.take(70s))
+
+    print("cost:")
+    b = ratelimit.bucket(rate(10, 1s, burst: 5))
+    show("0", b.take(0s, cost: 0))
+    show("6 of 5", b.take(0s, cost: 6))
+    print("  Retry-After: {b.take(0s, cost: 6).retry_after_header() else "-"}")
+    show("-1", b.take(0s, cost: -1))
+    show("4", b.take(0s, cost: 4))
+    show("3", b.take(0s, cost: 3))
+    show("3 a moment too soon", b.take(199_999_999ns, cost: 3))
+    show("3 in time", b.take(200ms, cost: 3))
+    print("  {b.take(200ms).policy_header("a\"b\r\nc")}")
+
+    print("7 a second does not drift: a token is 142857142 and 6/7 ns")
+    b = ratelimit.bucket(rate(7, 1s, burst: 1))
+    show("at 0", b.take(0s))
+    show("at 142857142ns", b.take(142_857_142ns))
+    show("at 142857143ns", b.take(142_857_143ns))
+    // Asked at the first nanosecond that will do, 7000 times: rounding to whole
+    // nanoseconds loses less than one each time.
+    var now = 142_857_143ns
+    var n = 0
+    loop n < 7000 {
+        fix r = b.take(now)
+        if r.ok { n += 1 } else { now += r.retry_after else panic("never") }
+    }
+    print("7000 more, one by one: {now}")
+    // 7 every 8 seconds, all taken at once, uses the full rate and never waits.
+    b = ratelimit.bucket(rate(7, 8s, burst: 7))
+    var all = true
+    loop i in 0..1000 { all = b.take(8s * i, cost: 7).ok && all }
+    print("all of 7000 in 8000s: {all}")
+
+    print("the clock goes back:")
+    b = ratelimit.bucket(rate(1, 1s, burst: 3))
+    show("3 at 100s", b.take(100s, cost: 3))
+    show("at 99s, one arrived late", b.take(99s))
+    show("at 100s", b.take(100s))
+    show("at 101s", b.take(101s))
+    show("at 1s: as at 101s", b.take(1s))
+    show("at 102s", b.take(102s))
+    b = ratelimit.bucket(rate(1, 1s, burst: 5))
+    var got = 0
+    loop _ in 0..20 {
+        if b.take(89s).ok { got += 1 }
+        if b.take(100s).ok { got += 1 }
+    }
+    // The first call is at 89s, so the 11s up to 100s count only once.
+    print("20 pairs 89s/100s: {got} let through")
+    b = ratelimit.bucket(rate(1, 1s, burst: 5))
+    got = if b.take(100s).ok { 1 } else { 0 }
+    loop _ in 0..20 {
+        if b.take(89s).ok { got += 1 }
+        if b.take(100s).ok { got += 1 }
+    }
+    print("the same after one at 100s: {got} let through")
+
+    print("extremes:")
+    b = ratelimit.bucket(rate(1, 1s))
+    show("least time", b.take(-9223372036854775807ns))
+    show("greatest time", b.take(9223372036854775807ns))
+    show("again", b.take(9223372036854775807ns))
+    show("least time again", b.take(-9223372036854775807ns))
+    print("the count at its end, 2^62 - 1: nothing comes back")
+    b = ratelimit.bucket(rate(1, 1s, burst: 5))
+    b.take(0s)
+    got = 0
+    loop _ in 0..1000 { if b.take(9223372036854775807ns).ok { got += 1 } }
+    print("  {got} of 1000 let through, then {b.take(9223372036854775807ns).ok}")
+    b = ratelimit.bucket(rate(1, 4611686018427387904ns))
+    b.take(0s)
+    show("  the slowest rate", b.take(9223372036854775807ns))
+    show("  and again", b.take(9223372036854775807ns))
+    b = ratelimit.bucket(rate(1, 4611686018427387904ns))
+    b.take(4611686018427387902ns)
+    show("  the slowest rate, a moment later", b.take(4611686018427387903ns))
+    refused(1_000_000, 1d)
+    refused(1, 53376d)
+    refused(1, 53376d, burst: 2)
+    refused(9223372036854775807, 1ns)
+    refused(4611686018427387904, 1ns)
+    refused(4611686018427387903, 2ns)
+    refused(4611686018427387903, 4ns)
+    refused(0, 1s)
+    refused(-5, 1s)
+    refused(5, 0s)
+    refused(5, 1s, burst: 0)
+}

@@ -1,0 +1,985 @@
+// Raw memory blocks for the collections, `box` and `shared`, and the
+// allocator each one came from (spec §21).
+//
+// The word right before a block's bytes points to the record of the allocator that
+// made it, or is null for process memory. Release builds of programs that never
+// create a record leave the word out. Nothing outside this file knows about it. An
+// empty block isn't a block: its address is just the alignment, where no real block
+// can be, since the word before it would sit at zero or below.
+//
+// `@no_overflow`, here and in the rest of the library, is for functions where every
+// number is either an address in live memory or a count of things stored there, so
+// nothing can overflow. Debug builds check anyway, release builds don't.
+// Numbers picked by the program, such as a capacity, must be checked before they
+// reach such a function: `can_be` checks the size and alignment passed to an
+// allocator, `bytes` checks a capacity. A function that takes such numbers
+// unchecked says where they come from.
+
+import core.count
+import core.mem
+import core.ptr
+import core.value
+import std.c.{c_char, c_int, c_void}
+
+extern "C" {
+    fc malloc(n: usize): *c_void
+    fc realloc(p: *c_void, n: usize): *c_void
+    fc aligned_alloc(align: usize, n: usize): *c_void
+    fc free(p: *c_void)
+    /// Reports that memory about to go is still in use, and ends the program.
+    fc zx_still_used(blocks: int, at: *c_char)
+    /// The heading of a `report`.
+    fc zx_report(what: *c_char, blocks: int, fails: bool)
+    fc zx_report_help(help: *c_char)
+    fc zx_report_place(blocks: int, bytes: int, at: *c_char)
+    /// Remembers the place; true if it is new.
+    fc zx_kept_at(at: *c_char): bool
+    fc zx_same_text(a: *c_char, b: *c_char): bool
+    /// The tail of `free_bytes`, below.
+    fc zx_give_back(r: *u8, p: *u8, align: usize)
+    fc zx_last_back(r: *u8)
+}
+
+// Programs with tasks or threads (`build.tasks`). A record belongs to the task that
+// made it: the allocators in `lib/` are not `Send`, and for a user allocator that
+// is, each `with allocator(...)` makes its own record. Other tasks can still reach a
+// value whose blocks came from it, through a `shared` value. So only the owner
+// allocates from a record and everyone else gets process memory, but anyone may
+// free, and every allocator call runs under the record's lock.
+@if(build.tasks)
+extern "C" {
+    /// Brackets a report: no one else reports meanwhile.
+    fc zx_report_turn(on: bool)
+    fc zx_wait_lock(q: *u8)
+    fc zx_wait_unlock(q: *u8)
+    /// For a lock taken while holding another one: doesn't let another task run.
+    fc zx_wait_unlock_in(q: *u8)
+    /// Keeps the running task's stack where it is until `zx_unpin` of the
+    /// result, even through a long wait.
+    fc zx_pin(): *u8
+    fc zx_unpin(by: *u8)
+}
+
+/// A source of memory (§21.1). Implementing it is a promise: `alloc` accepts any
+/// two numbers and returns either null, when no such block can exist or memory
+/// has run out, or `size` bytes at a multiple of `align` that nobody else uses
+/// until they are freed. `resize` tells whether the block now has its new size,
+/// in place. Callers of `resize` and `free` pass a block that came from this
+/// allocator, with its current size and alignment. In a program with tasks the
+/// calls may come from several threads. Calls through one `with allocator(...)`
+/// never overlap, because its record has a lock. But an allocator that is not
+/// `Rooted` can be installed twice at the same time (nested, through a copy of
+/// the value, or in two tasks if it is `Send`), and each installation has its own
+/// record and lock. Any two calls may then overlap, two `alloc`s included, so
+/// such a type has to lock its own state, as `FixedBuffer` does. The record's
+/// lock is held during each call: none of the three may wait (not even on a
+/// `Mutex`), use `std.env`, start a program, or allocate from the current
+/// allocator, which is usually this one.
+pub unsafe interface Allocator {
+    fc alloc(self, size: usize, align: usize): *u8
+    unsafe fc resize(self, ptr: *u8, old: usize, new: usize, align: usize): bool
+    unsafe fc free(self, ptr: *u8, size: usize, align: usize)
+}
+
+/// An allocator whose record and memory live as long as any of its blocks, no matter
+/// where the value that represents it is moved.
+@lang("rooted")
+pub unsafe interface Rooted: Allocator {
+    /// Null for process memory.
+    fc record(self): *Record
+}
+
+/// The bookkeeping for one allocator. Lives as long as any of its blocks.
+pub type Record {
+    pub at: *Allocator
+    /// Blocks handed out. Only the allocator's owner counts here.
+    pub given: int = 0
+    /// Goes negative as blocks are freed, by whichever task had them. Once nobody can
+    /// allocate any more, `given` is added, which makes it the number of blocks still alive;
+    /// everything is released when it reaches zero.
+    pub left: int = 0
+    /// Nobody holds the allocator any more; its blocks may still grow.
+    pub closed: bool = false
+    /// How many `with allocator(...)` of it are running.
+    pub inside: int = 0
+    /// The memory of a region (§21.3), released all at once; null for other allocators.
+    /// `next` and `end` bound the free part of the current chunk.
+    pub region: *Region = ptr.null<Region>()
+    pub next: *u8 = ptr.null<u8>()
+    end: *u8 = ptr.null<u8>()
+    /// Debug builds: its blocks, newest first.
+    pub blocks: *Head = ptr.null<Head>()
+    /// The task or thread that made it; see `here`.
+    @if(build.tasks) owner: *u8 = ptr.null<u8>()
+    /// A runtime lock (`zx_waitq`).
+    @if(build.tasks) busy: [usize; 3] = [0; 3]
+}
+
+/// Header in front of a block from a user allocator; its last
+/// field is the word right before the bytes. In release builds a
+/// region's block has only that word.
+@repr(c)
+type Head {
+    /// Debug builds only: the neighbours, the block's number in allocation order, and
+    /// the source line that allocated it.
+    @if(build.mode == "debug") newer: *Head
+    @if(build.mode == "debug") older: *Head
+    @if(build.mode == "debug") number: int
+    @if(build.mode == "debug") at: *c_char
+    size: usize
+    record: *Record
+}
+
+/// The allocator used when none is named (§21.2).
+@lang("ctx.current") static var CURRENT: *Record = ptr.null<Record>()
+/// The innermost one that isn't a region; `shared` values live there.
+@lang("ctx.steady") static var STEADY: *Record = ptr.null<Record>()
+/// Debug builds: the user's call that is running.
+@if(build.mode == "debug")
+@lang("ctx.at") static var AT: *c_char = ptr.null<c_char>()
+
+/// Whether the program creates records at all. The compiler sets it once
+/// it has seen the whole program.
+@lang("block.records") static RECORDS: bool = true
+
+/// Identifies the running task or thread, by the
+/// address of its own state.
+@if(build.tasks)
+// SAFETY: only takes an address
+fc here(): *u8 { unsafe { ptr.of(mut CURRENT).cast<u8>() } }
+
+/// Whether the running task may allocate from `r`.
+@if(build.tasks)
+unsafe fc is_mine(r: *Record): bool {
+    // Everything in a test lives in the test's memory.
+    const if build.test { if r == process() { return true } }
+    r.deref().owner == here()
+}
+
+@if(build.tasks)
+pub unsafe fc lock(r: *Record) { zx_wait_lock(ptr.of(mut r.deref().busy).cast<u8>()) }
+@if(build.tasks)
+pub unsafe fc unlock(r: *Record) { zx_wait_unlock(ptr.of(mut r.deref().busy).cast<u8>()) }
+
+/// A lock for an allocator's own state; all zeros means unlocked. It may be taken
+/// while holding a record's lock. Until `unlock_in`, the holder takes no other lock,
+/// allocates nothing and doesn't wait.
+@if(build.tasks)
+pub unsafe fc lock_in(q: *[usize; 3]) { zx_wait_lock(q.cast<u8>()) }
+@if(build.tasks)
+pub unsafe fc unlock_in(q: *[usize; 3]) { zx_wait_unlock_in(q.cast<u8>()) }
+
+// The three allocator functions of `r`, one call at a time per record.
+
+@if(build.tasks)
+pub unsafe fc ask(r: *Record, size: usize, align: usize): *u8 {
+    lock(r)
+    defer { unlock(r) }
+    r.deref().at.deref().alloc(size, align)
+}
+
+@if(build.tasks)
+pub unsafe fc ask_more(r: *Record, p: *u8, old: usize, new: usize, align: usize): bool {
+    if !is_mine(r) { return false }
+    lock(r)
+    defer { unlock(r) }
+    r.deref().at.deref().resize(p, old, new, align)
+}
+
+@if(build.tasks)
+pub unsafe fc hand_back(r: *Record, p: *u8, size: usize, align: usize) {
+    lock(r)
+    defer { unlock(r) }
+    r.deref().at.deref().free(p, size, align)
+}
+
+/// Whether any record can exist.
+fc records(): bool {
+    const if build.mode == "debug" { return true }
+    RECORDS
+}
+
+/// A record for the allocator at `at`, which someone else
+/// owns. All records start here.
+@lang("block.record")
+pub fc record_for(at: *Allocator): Record {
+    const if build.tasks { return Record(at: at, owner: here()) }
+    Record(at: at)
+}
+
+/// Out of memory, for the functions that report it as an error (§21.4).
+pub type OutOfMemory: Error {
+    fc message(self): str { "out of memory" }
+}
+
+@cold
+pub fc no_memory(): never { panic("out of memory") }
+
+// Out of line, to keep the functions that check an index small.
+
+@at_caller
+@cold
+pub fc bad_index(i: int, n: int): never { panic("index out of range: index {i}, length {n}") }
+
+@at_caller
+@cold
+pub fc bad_slice(start: int, end: int, n: int): never {
+    panic("slice out of range: start {start}, end {end}, length {n}")
+}
+
+/// Process memory. During a test it has a record too, so the test
+/// can report what it leaked.
+pub fc process(): *Record {
+    // SAFETY: as below
+    const if build.test { unsafe { return load_acquire(ptr.of(mut TEST)) } }
+    ptr.null<Record>()
+}
+
+// Written by the main thread before and after each test. A thread or a task left over
+// from a test may read it at the same time.
+@if(build.test)
+static var TEST: *Record = ptr.null<Record>()
+@if(build.test)
+@lang("atomic.load_acquire") unsafe fc load_acquire<T>(p: *T): T
+@if(build.test)
+@lang("atomic.store_release") unsafe fc store_release<T>(p: *T, v: T)
+
+/// Makes `r` the process memory from here on.
+@if(build.test)
+pub fc set_process(r: *Record) {
+    // SAFETY: as below
+    unsafe {
+        store_release(ptr.of(mut TEST), r)
+        CURRENT = r
+        STEADY = r
+    }
+}
+
+/// Start of a task or thread: it allocates from process memory.
+pub fc begin_context() {
+    // SAFETY: both belong to the running task, which has no block yet
+    unsafe {
+        CURRENT = process()
+        STEADY = process()
+    }
+}
+
+@lang("block.current")
+pub fc current(): *Record {
+    // SAFETY: it belongs to the running task, and nothing points to it
+    unsafe { CURRENT }
+}
+
+@lang("block.steady")
+pub fc steady(): *Record {
+    // SAFETY: as above
+    unsafe { STEADY }
+}
+
+/// Whether the current allocator is a region.
+@lang("block.in_region")
+fc inside_region(): bool {
+    // SAFETY: as above
+    unsafe { CURRENT != STEADY }
+}
+
+// ------------------------------------------------------------- blocks
+
+/// Upper limit for a block. `align` can't exceed it either, so it is at most 2^62.
+/// That way whatever an allocator puts before a block, plus the padding after the
+/// previous one, cannot overflow a `usize`.
+const MOST: usize = 0x7FFF_FFFF_FFFF_0000
+
+/// Whether a block of `size` bytes at a multiple of `align` can exist. Every
+/// `alloc` a program can call checks this first, so the functions below only
+/// ever see a power of two in `align`.
+pub fc can_be(size: usize, align: usize): bool {
+    align != 0 && align & (align - 1) == 0 && align <= MOST && size <= MOST - align
+}
+
+/// Distance from the start of a non-process block to its bytes.
+pub fc before(align: usize): usize {
+    fix n = mem.size_of<Head>()
+    fix a = align.max(8)
+    (n + a - 1) / a * a
+}
+
+fc head(p: *u8): *Head { p.cast<Head>().offset(-1) }
+
+/// Whether `p` is a real block, for values of this alignment.
+fc is_block(p: *u8, align: usize): bool { p.addr() > align }
+
+/// The allocator a block came from; null for process memory.
+pub unsafe fc record_of(p: *u8): *Record {
+    if !records() { return ptr.null<Record>() }
+    p.cast<*Record>().offset(-1).read()
+}
+
+/// Distance from the start of a process block to its bytes.
+fc before_process(align: usize): usize { if records() { align.max(8) } else { 0 } }
+
+/// `n` bytes before `p`. Can't panic, because drops must not.
+unsafe fc back(p: *u8, n: usize): *u8 {
+    // `-n` as an `isize` has the same bits.
+    fix zero: usize = 0
+    p.offset(mem.transmute<usize, isize>(zero.wrapping_sub(n)))
+}
+
+/// `size` bytes of process memory at a multiple of `align`, a power of
+/// two; null when memory has run out. The block really has that
+/// length, even when `size` is 0.
+@fresh
+fc of_process(size: usize, align: usize): *u8 {
+    fix n = before_process(align)
+    // `aligned_alloc` wants a multiple of `align`.
+    fix room = if align <= 16 { size.checked_add(n) } else { (size / align + 2).checked_mul(align) }
+    fix all = room else { return ptr.null<u8>() }
+    // SAFETY: the word before the bytes is inside the block
+    unsafe {
+        fix p = if align <= 16 { malloc(all.max(1)) } else { aligned_alloc(align, all) }
+        if p.is_null() { return ptr.null<u8>() }
+        fix q = p.cast<u8>().offset(n.to_isize())
+        if records() { q.cast<*Record>().offset(-1).write(ptr.null<Record>()) }
+        q
+    }
+}
+
+/// Turns memory from `r`, with room for a header of `n` bytes, into a block.
+@if(build.tasks)
+unsafe fc to_block(r: *Record, p: *u8, n: usize, size: usize, line: *c_char): *u8 {
+    if p.is_null() { return p }
+    fix q = p.offset(n.to_isize())
+    fix h = head(q)
+    h.deref().size = size
+    h.deref().record = r
+    one_more(r)
+    const if build.mode == "debug" {
+        h.deref().at = line
+        h.deref().number = so_far(r)
+        link(r, h)
+    }
+    go_on_at(line)
+    q
+}
+
+/// `size` bytes from the allocator `r`, or null when it has run out. `size` may be
+/// anything; `align` is a type's alignment or has passed `can_be`.
+@fresh
+pub unsafe fc try_from(r: *Record, size: usize, align: usize): *u8 {
+    if r.is_null() { return of_process(size, align) }
+    const if build.tasks {
+        if !is_mine(r) { return try_from(process(), size, align) }
+    }
+    if !r.deref().region.is_null() {
+        fix q = in_region(r, gap(), size, align.max(8))
+        if !q.is_null() {
+            fix h = head(q)
+            h.deref().record = r
+            const if build.mode == "debug" {
+                h.deref().size = size
+                h.deref().at = AT
+                h.deref().number = r.deref().given
+                link(r, h)
+            }
+        }
+        return q
+    }
+    // A user allocator has source lines of its own.
+    fix line = asked_at()
+    fix n = before(align)
+    fix all = size.checked_add(n) else { return ptr.null<u8>() }
+    const if build.tasks { return to_block(r, ask(r, all, align.max(8)), n, size, line) }
+    fix p = r.deref().at.deref().alloc(all, align.max(8))
+    if p.is_null() { return p }
+    fix q = p.offset(n.to_isize())
+    fix h = head(q)
+    h.deref().size = size
+    h.deref().record = r
+    one_more(r)
+    const if build.mode == "debug" {
+        h.deref().at = line
+        h.deref().number = r.deref().given
+        link(r, h)
+    }
+    go_on_at(line)
+    q
+}
+
+/// Counts one more block from `r`.
+@no_overflow
+pub unsafe fc one_more(r: *Record) {
+    if r.deref().closed {
+        // The block being grown is still alive, so this isn't the last one.
+        count.add(ptr.of(mut r.deref().left))
+    } else {
+        // Only a test's memory is allocated from by several tasks.
+        const if build.tasks && build.test {
+            count.add(ptr.of(mut r.deref().given))
+            return
+        }
+        r.deref().given += 1
+    }
+}
+
+/// A block of `r` without a header is gone.
+pub unsafe fc one_less(r: *Record) { fix _last = count.lose(ptr.of(mut r.deref().left)) }
+
+/// The user's call that is running; null in release builds.
+fc asked_at(): *c_char {
+    // SAFETY: it belongs to the running task
+    const if build.mode == "debug" { unsafe { return AT } }
+    ptr.null<c_char>()
+}
+
+fc go_on_at(_line: *c_char) {
+    // SAFETY: as above
+    const if build.mode == "debug" { unsafe { AT = _line } }
+}
+
+@fresh
+pub unsafe fc from(r: *Record, size: usize, align: usize): *u8 {
+    fix p = try_from(r, size, align)
+    if p.is_null() { no_memory() }
+    p
+}
+
+/// `size` bytes. Never null: even zero bytes have an address.
+@lang("block.new") @fresh
+pub fc new_bytes(size: usize, align: usize): *u8 {
+    if size == 0 { return ptr.from_addr<u8>(align) }
+    // SAFETY: the current allocator's record is alive
+    unsafe { from(current(), size, align) }
+}
+
+/// Like `new_bytes`, but where `shared` values live.
+@lang("block.new_steady") @fresh
+fc new_steady(size: usize, align: usize): *u8 {
+    // SAFETY: that record lives as long as the current one
+    unsafe { from(steady(), size, align) }
+}
+
+/// Moves the block at `p`, with `size` bytes in use, to the allocator
+/// `to`, unless it is already there.
+@lang("block.move")
+pub unsafe fc move_block(p: *u8, size: usize, align: usize, to: *Record): *u8 {
+    if !is_block(p, align) || record_of(p) == to { return p }
+    fix q = from(to, size, align)
+    mem.copy(q, p, size)
+    free_bytes(p, align)
+    q
+}
+
+/// Frees what is at `p`, if it is a block.
+@lang("block.free")
+pub unsafe fc free_bytes(p: *u8, align: usize) {
+    if !is_block(p, align) { return }
+    fix r = record_of(p)
+    if r.is_null() {
+        free(back(p, before_process(align)).cast<c_void>())
+    } else if !r.deref().region.is_null() {
+        const if build.mode == "debug" { unlink(r, head(p)) }
+        if count.lose(ptr.of(mut r.deref().left)) { zx_last_back(r.cast<u8>()) }
+    } else {
+        // Goes through C, so a panic in a user allocator ends the program and dropping a value
+        // never panics because of its memory.
+        zx_give_back(r.cast<u8>(), p, align)
+    }
+}
+
+@export("zx_give_back")
+extern "C" fc give_back(r: *u8, p: *u8, align: usize) {
+    // SAFETY: `free_bytes` found a block of `r` at `p`
+    unsafe {
+        fix r = r.cast<Record>()
+        fix h = head(p)
+        const if build.mode == "debug" { unlink(r, h) }
+        fix n = before(align)
+        // No check that could panic: `try_from` or `grow_bytes` asked for this much.
+        fix size = h.deref().size.wrapping_add(n)
+        fix line = asked_at()
+        const if build.tasks { hand_back(r, p.offset(-n.to_isize()), size, align.max(8)) } else {
+            r.deref().at.deref().free(p.offset(-n.to_isize()), size, align.max(8))
+        }
+        go_on_at(line)
+        if count.lose(ptr.of(mut r.deref().left)) { finish(r) }
+    }
+}
+
+@export("zx_last_back")
+extern "C" fc last_back(r: *u8) {
+    // SAFETY: the last block of `r` is gone, and nobody allocates from it any more
+    unsafe { finish(r.cast<Record>()) }
+}
+
+/// How many blocks `r` has handed out, no matter to whom. In a test, every task takes some.
+@if(build.tasks)
+pub unsafe fc so_far(r: *Record): int {
+    const if build.test { return count.read(ptr.of(mut r.deref().given)) }
+    r.deref().given
+}
+
+/// How many blocks of `r` are alive, while someone still holds the allocator.
+@no_overflow
+pub unsafe fc in_use(r: *Record): int {
+    const if build.tasks { return so_far(r) + count.read(ptr.of(mut r.deref().left)) }
+    r.deref().given + count.read(ptr.of(mut r.deref().left))
+}
+
+/// The allocator is gone, or nobody will allocate from it any more.
+pub unsafe fc close(r: *Record) {
+    r.deref().closed = true
+    if count.change(ptr.of(mut r.deref().left), r.deref().given) == 0 { finish(r) }
+}
+
+unsafe fc finish(r: *Record) {
+    fix s = r.deref().region
+    if !s.is_null() {
+        free_chunks(s.deref().first)
+        free_chunks(s.deref().large)
+        free_block(s)
+        free_block(r)
+        return
+    }
+    fix at = r.deref().at
+    defer {
+        free_block(at)
+        free_block(r)
+    }
+    value.destroy(at)
+}
+
+/// A record on the allocator `inner` for `a`, which was allocated there too.
+pub unsafe fc keep(own a: Allocator, inner: *Record): *Record {
+    fix at = from(inner, mem.size_of<Allocator>(), mem.align_of<Allocator>()).cast<Allocator>()
+    fix r = try_from(inner, mem.size_of<Record>(), mem.align_of<Record>()).cast<Record>()
+    if r.is_null() {
+        free_block(at)
+        no_memory()
+    }
+    at.write(own a)
+    r.write(record_for(at))
+    r
+}
+
+// --------------------------------------------- blocks of several values
+
+/// The size of `n` values of `T`.
+fc bytes_of<T>(n: int): usize { bytes(n, mem.size_of<T>().to_int()) }
+
+/// The size of `n` values of `size` bytes each.
+@no_overflow
+fc bytes(n: int, size: int): usize {
+    // No block is larger than an `int` can hold.
+    if size != 0 && (n < 0 || n > 0x7FFF_FFFF_FFFF_FFFF / size) { no_memory() }
+    (n * size).to_usize()
+}
+
+/// Room for `n` values of `T`.
+pub fc new_block<T>(n: int): *T {
+    new_bytes(bytes_of<T>(n), mem.align_of<T>()).cast<T>()
+}
+
+/// An empty block on the allocator `r`, so that whatever it grows
+/// into comes from there too.
+pub fc empty_in<T>(r: *Record): *T {
+    // SAFETY: `r` is alive
+    unsafe { from(r, 0, mem.align_of<T>()).cast<T>() }
+}
+
+/// `size` bytes from the allocator that made the block at `p`;
+/// null when memory has run out.
+pub unsafe fc new_like(p: *u8, size: usize, align: usize): *u8 {
+    try_from(if is_block(p, align) { record_of(p) } else { current() }, size, align)
+}
+
+pub unsafe fc free_block<T>(p: *T) { free_bytes(p.cast<u8>(), mem.align_of<T>()) }
+
+/// Grows a block from `old` values to `n`; it may move.
+pub unsafe fc grow_block<T>(p: *T, old: int, n: int): *T {
+    fix q = grow_bytes(p.cast<u8>(), bytes_of<T>(old), bytes_of<T>(n), mem.align_of<T>())
+    if q.is_null() { no_memory() }
+    q.cast<T>()
+}
+
+/// Like `grow_block`, but returns null when memory has run out.
+pub unsafe fc try_grow_block<T>(p: *T, old: int, n: int): *T {
+    fix size = mem.size_of<T>().to_int()
+    if size != 0 && n > 0x7FFF_FFFF_FFFF_FFFF / size { return ptr.null<T>() }
+    if size == 0 { return p }
+    grow_bytes(p.cast<u8>(), bytes_of<T>(old), bytes_of<T>(n), mem.align_of<T>()).cast<T>()
+}
+
+/// The same for bytes. Null when memory has run out, and then
+/// the old block is untouched.
+@no_overflow
+pub unsafe fc grow_bytes(p: *u8, old: usize, size: usize, align: usize): *u8 {
+    if size == 0 { return p }
+    if !is_block(p, align) { return try_from(current(), size, align) }
+    fix r = record_of(p)
+    if r.is_null() && align <= 16 {
+        // Often saves the copy.
+        fix n = before_process(align)
+        fix all = size.checked_add(n) else { return ptr.null<u8>() }
+        fix q = realloc(p.offset(-n.to_isize()).cast<c_void>(), all)
+        return if q.is_null() { q.cast<u8>() } else { q.cast<u8>().offset(n.to_isize()) }
+    }
+    if !r.is_null() && !r.deref().region.is_null() {
+        if last_grows(r, p, old, size) {
+            const if build.mode == "debug" { head(p).deref().size = size }
+            return p
+        }
+    } else if !r.is_null() {
+        fix n = before(align)
+        fix h = head(p)
+        fix all = size.checked_add(n) else { return ptr.null<u8>() }
+        fix from = p.offset(-n.to_isize())
+        fix had = h.deref().size + n
+        fix line = asked_at()
+        const if build.tasks {
+            fix more = ask_more(r, from, had, all, align.max(8))
+            go_on_at(line)
+            if more {
+                h.deref().size = size
+                return p
+            }
+        } else {
+            fix larger = r.deref().at.deref().resize(from, had, all, align.max(8))
+            go_on_at(line)
+            if larger {
+                h.deref().size = size
+                return p
+            }
+        }
+    }
+    if size <= old { return p }
+    fix q = try_from(r, size, align)
+    if q.is_null() { return q }
+    mem.copy(q, p, old)
+    free_bytes(p, align)
+    q
+}
+
+/// Drops `n` values in a row. If one of them panics, the
+/// rest are still dropped.
+@lang("block.destroy")
+@no_overflow
+pub unsafe fc destroy_all<T>(p: *T, n: int) {
+    if !value.needs_drop<T>() { return }
+    var i = 0
+    defer {
+        if i < n { destroy_all(p.offset(i.to_isize()), n - i) }
+    }
+    loop i < n {
+        fix q = p.offset(i.to_isize())
+        i += 1
+        value.destroy(q)
+    }
+}
+
+// ------------------------------------------------------------ regions
+
+/// A region's memory: equal chunks filled one after the other, plus a separate chunk
+/// for each block too large to share one.
+pub type Region {
+    inner: *Record
+    chunk: usize
+    first: *Chunk = ptr.null<Chunk>()
+    now: *Chunk = ptr.null<Chunk>()
+    large: *Chunk = ptr.null<Chunk>()
+}
+
+/// Header of a chunk; `size` is the whole chunk.
+@repr(c) @align(16)
+type Chunk { next: *Chunk; size: usize }
+
+/// The least a region's block has in front of its bytes.
+fc gap(): usize {
+    const if build.mode == "debug" { return mem.size_of<Head>() }
+    8
+}
+
+/// A record for a region that takes its chunks from `inner`.
+pub unsafe fc new_region(inner: *Record, chunk: usize): *Record {
+    fix s = from(inner, mem.size_of<Region>(), mem.align_of<Region>()).cast<Region>()
+    s.write(Region(inner: inner, chunk: chunk.max(256)))
+    fix r = try_from(inner, mem.size_of<Record>(), mem.align_of<Record>()).cast<Record>()
+    if r.is_null() {
+        free_block(s)
+        no_memory()
+    }
+    var x = record_for(ptr.null<Allocator>())
+    x.region = s
+    r.write(own x)
+    r
+}
+
+/// `size` bytes in the region `r`, with `gap` free bytes in front; null
+/// when memory has run out. `size` may be anything; `align` is a type's
+/// alignment or has passed `can_be`.
+pub unsafe fc in_region(r: *Record, gap: usize, size: usize, align: usize): *u8 {
+    fix q = in_chunk(r, gap, size, align)
+    fix p = if q.is_null() { in_next_chunk(r, gap, size, align) } else { q }
+    if !p.is_null() { one_more(r) }
+    p
+}
+
+/// The same if the current chunk has room, else null. Without a chunk there is none,
+/// not even for 0 bytes: adding to null is not allowed, not even 0.
+// Every block of a region comes through here. Address + `gap` + `align` can't overflow,
+// as `align` is at most `MOST`. `size` is only compared.
+@no_overflow
+unsafe fc in_chunk(r: *Record, gap: usize, size: usize, align: usize): *u8 {
+    fix p = r.deref().next
+    fix at = (p.addr() + gap + (align - 1)) & ~(align - 1)
+    fix end = r.deref().end.addr()
+    if at >= end || size > end - at { return ptr.null<u8>() }
+    fix q = ahead(p, at - p.addr())
+    r.deref().next = ahead(q, size)
+    q
+}
+
+unsafe fc in_next_chunk(r: *Record, gap: usize, size: usize, align: usize): *u8 {
+    fix s = r.deref().region
+    fix most = s.deref().chunk
+    fix need = size.saturating_add(gap + align)
+    if need > most / 4 {
+        fix all = need.checked_add(mem.size_of<Chunk>()) else { return ptr.null<u8>() }
+        fix c = new_chunk(s, all)
+        if c.is_null() { return c.cast<u8>() }
+        c.deref().next = s.deref().large
+        s.deref().large = c
+        fix p = c.offset(1).cast<u8>()
+        fix at = (p.addr() + gap + align - 1) & ~(align - 1)
+        return ahead(p, at - p.addr())
+    }
+    if s.deref().now.is_null() || in_use(r) != 0 {
+        fix now = s.deref().now
+        var c = if now.is_null() { now } else { now.deref().next }
+        if c.is_null() {
+            c = new_chunk(s, most)
+            if c.is_null() { return c.cast<u8>() }
+            if now.is_null() { s.deref().first = c } else { now.deref().next = c }
+        }
+        use_chunk(r, c)
+    } else {
+        rewind(r)
+    }
+    in_chunk(r, gap, size, align)
+}
+
+unsafe fc new_chunk(s: *Region, size: usize): *Chunk {
+    fix c = try_from(s.deref().inner, size, mem.align_of<Chunk>()).cast<Chunk>()
+    if !c.is_null() { c.write(Chunk(next: ptr.null<Chunk>(), size: size)) }
+    c
+}
+
+unsafe fc use_chunk(r: *Record, c: *Chunk) {
+    r.deref().region.deref().now = c
+    r.deref().next = c.offset(1).cast<u8>()
+    r.deref().end = ahead(c.cast<u8>(), c.deref().size)
+}
+
+unsafe fc free_chunks(first: *Chunk) {
+    var c = first
+    loop !c.is_null() {
+        fix next = c.deref().next
+        free_block(c)
+        c = next
+    }
+}
+
+/// An empty region starts over in its first chunk.
+unsafe fc rewind(r: *Record) {
+    fix s = r.deref().region
+    free_chunks(s.deref().large)
+    s.deref().large = ptr.null<Chunk>()
+    fix now = s.deref().now
+    if now.is_null() { return }
+    const if build.mode == "debug" {
+        // Makes a stale read stand out.
+        var c = s.deref().first
+        loop !c.is_null() {
+            mem.set(c.offset(1).cast<u8>(), 0xDD, c.deref().size - mem.size_of<Chunk>())
+            c = if c == now { ptr.null<Chunk>() } else { c.deref().next }
+        }
+    }
+    use_chunk(r, s.deref().first)
+}
+
+/// Whether the block of `old` bytes at `p` now has `size` bytes (any number). Only
+/// the last block of a chunk can grow.
+pub unsafe fc last_grows(r: *Record, p: *u8, old: usize, size: usize): bool {
+    const if build.tasks { if !is_mine(r) { return size <= old } }
+    if p.addr() + old != r.deref().next.addr() { return size <= old }
+    if size > r.deref().end.addr() - p.addr() { return false }
+    r.deref().next = ahead(p, size)
+    true
+}
+
+/// The region `r` is idle for now: its memory can be reused if
+/// no block is left (§21.3).
+pub unsafe fc rest(r: *Record) {
+    if !r.is_null() && !r.deref().region.is_null() && in_use(r) == 0 { rewind(r) }
+}
+
+/// `n` bytes after `p`.
+unsafe fc ahead(p: *u8, n: usize): *u8 { p.offset(mem.transmute<usize, isize>(n)) }
+
+/// Moves what the `n` values at `p` own to the allocator `to` (§21.3).
+@lang("block.rehome")
+pub unsafe fc rehome_all<T>(p: *T, n: int, to: *Record) {
+    if !value.needs_drop<T>() { return }
+    loop i in 0..n { value.rehome(p.offset(i.to_isize()), to) }
+}
+
+// --------------------------------------------- `with allocator(...)`
+
+/// What `with allocator(...)` restores at its end.
+pub type Before { current: *Record; steady: *Record }
+
+/// Makes `r` the current allocator.
+pub fc enter(r: *Record): Before {
+    // SAFETY: state of the running task
+    unsafe {
+        fix b = Before(current: CURRENT, steady: STEADY)
+        CURRENT = r
+        if r.is_null() || r.deref().region.is_null() { STEADY = r }
+        b
+    }
+}
+
+/// The same for the body of a loop or `with` that a lending function runs inside its
+/// own `with allocator(...)`: puts back the allocators from outside of it.
+@lang("block.step_out")
+fc step_out(current: *Record, steady: *Record): Before {
+    // SAFETY: as above
+    unsafe {
+        fix b = Before(current: CURRENT, steady: STEADY)
+        CURRENT = current
+        STEADY = steady
+        b
+    }
+}
+
+@lang("block.step_back")
+fc step_back(mut b: Before) { leave(b) }
+
+pub fc leave(b: Before) {
+    // SAFETY: as above
+    unsafe {
+        CURRENT = b.current
+        STEADY = b.steady
+    }
+}
+
+/// If `needed`, other tasks use what is on this stack until `unpin`.
+pub fc pin(needed: bool): *u8 {
+    // SAFETY: only counts
+    const if build.tasks { if needed { return unsafe { zx_pin() } } }
+    ptr.null<u8>()
+}
+
+/// `by` comes from `pin` in the same function.
+pub unsafe fc unpin(by: *u8) {
+    const if build.tasks { if !by.is_null() { zx_unpin(by) } }
+}
+
+/// The record `r` is about to go. If it still has blocks, the program can't continue.
+pub unsafe fc must_be_empty(r: *Record) {
+    fix n = in_use(r)
+    if n != 0 { zx_still_used(n, newest(r)) }
+}
+
+/// Where the newest block of `r` was allocated; null when unknown.
+pub unsafe fc newest(r: *Record): *c_char {
+    const if build.mode == "debug" {
+        if !r.deref().blocks.is_null() { return r.deref().blocks.deref().at }
+    }
+    ptr.null<c_char>()
+}
+
+/// Writes to stderr where the blocks of `r` after the first `known` ones were
+/// allocated, each place once; release builds only print how many. `fails`: the running
+/// test fails with this text. With tasks, `r` is locked.
+pub unsafe fc report(what: *c_char, r: *Record, known: int, fails: bool) {
+    const if build.tasks { zx_report_turn(true) }
+    tell(what, r, known, fails)
+    const if build.tasks { zx_report_turn(false) }
+}
+
+/// `report`, for a caller that already has the turn.
+unsafe fc tell(what: *c_char, r: *Record, known: int, fails: bool) {
+    var n = in_use(r)
+    const if build.mode == "debug" {
+        n = 0
+        var h = r.deref().blocks
+        loop !h.is_null() && h.deref().number > known {
+            n += 1
+            h = h.deref().older
+        }
+    }
+    zx_report(what, n, fails)
+    const if build.mode == "debug" {
+        var h = r.deref().blocks
+        var places = 0
+        loop !h.is_null() && h.deref().number > known {
+            // This place was already printed.
+            var told = false
+            var (blocks, bytes, k) = (0, 0, r.deref().blocks)
+            loop !k.is_null() && k.deref().number > known {
+                if zx_same_text(k.deref().at, h.deref().at) {
+                    if blocks == 0 && k != h { told = true; break }
+                    blocks += 1
+                    bytes += k.deref().size.to_int()
+                }
+                k = k.deref().older
+            }
+            if !told {
+                places += 1
+                if places > 8 { zx_report_place(0, 0, h.deref().at); return }
+                zx_report_place(blocks, bytes, h.deref().at)
+            }
+            h = h.deref().older
+        }
+    }
+}
+
+/// Debug builds: reports the blocks after the first `known` ones that keep the
+/// region `r` from starting over, each place in the program once (§21.3 rule
+/// 3). With tasks, `r` is locked.
+pub unsafe fc kept_by(r: *Record, known: int) {
+    const if build.mode == "debug" {
+        if r.deref().region.is_null() { return }
+        var h = r.deref().blocks
+        loop !h.is_null() && h.deref().number > known {
+            if zx_kept_at(h.deref().at) {
+                const if build.tasks { zx_report_turn(true) }
+                tell(c"values outlive the region they are in, so it stays in memory", r, known, true)
+                zx_report_help(c"give what stays memory of its own, in `with allocator(mem.heap())`: `mem.rehome(own v)` or `v.clone()`")
+                const if build.tasks { zx_report_turn(false) }
+                return
+            }
+            h = h.deref().older
+        }
+    }
+}
+
+@if(build.mode == "debug")
+unsafe fc link(r: *Record, h: *Head) {
+    const if build.tasks { lock(r) }
+    fix next = r.deref().blocks
+    h.deref().newer = ptr.null<Head>()
+    h.deref().older = next
+    if !next.is_null() { next.deref().newer = h }
+    r.deref().blocks = h
+    const if build.tasks { unlock(r) }
+}
+
+@if(build.mode == "debug")
+unsafe fc unlink(r: *Record, h: *Head) {
+    const if build.tasks { lock(r) }
+    fix (newer, older) = (h.deref().newer, h.deref().older)
+    if newer.is_null() { r.deref().blocks = older } else { newer.deref().older = older }
+    if !older.is_null() { older.deref().newer = newer }
+    const if build.tasks { unlock(r) }
+}

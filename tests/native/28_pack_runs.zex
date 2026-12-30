@@ -1,0 +1,120 @@
+// The copy of a packed stack leaves out long runs of zeros. Here each task has two arrays in
+// its frame, one of bytes and one of whole words, with runs of zeros chosen by the test:
+// none, all, runs of 7, 8 and 9 words starting at any byte, at both ends of the array, short
+// pieces among many zeros, and more pieces than a copy has parts. After the wait every byte
+// is checked, then all is written anew and the task waits again.
+import std.env
+import std.fs
+import std.net
+import std.proc
+import std.sync.{Atomic}
+import std.time
+
+const TASKS: int = 64
+const BYTES: int = 3200
+const WORDS: int = 400
+
+/// `count` runs of `len` places, one every `every` places, the first one at `first`.
+/// They are zero and the rest is not; with `turned` it's the other way round.
+type Runs {
+    first: int
+    len: int
+    every: int
+    count: int
+    turned: bool
+
+    fc zero(self, at: int): bool {
+        fix k = at - self.first
+        fix within = k >= 0 && k / self.every < self.count && k % self.every < self.len
+        within != self.turned
+    }
+}
+
+/// The runs of case `n` in an array of `size` places, where `unit` places make a word.
+fc runs(n: int, size: int, unit: int): Runs {
+    fix m = n / 8
+    match n % 8 {
+        0 -> Runs(first: 0, len: size, every: size, count: 1, turned: false)
+        1 -> Runs(first: 0, len: 0, every: 1, count: 0, turned: false)
+        2 | 3 | 4 -> {
+            fix len = (n % 8 + 5) * unit
+            Runs(first: m % 9, len: len, every: len + 1 + m % 17, count: 1 + m % 12, turned: false)
+        }
+        // Around the maximum number of parts in a copy, from a few below to a few above.
+        5 -> Runs(first: 1, len: 8 * unit, every: 9 * unit, count: 18 + m, turned: false)
+        // Both ends of the array.
+        6 -> {
+            fix len = (7 + m % 20) * unit
+            Runs(first: 0, len: len, every: size - len, count: 2, turned: m % 2 == 1)
+        }
+        _ -> Runs(first: m * 5 % 64, len: 1 + m % 11, every: 12 * unit + m % 5, count: 1 + m % 30, turned: true)
+    }
+}
+
+/// Expected value of place `at` in case `n`.
+fc want(r: Runs, n: int, at: int): int { if r.zero(at) { 0 } else { 1 + (at * 7 + n) % 255 } }
+
+fc fill(n: int, mut bytes: SliceMut<u8>, mut words: SliceMut<int>) {
+    fix b = runs(n, BYTES, 8)
+    loop k in 0..BYTES { bytes.set(k, want(b, n, k).to_u8()) }
+    fix w = runs(n + 3, WORDS, 1)
+    loop k in 0..WORDS { words.set(k, want(w, n, k)) }
+}
+
+/// How many places are not as `fill` left them.
+fc wrong(n: int, bytes: Slice<u8>, words: Slice<int>): int {
+    var bad = 0
+    fix b = runs(n, BYTES, 8)
+    loop k in 0..BYTES { if bytes.get(k).to_int() != want(b, n, k) { bad += 1 } }
+    fix w = runs(n + 3, WORDS, 1)
+    loop k in 0..WORDS { if words.get(k) != want(w, n, k) { bad += 1 } }
+    bad
+}
+
+/// Returns the number of rounds in which everything was right.
+fc one(own conn: net.Conn, i: int, rounds: int, there: shared Atomic<int>): int! {
+    var c = own conn
+    var bytes: [u8; 3200] = [0; 3200]
+    var words: [int; 400] = [0; 400]
+    var b: [u8; 1] = [0]
+    var good = 0
+    loop r in 0..rounds {
+        // A different case each round; in eight rounds each task sees each kind.
+        fix n = i + r * 65
+        fill(n, mut bytes[..], mut words[..])
+        there.add(1)
+        try c.read_exact(mut b[..])
+        fix bad = wrong(n, bytes[..], words[..])
+        if bad == 0 && b[0].to_int() == r + 1 {
+            good += 1
+        } else {
+            print("task {i}, round {r}: {bad} places are wrong")
+        }
+    }
+    good
+}
+
+fc main() ! {
+    // When shuffling, every stack is packed at once. Otherwise it takes up to two seconds,
+    // so there are few rounds.
+    fix shuffled = (env.get("ZEX_RT_CHAOS") else { "0" }) != "0"
+    fix (rounds, pause) = if shuffled { (8, 2ms) } else { (2, 2500ms) }
+    fix l = try net.listen("unix:{fs.temp_dir()}/zex-pack-{proc.id()}.sock")
+    fix there = shared Atomic(0)
+    var fars: [net.Conn] = []
+    var ts: [Task<int>] = []
+    loop i in 0..TASKS {
+        fix c = try net.connect(l.addr(), timeout: 5s)
+        fars.push(try l.accept())
+        ts.push(spawn one(own c, i, rounds, there))
+    }
+    loop r in 0..rounds {
+        loop { if there.load() == TASKS * (r + 1) { break }; time.sleep(100us) }
+        time.sleep(pause)
+        fix b: [u8; 1] = [(r + 1).to_u8()]
+        loop f in mut fars { try f.write_all(b[..]) }
+    }
+    var good = 0
+    loop t in own ts { if try t.wait() == rounds { good += 1 } }
+    print("good {good}")
+}

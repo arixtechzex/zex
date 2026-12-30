@@ -1,0 +1,187 @@
+// `Condition` and `Barrier` (§31.2): a waiter is lent what is in the lock once its own test
+// holds; one that leaves takes no wake with it and no longer counts.
+import std.rt
+import std.sync.{Atomic, Barrier, Condition, Mutex}
+import std.thread
+import std.time
+
+const ROOM: int = 4
+
+type Queue {
+    items: Mutex<[int]>
+    filled: Condition
+    room: Condition
+
+    fc put(self, v: int) {
+        with xs = self.room.wait(self.items, fc(xs) { xs.len() < ROOM }) { xs.push(v) }
+        self.filled.notify_one()
+    }
+
+    fc get(self): int {
+        fix v = with xs = self.filled.wait(self.items, fc(xs) { !xs.is_empty() }) { xs.remove(0) }
+        self.room.notify_one()
+        v
+    }
+
+    fc get_in(self, d: Duration): int! {
+        fix v = with xs = try self.filled.wait_timeout(self.items, d, fc(xs) { !xs.is_empty() }) {
+            xs.remove(0)
+        }
+        self.room.notify_one()
+        v
+    }
+}
+
+fc queue(): Queue { Queue(items: Mutex([]), filled: Condition(), room: Condition()) }
+
+// Each value comes out once, even when some of the waiters give up or are cancelled.
+fc through() {
+    fix q = shared queue()
+    fix (sum, quits) = (shared Atomic(0), shared Atomic(0))
+    var ts: [Task<void>] = []
+    loop k in 0..6 {
+        ts.push(spawn {
+            loop i in 0..400 {
+                if i % 3 == 0 {
+                    fix v = q.get_in(1us * (i % 30)) else { quits.add(1); 0 }
+                    sum.add(v)
+                } else if i % 3 == 1 {
+                    fix v = time.timeout(1us * (i % 50), fc(): int! { q.get() }) else { quits.add(1); 0 }
+                    sum.add(v)
+                } else {
+                    sum.add(q.get())
+                }
+                if k == 0 && i == 200 { break }
+            }
+        })
+    }
+    fix made = shared Atomic(0)
+    fix stop = shared Atomic(false)
+    fix feeder = spawn {
+        var v = 1
+        loop {
+            if stop.load() { break }
+            fix mine = v
+            time.timeout(1ms, fc() ! { q.put(mine) }) else { continue }
+            made.add(mine)
+            v += 1
+        }
+    }
+    loop t in own ts { t.wait() else { print(err.message()) } }
+    stop.store(true)
+    feeder.wait() else { print(err.message()) }
+    with xs = q.items.lock() { loop x in xs { sum.add(x) } }
+    print("each value once: {sum.load() == made.load()}")
+}
+
+// The woken task has to end, or its time is over, while others keep the lock busy: the one
+// waiting after it must get the value.
+fc passed_on(): int {
+    fix q = shared queue()
+    fix stop = shared Atomic(false)
+    var noise: [Task<void>] = []
+    loop _ in 0..3 {
+        noise.push(spawn {
+            loop {
+                if stop.load() { break }
+                with xs = q.items.lock() { if xs.len() > 9 { print("?") }; rt.yield_now() }
+                rt.yield_now()
+            }
+        })
+    }
+    var lost = 0
+    loop i in 0..300 {
+        fix a = spawn { if i % 2 == 0 { q.get() } else { q.get_in(1us * (i % 90)) else 0 } }
+        rt.yield_now()
+        fix b = spawn { q.get_in(3s) else 0 }
+        time.sleep(1us * (i % 60))
+        with xs = q.items.lock() {
+            xs.push(1)
+            if i % 3 == 0 {
+                // It is woken, and still waits for the lock when it has to end.
+                q.filled.notify_one()
+                time.sleep(100us)
+                a.cancel()
+                time.sleep(100us)
+            }
+        }
+        if i % 3 != 0 { q.filled.notify_one() }
+        a.cancel()
+        if (a.wait() else 0) == 1 { q.put(1) }
+        if (b.wait() else 0) != 1 { lost += 1 }
+    }
+    stop.store(true)
+    loop t in own noise { t.wait() else { } }
+    lost
+}
+
+fc main() ! {
+    print("lost {passed_on()}")
+    fix q = shared queue()
+    print(q.get_in(2ms) else { print("{err.message()} {(err as time.TimedOut) != none}"); -1 })
+    q.put(5)
+    print(q.get_in(0s) else -1)
+
+    // Cancelled while it waits: the next one is told.
+    fix a = spawn { q.get() }
+    fix b = spawn { time.sleep(1ms); q.get() }
+    time.sleep(3ms)
+    a.cancel()
+    q.put(7)
+    fix first = a.wait() else 0
+    if first == 7 { q.put(7) }
+    print("the other one got {b.wait() else -1}")
+
+    // A panic in the test, and one in the block, give the lock back.
+    fix c = spawn { with _v = q.filled.wait(q.items, fc(xs) { xs[3] == 0 }) { } }
+    c.wait() else { print(err.message()) }
+    fix d = spawn { with _v = q.filled.wait(q.items, fc(_xs) { true }) { if first < 100 { panic("in the block") } } }
+    d.wait() else { print(err.message()) }
+    with xs = try q.items.try_lock() { print("free, {xs.len()}") }
+
+    through()
+
+    // A thread waits and a task notifies it.
+    fix th = thread.spawn(own fc() { q.get() })
+    time.sleep(1ms)
+    q.put(9)
+    print("a thread got {try th.join()}")
+
+    // Barrier rounds: nobody is a round ahead, and one task in each round is the last.
+    fix bar = Barrier(5)
+    fix lasts = Atomic(0)
+    fix rounds = Mutex([0; 5])
+    fix bad = Atomic(0)
+    group {
+        loop k in 0..5 {
+            spawn {
+                loop i in 1..=200 {
+                    with r = rounds.lock() { r[k] = i }
+                    if bar.wait() { lasts.add(1) }
+                    with r = rounds.lock() { loop n in r[..] { if n < i || n > i + 1 { bad.add(1) } } }
+                    fix _last = bar.wait()
+                }
+            }
+        }
+    }
+    print("rounds {lasts.load()}, bad {bad.load()}")
+
+    // One that is cancelled there does not count.
+    fix two = shared Barrier(2)
+    loop _ in 0..50 {
+        fix gone = spawn { two.wait() }
+        time.sleep(50us)
+        gone.cancel()
+        fix went = gone.wait() else { false }
+        assert(!went)
+        fix done = shared Atomic(0)
+        fix x = spawn { done.add(1); fix l = two.wait(); if done.load() != 2 { print("too early") }; l }
+        time.sleep(50us)
+        fix y = spawn { done.add(1); two.wait() }
+        assert((try x.wait()) != (try y.wait()))
+    }
+    fix one = Barrier(1)
+    print("alone {one.wait()} {one.wait()}")
+    fix none_at_all = spawn { fix n = first * 0; Barrier(n).wait() }
+    none_at_all.wait() else { print(err.message()); false }
+}

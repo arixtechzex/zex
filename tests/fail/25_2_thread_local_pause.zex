@@ -1,0 +1,118 @@
+// After a pause a task may resume on another thread, so no borrow of a `@thread_local
+// static` may live across a call that may pause (§25.2).
+import core.ptr
+import std.c.{c_int, c_void}
+import std.rt
+import std.sync.{Mutex}
+import std.time
+
+type Num { n: int }
+view type Peek { n: Num }
+view type Change { mut n: int }
+@thread_local static N: Num = Num(n: 7)
+@thread_local static E: [int; 3] = [1, 2, 3]
+@thread_local static var A: int = 1
+static LOCK: Mutex<int> = Mutex(0)
+
+extern "C" {
+    fc qsort(base: *c_void, n: usize, size: usize, by: extern fc(*c_void, *c_void): c_int)
+}
+extern "C" fc by_rest(_a: *c_void, _b: *c_void): c_int { rest(); 0 }
+
+interface Step { fc go(self) }
+type Quick: Step { fc go(self) { } }
+type Slow: Step { fc go(self) { rest() } }
+type Late: Drop { n: int
+    fc drop(mut self) { time.sleep(1ms) }
+}
+
+fc rest() { rt.yield_now() }
+fc look(p: Peek): int { rest(); p.n.n }
+fc call(f: fc()) { f() }
+fc count(n: int): Seq<int> { loop i in 0..n { yield i } }
+
+fc direct() {
+    fix p = Peek(n: N)
+    time.sleep(1ms)                               // error
+    print(p.n.n)
+}
+fc by_function() {
+    fix e = E.view()
+    rest()                                        // error
+    loop i in e { print(i) }
+}
+fc given_to_it() { print(look(Peek(n: N))) }      // error
+fc by_interface(s: Step) {
+    fix p = Peek(n: N)
+    s.go()                                        // error
+    print(p.n.n)
+}
+fc by_value(f: fc()) {
+    fix p = Peek(n: N)
+    f()                                           // error
+    print(p.n.n)
+}
+fc by_argument() {
+    fix p = Peek(n: N)
+    call(fc() { rest() })                         // error
+    print(p.n.n)
+}
+fc by_drop() {
+    fix p = Peek(n: N)
+    {
+        fix _late = Late(n: 1)
+        print("in")                               // error: the end of the block
+    }
+    print(p.n.n)
+}
+fc by_loop(c: Channel<int>) {
+    var p: Peek? = none
+    loop _ in 0..2 {
+        fix _x = c.recv()                         // error: with the borrow of the last round
+        fix q = p
+        if q != none { print(q.n.n) }
+        p = Peek(n: N)
+    }
+}
+fc by_body() {
+    fix p = Peek(n: N)
+    loop i in count(2) {
+        print(p.n.n + i)
+        rest()                                    // error
+    }
+}
+fc by_lock() {
+    fix p = Peek(n: N)
+    with n = LOCK.lock() { n += 1 }               // error
+    print(p.n.n)
+}
+fc by_group() {
+    fix p = Peek(n: N)
+    group { spawn { print("task") } }             // error
+    print(p.n.n)
+}
+fc in_closure() {
+    fix p = Peek(n: N)
+    fix f = fc() { rest(); print(p.n.n) }
+    f()                                           // error
+}
+fc changed() {
+    unsafe {
+        var v = Change(n: mut A)
+        rest()                                    // error
+        v.n += 1
+    }
+}
+fc by_c() {
+    fix p = Peek(n: N)
+    // SAFETY: there is nothing to sort
+    unsafe { qsort(ptr.null<c_void>(), 0, 8, by_rest) } // error
+    print(p.n.n)
+}
+
+fc main() {
+    group { spawn { direct() } }
+    by_function(); given_to_it(); by_interface(Slow()); by_interface(Quick())
+    by_value(rest); by_argument(); by_drop(); by_loop(Channel(1)); by_body(); by_lock()
+    by_group(); in_closure(); changed(); by_c()
+}

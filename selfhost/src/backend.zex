@@ -1,0 +1,267 @@
+// The phases after the ownership check: lowering to ZIR and its checks, the passes of a release
+// build, the verifier, and the C generator. Port of zex_zir's `lib.rs`, and of `lower`, `verify`,
+// `refused`, `failed` in zex_cli's `native.rs`.
+
+import std.mem
+
+import back.again
+import back.borrow
+import back.cgen
+import back.elab
+import back.inline
+import back.ir
+import back.ir.{Module}
+import back.known
+import back.known_way
+import back.limits
+import back.limits.{TooMuch}
+import back.print
+import back.range
+import back.rights
+import back.sure
+import back.verify
+
+import app.diag
+import app.diag.{Diagnostic}
+import app.facts.{OwnFacts}
+import app.lower
+import app.objects.{Source}
+import app.options
+import app.program.{Program}
+import app.said
+import app.said.{Ended}
+import app.span
+import app.span.{FileId, Span}
+import app.sys
+import app.times
+
+/// What the caller wants from the phases.
+pub type Want: Copy {
+    /// Only what they report about the program.
+    | Check
+    /// The verified ZIR for display; shown even if the verifier rejects it.
+    | Zir
+    /// The verified ZIR for a build; for a release build after its passes.
+    | Build(release: bool)
+}
+
+/// Why a program has no ZIR.
+pub type Failed: Error {
+    /// Bugs in the compiler.
+    | Bugs(all: [str])
+    /// Too much work (E0439).
+    | TooMuch(at: TooMuch)
+    /// Errors in the program that only show with concrete types: a view where none is allowed
+    /// (`views.zex`), or something the second borrow check rejects because of the rules for values
+    /// behind a `shared` (E0737).
+    | Refused(all: [Diagnostic])
+
+    pub fc message(self): str { "there is no ZIR" }
+}
+
+const BEHIND_SHARED: str = "the second check of borrows counts what is behind a `shared` or a `weak` as holding a borrow unless it knows that it holds none, and what goes into memory that others may own too as kept for ever; without those rules it finds nothing wrong in this program"
+
+const BEHIND_SHARED_HELP: str = "give the handle itself to the code that needs what is behind it, by value (`fc run(reg: shared Cell<T>)`), and read the value out there, instead of reading it out of memory reached through a borrow (`self`, a parameter without `own`, a `with`); see `zex explain E0737`"
+
+const LET_THROUGH: str = "internal: the ownership check let through a borrow that does not hold: the compiler has an error, not (or not only) this program; please report it"
+
+const TOO_LARGE: str = "this function is too large for the second check of borrows, so nothing is known to be wrong, but the program is not built either: make it smaller, for instance by moving the body of a loop or of a `with` into a function of its own"
+
+/// Lowers a checked program to ZIR.
+pub fc lowered(p: shared Program, facts: shared OwnFacts): Module ! Failed {
+    var m = Module.new()
+    var why: Failed? = none
+    fix stop = limits.within(limits.CODEGEN, p.sm.code(), fc() {
+        steps(p, facts, mut m) else { why = own err }
+    })
+    if stop != none { fail Failed.TooMuch(at: stop) }
+    fix failed = own why else { return m }
+    fail failed
+}
+
+fc steps(p: shared Program, facts: shared OwnFacts, mut m: Module) ! Failed {
+    var raw = lower.raw(p, facts)
+    if !raw.bugs.is_empty() { fail Failed.Bugs(all: raw.bugs.clone()) }
+    if !raw.refused.is_empty() { fail Failed.Refused(all: raw.refused.clone()) }
+    m = mem.replace(mut raw.m, Module.new())
+    fix wrong = rights.check(m)
+    if !wrong.is_empty() {
+        var all = wrong.map(fc(e) { "ZIR verify: {e}" })
+        all.push(LET_THROUGH)
+        fail Failed.Bugs(all: own all)
+    }
+    sure.mark(mut m, raw.sure)
+    elab.elab(mut m)
+    inline.inline(mut m)
+    // The check reads a copy of some functions, without the paths that no run takes.
+    fix before = known_way.leave_out(mut m)
+    var why: Failed? = none
+    borrows(mut m, p, raw.files) else { why = own err }
+    known_way.put_back(mut m, own before)
+    fix failed = own why else {
+        again.again(mut m)
+        return
+    }
+    fail failed
+}
+
+/// The second line of the ownership check, on the borrows in the ZIR. Whatever it finds is a bug in
+/// the ownership check or in the lowering, and ends the build. The same goes for a function it
+/// cannot analyze completely.
+///
+/// The exception is code rejected only by the rules for values behind a `shared` or a `weak`: such
+/// a value holds a borrow unless the check knows otherwise, and memory there is kept forever. That
+/// is an error in the program, E0737, because the check lacks the facts to accept it. It applies if
+/// the same check without those rules (`lenient`) finds nothing.
+fc borrows(mut m: Module, p: shared Program, files: [FileId?]) ! Failed {
+    fix found = borrow.check(mut m, false)
+    if !found.wrong.is_empty() && found.large.is_empty() {
+        fix without = borrow.check(mut m, true)
+        if without.wrong.is_empty() && without.large.is_empty() {
+            fix ds = behind_shared(p, files, found)
+            if ds != none { fail Failed.Refused(all: own ds) }
+        }
+    }
+    var errs = found.wrong.map(fc(e) { "ZIR verify: {e}" })
+    if !errs.is_empty() { errs.push(LET_THROUGH) }
+    if !found.large.is_empty() {
+        loop e in found.large { errs.push(e) }
+        errs.push(TOO_LARGE)
+    }
+    if !errs.is_empty() { fail Failed.Bugs(all: own errs) }
+}
+
+/// The findings for one line.
+type Line {
+    file: FileId
+    line: int
+    said: [str]
+}
+
+/// E0737 for each line in `found`, with everything wrong there; none if some location is not in the
+/// source.
+fc behind_shared(p: shared Program, files: [FileId?], found: borrow.Found): [Diagnostic]? {
+    var lines: [Line] = []
+    loop (file, n, what) in found.at {
+        fix f = files.get(file) else { return none }
+        if n == 0 || n > p.sm.file(f).line_count() { return none }
+        var at = -1
+        loop (i, l) in lines.enumerate() { if at < 0 && l.file == f && l.line == n { at = i } }
+        if at < 0 {
+            lines.push(Line(file: f, line: n, said: [what]))
+        } else if !lines[at].said.contains(what) {
+            lines[at].said.push(what)
+        }
+    }
+    var out: [Diagnostic] = []
+    loop l in lines {
+        fix src = p.sm.file(l.file)
+        // The line, starting at its first word.
+        fix text = src.line_text(l.line)
+        fix start = src.line_start(l.line)
+        // The indentation, regardless of trailing whitespace.
+        fix lo = start + text.len() + 1 - "{text}x".trim().len()
+        var d = diag.an_error(
+            "E0737",
+            Span(file: l.file, lo: lo, hi: start + text.len()),
+            l.said[0],
+        )
+        loop i in 1..l.said.len() { d = d.with_note("and: {l.said[i]}") }
+        out.push(d.with_note(BEHIND_SHARED).with_help(BEHIND_SHARED_HELP))
+    }
+    out
+}
+
+/// The passes that only pay off in a release build.
+fc release(p: shared Program, mut m: Module) ! Failed {
+    fix stop = limits.within(limits.CODEGEN, p.sm.code(), fc() {
+        known.known(mut m)
+        range.range(mut m)
+        sure.leave_out(mut m)
+    })
+    if stop != none { fail Failed.TooMuch(at: stop) }
+}
+
+/// Checks that a module is well-formed ZIR.
+fc verified(p: shared Program, m: Module) ! Failed {
+    var wrong: [str] = []
+    fix stop = limits.within(limits.CODEGEN, p.sm.code(), fc() { wrong = verify.check(m) })
+    if stop != none { fail Failed.TooMuch(at: stop) }
+    if !wrong.is_empty() { fail Failed.Bugs(all: own wrong) }
+}
+
+/// Runs the phases on an error-free program, as far as `want` requires. If this fails the errors
+/// have been shown, and after verifier errors also the ZIR if `want` asks for it.
+pub fc whole(p: shared Program, facts: shared OwnFacts, want: Want): Module ! Ended {
+    var at = sys.clock()
+    var m = lowered(p, facts) else { fail failed(p, "", err) }
+    times.say("lower to ZIR, with its borrow check", at)
+    at = sys.clock()
+    verified(p, m) else {
+        if want == Want.Zir { said.put(print.module(m, true)) }
+        fail failed(p, "ZIR verify: ", err)
+    }
+    times.say("verify ZIR", at)
+    if want == Want.Build(release: true) {
+        at = sys.clock()
+        release(p, mut m) else { fail failed(p, "", err) }
+        times.say("release passes of ZIR", at)
+        verified(p, m) else { fail failed(p, "ZIR verify: ", err) }
+    }
+    m
+}
+
+fc refused(p: shared Program, ds: [Diagnostic]) {
+    var all = diag.no_diags()
+    loop d in ds { all.push(d.clone()) }
+    said.show(fc(f) { p.sm.file(f) }, all)
+    said.count(all)
+}
+
+/// Explains why there is no code for a program.
+fc failed(p: shared Program, what: str, e: Failed): Ended {
+    match e {
+        Bugs(all) -> { loop x in all { said.fault(none, "{what}{x}", none) } }
+        TooMuch(t) -> refused(
+            p,
+            [
+                diag
+                    .an_error(
+                        "E0439",
+                        Span(file: span.FileId(n: t.at.file), lo: t.at.lo, hi: t.at.hi),
+                        t.what,
+                    )
+                    .with_help(t.help),
+            ],
+        )
+        Refused(ds) -> refused(p, ds)
+    }
+    Ended(code: 2)
+}
+
+/// The ZIR as text; `lib` includes the library's functions.
+pub fc text(m: Module, lib: bool): str { print.module(m, lib) }
+
+/// The C files of a program; if there are none, the reason was reported (`zex_cgen::generate`).
+pub fc c_of(p: shared Program, m: shared Module, release: bool): options.Program ! Ended {
+    fix at = sys.clock()
+    fix made = cgen.generate(m, if release { cgen.Profile.Release } else { cgen.Profile.Debug })
+    times.say("generate C", at)
+    fix stop = made.too_much
+    if stop != none { fail failed(p, "", Failed.TooMuch(at: stop)) }
+    if !made.unsupported.is_empty() {
+        loop l in made.unsupported { eprint("error: {l}") }
+        eprint("error: the native backend cannot build this program yet")
+        fail Ended(code: 2)
+    }
+    // The C functions of the library that the program calls (`native::used` in zex_build).
+    var called: [str] = []
+    loop c in m.cfuncs {
+        fix link = c.link else { continue }
+        if c.lib && c.body == none { called.push(link) }
+    }
+    options.Program(
+        files: made.files.map(fc(f) { Source(name: f.name, text: f.text) }),
+        lib_functions: own called,
+    )
+}

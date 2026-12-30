@@ -1,0 +1,150 @@
+// HTML form content, `application/x-www-form-urlencoded` (WHATWG URL Standard §5), parsing and
+// writing; also the query string a client puts after the `?` of a URL. `parse` is `url.query_all`
+// with limits suited to request content.
+//
+// Forms are untrusted. Where the WHATWG rules guess, this fails: on a `%` without two hex
+// digits, and on bytes that aren't UTF-8 once decoded (WHATWG turns them into U+FFFD). NUL
+// is refused, and so is any ASCII control character in a name. Values keep the other
+// control characters, because multi-line text arrives with `%0D%0A`: never copy a value
+// into a header as is.
+//
+// Invariants:
+// - Content is split at `&`, then at the first `=`, and only then decoded, once.
+// - Every name and value returned is UTF-8 without NUL; a name has no ASCII control character at
+//   all. There are never more than `Limits.pairs` pairs.
+// - The output of `write` is ASCII, with `&` only between pairs and `=` only after names. `parse`
+//   returns the same pairs, if it accepts their characters and its limits allow the size.
+// - `is_form` never accepts a type with another charset; when in doubt it says no.
+
+import alloc.list
+import alloc.text
+import std.url
+
+/// Limits for one form.
+pub type Limits {
+    /// Most bytes of content, read or written.
+    pub bytes: int = 1024 * 1024
+    /// Most pairs.
+    pub pairs: int = 1000
+}
+
+/// What is wrong with a form. `at` is the byte offset, from 0.
+pub type FormError: Error {
+    | Syntax(at: int, what: str)
+    | TooBig(what: str)
+    /// A name or value contains a control character not allowed there; `name` is
+    /// the decoded name.
+    | Control(name: str)
+
+    fc message(self): str {
+        match self {
+            Syntax(at, what) -> "form: {what} at byte {at}"
+            TooBig(what) -> "form: too big: {what}"
+            Control(name) -> "form: a control character in {text.shown(name)} or its value"
+        }
+    }
+}
+
+/// Parses a form into its pairs, in order; names may repeat. Pairs are separated by `&`
+/// (not `;`), a pair without `=` has the value `""`, empty pieces are skipped, `+` is a
+/// space and `%XX` a byte.
+pub fc parse(content: str, limits: Limits = Limits()): [(str, str)] ! FormError {
+    if content.len() > limits.bytes { fail FormError.TooBig(what: "more than {limits.bytes} bytes") }
+    // `query_all` skips a leading `?`, which in a form is part of the name.
+    fix mark = content.starts_with("?")
+    fix whole = if mark { "&{content}" } else { content }
+    fix pairs = url.query_all(whole, limits: url.Limits(bytes: whole.len(), pairs: limits.pairs, controls: true)) else {
+        match err {
+            Syntax(at, what) -> fail FormError.Syntax(at: if mark { at - 1 } else { at }, what: what)
+            _ -> fail FormError.TooBig(what: "more than {limits.pairs} pairs")
+        }
+    }
+    loop (name, value) in pairs {
+        if has_control(name, true) || has_control(value, false) { fail FormError.Control(name: name) }
+    }
+    pairs
+}
+
+/// Encodes pairs the way `parse` reads them: letters, digits and `*-._` stay, a space
+/// becomes `+`, every other byte `%XX` with upper-case hex digits. Control characters
+/// are written too, although `parse` refuses them in a name, and NUL even in a value.
+/// Fails past the limits.
+pub fc write(pairs: [(str, str)], limits: Limits = Limits()): str ! FormError {
+    if pairs.len() > limits.pairs { fail FormError.TooBig(what: "more than {limits.pairs} pairs") }
+    var out: [u8] = []
+    var first = true
+    loop (name, value) in pairs {
+        if !first { out.push(38) }
+        first = false
+        try put(mut out, name, limits)
+        out.push(61)
+        try put(mut out, value, limits)
+    }
+    if out.len() > limits.bytes { fail FormError.TooBig(what: "more than {limits.bytes} bytes") }
+    list.bytes_of(own out).to_str() else panic("form: what was written is not ASCII")
+}
+
+/// Whether a Content-Type value denotes a form that `parse` can read: the right type in
+/// any case, with no charset or with `utf-8` (or `utf8`), quoted or not. Spaces and tabs
+/// may surround a parameter but not a `=`. When in doubt, as with a `;` inside quotes,
+/// the answer is no.
+pub fc is_form(content_type: str): bool {
+    var first = true
+    loop part in content_type.split(";") {
+        fix p = bare(part).to_lower()
+        if first {
+            if p != "application/x-www-form-urlencoded" { return false }
+            first = false
+            continue
+        }
+        fix at = p.find("=") else p.len()
+        fix name = p.slice(0, at)
+        if bare(name) != name { return false }
+        if name == "charset" && !(p.slice(at, p.len()) in ["=utf-8", "=utf8", "=\"utf-8\"", "=\"utf8\""]) { return false }
+    }
+    true
+}
+
+// ------------------------------------------------------------ inside
+
+/// `s` without surrounding spaces and tabs.
+fc bare(s: str): str {
+    fix b = s.to_bytes()
+    var i = 0
+    var j = b.len()
+    loop i < j && (b[i].to_int() == 32 || b[i].to_int() == 9) { i += 1 }
+    loop j > i && (b[j - 1].to_int() == 32 || b[j - 1].to_int() == 9) { j -= 1 }
+    s.slice(i, j)
+}
+
+const HEX: str = "0123456789ABCDEF"
+
+/// Whether `s` contains NUL, or any control character if `any` is set.
+fc has_control(s: str, any: bool): bool {
+    fix b = s.to_bytes()
+    loop i in 0..b.len() {
+        fix c = b[i].to_int()
+        if c == 0 || (any && (c < 32 || c == 127)) { return true }
+    }
+    false
+}
+
+/// Appends `s` to `out`, encoded; `out` never grows past the limit.
+fc put(mut out: [u8], s: str, lim: Limits) ! FormError {
+    fix b = s.to_bytes()
+    fix hex = HEX.to_bytes()
+    loop i in 0..b.len() {
+        fix c = b[i].to_int()
+        fix plain = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 42 || c == 45 || c == 46 || c == 95
+        if out.len() + (if plain || c == 32 { 1 } else { 3 }) > lim.bytes { fail FormError.TooBig(what: "more than {lim.bytes} bytes") }
+        if plain {
+            out.push(b[i])
+        } else if c == 32 {
+            out.push(43)
+        } else {
+            out.push(37)
+            out.push(hex[c >> 4])
+            out.push(hex[c & 15])
+        }
+    }
+}

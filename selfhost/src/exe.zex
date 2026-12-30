@@ -1,0 +1,228 @@
+// The program a build produced: puts it where users look for it, and runs it. Port of `Exe`,
+// `put_out` and `Options::built` in zex_build's `lib.rs`, and of `which` and the end of `run` in
+// zex_cli's `native.rs`.
+
+import app.kept
+import app.names
+import app.options
+import app.options.{Options}
+import app.paths
+import app.sys
+import app.sys.{File, IoError}
+import app.trust
+
+/// An executable that was built.
+pub type Exe {
+    /// Where it is placed and run from, in the profile of the cache (`Options.cache_dir`, which is
+    /// `target/` if that is safe). Another program with the same name may be there.
+    pub path: str
+    /// Where it was created, in a directory used only by this program; empty if it was created in
+    /// its final place.
+    made: str
+    lock: str
+    /// A copy for the user in `target/`, if the cache is elsewhere and the copy is allowed
+    /// (`Moved.copy`), else empty. zex never reads or runs it.
+    out: str
+    /// `target/` itself.
+    top: str
+    /// The cache's temporary directory (`Moved.temp`), to be removed; else empty.
+    temp: str
+    /// Whether `put` created the copy in `target/`.
+    copied: bool = false
+    /// The cache (`Options.cache_dir`), whose path `outdir.place` checked.
+    pub cache: str
+    /// Where the copy in `target/` would be, if the cache is elsewhere and nothing is copied there:
+    /// if one exists, it is outdated. Else empty.
+    stale: str
+
+    /// Puts it in place. While the result exists, no other `zex` puts another program there, so
+    /// whoever starts the program from `path` has to do it before dropping that. A running program,
+    /// or one that this process becomes, doesn't block the others. Also creates the copy in
+    /// `target/`; the one to start is the one in the cache.
+    pub fc put(mut self): Placed ! IoError {
+        fix held = if self.made == "" { Placed(held: none) } else { placed(self.lock) }
+        if self.made != "" {
+            fix id = kept.file_id(self.made) else { fail sys.other("entity not found") }
+            if (kept.file_id(self.path) else "") != id { try put_new(self.made, self.path) }
+        }
+        // A copy made by an earlier zex, when that was still allowed. It is not updated now, and
+        // anyone can swap it. We only mention it, since nothing in that `target/` is removed.
+        if self.stale != "" && names.is_there(self.stale) {
+            eprint("note: `{sys.shown(self.stale)}` is not updated, as others can write `target/`: it is not what zex built, so do not run it; the program is `{sys.shown(self.path)}`")
+        }
+        if self.out != "" {
+            self.copied = true
+            put_out(self.path, self.out, self.top) else {
+                self.copied = false
+                eprint("note: the program is not copied to `{sys.shown(self.out)}` ({err.message()}); it is `{sys.shown(self.path)}`")
+            }
+        }
+        held
+    }
+
+    /// Where the user finds the program: the copy in `target/` if `put` created it, else
+    /// the one in the cache. If copying failed, what is in `target/` is not what was
+    /// built.
+    pub fc shown(self): str { if self.copied { self.out } else { self.path } }
+
+    /// The cache's temporary directory, which `done` removes; empty if the cache isn't temporary.
+    pub fc temp_dir(self): str { self.temp }
+
+    /// Keeps the cache's temporary directory: a later zex won't sweep it
+    /// (`options.TEMP_MARK`).
+    pub fc keep(self) {
+        if self.temp != "" { sys.remove(paths.join(self.temp, options.TEMP_MARK)) else {} }
+    }
+
+    /// Removes the cache's temporary directory, if it has one.
+    pub fc done(self) { remove_temp(self.temp) }
+
+    /// What `zex build` does with the finished program: puts it in place and says where it is. A
+    /// temporary cache is removed, unless the program exists only there; then it stays, and the
+    /// message says so. Returns the location to print, or an error as a sentence.
+    pub fc place(mut self): str ! IoError {
+        var why = ""
+        self.put() else {
+            why = "cannot write `{trust.name(self.path)}`: {err.message()}"
+            Placed(held: none)
+        }
+        if self.shown() != self.path {
+            self.done()
+        } else if self.temp != "" && why == "" {
+            self.keep()
+            eprint("note: the program is only in the temporary directory `{trust.name(self.temp)}`, and zex does not remove that directory: remove it yourself once the program is not needed")
+        }
+        if why != "" { fail sys.other(why) }
+        trust.name(self.shown())
+    }
+
+    /// The end of `zex run`: becomes the program, and only returns if that fails. Runs it from the
+    /// cache, never from a `target/` that others can modify. With a temporary cache it runs as a
+    /// child, and the cache is removed afterwards. Returns the exit code.
+    pub fc run(mut self, args: [str]): int {
+        if self.temp == "" {
+            fix _held = self.put() else { return self.not_run(err) }
+            return self.not_run(sys.become(self.path, args))
+        }
+        fix end = self.started(args) else {
+            self.done()
+            return self.not_run(err)
+        }
+        if sys.leaves_core(end.signal) {
+            // The core dump needs the program it came from, so the temporary directory is kept, and
+            // a message says so.
+            self.keep()
+            eprint("note: the program ended by signal {end.signal}, which can leave a core; the program it is of is `{trust.name(self.path)}`, and zex does not remove the temporary directory `{trust.name(self.temp)}`: remove it yourself once it is not needed")
+        } else {
+            self.done()
+        }
+        // End the same way as when zex becomes the program, so that the parent sees the same status
+        // in every mode.
+        if end.signal == 0 { end.code } else { sys.end_by_signal(end.signal) }
+    }
+
+    fc started(mut self, args: [str]): sys.End ! IoError {
+        fix p = try self.start(args)
+        try p.wait()
+    }
+
+    /// The place is held until the program has started.
+    fc start(mut self, args: [str]): sys.Child ! IoError {
+        fix _held = try self.put()
+        try sys.start_here(self.path, args)
+    }
+
+    fc not_run(self, e: IoError): int {
+        eprint("error: cannot run `{trust.name(self.path)}`: {e.message()}")
+        2
+    }
+}
+
+/// Holds a program's place (`Options.lock`) until dropped. `none` where files have no
+/// locks.
+pub type Placed { held: File? }
+
+fc placed(p: str): Placed {
+    fix f = trust.lock_file(p) else { return Placed(held: none) }
+    f.lock() else { return Placed(held: none) }
+    Placed(held: own f)
+}
+
+/// The executable of a build, if it exists.
+pub fc built(o: Options): Exe { of(o, o.made()) }
+
+/// For an executable that was not created next to the C files, or if nothing was built.
+pub fc in_place(o: Options): Exe { of(o, "") }
+
+fc of(o: Options, made: str): Exe {
+    fix m = o.moved
+    Exe(
+        path: o.exe(),
+        made: made,
+        lock: o.lock(),
+        out: o.out() else "",
+        top: o.target_dir,
+        temp: if o.is_temp() { o.cache_dir } else { "" },
+        cache: o.cache_dir,
+        stale: if m == none || m.copy { "" } else { o.in_target() },
+    )
+}
+
+/// Removes the temporary cache of `o`, if it has one, after a build that produced no program.
+pub fc drop_temp(o: Options) { if o.is_temp() { remove_temp(o.cache_dir) } }
+
+/// `temp` was newly created by this process (`outdir.new_temp`) for this user alone.
+fc remove_temp(temp: str) { if temp != "" { sys.remove_all(temp) else {} } }
+
+/// Puts the file `from` at `to` under a new name first, then renames it, so a link at `to` is
+/// replaced and never written through.
+fc put_new(from: str, to: str) ! IoError {
+    fix tmp = trust.beside(to)
+    sys.link(from, tmp) else { try copy_new(from, tmp) }
+    var why: IoError? = none
+    sys.rename(tmp, to) else { why = err }
+    // It is still there if both were the same file.
+    sys.remove(tmp) else {}
+    fix e = why
+    if e != none { fail e }
+}
+
+/// Copies a file to a name that must not exist, never through a link.
+fc copy_new(from: str, to: str) ! IoError {
+    var a = try sys.open(from, sys.READ)
+    fix mode = (try a.metadata()).mode
+    var b = try trust.create_new(to, 0o700)
+    try b.write_all(try a.read_to_end())
+    try b.set_mode(mode)
+}
+
+/// Copies the program `from`, in the cache, to `to`, in a `target/` that is unsafe only because
+/// the user's group can write to it. The levels from `target/` (`top`) to the directory of `to`
+/// are created if missing and checked (`lstat`: directories of the user, not links). The copy is
+/// a new file with an unguessable name, renamed to `to`. No `CACHEDIR.TAG` is written there.
+/// Whoever can write to those levels can still swap the copy afterwards, so zex never reads or
+/// runs it.
+fc put_out(from: str, to: str, top: str) ! IoError {
+    fix dir = paths.parent(to) else { fail sys.other("entity not found") }
+    try trust.make_dirs(dir, trust.DIR_MODE)
+    loop d in paths.ancestors(dir) {
+        if !paths.starts_with(d, top) { break }
+        fix m = try sys.link_metadata(d)
+        if !m.is_dir() || !trust.is_me(m.uid) {
+            fail sys.other("`{sys.shown(d)}` is not a directory of yours")
+        }
+    }
+    try put_new(from, to)
+}
+
+/// Which of the project's programs this is (`Options.which`): its file `main`, relative to the
+/// parent of the output directory `target`, so that a project keeps its names when it is moved.
+pub fc which(main: str, target: str): str {
+    fix file = whole(main)
+    fix abs = paths.absolute(target) else { return sys.shown(file) }
+    fix up = paths.parent(abs) else { return sys.shown(file) }
+    sys.shown(paths.strip_prefix(file, whole(up)) else file)
+}
+
+/// The real path, or just the absolute one if nothing is there.
+fc whole(p: str): str { sys.canonicalize(p) else { paths.absolute(p) else p } }

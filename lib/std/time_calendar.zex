@@ -1,0 +1,1155 @@
+// Clocks, dates and times (spec §37.4).
+//
+// This is the part of `std.time` with the calendar and the time zones. Programs don't
+// import it directly: `std.time` re-exports its names.
+//
+// `time.now_ms()` and `time.sleep(d)` are compiler builtins (§14); the rest is
+// here. All dates are in the proleptic Gregorian calendar, from year 1 to year
+// 9999, and every minute has 60 seconds: there are no leap seconds. A `DateTime`
+// is a point in time in UTC, with nanoseconds. A `ZonedDateTime` is the same point
+// together with the local time of a zone from the IANA database, which is read
+// from the operating system's files.
+//
+// Input from outside (strings to `parse`, patterns, zone names, zone
+// files) can be anything. Bad input is a `TimeError`, never a panic, and
+// the work done is linear in its size.
+//
+// Invariants:
+// - A `Date` and a `DateTime` are from year 1 to 9999, a `TimeOfDay` is less than one day, and a
+//   fraction less than one second. Every function that creates one checks it.
+// - `parse` reads what `to_str` writes as the same date, time or point in time.
+// - A name that `Zone.load` reads has no dot and no empty part, so it never leads out of the zone
+//   directory. (`Zone.from_tzif` keeps whatever name it is given, and opens nothing.)
+// - What `%Z` prints for a zone from a file consists of letters, digits, `+` and `-` only.
+// - No byte of a zone file is read before its position was checked against the length of the file.
+// - In a `Zone`, the changes are in ascending order, each leads to a kind that exists, and offsets are
+//   less than 24 hours. So `local` never panics, and an offset moves a date by one day at most.
+// - A change that the rule puts in a year is less than 9 days away from that year. So `rule_at` only
+//   looks at two or three years, for any time.
+
+import alloc.text
+import std.fs
+import std.text.{Parse}
+// The builtins `time.now_ms` and `time.sleep`.
+import std.time
+
+extern "C" fc zx_steady_ns(): int
+
+// ------------------------------------------------------------------ errors
+
+/// What can go wrong in this module.
+pub type TimeError: Error {
+    /// `text` is not in the form `parse` reads.
+    | BadText(text: str, why: str)
+    /// The result would be before year 1 or after year 9999, or
+    /// doesn't fit in a `Duration`.
+    | OutOfRange(what: str)
+    /// The pattern has a directive `format` doesn't know.
+    | BadPattern(pattern: str, why: str)
+    /// The zone's name is invalid, or its file is missing or broken.
+    | BadZone(name: str, why: str)
+
+    pub fc message(self): str {
+        match self {
+            BadText(t, w) -> "cannot read {text.shown(t)}: {w}"
+            OutOfRange(w) -> "{w} is out of range"
+            BadPattern(p, w) -> "bad pattern {text.shown(p)}: {w}"
+            BadZone(n, w) -> "time zone {text.shown(n)}: {w}"
+        }
+    }
+}
+
+// ---------------------------------------------------------------- numbers
+
+const NS: int = 1_000_000_000
+const DAY: int = 86_400
+/// 0001-01-01T00:00:00Z and 9999-12-31T23:59:59Z in seconds since 1970.
+const MIN_SECS: int = -62_135_596_800
+const MAX_SECS: int = 253_402_300_799
+/// 0001-01-01 and 9999-12-31 in days since 1970-01-01.
+const MIN_DAYS: int = -719_162
+const MAX_DAYS: int = 2_932_896
+
+/// `a / b` rounded down, for `b > 0`.
+fc div_down(a: int, b: int): int {
+    fix q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+/// The remainder of `div_down`: 0 to `b - 1`, for `b > 0`.
+fc mod_down(a: int, b: int): int {
+    fix r = a % b
+    if r < 0 { r + b } else { r }
+}
+
+/// Collects pieces of a string and joins them once at the end. (`StrBuilder` needs raw
+/// memory, which the interpreter doesn't have.)
+type Out {
+    parts: [str] = []
+
+    fc add(mut self, s: str) { self.parts.push(s) }
+    fc add_char(mut self, c: char) { self.parts.push(c.to_str()) }
+    /// The number of pieces.
+    fc len(self): int { self.parts.len() }
+    fc to_str(self): str { self.parts.join("") }
+}
+
+/// `n` padded with zeros to `width` digits, for `n >= 0`.
+fc pad(n: int, width: int): str {
+    fix s = n.to_str()
+    fix missing = width - s.len()
+    if missing <= 0 { return s }
+    if missing > 9 { return "0".repeat(missing) + s }
+    "000000000".slice(0, missing) + s
+}
+
+// --------------------------------------------------------------- calendar
+
+pub fc is_leap_year(year: int): bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+/// The number of days in a month; 0 if `month` isn't 1 to 12.
+pub fc days_in_month(year: int, month: int): int {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 -> 31
+        4 | 6 | 9 | 11 -> 30
+        2 -> if is_leap_year(year) { 29 } else { 28 }
+        _ -> 0
+    }
+}
+
+/// Days since 1970-01-01 for a valid date; works far beyond years 1 to 9999 (H. Hinnant,
+/// "chrono-Compatible Low-Level Date Algorithms").
+fc days_of(year: int, month: int, day: int): int {
+    fix y = if month <= 2 { year - 1 } else { year }
+    fix era = div_down(y, 400)
+    fix yoe = y - era * 400
+    fix mp = if month > 2 { month - 3 } else { month + 9 }
+    fix doy = (153 * mp + 2) / 5 + day - 1
+    fix doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
+}
+
+/// Year, month and day for a number of days since 1970-01-01.
+fc date_of(days: int): (int, int, int) {
+    fix z = days + 719_468
+    fix era = div_down(z, 146_097)
+    fix doe = z - era * 146_097
+    fix yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    fix doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    fix mp = (5 * doy + 2) / 153
+    fix day = doy - (153 * mp + 2) / 5 + 1
+    fix month = if mp < 10 { mp + 3 } else { mp - 9 }
+    fix year = yoe + era * 400 + if month <= 2 { 1 } else { 0 }
+    (year, month, day)
+}
+
+/// A day of the week. `number` follows ISO 8601: Monday is 1, Sunday is 7.
+pub type Weekday: Copy {
+    | Monday
+    | Tuesday
+    | Wednesday
+    | Thursday
+    | Friday
+    | Saturday
+    | Sunday
+
+    pub fc number(self): int {
+        match self {
+            Monday -> 1
+            Tuesday -> 2
+            Wednesday -> 3
+            Thursday -> 4
+            Friday -> 5
+            Saturday -> 6
+            Sunday -> 7
+        }
+    }
+
+    /// The English name: `Monday`.
+    pub fc to_str(self): str { day_name(self.number()) }
+}
+
+fc day_name(n: int): str {
+    match n {
+        1 -> "Monday"
+        2 -> "Tuesday"
+        3 -> "Wednesday"
+        4 -> "Thursday"
+        5 -> "Friday"
+        6 -> "Saturday"
+        _ -> "Sunday"
+    }
+}
+
+fc month_name(n: int): str {
+    match n {
+        1 -> "January"
+        2 -> "February"
+        3 -> "March"
+        4 -> "April"
+        5 -> "May"
+        6 -> "June"
+        7 -> "July"
+        8 -> "August"
+        9 -> "September"
+        10 -> "October"
+        11 -> "November"
+        _ -> "December"
+    }
+}
+
+/// 1970-01-01 was a Thursday.
+fc weekday_of(days: int): Weekday {
+    match mod_down(days + 3, 7) {
+        0 -> Weekday.Monday
+        1 -> Weekday.Tuesday
+        2 -> Weekday.Wednesday
+        3 -> Weekday.Thursday
+        4 -> Weekday.Friday
+        5 -> Weekday.Saturday
+        _ -> Weekday.Sunday
+    }
+}
+
+fc three_way(a: int, b: int): int { if a < b { -1 } else if a > b { 1 } else { 0 } }
+
+// ------------------------------------------------------------------ dates
+
+/// A calendar day, from 0001-01-01 to 9999-12-31.
+pub type Date: Ord, Parse, Copy {
+    /// Days since 1970-01-01.
+    days: int
+
+    /// The date, if it exists: `Date.new(2026, 2, 29)` is an error.
+    pub fc new(year: int, month: int, day: int): Date! {
+        if year < 1 || year > 9999 { fail TimeError.OutOfRange(what: "the year {year}") }
+        if month < 1 || month > 12 { fail TimeError.OutOfRange(what: "the month {month}") }
+        if day < 1 || day > days_in_month(year, month) {
+            fail TimeError.OutOfRange(what: "the day {year}-{pad(month, 2)}-{day}")
+        }
+        Date(days: days_of(year, month, day))
+    }
+
+    /// Reads `2026-12-05` and no other form.
+    pub fc parse(s: str): Date! {
+        fix b = s.to_bytes()
+        if b.len() != 10 { fail TimeError.BadText(text: s, why: "a date is YYYY-MM-DD") }
+        fix days = try read_date(s, b, 0)
+        Date(days: days)
+    }
+
+    pub fc year(self): int { date_of(self.days).0 }
+    pub fc month(self): int { date_of(self.days).1 }
+    pub fc day(self): int { date_of(self.days).2 }
+    pub fc weekday(self): Weekday { weekday_of(self.days) }
+    /// 1 for January 1, up to 365 or 366.
+    pub fc day_of_year(self): int { self.days - days_of(self.year(), 1, 1) + 1 }
+
+    /// The date `n` days later, or earlier if `n` is negative.
+    pub fc add_days(self, n: int): Date! {
+        fix d = self.days.checked_add(n) else { fail TimeError.OutOfRange(what: "the date") }
+        if d < MIN_DAYS || d > MAX_DAYS { fail TimeError.OutOfRange(what: "the date") }
+        Date(days: d)
+    }
+
+    /// `2026-12-05`.
+    pub fc to_str(self): str {
+        fix (y, m, d) = date_of(self.days)
+        "{pad(y, 4)}-{pad(m, 2)}-{pad(d, 2)}"
+    }
+
+    pub fc compare(self, other: Date): int { three_way(self.days, other.days) }
+    pub fc eq(self, other: Date): bool { self.days == other.days }
+}
+
+/// A time of day, from 00:00:00 to 23:59:59.999999999.
+pub type TimeOfDay: Ord, Parse, Copy {
+    /// Nanoseconds since midnight.
+    ns: int
+
+    pub fc new(hour: int, minute: int, second: int, nano: int = 0): TimeOfDay! {
+        if hour < 0 || hour > 23 { fail TimeError.OutOfRange(what: "the hour {hour}") }
+        if minute < 0 || minute > 59 { fail TimeError.OutOfRange(what: "the minute {minute}") }
+        if second < 0 || second > 59 { fail TimeError.OutOfRange(what: "the second {second}") }
+        if nano < 0 || nano >= NS { fail TimeError.OutOfRange(what: "the nanosecond {nano}") }
+        TimeOfDay(ns: (hour * 3600 + minute * 60 + second) * NS + nano)
+    }
+
+    /// Reads `13:05:00`, optionally with a fraction of 1 to 9 digits: `13:05:00.25`.
+    pub fc parse(s: str): TimeOfDay! {
+        fix b = s.to_bytes()
+        if b.len() < 8 || b.len() > 18 {
+            fail TimeError.BadText(text: s, why: "a time is HH:MM:SS with at most 9 digits after a dot")
+        }
+        fix secs = try read_time(s, b, 0)
+        fix (nano, end) = try read_fraction(s, b, 8)
+        if end != b.len() { fail TimeError.BadText(text: s, why: "something follows the time") }
+        TimeOfDay(ns: secs * NS + nano)
+    }
+
+    pub fc hour(self): int { self.ns / (3600 * NS) }
+    pub fc minute(self): int { self.ns / (60 * NS) % 60 }
+    pub fc second(self): int { self.ns / NS % 60 }
+    pub fc nano(self): int { self.ns % NS }
+
+    /// Writes `13:05:00`; a fraction, if any, has 3, 6 or 9 digits.
+    pub fc to_str(self): str {
+        "{pad(self.hour(), 2)}:{pad(self.minute(), 2)}:{pad(self.second(), 2)}{fraction(self.nano())}"
+    }
+
+    pub fc compare(self, other: TimeOfDay): int { three_way(self.ns, other.ns) }
+    pub fc eq(self, other: TimeOfDay): bool { self.ns == other.ns }
+}
+
+/// Writes `.25` as `.250`; nothing for 0.
+fc fraction(nano: int): str {
+    if nano == 0 { return "" }
+    if nano % 1_000_000 == 0 { return ".{pad(nano / 1_000_000, 3)}" }
+    if nano % 1000 == 0 { return ".{pad(nano / 1000, 6)}" }
+    ".{pad(nano, 9)}"
+}
+
+// ---------------------------------------------------------------- reading
+
+fc bad(s: str, why: str): TimeError { TimeError.BadText(text: s, why: why) }
+
+/// The number in the ASCII digits `b[from..from + n]`; `none` if one of them isn't a
+/// digit. The caller has checked that these bytes exist.
+fc number_at(b: bytes, from: int, n: int): int? {
+    var x = 0
+    loop i in from..from + n {
+        fix d = b[i].to_int() - 48
+        if d < 0 || d > 9 { return none }
+        x = x * 10 + d
+    }
+    x
+}
+
+fc byte_is(b: bytes, i: int, c: int): bool { i < b.len() && b[i].to_int() == c }
+
+/// Reads the date `YYYY-MM-DD` at `from` as days since 1970. The caller has
+/// checked that there are ten bytes.
+fc read_date(s: str, b: bytes, from: int): int! {
+    fix year = number_at(b, from, 4) else { fail bad(s, "the year is not 4 digits") }
+    if !byte_is(b, from + 4, 45) { fail bad(s, "a `-` must follow the year") }
+    fix month = number_at(b, from + 5, 2) else { fail bad(s, "the month is not 2 digits") }
+    if !byte_is(b, from + 7, 45) { fail bad(s, "a `-` must follow the month") }
+    fix day = number_at(b, from + 8, 2) else { fail bad(s, "the day is not 2 digits") }
+    if year < 1 { fail bad(s, "there is no year 0") }
+    if month < 1 || month > 12 { fail bad(s, "there is no month {month}") }
+    if day < 1 || day > days_in_month(year, month) { fail bad(s, "the month has no day {day}") }
+    days_of(year, month, day)
+}
+
+/// Reads `HH:MM:SS` at `from` as seconds since midnight. The caller has
+/// checked that there are eight bytes.
+fc read_time(s: str, b: bytes, from: int): int! {
+    fix hour = number_at(b, from, 2) else { fail bad(s, "the hour is not 2 digits") }
+    if !byte_is(b, from + 2, 58) { fail bad(s, "a `:` must follow the hour") }
+    fix minute = number_at(b, from + 3, 2) else { fail bad(s, "the minute is not 2 digits") }
+    if !byte_is(b, from + 5, 58) { fail bad(s, "a `:` must follow the minute") }
+    fix second = number_at(b, from + 6, 2) else { fail bad(s, "the second is not 2 digits") }
+    if hour > 23 { fail bad(s, "there is no hour {hour}") }
+    if minute > 59 { fail bad(s, "there is no minute {minute}") }
+    if second > 59 { fail bad(s, "there is no second {second}: leap seconds are not read") }
+    hour * 3600 + minute * 60 + second
+}
+
+/// Reads `.ddd` at `from`, if there is a dot. Returns the nanoseconds and
+/// where the rest of the string starts.
+fc read_fraction(s: str, b: bytes, from: int): (int, int)! {
+    if !byte_is(b, from, 46) { return (0, from) }
+    var i = from + 1
+    var nano = 0
+    var scale = NS
+    loop i < b.len() && b[i].to_int() >= 48 && b[i].to_int() <= 57 {
+        if i - from > 9 { fail bad(s, "more than 9 digits after the dot") }
+        scale /= 10
+        nano += (b[i].to_int() - 48) * scale
+        i += 1
+    }
+    if i == from + 1 { fail bad(s, "no digit after the dot") }
+    (nano, i)
+}
+
+/// Reads `Z`, `+hh:mm`, `-hh:mm`, or one of these with `:ss`, from `from` to the end
+/// of `s`. Returns seconds east of UTC.
+fc read_offset(s: str, b: bytes, from: int): int! {
+    fix n = b.len()
+    if from == n - 1 && b[from].to_int() == 90 { return 0 }
+    fix sign = if byte_is(b, from, 43) { 1 } else if byte_is(b, from, 45) { -1 } else { 0 }
+    fix with_secs = from + 9 == n && byte_is(b, from + 6, 58)
+    if sign == 0 || (from + 6 != n && !with_secs) || !byte_is(b, from + 3, 58) {
+        fail bad(s, "the time must end with `Z`, `+hh:mm` or `-hh:mm`")
+    }
+    fix h = number_at(b, from + 1, 2) else { fail bad(s, "the offset is not hh:mm") }
+    fix m = number_at(b, from + 4, 2) else { fail bad(s, "the offset is not hh:mm") }
+    if h > 23 || m > 59 { fail bad(s, "there is no offset {pad(h, 2)}:{pad(m, 2)}") }
+    if !with_secs { return sign * (h * 3600 + m * 60) }
+    fix x = number_at(b, from + 7, 2) else { fail bad(s, "the offset is not hh:mm:ss") }
+    if x > 59 { fail bad(s, "there is no offset with {x} seconds") }
+    sign * (h * 3600 + m * 60 + x)
+}
+
+// --------------------------------------------------------------- DateTime
+
+/// A point in time in UTC, with nanoseconds, from 0001-01-01T00:00:00Z to
+/// 9999-12-31T23:59:59.999999999Z.
+pub type DateTime: Ord, Parse, Copy {
+    /// Seconds since 1970-01-01T00:00:00Z, and the nanoseconds on top of them.
+    secs: int
+    frac: int
+
+    pub fc new(
+        year: int,
+        month: int,
+        day: int,
+        hour: int = 0,
+        minute: int = 0,
+        second: int = 0,
+        nano: int = 0,
+    ): DateTime! {
+        fix d = try Date.new(year, month, day)
+        fix t = try TimeOfDay.new(hour, minute, second, nano: nano)
+        DateTime.of(d, t)
+    }
+
+    pub fc of(date: Date, time: TimeOfDay): DateTime {
+        DateTime(secs: date.days * DAY + time.ns / NS, frac: time.ns % NS)
+    }
+
+    /// The time `n` seconds after 1970-01-01T00:00:00Z.
+    pub fc from_unix(n: int): DateTime! {
+        if n < MIN_SECS || n > MAX_SECS { fail TimeError.OutOfRange(what: "the time {n}s after 1970") }
+        DateTime(secs: n, frac: 0)
+    }
+
+    /// The time `n` milliseconds after 1970-01-01T00:00:00Z.
+    pub fc from_unix_ms(n: int): DateTime! {
+        fix secs = div_down(n, 1000)
+        if secs < MIN_SECS || secs > MAX_SECS {
+            fail TimeError.OutOfRange(what: "the time {n}ms after 1970")
+        }
+        DateTime(secs: secs, frac: mod_down(n, 1000) * 1_000_000)
+    }
+
+    /// Reads RFC 3339: `2026-12-05T13:00:00Z`, optionally with 1 to 9 decimals on the
+    /// seconds, and with `+hh:mm` or `-hh:mm` in place of `Z` for a local time, which is
+    /// converted to UTC. `T` and `Z` must be uppercase; second 60 is an error. One form
+    /// beyond RFC 3339 is accepted, `+hh:mm:ss`, because `ZonedDateTime.to_str` writes it
+    /// for the odd offsets of old times.
+    pub fc parse(s: str): DateTime! {
+        fix b = s.to_bytes()
+        if b.len() < 20 || b.len() > 38 {
+            fail bad(s, "a date and time is YYYY-MM-DDTHH:MM:SS, a fraction, and Z or an offset")
+        }
+        fix days = try read_date(s, b, 0)
+        if !byte_is(b, 10, 84) { fail bad(s, "a `T` must follow the date") }
+        fix secs = try read_time(s, b, 11)
+        fix (nano, end) = try read_fraction(s, b, 19)
+        fix offset = try read_offset(s, b, end)
+        fix at = days * DAY + secs - offset
+        if at < MIN_SECS || at > MAX_SECS { fail TimeError.OutOfRange(what: "the time {text.shown(s)} in UTC") }
+        DateTime(secs: at, frac: nano)
+    }
+
+    pub fc year(self): int { date_of(self.days()).0 }
+    pub fc month(self): int { date_of(self.days()).1 }
+    pub fc day(self): int { date_of(self.days()).2 }
+    pub fc hour(self): int { mod_down(self.secs, DAY) / 3600 }
+    pub fc minute(self): int { mod_down(self.secs, 3600) / 60 }
+    pub fc second(self): int { mod_down(self.secs, 60) }
+    pub fc nano(self): int { self.frac }
+    pub fc weekday(self): Weekday { weekday_of(self.days()) }
+    pub fc date(self): Date { Date(days: self.days()) }
+    pub fc time(self): TimeOfDay { TimeOfDay(ns: mod_down(self.secs, DAY) * NS + self.frac) }
+
+    fc days(self): int { div_down(self.secs, DAY) }
+
+    /// Whole seconds since 1970-01-01T00:00:00Z, rounded down.
+    pub fc unix(self): int { self.secs }
+
+    /// Whole milliseconds since 1970-01-01T00:00:00Z, rounded down.
+    pub fc unix_ms(self): int { self.secs * 1000 + self.frac / 1_000_000 }
+
+    /// The time `d` later, or earlier if `d` is negative.
+    pub fc add(self, d: Duration): DateTime! {
+        fix n = d.to_ns()
+        var secs = self.secs + div_down(n, NS)
+        var nano = self.frac + mod_down(n, NS)
+        if nano >= NS {
+            nano -= NS
+            secs += 1
+        }
+        if secs < MIN_SECS || secs > MAX_SECS { fail TimeError.OutOfRange(what: "the time {self} + {d}") }
+        DateTime(secs: secs, frac: nano)
+    }
+
+    /// How much later `self` is than `other`; negative if it is earlier. A `Duration` covers
+    /// about 292 years either way; more is an error.
+    pub fc since(self, other: DateTime): Duration! {
+        var whole = self.secs - other.secs
+        var part = self.frac - other.frac
+        // Give both the same sign; otherwise the seconds alone could
+        // overflow for a result that fits.
+        if whole > 0 && part < 0 {
+            whole -= 1
+            part += NS
+        } else if whole < 0 && part > 0 {
+            whole += 1
+            part -= NS
+        }
+        fix ns = whole.checked_mul(NS)
+        fix all = ns?.checked_add(part) else {
+            fail TimeError.OutOfRange(what: "the time from {other} to {self}")
+        }
+        1ns * all
+    }
+
+    /// RFC 3339 in UTC: `2026-12-05T13:00:00Z`. A fraction of a second,
+    /// if any, has 3, 6 or 9 digits.
+    pub fc to_str(self): str { "{self.date()}T{self.time()}Z" }
+
+    /// The time formatted by `pattern`; see `format_at`.
+    pub fc format(self, pattern: str): str! {
+        format_at(self.secs, self.frac, 0, "UTC", pattern)
+    }
+
+    /// The local time in the IANA zone `name`, such as `Asia/Ho_Chi_Minh`,
+    /// read from `/usr/share/zoneinfo`.
+    pub fc in_zone(self, name: str): ZonedDateTime! {
+        fix z = try Zone.load(name)
+        z.local(self)
+    }
+
+    pub fc compare(self, other: DateTime): int {
+        if self.secs != other.secs { return three_way(self.secs, other.secs) }
+        three_way(self.frac, other.frac)
+    }
+
+    pub fc eq(self, other: DateTime): bool { self.secs == other.secs && self.frac == other.frac }
+}
+
+/// The current time in UTC, to the millisecond. If the system clock is before year 1
+/// or after year 9999, returns the first or last possible time.
+pub fc now(): DateTime {
+    fix ms = time.now_ms()
+    DateTime.from_unix_ms(ms) else {
+        if ms < 0 { DateTime(secs: MIN_SECS, frac: 0) } else { DateTime(secs: MAX_SECS, frac: 999_999_999) }
+    }
+}
+
+// --------------------------------------------------------------- patterns
+
+/// Formats the time `utc` (seconds since 1970 in UTC), shifted to the local time `offset`
+/// seconds east of UTC, by `pattern`. A `%` starts a directive:
+///
+/// | `%Y` | year, 4 digits | `%m` | month, 01–12 | `%d` | day, 01–31 |
+/// | `%H` | hour, 00–23 | `%M` | minute, 00–59 | `%S` | second, 00–59 |
+/// | `%3f` `%6f` `%9f` | that many digits of the second after the point |
+/// | `%j` | day of the year, 001–366 | `%u` | weekday, 1 (Monday) – 7 |
+/// | `%a` `%A` | `Mon`, `Monday` | `%b` `%B` | `Jan`, `January` |
+/// | `%z` | offset, `+0700` | `%Z` | name of the offset, `UTC`, `+07` |
+/// | `%%` | `%` |
+///
+/// Anything else after a `%` is an error; other characters are copied. A
+/// pattern can have at most 1024 bytes.
+fc format_at(utc: int, nano: int, offset: int, abbr: str, pattern: str): str! {
+    if pattern.len() > MOST_PATTERN { fail TimeError.BadPattern(pattern: pattern, why: "it has more than {MOST_PATTERN} bytes") }
+    fix secs = utc + offset
+    fix days = div_down(secs, DAY)
+    fix (year, month, day) = date_of(days)
+    fix in_day = mod_down(secs, DAY)
+    var out = Out()
+    var directive = false
+    var digits = 0
+    loop c in pattern.chars() {
+        if !directive {
+            if c == '%' { directive = true } else { out.add_char(c) }
+            continue
+        }
+        if digits != 0 {
+            if c != 'f' { fail TimeError.BadPattern(pattern: pattern, why: "`%{digits}` must be followed by `f`") }
+            fix n = digits
+            out.add(pad(nano / 10.pow(9 - n), n))
+            digits = 0
+            directive = false
+            continue
+        }
+        directive = false
+        match c {
+            'Y' -> out.add(pad(year, 4))
+            'm' -> out.add(pad(month, 2))
+            'd' -> out.add(pad(day, 2))
+            'H' -> out.add(pad(in_day / 3600, 2))
+            'M' -> out.add(pad(in_day / 60 % 60, 2))
+            'S' -> out.add(pad(in_day % 60, 2))
+            'j' -> out.add(pad(days - days_of(year, 1, 1) + 1, 3))
+            'u' -> out.add(weekday_of(days).number().to_str())
+            'a' -> out.add(weekday_of(days).to_str().slice(0, 3))
+            'A' -> out.add(weekday_of(days).to_str())
+            'b' -> out.add(month_name(month).slice(0, 3))
+            'B' -> out.add(month_name(month))
+            'z' -> out.add(offset_text(offset, false))
+            'Z' -> out.add(abbr)
+            '%' -> out.add("%")
+            '3' | '6' | '9' -> {
+                digits = c.to_int() - 48
+                directive = true
+            }
+            _ -> fail TimeError.BadPattern(pattern: pattern, why: "unknown directive {text.shown("%" + c.to_str())}")
+        }
+    }
+    if directive { fail TimeError.BadPattern(pattern: pattern, why: "the pattern ends inside a directive") }
+    out.to_str()
+}
+
+const MOST_PATTERN: int = 1024
+
+/// `+07:00`, or `+0700` without `colon`. Seconds are added if there are any.
+fc offset_text(offset: int, colon: bool): str {
+    fix sign = if offset < 0 { "-" } else { "+" }
+    fix a = offset.abs()
+    fix sep = if colon { ":" } else { "" }
+    fix s = a % 60
+    fix rest = if s == 0 { "" } else { "{sep}{pad(s, 2)}" }
+    "{sign}{pad(a / 3600, 2)}{sep}{pad(a / 60 % 60, 2)}{rest}"
+}
+
+// ---------------------------------------------------------------- Instant
+
+/// A reading of a clock that only moves forward, for measuring how long something
+/// takes. Says nothing about the date.
+pub type Instant: Ord, Copy {
+    ns: int
+
+    pub fc now(): Instant { Instant(ns: steady_ns()) }
+
+    /// The time since `self` was read.
+    pub fc elapsed(self): Duration { 1ns * steady_ns().saturating_sub(self.ns) }
+
+    pub fc compare(self, other: Instant): int { three_way(self.ns, other.ns) }
+    pub fc eq(self, other: Instant): bool { self.ns == other.ns }
+}
+
+fc steady_ns(): int {
+    // SAFETY: the runtime reads CLOCK_MONOTONIC and touches none of our memory
+    unsafe { zx_steady_ns() }
+}
+
+// ------------------------------------------------------------------ zones
+
+/// A point in time with the local time of a zone. Its fields are local;
+/// `utc()` returns the point itself.
+pub type ZonedDateTime {
+    at: DateTime
+    /// Seconds east of UTC.
+    off: int
+    abbr: str
+    zone_name: str
+    dst: bool
+
+    pub fc utc(self): DateTime { self.at }
+    /// How far local time is ahead of UTC; negative west of Greenwich.
+    pub fc offset(self): Duration { 1s * self.off }
+    /// The name of the zone: `Asia/Ho_Chi_Minh`.
+    pub fc zone(self): str { self.zone_name }
+    /// The zone's name for this offset: `+07`, `EST`, `CEST`.
+    pub fc abbreviation(self): str { self.abbr }
+    /// Whether daylight saving time applies.
+    pub fc is_dst(self): bool { self.dst }
+
+    fc local(self): DateTime { DateTime(secs: self.at.secs + self.off, frac: self.at.frac) }
+
+    pub fc year(self): int { self.local().year() }
+    pub fc month(self): int { self.local().month() }
+    pub fc day(self): int { self.local().day() }
+    pub fc hour(self): int { self.local().hour() }
+    pub fc minute(self): int { self.local().minute() }
+    pub fc second(self): int { self.local().second() }
+    pub fc nano(self): int { self.at.frac }
+    pub fc weekday(self): Weekday { self.local().weekday() }
+    pub fc date(self): Date { self.local().date() }
+    pub fc time(self): TimeOfDay { self.local().time() }
+
+    /// RFC 3339 with the offset: `2026-12-05T20:00:00+07:00`. An offset with
+    /// seconds, which only old times have, is written `+07:06:40`: RFC 3339 has
+    /// no form for it, and rounding would name a different time.
+    /// `DateTime.parse` reads everything this writes.
+    pub fc to_str(self): str {
+        fix l = self.local()
+        "{l.date()}T{l.time()}{offset_text(self.off, true)}"
+    }
+
+    /// Like `DateTime.format`, but with the local time; `%z` and
+    /// `%Z` print the zone's offset.
+    pub fc format(self, pattern: str): str! {
+        format_at(self.at.secs, self.at.frac, self.off, self.abbr, pattern)
+    }
+}
+
+/// Where the zone files are.
+const ZONE_DIR: str = "/usr/share/zoneinfo"
+/// No zone file comes near this size; larger ones are refused.
+const MOST_ZONE_BYTES: int = 262_144
+/// The longest name of an offset (`+0530`, `CEST`), in characters.
+const MOST_ABBR: int = 16
+
+/// One of the local times of a zone: its offset, whether it is daylight saving
+/// time, and its name.
+type Kind: Copy {
+    offset: int
+    dst: bool
+    abbr: str
+}
+
+/// A rule in the POSIX `TZ` format (`EST5EDT,M3.2.0,M11.1.0`). Zone files end with one,
+/// for the time after their last change.
+type Rule {
+    std: Kind
+    /// `none` if the zone has no daylight saving time.
+    summer: Kind?
+    start: When
+    end: When
+}
+
+/// A day of the year and a time on it, in local time.
+type When: Copy {
+    /// 0: `Jn`, day 1 to 365, never counting February 29; 1: `n`, day 0 to
+    /// 365; 2: `Mm.w.d`, day `d` (0 is Sunday) of week `w` of month `m`,
+    /// where week 5 means the last.
+    form: int
+    a: int
+    b: int
+    c: int
+    /// Seconds after midnight of that day; from -167 to 167 hours.
+    at: int
+}
+
+/// A zone of the IANA database.
+pub type Zone {
+    zone_name: str
+    /// When the local time changed, in seconds since 1970, ascending.
+    changes: [int]
+    /// What it changed to: indexes into `kinds`.
+    to: [int]
+    kinds: [Kind]
+    rule: Rule?
+
+    pub fc name(self): str { self.zone_name }
+
+    /// Reads the zone `name` from `/usr/share/zoneinfo`. A name consists of parts separated
+    /// by `/`, made of letters, digits, `_`, `+` and `-`.
+    pub fc load(name: str): Zone! {
+        try check_zone_name(name)
+        fix path = "{ZONE_DIR}/{name}"
+        fix info = fs.info(path) else { fail TimeError.BadZone(name: name, why: err.message()) }
+        if info.kind != fs.Kind.File { fail TimeError.BadZone(name: name, why: "{text.shown(path)} is not a file") }
+        if info.size > MOST_ZONE_BYTES { fail TimeError.BadZone(name: name, why: "{text.shown(path)} is too big") }
+        var f = fs.open(path) else { fail TimeError.BadZone(name: name, why: err.message()) }
+        var data: [u8] = []
+        loop _ in 0..info.size + 1 { data.push(0) }
+        var n = 0
+        // If the file grows after `info`, this never reads more than one
+        // byte past the size it had.
+        loop n < data.len() {
+            fix k = f.read(mut data[n..]) else { fail TimeError.BadZone(name: name, why: err.message()) }
+            if k == 0 { break }
+            n += k
+        }
+        if n > info.size { fail TimeError.BadZone(name: name, why: "{text.shown(path)} changed while it was read") }
+        Zone.from_tzif(name, data[0..n])
+    }
+
+    /// The zone described by the TZif file `data` (RFC 9636, formerly RFC 8536;
+    /// versions 1 to 4). `data` may come from outside. Refused are files with leap
+    /// seconds, files over 256 KiB, offset names over 16 characters or with anything
+    /// but letters, digits, `+` and `-`, and offsets of 24 hours or more. Two things
+    /// are looser than the RFC: a `/time` past 24 hours in the last line is accepted
+    /// in version 2 as in version 3, and an offset name may have fewer than 3
+    /// characters. `name` is kept as given.
+    pub fc from_tzif(name: str, data: Slice<u8>): Zone! {
+        if data.len() > MOST_ZONE_BYTES { fail TimeError.BadZone(name: name, why: "more than {MOST_ZONE_BYTES} bytes") }
+        var r = TzifReader(data: data, name: name)
+        r.zone()
+    }
+
+    /// The local time in this zone at `t`.
+    pub fc local(self, t: DateTime): ZonedDateTime! {
+        fix k = self.kind_at(t.secs)
+        fix at = t.secs + k.offset
+        if at < MIN_SECS || at > MAX_SECS {
+            fail TimeError.OutOfRange(what: "the local time of {t} in {text.shown(self.zone_name)}")
+        }
+        ZonedDateTime(at: t, off: k.offset, abbr: k.abbr, zone_name: self.zone_name, dst: k.dst)
+    }
+
+    fc kind_at(self, t: int): Kind {
+        fix n = self.changes.len()
+        if n > 0 && t < self.changes[0] { return self.kinds[0] }
+        if n == 0 || t > self.changes[n - 1] {
+            fix r = self.rule else { return self.kinds[if n == 0 { 0 } else { self.to[n - 1] }] }
+            return rule_at(r, t)
+        }
+        // The last change at or before `t`.
+        var lo = 0
+        var hi = n - 1
+        loop lo < hi {
+            fix mid = lo + (hi - lo + 1) / 2
+            if self.changes[mid] <= t { lo = mid } else { hi = mid - 1 }
+        }
+        self.kinds[self.to[lo]]
+    }
+}
+
+fc check_zone_name(name: str) ! {
+    fix b = name.to_bytes()
+    if b.len() == 0 || b.len() > 255 { fail TimeError.BadZone(name: name, why: "a name has 1 to 255 bytes") }
+    var part = 0
+    loop i in 0..b.len() {
+        fix c = b[i].to_int()
+        if c == 47 {
+            if part == 0 { fail TimeError.BadZone(name: name, why: "a part of the name is empty") }
+            part = 0
+            continue
+        }
+        fix ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
+            c == 95 || c == 43 || (c == 45 && part > 0)
+        if !ok { fail TimeError.BadZone(name: name, why: "a name has letters, digits, `_`, `+`, `-` and `/`") }
+        part += 1
+    }
+    if part == 0 { fail TimeError.BadZone(name: name, why: "a part of the name is empty") }
+}
+
+// ------------------------------------------------------------- TZif files
+
+/// Reads a TZif file. Every count in it is checked against the bytes that exist
+/// before anything is built from it.
+view type TzifReader {
+    data: Slice<u8>
+    name: str
+
+    fc bad(self, why: str): TimeError { TimeError.BadZone(name: self.name, why: "bad zone data: {why}") }
+
+    fc byte(self, i: int): int { self.data.get(i).to_int() }
+
+    /// The big-endian number in the `n` bytes at `i`,
+    /// signed if `signed`.
+    fc number(self, i: int, n: int, signed: bool): int {
+        var x = 0
+        loop k in i..i + n { x = x.wrapping_mul(256).wrapping_add(self.byte(k)) }
+        if signed && n == 4 && x >= 0x8000_0000 { x - 0x1_0000_0000 } else { x }
+    }
+
+    fc zone(mut self): Zone! {
+        fix first = try self.header(0)
+        fix version = self.byte(4)
+        fix v1 = 44 + first.size(4)
+        if v1 > self.data.len() { fail self.bad("the file ends inside its first part") }
+        if version == 0 {
+            if v1 != self.data.len() { fail self.bad("bytes follow the data") }
+            return self.block(first, 44, 4, none)
+        }
+        fix second = try self.header(v1)
+        if self.byte(v1 + 4) != version { fail self.bad("the two headers differ in version") }
+        fix from = v1 + 44
+        fix end = from + second.size(8)
+        if end >= self.data.len() || self.byte(end) != 10 { fail self.bad("there is no footer") }
+        var stop = end + 1
+        loop stop < self.data.len() && self.byte(stop) != 10 { stop += 1 }
+        if stop != self.data.len() - 1 { fail self.bad("the footer does not end the file with a newline") }
+        var footer: [int] = []
+        loop i in end + 1..stop { footer.push(self.byte(i)) }
+        fix rule: Rule? = if footer.is_empty() { none } else { try self.rule(own footer) }
+        self.block(second, from, 8, own rule)
+    }
+
+    fc header(self, at: int): Counts! {
+        if at + 44 > self.data.len() { fail self.bad("the file ends inside a header") }
+        if self.byte(at) != 84 || self.byte(at + 1) != 90 || self.byte(at + 2) != 105 || self.byte(at + 3) != 102 {
+            fail self.bad("it does not begin with `TZif`")
+        }
+        fix v = self.byte(at + 4)
+        if v != 0 && v != 50 && v != 51 && v != 52 { fail self.bad("unknown version {v}") }
+        fix c = Counts(
+            ut: self.number(at + 20, 4, false),
+            std: self.number(at + 24, 4, false),
+            leap: self.number(at + 28, 4, false),
+            times: self.number(at + 32, 4, false),
+            kinds: self.number(at + 36, 4, false),
+            chars: self.number(at + 40, 4, false),
+        )
+        if c.leap != 0 { fail self.bad("leap seconds are not supported") }
+        if c.kinds == 0 || c.kinds > 256 { fail self.bad("{c.kinds} local time types") }
+        if c.chars == 0 { fail self.bad("no names of local time types") }
+        if c.ut != 0 && c.ut != c.kinds { fail self.bad("{c.ut} UT indicators for {c.kinds} types") }
+        if c.std != 0 && c.std != c.kinds { fail self.bad("{c.std} standard indicators for {c.kinds} types") }
+        c
+    }
+
+    /// The data block at `at`, with times of `width` bytes.
+    fc block(self, c: Counts, at: int, width: int, own rule: Rule?): Zone! {
+        var changes: [int] = []
+        var to: [int] = []
+        var kinds: [Kind] = []
+        var i = at
+        loop k in 0..c.times {
+            fix t = self.number(i + k * width, width, true)
+            if k > 0 && t <= changes[k - 1] { fail self.bad("the changes are not in order") }
+            changes.push(t)
+        }
+        i += c.times * width
+        loop k in 0..c.times {
+            fix x = self.byte(i + k)
+            if x >= c.kinds { fail self.bad("a change to type {x} of {c.kinds}") }
+            to.push(x)
+        }
+        i += c.times
+        fix names = i + c.kinds * 6
+        loop k in 0..c.kinds {
+            fix p = i + k * 6
+            fix offset = self.number(p, 4, true)
+            fix dst = self.byte(p + 4)
+            fix name_at = self.byte(p + 5)
+            if offset.abs() >= DAY { fail self.bad("the offset {offset}") }
+            if dst > 1 { fail self.bad("a summer time flag of {dst}") }
+            if name_at >= c.chars { fail self.bad("a name outside the names") }
+            fix abbr = try self.text(names + name_at, names + c.chars)
+            kinds.push(Kind(offset: offset, dst: dst == 1, abbr: abbr))
+        }
+        i = names + c.chars
+        loop k in 0..c.std + c.ut {
+            if self.byte(i + k) > 1 { fail self.bad("an indicator that is not 0 or 1") }
+        }
+        Zone(zone_name: self.name, changes: own changes, to: own to, kinds: own kinds, rule: own rule)
+    }
+
+    /// The ASCII string from `from` up to a zero byte before `end`.
+    fc text(self, from: int, end: int): str! {
+        var b = Out()
+        var i = from
+        loop i < end {
+            fix x = self.byte(i)
+            if x == 0 { return b.to_str() }
+            if b.len() >= MOST_ABBR { fail self.bad("a name of more than {MOST_ABBR} characters") }
+            if !is_alnum(x) && x != 43 && x != 45 { fail self.bad("a name with byte {x}") }
+            b.add_char(x.to_char() else ' ')
+            i += 1
+        }
+        fail self.bad("a name without a zero byte at its end")
+    }
+
+    fc rule(self, own footer: [int]): Rule! {
+        var p = TzParser(text: own footer, at: 0)
+        p.rule() else { fail self.bad("the rule of the footer: {err.message()}") }
+    }
+}
+
+/// The counts in a header.
+type Counts: Copy {
+    ut: int
+    std: int
+    leap: int
+    times: int
+    kinds: int
+    chars: int
+
+    /// The size of the data block that follows, for times of `width` bytes.
+    fc size(self, width: int): int {
+        fix leap = if width == 4 { 8 } else { 12 }
+        self.times * (width + 1) + self.kinds * 6 + self.chars + self.leap * leap + self.std + self.ut
+    }
+}
+
+// --------------------------------------------------------- POSIX TZ rules
+
+/// Parses a rule such as `<+07>-7` or `EST5EDT,M3.2.0,M11.1.0`.
+type TzParser {
+    text: [int]
+    at: int
+
+    fc peek(self): int { if self.at < self.text.len() { self.text[self.at] } else { -1 } }
+
+    fc rule(mut self): Rule! {
+        fix std_name = try self.abbr()
+        fix std_off = -(try self.offset(24))
+        fix std = Kind(offset: std_off, dst: false, abbr: std_name)
+        fix no = When(form: 0, a: 1, b: 0, c: 0, at: 0)
+        if std_off.abs() >= DAY { fail error("an offset of 24 hours or more") }
+        if self.at == self.text.len() { return Rule(std: std, summer: none, start: no, end: no) }
+        fix dst_name = try self.abbr()
+        var dst_off = std_off + 3600
+        if self.peek() != 44 { dst_off = -(try self.offset(24)) }
+        fix summer = Kind(offset: dst_off, dst: true, abbr: dst_name)
+        if dst_off.abs() >= DAY { fail error("an offset of 24 hours or more") }
+        if self.peek() != 44 { fail error("summer time without the days it begins and ends") }
+        self.at += 1
+        fix start = try self.when()
+        if self.peek() != 44 { fail error("a `,` must come before the end of summer time") }
+        self.at += 1
+        fix end = try self.when()
+        if self.at != self.text.len() { fail error("something follows the rule") }
+        Rule(std: std, summer: summer, start: start, end: end)
+    }
+
+    /// A name of three or more letters, or `<...>` with
+    /// letters, digits, `+` and `-`.
+    fc abbr(mut self): str! {
+        var b = Out()
+        if self.peek() == 60 {
+            self.at += 1
+            loop is_alnum(self.peek()) || self.peek() == 43 || self.peek() == 45 {
+                b.add_char(self.peek().to_char() else ' ')
+                self.at += 1
+            }
+            if self.peek() != 62 { fail error("a name in `<` has no `>`") }
+            self.at += 1
+        } else {
+            loop is_alpha(self.peek()) {
+                b.add_char(self.peek().to_char() else ' ')
+                self.at += 1
+            }
+        }
+        if b.len() < 3 { fail error("a name has fewer than 3 characters") }
+        if b.len() > MOST_ABBR { fail error("a name has more than {MOST_ABBR} characters") }
+        b.to_str()
+    }
+
+    /// `[+-]hh[:mm[:ss]]` in seconds, with at most `most` hours.
+    fc offset(mut self, most: int): int! {
+        var sign = 1
+        if self.peek() == 43 || self.peek() == 45 {
+            if self.peek() == 45 { sign = -1 }
+            self.at += 1
+        }
+        fix h = try self.digits(1, 3)
+        if h > most { fail error("{h} hours") }
+        var s = h * 3600
+        if self.peek() == 58 {
+            self.at += 1
+            fix m = try self.digits(2, 2)
+            if m > 59 { fail error("{m} minutes") }
+            s += m * 60
+            if self.peek() == 58 {
+                self.at += 1
+                fix x = try self.digits(2, 2)
+                if x > 59 { fail error("{x} seconds") }
+                s += x
+            }
+        }
+        sign * s
+    }
+
+    /// A number with `least` to `most` digits.
+    fc digits(mut self, least: int, most: int): int! {
+        var n = 0
+        var k = 0
+        loop is_digit(self.peek()) && k < most {
+            n = n * 10 + self.peek() - 48
+            self.at += 1
+            k += 1
+        }
+        if k < least { fail error("a number is missing") }
+        n
+    }
+
+    /// `Jn`, `n` or `Mm.w.d`, then `/time`, or 02:00 without it.
+    fc when(mut self): When! {
+        var w = When(form: 0, a: 0, b: 0, c: 0, at: 7200)
+        if self.peek() == 74 {
+            self.at += 1
+            w.a = try self.digits(1, 3)
+            if w.a < 1 || w.a > 365 { fail error("day J{w.a}") }
+        } else if self.peek() == 77 {
+            self.at += 1
+            w.form = 2
+            w.a = try self.digits(1, 2)
+            if self.peek() != 46 { fail error("a `.` must follow the month") }
+            self.at += 1
+            w.b = try self.digits(1, 1)
+            if self.peek() != 46 { fail error("a `.` must follow the week") }
+            self.at += 1
+            w.c = try self.digits(1, 1)
+            if w.a < 1 || w.a > 12 || w.b < 1 || w.b > 5 || w.c > 6 { fail error("day M{w.a}.{w.b}.{w.c}") }
+        } else {
+            w.form = 1
+            w.a = try self.digits(1, 3)
+            if w.a > 365 { fail error("day {w.a}") }
+        }
+        if self.peek() == 47 {
+            self.at += 1
+            w.at = try self.offset(167)
+        }
+        w
+    }
+}
+
+fc is_digit(c: int): bool { c >= 48 && c <= 57 }
+fc is_alpha(c: int): bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+fc is_alnum(c: int): bool { is_alpha(c) || is_digit(c) }
+
+/// The kind of local time the rule gives at `t`, in seconds since 1970 UTC.
+///
+/// Follows tzcode (the original implementation of these rules, which the TZif
+/// footer of RFC 9636 §3.3 follows; macOS's libc is tzcode). Each year has two
+/// changes, to summer time at its start and back at its end, both belonging to
+/// that year. tzcode puts them in one list, year after year, the earlier of
+/// the two first (the start first if they fall on the same second), and the
+/// kind at `t` is the one of the change just before the first change in the
+/// list that comes after `t`. So:
+/// - if a year's end comes before its start, the summer time of the year before
+///   lasts until that end, even if the year before had its start first
+///   (`M10.3.1,M10.3.2` in 2023 and 2024);
+/// - if start and end fall on the same second, standard time follows;
+/// - if a `/time` moves a change past one of the next year
+///   (`M12.4.3/+163,M1.1.1/1`), the list isn't in time order, and the first
+///   change after `t` in the list still decides, as in tzcode.
+/// macOS's libc only lists the changes from 1970 to 2569 and uses standard time outside
+/// of them; here every year has its changes.
+fc rule_at(r: Rule, t: int): Kind {
+    fix summer = r.summer else { return r.std }
+    // A change of year `y` is less than 8 days and 2 hours away from it: its day
+    // is between January 1 of `y` and January 1 of `y + 1`, moved by under 168
+    // hours of `/time` and 26 hours of offset (summer time without an explicit
+    // offset is standard time plus one hour). So the changes of `from` and the
+    // years before all come before `t`, those of the years after `to` all come
+    // after it, and the changes of `from` to `to` decide the kind at `t`: two
+    // years, or three near January 1.
+    fix day = div_down(t, DAY)
+    fix from = date_of(day - 9).0 - 1
+    fix to = date_of(day + 9).0
+    var dst = false
+    loop y in from..to + 1 {
+        fix start = day_secs(y, r.start) + r.start.at - r.std.offset
+        fix end = day_secs(y, r.end) + r.end.at - summer.offset
+        fix end_first = end < start
+        fix first = if end_first { end } else { start }
+        fix second = if end_first { start } else { end }
+        if first > t { break }
+        dst = !end_first
+        if second > t { break }
+        dst = end_first
+    }
+    if dst { summer } else { r.std }
+}
+
+/// Midnight of the day `w` of `year`, in seconds since 1970.
+fc day_secs(year: int, w: When): int {
+    fix jan1 = days_of(year, 1, 1)
+    fix day = match w.form {
+        0 -> jan1 + w.a - 1 + if is_leap_year(year) && w.a >= 60 { 1 } else { 0 }
+        1 -> jan1 + w.a
+        _ -> {
+            fix first = days_of(year, w.a, 1)
+            // Weekday of the first of the month, 0 for Sunday.
+            fix wd = mod_down(first + 4, 7)
+            var d = first + mod_down(w.c - wd, 7) + (w.b - 1) * 7
+            fix last = first + days_in_month(year, w.a) - 1
+            loop d > last { d -= 7 }
+            d
+        }
+    }
+    day * DAY
+}

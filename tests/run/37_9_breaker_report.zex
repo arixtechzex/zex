@@ -1,0 +1,143 @@
+// std.breaker: what gets reported for a call, and who makes the trials, over ten minutes.
+// Honest clients ask once a second each; an attacker asks 20 times a second, with calls
+// that take 200ms. The other calls take 100ms, or 1s without an answer when the service
+// is down. If the service is well, the breaker starts open.
+// 37_9_breaker_report_2 has the attacker who is told 503 or goes away.
+import std.breaker
+import std.breaker.{Breaker, Permit, Rules}
+import std.ratelimit
+
+/// Who makes a trial.
+type Trials: Copy {
+    /// The request that got the permit, with its own call.
+    | Request
+    /// The program, but in the task of the request, which waits for it.
+    | InRequest
+    /// The program, in a task of its own. The request is refused.
+    | Own
+}
+
+/// How a permit is given back.
+type Tell: Copy {
+    | Failure
+    | Good
+    | Cancel
+
+    fc name(self): str {
+        match self {
+            Failure -> "a failure"
+            Good -> "ok"
+            Cancel -> "cancel"
+        }
+    }
+}
+
+type Way: Copy {
+    /// Whether the service is well. If not, calls by honest clients and the program fail.
+    up: bool = true
+    /// For the attacker's calls while it is closed, and for a trial their request carries.
+    tell: Tell = Tell.Cancel
+    tell_trial: Tell = Tell.Good
+    /// The attacker goes away during the call: nothing is reported.
+    leaves: bool = false
+    trials: Trials = Trials.Own
+    /// How many times a second each client may ask; 0 for no limit.
+    each: int = 0
+    /// How many requests the attacker sends at a time, every 50ms.
+    burst: int = 1
+    honest: int = 10
+    percent: int = 50
+}
+
+fc give(mut b: Breaker, own p: Permit, tell: Tell, now: Duration) {
+    match tell {
+        Failure -> b.report(own p, false, now)
+        Good -> b.report(own p, true, now)
+        Cancel -> b.cancel(own p, now)
+    }
+}
+
+fc run(what: str, w: Way) {
+    var b = breaker.breaker(Rules(failure_percent: w.percent)) else panic(err.message())
+    fix health = if w.up { Tell.Good } else { Tell.Failure }
+    fix takes = if w.up { 2 } else { 20 }
+    if w.up {
+        loop _ in 0..20 {
+            match own b.ask(0s) {
+                Go(p) -> b.report(own p, false, 0s)
+                Refused(_) -> {}
+            }
+        }
+    }
+    var limits = ratelimit.table(ratelimit.rate(w.each.max(1), 1s) else panic(err.message()))
+    // Calls in flight: when each ends, in steps of 50ms, and what is reported then.
+    var under: [(int, Permit, Tell)] = []
+    var refused = 0
+    var asked = 0
+    var opened = 0
+    var open = w.up
+    loop i in 0..12_000 {
+        fix at = 50ms * i
+        var k = 0
+        loop k < under.len() {
+            if under[k].0 > i { k += 1; continue }
+            fix (_, p, tell) = own under.remove(k)
+            give(mut b, own p, tell, at)
+        }
+        loop _ in 0..w.burst {
+            if w.each > 0 && !limits.take("attacker", at).ok { break }
+            match own b.ask(at) {
+                Refused(_) -> {}
+                Go(p) -> {
+                    fix trial = p.is_trial()
+                    fix own_task = match w.trials { Own -> trial, _ -> false }
+                    if own_task {
+                        under.push((i + takes, own p, health))
+                    } else if !w.leaves {
+                        under.push((i + 4, own p, if trial { w.tell_trial } else { w.tell }))
+                    }
+                }
+            }
+        }
+        // The first half of each second, one client every 100ms.
+        fix who = i % 20 / 2
+        if i % 2 != 0 || who >= w.honest { continue }
+        asked += 1
+        loop {
+            if w.each > 0 && !limits.take("honest {who}", at).ok { refused += 1; break }
+            match own b.ask(at) {
+                Refused(_) -> { refused += 1 }
+                Go(p) -> {
+                    fix trial = p.is_trial()
+                    under.push((i + takes, own p, health))
+                    if trial {
+                        match w.trials {
+                            Own -> { refused += 1 }
+                            InRequest -> continue
+                            Request -> {}
+                        }
+                    }
+                }
+            }
+            break
+        }
+        fix now = b.state(at).name() == "open"
+        if now && !open { opened += 1 }
+        open = now
+    }
+    print("  {what}: {refused} of {asked} refused, opened {opened} times")
+}
+
+fc main() {
+    print("the attacker is told 422; the service is well:")
+    run("no attacker", Way(burst: 0))
+    run("422 is a failure", Way(tell: Tell.Failure))
+    run("422 is ok", Way(tell: Tell.Good))
+    run("422 is cancel", Way())
+    run("requests carry trials, 422 is cancel for them too", Way(tell_trial: Tell.Cancel, trials: Trials.Request))
+    print("the attacker is told 422; the service is down for everybody else:")
+    run("no attacker", Way(up: false, burst: 0))
+    run("422 is ok", Way(up: false, tell: Tell.Good))
+    run("422 is cancel", Way(up: false))
+    run("requests carry trials, 422 is ok for them", Way(up: false, trials: Trials.Request, burst: 3))
+}

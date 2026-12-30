@@ -1,0 +1,223 @@
+// Spec §37.6 std.db.sql: names with every byte and from attackers, each limit one
+// under and one past, and queries that mean nothing.
+import std.db.sql
+import std.db.sql.{Built, Cond, Dialect, Limits, SqlError}
+import std.db.value.{Value}
+import std.http
+
+fc shown(v: Value): str {
+    match v {
+        Null -> "null"
+        Bool(b) -> "{b}"
+        Int(n) -> "{n}"
+        Float(x) -> "{x}f"
+        Decimal(d) -> "{d}d"
+        Text(s) -> "'{s}'"
+        Blob(b) -> "{b.len()} bytes"
+        Date(d) -> "{d}"
+        DateTime(t) -> "{t}"
+        Json(s) -> "json {s}"
+    }
+}
+
+fc told(r: Built ! SqlError): str {
+    fix b = r else { return err.message() }
+    "{b.sql}  [{b.args.map(fc(v) { shown(v) }).join(", ")}]"
+}
+
+const EVERY: [Dialect] = [Dialect.Postgres, Dialect.MySql, Dialect.Sqlite]
+
+fc num(n: int): Value { Value.Int(value: n) }
+
+fc quoted(name: str): str {
+    var got: [str] = []
+    loop d in EVERY { got.push(sql.quote_name(name, d) else err.message()) }
+    if got[0] == got[1] && got[1] == got[2] { return got[0] }
+    got.join("  ")
+}
+
+/// The characters from U+0000 up that a name may have where `make` puts them,
+/// for each database, as ranges.
+fc allowed(most: int, make: fc(str): str): str {
+    var out: [str] = []
+    loop d in EVERY {
+        var ranges: [str] = []
+        var from = -1
+        loop k in 0..(most + 1) {
+            var good = false
+            fix c = if k < most { k.to_char() } else { none }
+            if c != none {
+                fix name = make(c.to_str())
+                fix q = sql.quote_name(name, d) else { "" }
+                good = q != ""
+                // Quoting adds at most four characters; the name itself holds no quote
+                // of the database.
+                if good && name.contains(if d == Dialect.Postgres { "\"" } else { "`" }) { panic("a quote in {k}") }
+            }
+            if good && from < 0 { from = k }
+            if !good && from >= 0 {
+                ranges.push(if from == k - 1 { "{from:x}" } else { "{from:x}-{k - 1:x}" })
+                from = -1
+            }
+        }
+        out.push(ranges.join(" "))
+    }
+    if out[0] == out[1] && out[1] == out[2] { return out[0] }
+    out.join(" / ")
+}
+
+fc nested(n: int): Cond {
+    var c = sql.eq("a", num(1))
+    loop _ in 0..n { c = sql.any([own c, sql.eq("b", num(2))]) }
+    c
+}
+
+fc many(n: int): [Value] {
+    var l: [Value] = []
+    loop i in 0..n { l.push(num(i)) }
+    l
+}
+
+fc conds(n: int): Cond {
+    var l: [Cond] = []
+    loop i in 0..n { l.push(sql.eq("a", num(i))) }
+    sql.all(own l)
+}
+
+fc size(r: Built ! SqlError): str {
+    fix b = r else { return err.message() }
+    "good, {b.args.len()} parameters"
+}
+
+fc main() {
+    print("names")
+    print("first: {allowed(256, fc(c) { c })}")
+    print("inside: {allowed(256, fc(c) { "a{c}b" })}")
+    print("last: {allowed(256, fc(c) { "a{c}" })}")
+    // A name is text, so bytes that aren't UTF-8 can't get here: each byte alone
+    // either is text or isn't.
+    var texts = 0
+    loop k in 0..256 {
+        fix l: [u8] = [k.to_u8()]
+        fix s = http.bytes_of(l[..]).to_str() else { continue }
+        texts += 1
+        fix q = sql.quote_name(s, Dialect.MySql) else { continue }
+        if q != "`{s}`" { print("byte {k}: {q}") }
+    }
+    print("{texts} bytes are texts")
+    loop s in ["a", "_", "users", "Users", "a.b", "a.b.c", "a.b.c.d", "", ".", "a.", ".a", "a..b", "1a", "a1", "a.1", "tên", "名前", "日本", "a b", "a-b", "a\"b", "a`b", "a]b", "a'b", "a;b",
+        "a\u{0}", "a\u{0}b", "a\nb", "a/*", "*", "a.*", "count(*)", "\"a\"", "`a`", "select", "a\u{200B}", "e\u{301}", "😀", "𝒳", "a\u{2028}", "id desc", "a$b", "a?"] {
+        print("{s.replace("\u{0}", "\\0").replace("\n", "\\n")}: {quoted(s).replace("\u{0}", "\\0").replace("\n", "\\n")}")
+    }
+    fix long = "a".repeat(63)
+    print("63: {quoted(long).len()}, three: {quoted("{long}.{long}.{long}").len()}")
+    print("64: {quoted("{long}a")}")
+    print("62 and é: {quoted("{"a".repeat(62)}é")}")
+    print("a million: {quoted("a".repeat(1_000_000)).len()}")
+    fix bad = "x\" or 1=1"
+    print(told(sql.fragment(sql.eq(bad, num(1)), Dialect.Postgres)))
+    print(told(sql.fragment(sql.in_list(bad, []), Dialect.Postgres)))
+    print(told(sql.fragment(sql.is_null(bad), Dialect.Postgres)))
+    print(told(sql.fragment(sql.contains(bad, "x"), Dialect.Postgres)))
+    print(told(sql.fragment(sql.between(bad, num(1), num(2)), Dialect.Postgres)))
+    var q = sql.select_all(bad)
+    q.all_rows()
+    print(told(q.build(Dialect.Postgres)))
+    print(told(q.count(Dialect.Postgres)))
+    q = sql.select("t", ["a", bad])
+    q.all_rows()
+    print(told(q.build(Dialect.Postgres)))
+    q = sql.select_all("t")
+    q.all_rows()
+    q.sort(bad)
+    print(told(q.build(Dialect.MySql)))
+    print("a NUL to look for, where SQLite would stop reading the pattern")
+    loop e in EVERY {
+        print(told(sql.fragment(sql.ends_with("email", "\u{0}@corp.test"), e)))
+        print(told(sql.fragment(sql.starts_with("email", "a\u{0}"), e)))
+        print(told(sql.fragment(sql.contains("email", "\u{0}"), e)))
+    }
+    print("U+FFFE and U+FFFF to look for, which SQLite takes for U+FFFD")
+    loop e in EVERY {
+        loop c in ["\u{FFFE}", "\u{FFFF}", "\u{FFFD}", "\u{FDD0}", "\u{1FFFE}", "\u{1FFFF}"] {
+            fix hidden = told(sql.fragment(sql.contains("v", "a{c}"), e)).replace("\u{FFFE}", "FFFE").replace("\u{FFFF}", "FFFF")
+            print(hidden)
+            if told(sql.fragment(sql.starts_with("v", "{c}b"), e)).contains("cannot") != hidden.contains("cannot") { print("  another answer at the start") }
+            if told(sql.fragment(sql.ends_with("v", c), e)).contains("cannot") != hidden.contains("cannot") { print("  another answer at the end") }
+        }
+        // As a value it is only a value.
+        print(told(sql.fragment(sql.eq("v", Value.Text(value: "\u{FFFF}")), e)).contains("cannot"))
+    }
+    print("no columns")
+    var none_left = sql.select("users", [])
+    none_left.limit(1)
+    print(told(none_left.build(Dialect.Postgres)))
+    print(told(none_left.count(Dialect.Postgres)))
+    print("limits")
+    fix d = Dialect.Postgres
+    print(size(sql.fragment(conds(199), d)))
+    print(size(sql.fragment(conds(200), d)))
+    print(size(sql.fragment(nested(8), d)))
+    print(size(sql.fragment(nested(9), d)))
+    print(size(sql.fragment(nested(48), d, Limits(depth: 1000, conditions: 40))))
+    print(size(sql.fragment(nested(49), d, Limits(depth: 1000, conditions: 1000))))
+    print(size(sql.fragment(nested(48), d, Limits(depth: 1000, conditions: 1000))))
+    // As deep as a visitor likes: neither built nor dropped to that depth.
+    loop deep in [49, 50, 20_000, 300_000] {
+        print("{deep} deep: {size(sql.fragment(nested(deep), d, Limits(depth: 1000, conditions: 1000)))}")
+        var wide = sql.any([nested(deep), sql.eq("b", num(1))])
+        loop i in 0..3 { wide = if i % 2 == 0 { sql.none_of([own wide]) } else { sql.all([sql.is_null("c"), own wide]) } }
+        print("  in others: {size(sql.fragment(wide, d))}")
+    }
+    print(size(sql.fragment(sql.in_list("a", many(500)), d)))
+    print(size(sql.fragment(sql.in_list("a", many(501)), d)))
+    print(size(sql.fragment(sql.in_list("a", many(999)), d, Limits(list: 2000))))
+    print(size(sql.fragment(sql.in_list("a", many(1000)), d, Limits(list: 2000))))
+    print(size(sql.fragment(sql.contains("a", "x".repeat(1024)), d)))
+    print(size(sql.fragment(sql.contains("a", "x".repeat(1025)), d)))
+    loop n in [8, 9] {
+        var s = sql.select_all("t")
+        loop i in 0..n { s.sort("c{i}") }
+        s.all_rows()
+        print("{n} to sort by: {size(s.build(d))}")
+    }
+    loop n in [200, 201] {
+        var columns: [str] = []
+        loop i in 0..n { columns.push("c{i}") }
+        var s = sql.select("t", columns)
+        s.all_rows()
+        print("{n} columns: {size(s.build(d))}")
+    }
+    loop (rows, skip) in [(1000, 100_000), (1001, 0), (10, 100_001), (-1, 0), (10, -1), (9223372036854775807, 0)] {
+        var s = sql.select_all("t")
+        s.sort("id")
+        s.limit(rows)
+        s.offset(skip)
+        print("{rows} rows after {skip}: {size(s.build(d))}")
+    }
+    print("what means nothing")
+    var s = sql.select_all("t")
+    print(told(s.build(d)))
+    s.all_rows()
+    s.offset(5)
+    print(told(s.build(d)))
+    s.limit(5)
+    print(told(s.build(d)))
+    s.sort("id")
+    s.after([num(1)])
+    print(told(s.build(d)))
+    s.offset(0)
+    s.after([])
+    print(told(s.build(d)))
+    s.after([num(1), num(2)])
+    print(told(s.build(d)))
+    s.after([Value.Null])
+    print(told(s.build(d)))
+    var bare = sql.select_all("t")
+    bare.limit(1)
+    bare.after([])
+    print(told(bare.build(d)))
+    fix zero = 0.0
+    print(told(sql.fragment(sql.eq("a", Value.Float(value: zero / zero)), d)))
+    print(told(sql.fragment(sql.eq("a", Value.Float(value: 1.0 / zero)), d)))
+}

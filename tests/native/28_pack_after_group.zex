@@ -1,0 +1,96 @@
+// Once a `group` is over, however it ended, its opener's stack may be packed again at the
+// next wait to read. Each way of ending has its own task whose only wait on a connection
+// comes after the group, so each adds one to the count of packed stacks.
+import std.net
+import std.par
+import std.sync.{Atomic}
+import std.thread
+import std.time
+
+type Seen {
+    ready: Atomic<int>
+    inside: Atomic<int>
+}
+
+fc sum(xs: Slice<int>): int { var t = 0; loop x in xs { t += x }; t }
+
+/// Announces that it waits, then waits for one byte.
+fc wait(mut c: net.Conn, seen: shared Seen): int! {
+    var room: [int; 32] = [2; 32]
+    room[5] = 3
+    var b: [u8; 1] = [0]
+    seen.ready.add(1)
+    try c.read_exact(mut b[..])
+    b[0].to_int() + sum(room[..])
+}
+
+fc nap(n: int): int { time.sleep(100us); n }
+fc bad(n: int): int! { time.sleep(100us); fail error("no {n}") }
+
+fc leaves(xs: Slice<int>): int {
+    group {
+        spawn { fix _n = sum(xs); time.sleep(1h) }
+        return 4
+    }
+}
+
+fc fails(xs: Slice<int>): int! {
+    group {
+        spawn { fix _n = sum(xs); time.sleep(1h) }
+        try bad(1)
+    }
+}
+
+fc way(kind: int, mut c: net.Conn, seen: shared Seen): int! {
+    fix xs = [1, 2, 3]
+    var n = 0
+    match kind {
+        // A normal end, and nested groups.
+        0 -> { n = group { fix t = spawn { sum(xs[..]) }; try t.wait() } }
+        1 -> { group { spawn { group { spawn { fix _n = nap(sum(xs[..])) } } } }; n = group { group { 2 } } }
+        // An error in its block, and one from a task nobody waits for.
+        2 -> { n = fails(xs[..]) else { err.message().len() } }
+        3 -> { n = group { spawn bad(xs[1]); 0 } else { err.message().len() + 1 } }
+        // Left early.
+        4 -> { n = leaves(xs[..]) }
+        5 -> { loop i in 0..5 { group { spawn { fix _n = sum(xs[..]) }; if i == 3 { n = i; break } } } }
+        // Timed out.
+        6 -> { time.timeout(1ms, fc() ! { group { spawn { fix _n = sum(xs[..]); time.sleep(1h) } } }) else { n = 6 } }
+        // The library's own groups.
+        7 -> { n = par.sum(0..100, fc(i) { i }) }
+        8 -> { n = thread.scope(fc() { fix t = thread.spawn(fc() { sum(xs[..]) }); t.join() else 0 }) }
+        // A task's panic continues here, and a cancel arrives inside the group: the
+        // clean-up waits to read.
+        9 -> {
+            defer { print("  after the panic {wait(mut c, seen) else 0}") }
+            group { spawn { if sum(xs[..]) == 6 { panic("oh") } } }
+        }
+        _ -> {
+            defer { print("  after the cancel {wait(mut c, seen) else 0}") }
+            group { spawn { fix _n = sum(xs[..]); seen.inside.add(1); time.sleep(1h) } }
+        }
+    }
+    n * 1000 + try wait(mut c, seen)
+}
+
+fc main() ! {
+    // The runtime starts with the first task; 28_pack_early has a connection from before.
+    try (spawn { }).wait()
+    fix l = try net.listen("127.0.0.1:0")
+    fix seen = shared Seen(ready: Atomic(0), inside: Atomic(0))
+    loop kind in 0..=10 {
+        fix c = try net.connect(l.addr(), timeout: 5s)
+        var far = try l.accept()
+        fix t = spawn { var mine = own c; try way(kind, mut mine, seen) }
+        if kind == 10 {
+            loop { if seen.inside.load() == 1 { break }; time.sleep(100us) }
+            t.cancel()
+        }
+        loop { if seen.ready.load() == kind + 1 { break }; time.sleep(100us) }
+        time.sleep(2ms)
+        fix b: [u8; 1] = [10]
+        try far.write_all(b[..])
+        fix got = t.wait() else { print(err.message()); -1 }
+        print("{kind}: {got}")
+    }
+}

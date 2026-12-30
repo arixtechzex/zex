@@ -1,0 +1,218 @@
+// Specializes functions for the function values they are called with.
+// Port of `known.rs`.
+//
+// `xs.sort_by(fc(a, b) { … })` passes a function value to a library function, which passes it on to
+// others. In release builds each of them is instantiated once more for that value, as if it were a
+// type argument. The call of the value then names its code directly, and the C compiler can inline
+// it.
+
+import app.inline.{code_of}
+import app.ir.{
+    Callee,
+    Func,
+    FuncId,
+    FuncKind,
+    LocalId,
+    Module,
+    Operand,
+    Place,
+    Proj,
+    Rvalue,
+    Terminator,
+}
+import app.limits.{Span, pay}
+
+/// Stop specializing once this many statements have been added to a program.
+const MOST: int = 40_000
+/// Size limit for specializing a function of the program itself. Library functions have
+/// none.
+const BIG: int = 300
+
+/// The parameters of a function whose code is known, with that code.
+type Given = [(int, int)]
+
+pub fc known(mut m: Module) {
+    // Keyed by the function and what it is given, as text.
+    var made: {str: int} = {}
+    var given: [Given] = m.funcs.map(fc(_f): Given { [] })
+    var total = 0
+    var i = 0
+    // New functions are appended to the list and visited too.
+    loop i < m.funcs.len() {
+        m.at(i)
+        pay(m.funcs[i].weight())
+        loop s in calls(m, m.funcs[i], given[i]) {
+            var to = Callee.Known(f: FuncId(n: s.f))
+            if !s.value {
+                fix key = "{s.f} {s.args}"
+                var id = made.get(key) else -1
+                if id < 0 {
+                    fix n = size(m.funcs[s.f])
+                    if total + n > MOST { continue }
+                    total += n
+                    id = m.funcs.len()
+                    pay(4 * m.funcs[s.f].weight())
+                    var f = m.funcs[s.f].clone()
+                    loop (_p, g) in s.args { f.name = "{f.name} with {m.funcs[g].name}" }
+                    m.funcs.push(own f)
+                    fix at = m.spans.get(s.f)
+                    m.spans.push(if at != none { at } else { Span() })
+                    given.push(s.args.clone())
+                    if m.quiet.contains(FuncId(n: s.f)) { m.quiet.add(FuncId(n: id)) }
+                    made[key] = id
+                }
+                to = Callee.Func(f: FuncId(n: id))
+            }
+            match m.funcs[i].blocks[s.b].term {
+                Call(c) -> {
+                    var x = c
+                    x.callee = to
+                    m.funcs[i].blocks[s.b].term = Terminator.Call(c: x)
+                }
+                _ -> {}
+            }
+        }
+        i += 1
+    }
+}
+
+/// A call that could name its target more precisely.
+type Site {
+    b: int
+    /// A call of a value whose code is `f`, as opposed to one of the function `f`.
+    value: bool
+    f: int
+    args: Given
+}
+
+/// The calls of a function that could name their target more precisely, by block.
+fc calls(m: Module, f: Func, given: Given): [Site] {
+    var defs: [Def] = []
+    var sites: [Site] = []
+    loop (b, blk) in f.blocks.enumerate() {
+        match blk.term {
+            Call(c) -> match c.callee {
+                Value -> {
+                    fix a = c.args.get(0) else { continue }
+                    fix g = code(m, f, given, a, mut defs)
+                    if g >= 0 { sites.push(Site(b: b, value: true, f: g, args: [])) }
+                }
+                Func(h) -> {
+                    fix again = m.funcs[h.n].kind == FuncKind.User &&
+                        !m.funcs[h.n].blocks.is_empty() &&
+                        (m.funcs[h.n].is_lib() || m.funcs[h.n].at_most(BIG))
+                    if !again { continue }
+                    var args: Given = []
+                    loop (i, a) in c.args.enumerate() {
+                        fix g = code(m, f, given, a, mut defs)
+                        if g >= 0 { args.push((i + 1, g)) }
+                    }
+                    if !args.is_empty() {
+                        sites.push(Site(b: b, value: false, f: h.n, args: own args))
+                    }
+                }
+                _ -> {}
+            }
+            _ -> {}
+        }
+    }
+    sites
+}
+
+/// The function whose code the function value `o` has, -1 if there is none or it is unknown.
+fc code(m: Module, f: Func, given: Given, o: Operand, mut defs: [Def]): int {
+    fix l: LocalId = match o {
+        Copy(p) -> p.as_local() else { return -1 }
+        _ -> return -1
+    }
+    fix is_fn = match m.ty(f.locals[l.n].ty) {
+        Ptr(t, false) -> match m.ty(t) {
+            Fn(..) -> true
+            _ -> false
+        }
+        _ -> false
+    }
+    if !is_fn { return -1 }
+    pay(1)
+    if defs.is_empty() { all_defs(f, mut defs) }
+    var at = l.n
+    loop _step in 0..100 {
+        pay(1)
+        match defs[at] {
+            None -> {
+                loop (p, g) in given { if p == at { return g } }
+                return -1
+            }
+            From(x) -> { at = x.n }
+            Code(g) -> return g
+            Other -> return -1
+        }
+    }
+    -1
+}
+
+/// Where a local's value comes from.
+type Def: Copy {
+    | None
+    /// The address of another local, or a copy of it.
+    | From(l: LocalId)
+    | Code(f: int)
+    | Other
+}
+
+fc see(mut defs: [Def], p: Place, d: Def) {
+    fix l = p.root_local() else { return }
+    // A function value that is lent is never overwritten through a pointer.
+    defs[l.n] = if defs[l.n] == Def.None && p.proj.is_empty() { d } else { Def.Other }
+}
+
+/// `From` if the place is a local or what it points to.
+fc from(q: Place): Def {
+    fix l = q.root_local() else { return Def.Other }
+    fix x = q.proj.get(0)
+    if x == none || (q.proj.len() == 1 && x == Proj.Deref) { Def.From(l: l) } else { Def.Other }
+}
+
+fc all_defs(f: Func, mut defs: [Def]) {
+    loop _l in f.locals { defs.push(Def.None) }
+    loop b in f.blocks {
+        loop s in b.stmts {
+            match s {
+                Assign(p, r) -> {
+                    match r {
+                        Ref(q, true) -> {
+                            see(mut defs, q, Def.Other)
+                            see(mut defs, q, Def.Other)
+                        }
+                        _ -> {}
+                    }
+                    fix d: Def = match r {
+                        MakeFn(code, _, _) -> {
+                            fix g = code_of(code)
+                            if g >= 0 { Def.Code(f: g) } else { Def.Other }
+                        }
+                        Ref(q, false) -> from(q)
+                        Use(o) -> match o {
+                            Copy(q) -> from(q)
+                            _ -> Def.Other
+                        }
+                        _ -> Def.Other
+                    }
+                    see(mut defs, p, d)
+                }
+                Init(l) -> see(mut defs, Place.local(l), Def.Other)
+                _ -> {}
+            }
+        }
+        match b.term {
+            Call(c) -> see(mut defs, c.dest, Def.Other)
+            _ -> {}
+        }
+    }
+}
+
+fc size(f: Func): int {
+    var n = 0
+    loop b in f.blocks { n += b.stmts.len() + 1 }
+    n
+}

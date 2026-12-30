@@ -1,0 +1,1069 @@
+// DEFLATE (RFC 1951) and gzip (RFC 1952), spec §37.4.
+//
+// Packed data is untrusted, and a small input can expand to a huge output.
+// So unpacking always has a cap on the bytes it produces (`most`), and
+// every way the data can be wrong is an error, never a panic:
+// over-subscribed or incomplete codes (though, as in zlib, a literal or
+// distance code may consist of a single one-bit code, and a distance code
+// may be empty), distances before the start, mismatched lengths, and a
+// wrong CRC or size.
+//
+// Memory: unpacking makes two passes over the data. The first writes nothing; it validates and
+// counts the output. So data that is corrupt or over the cap is refused before any memory is
+// allocated for the output (except for a wrong CRC), and the second pass writes into one block
+// of exactly the right size. All it takes from the allocator is the output, at most `most`
+// bytes, and the overhead of the block itself (checked by tests/native/37_4_compress_peak).
+// The tables are on the stack, about 20 KB in a release build and 75 KB in a debug build,
+// whatever the data.
+//
+// Invariants while packing:
+// - The symbols of the block represent exactly `data[from..i]`. A match is compared byte by byte,
+//   is 3 to 258 long and at most 32768 back, so a wrong chain costs size but never correctness.
+// - Every code sent is complete, and none is longer than its limit (15, or 7).
+// - No block is larger than the same data stored, except for a few bits.
+
+import core.ptr
+
+import alloc.text.{Text, new_text}
+
+import std.hash
+import std.mem
+
+/// Default cap on the output of `gunzip` and `inflate`, in bytes.
+pub const MOST: int = 64 * 1024 * 1024
+
+/// What is wrong with packed data.
+pub type CompressError: Error {
+    | Corrupt(what: str)
+    /// The output would exceed the cap.
+    | TooBig(most: int)
+
+    fc message(self): str {
+        match self {
+            Corrupt(what) -> "compress: corrupt data: {what}"
+            TooBig(most) -> "compress: the output would be more than {most} bytes"
+        }
+    }
+}
+
+fc corrupt(what: str): CompressError { CompressError.Corrupt(what: what) }
+
+/// Packs `data` as gzip: a single member, without a name or a time.
+///
+/// Packing isn't frugal yet in any of its three forms: each call uses 640 KB of tables however
+/// small `data` is, plus up to six times the size of `data`.
+pub fc gzip(data: Slice<u8>): bytes { to_bytes(gzip_list(of(data))) }
+
+/// Unpacks gzip data, up to `most` bytes. Multiple members are concatenated, and
+/// zero bytes after the last one count as padding. `most` below 0 counts as 0.
+/// Only the output is allocated, once its size is known, so nothing is allocated
+/// for data that is corrupt or over the cap. A CRC mismatch is only detected once
+/// the output exists.
+pub fc gunzip(data: Slice<u8>, most: int = MOST): bytes ! CompressError {
+    (try unpack(data, most, Form.Gzip)).0
+}
+
+/// Packs `data` as a raw DEFLATE stream (RFC 1951), without a header.
+pub fc deflate(data: Slice<u8>): bytes { to_bytes(deflate_list(of(data), true)) }
+
+/// Unpacks a raw DEFLATE stream, up to `most` bytes. Bytes after its end are an error. For `most`
+/// below 0 and memory use, see `gunzip`.
+pub fc inflate(data: Slice<u8>, most: int = MOST): bytes ! CompressError {
+    (try unpack(data, most, Form.Raw)).0
+}
+
+/// Packs `data` as a piece of a raw DEFLATE stream: no final block, and an empty stored block
+/// at the end (00 00 FF FF, as produced by zlib's Z_SYNC_FLUSH) so that it ends on a byte
+/// boundary. Consecutive pieces form one stream. Each is packed independently and never refers
+/// back to the previous one.
+pub fc deflate_part(data: Slice<u8>): bytes { to_bytes(deflate_list(of(data), false)) }
+
+/// The result of unpacking the front of some data.
+pub type Part {
+    pub data: bytes
+    /// How many bytes were read; anything after them belongs to something else.
+    pub used: int
+    /// Whether there was a final block. If not, the data ended exactly between two blocks.
+    pub ended: bool
+}
+
+/// Unpacks the raw DEFLATE stream at the front of `data`. The stream ends with its final
+/// block, or at the end of the data if that lies between two blocks and on a byte
+/// boundary, as after `deflate_part`. Data that ends INSIDE a block is an error, never a
+/// `Part` with less in it.
+///
+/// Calls are independent of each other. If the pieces of a stream refer back to earlier ones (as
+/// zlib makes them with Z_SYNC_FLUSH), pass the stream from its start, or it fails with a distance
+/// back past the start.
+///
+/// `most` caps this one call. When assembling several parts, subtract the output so far from the
+/// cap of the next call; otherwise each part can be as large as `most`. For `most` below 0 and
+/// memory use, see `gunzip`.
+pub fc inflate_part(data: Slice<u8>, most: int = MOST): Part ! CompressError {
+    fix (out, used, ended) = try unpack(data, most, Form.Part)
+    Part(data: own out, used: used, ended: ended)
+}
+
+fc of(data: Slice<u8>): [u8] {
+    var l: [u8] = []
+    loop b in data { l.push(b) }
+    l
+}
+
+fc to_bytes(l: [u8]): bytes {
+    var t = new_text(l.len())
+    loop b in l { t.add_byte(b) }
+    t.finish().to_bytes()
+}
+
+// ------------------------------------------------------------ tables
+
+/// Base lengths of the length symbols 257..285, and their extra bits.
+static LEN_BASE: [int; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+]
+static LEN_EXTRA: [int; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+]
+static DIST_BASE: [int; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049,
+    3073, 4097, 6145, 8193, 12289, 16385, 24577,
+]
+static DIST_EXTRA: [int; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+]
+/// The order in which the code length code lengths are sent.
+static CLEN_ORDER: [int; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+fc fixed_lit_lengths(): [int] {
+    var l: [int] = []
+    loop i in 0..288 {
+        l.push(if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 })
+    }
+    l
+}
+
+fc fixed_dist_lengths(): [int] {
+    var l: [int] = []
+    loop _ in 0..30 { l.push(5) }
+    l
+}
+
+// ------------------------------------------------------------ unpacking
+
+/// The literal and length code of type 1 blocks (RFC 1951 §3.2.6), indexed by the next nine bits.
+/// Each entry is the symbol, with its code length in the low four bits. Written out so that a
+/// three-bit block and a two-byte stream cost nothing.
+static FIXED_LIT: [u16; 512] = [
+    4103, 1288, 264, 4488, 4359, 1800, 776, 3081, 4231, 1544, 520, 2569, 8, 2056, 1032, 3593, 4167,
+    1416, 392, 2313, 4423, 1928, 904, 3337, 4295, 1672, 648, 2825, 136, 2184, 1160, 3849, 4135,
+    1352, 328, 4552, 4391, 1864, 840, 3209, 4263, 1608, 584, 2697, 72, 2120, 1096, 3721, 4199, 1480,
+    456, 2441, 4455, 1992, 968, 3465, 4327, 1736, 712, 2953, 200, 2248, 1224, 3977, 4119, 1320, 296,
+    4520, 4375, 1832, 808, 3145, 4247, 1576, 552, 2633, 40, 2088, 1064, 3657, 4183, 1448, 424, 2377,
+    4439, 1960, 936, 3401, 4311, 1704, 680, 2889, 168, 2216, 1192, 3913, 4151, 1384, 360, 4584,
+    4407, 1896, 872, 3273, 4279, 1640, 616, 2761, 104, 2152, 1128, 3785, 4215, 1512, 488, 2505,
+    4471, 2024, 1000, 3529, 4343, 1768, 744, 3017, 232, 2280, 1256, 4041, 4103, 1304, 280, 4504,
+    4359, 1816, 792, 3113, 4231, 1560, 536, 2601, 24, 2072, 1048, 3625, 4167, 1432, 408, 2345, 4423,
+    1944, 920, 3369, 4295, 1688, 664, 2857, 152, 2200, 1176, 3881, 4135, 1368, 344, 4568, 4391,
+    1880, 856, 3241, 4263, 1624, 600, 2729, 88, 2136, 1112, 3753, 4199, 1496, 472, 2473, 4455, 2008,
+    984, 3497, 4327, 1752, 728, 2985, 216, 2264, 1240, 4009, 4119, 1336, 312, 4536, 4375, 1848, 824,
+    3177, 4247, 1592, 568, 2665, 56, 2104, 1080, 3689, 4183, 1464, 440, 2409, 4439, 1976, 952, 3433,
+    4311, 1720, 696, 2921, 184, 2232, 1208, 3945, 4151, 1400, 376, 4600, 4407, 1912, 888, 3305,
+    4279, 1656, 632, 2793, 120, 2168, 1144, 3817, 4215, 1528, 504, 2537, 4471, 2040, 1016, 3561,
+    4343, 1784, 760, 3049, 248, 2296, 1272, 4073, 4103, 1288, 264, 4488, 4359, 1800, 776, 3097,
+    4231, 1544, 520, 2585, 8, 2056, 1032, 3609, 4167, 1416, 392, 2329, 4423, 1928, 904, 3353, 4295,
+    1672, 648, 2841, 136, 2184, 1160, 3865, 4135, 1352, 328, 4552, 4391, 1864, 840, 3225, 4263,
+    1608, 584, 2713, 72, 2120, 1096, 3737, 4199, 1480, 456, 2457, 4455, 1992, 968, 3481, 4327, 1736,
+    712, 2969, 200, 2248, 1224, 3993, 4119, 1320, 296, 4520, 4375, 1832, 808, 3161, 4247, 1576, 552,
+    2649, 40, 2088, 1064, 3673, 4183, 1448, 424, 2393, 4439, 1960, 936, 3417, 4311, 1704, 680, 2905,
+    168, 2216, 1192, 3929, 4151, 1384, 360, 4584, 4407, 1896, 872, 3289, 4279, 1640, 616, 2777, 104,
+    2152, 1128, 3801, 4215, 1512, 488, 2521, 4471, 2024, 1000, 3545, 4343, 1768, 744, 3033, 232,
+    2280, 1256, 4057, 4103, 1304, 280, 4504, 4359, 1816, 792, 3129, 4231, 1560, 536, 2617, 24, 2072,
+    1048, 3641, 4167, 1432, 408, 2361, 4423, 1944, 920, 3385, 4295, 1688, 664, 2873, 152, 2200,
+    1176, 3897, 4135, 1368, 344, 4568, 4391, 1880, 856, 3257, 4263, 1624, 600, 2745, 88, 2136, 1112,
+    3769, 4199, 1496, 472, 2489, 4455, 2008, 984, 3513, 4327, 1752, 728, 3001, 216, 2264, 1240,
+    4025, 4119, 1336, 312, 4536, 4375, 1848, 824, 3193, 4247, 1592, 568, 2681, 56, 2104, 1080, 3705,
+    4183, 1464, 440, 2425, 4439, 1976, 952, 3449, 4311, 1720, 696, 2937, 184, 2232, 1208, 3961,
+    4151, 1400, 376, 4600, 4407, 1912, 888, 3321, 4279, 1656, 632, 2809, 120, 2168, 1144, 3833,
+    4215, 1528, 504, 2553, 4471, 2040, 1016, 3577, 4343, 1784, 760, 3065, 248, 2296, 1272, 4089,
+]
+/// The matching distance code has five bits for every symbol; this maps them to the symbol.
+static FIXED_DIST: [u8; 32] = [
+    0, 16, 8, 24, 4, 20, 12, 28, 2, 18, 10, 26, 6, 22, 14, 30, 1, 17, 9, 25, 5, 21, 13, 29, 3, 19,
+    11, 27, 7, 23, 15, 31,
+]
+
+/// A code to decode symbols with. The block loop is instantiated for each kind, so it doesn't have
+/// to dispatch per symbol.
+interface Finder {
+    /// The symbol whose code is at the low end of `buf`, with the code's length in the low four
+    /// bits. `nbits` of the bits are valid, the rest read as 0. -1: the data ends inside the code.
+    /// -2: there is no such code.
+    fc find(self, buf: int, nbits: int): int
+}
+
+type FixedLit: Finder, Copy {
+    fc find(self, buf: int, nbits: int): int {
+        fix e = FIXED_LIT[buf & 511].to_int()
+        if e & 15 <= nbits { e } else { -1 }
+    }
+}
+
+type FixedDist: Finder, Copy {
+    fc find(self, buf: int, nbits: int): int {
+        if nbits < 5 { return -1 }
+        FIXED_DIST[buf & 31].to_int() << 4 | 5
+    }
+}
+
+/// Codes of up to this many bits are found in one step.
+const FAST: int = 11
+
+/// How many tables were built, for the tests: three for a block with its own codes, on
+/// each of the two passes, and none for any other block. This is what small blocks
+/// cost, on any machine.
+@if(build.test) pub static var TABLES: int = 0
+
+@if(build.test) fc made_table() {
+    // SAFETY: one test runs at a time, and nothing else writes it
+    unsafe { TABLES += 1 }
+}
+@if(!build.test) fc made_table() {}
+
+/// A canonical Huffman code for decoding: how many codes of each length, and
+/// the symbols in code order.
+type Code: Finder {
+    counts: [int; 16] = [0; 16]
+    symbols: [u16; 288] = [0; 288]
+    /// Indexed by the next FAST bits: the symbol, with its code length in the low four bits; 0 if
+    /// the code is longer or doesn't exist.
+    fast: [u16; 2048] = [0; 2048]
+
+    /// Builds the code for `lengths[from..to]` and returns whether it is complete: -1
+    /// over-subscribed, 0 complete, above 0 incomplete.
+    fc set(mut self, lengths: [int; 320], from: int, to: int): int {
+        made_table()
+        self.counts = [0; 16]
+        self.fast = [0; 2048]
+        loop s in from..to { self.counts[lengths[s]] += 1 }
+        var left = 1
+        var offs: [int; 16] = [0; 16]
+        loop len in 1..16 {
+            left = (left << 1) - self.counts[len]
+            if left < 0 { return -1 }
+            if len < 15 { offs[len + 1] = offs[len] + self.counts[len] }
+        }
+        loop s in from..to {
+            fix l = lengths[s]
+            if l != 0 {
+                self.symbols[offs[l]] = (s - from).to_u16()
+                offs[l] += 1
+            }
+        }
+        var code = 0
+        var index = 0
+        loop len in 1..FAST + 1 {
+            loop _ in 0..self.counts[len] {
+                fix e = (self.symbols[index].to_int() << 4 | len).to_u16()
+                var at = reverse(code, len)
+                loop at < 1 << FAST {
+                    self.fast[at] = e
+                    at += 1 << len
+                }
+                code += 1
+                index += 1
+            }
+            code <<= 1
+        }
+        left
+    }
+
+    fc find(self, buf: int, nbits: int): int {
+        fix e = self.fast[buf & ((1 << FAST) - 1)].to_int()
+        if e != 0 { return if e & 15 <= nbits { e } else { -1 } }
+        self.find_long(buf, nbits)
+    }
+
+    fc find_long(self, buf: int, nbits: int): int {
+        var code = 0
+        var first = 0
+        var index = 0
+        loop len in 1..16 {
+            if len > nbits { return -1 }
+            code |= buf >> (len - 1) & 1
+            fix count = self.counts[len]
+            if code - count < first {
+                return self.symbols[index + (code - first)].to_int() << 4 | len
+            }
+            index += count
+            first += count
+            first <<= 1
+            code <<= 1
+        }
+        -2
+    }
+}
+
+/// The codes of the current block, if it is of type 2.
+type Codes {
+    lit: Code = Code()
+    dist: Code = Code()
+}
+
+/// A single pass over the data. Invariants between two symbols:
+///
+/// 1. `buf` holds `nbits` bits, at most 56, with nothing above them: the last ones of the
+///    bytes before `pos`, which is at most the length of the data. Bits that aren't there
+///    are never consumed.
+/// 2. `0 <= base <= count <= most`: each of the three places that add to `count` (a byte, a
+///    copy, a stored block) checks `most` first.
+/// 3. When writing, `out` has `count` bytes and room for as many as the first pass counted. Both
+///    passes take the same path, since that depends only on the data, `most` and the form, except
+///    for a wrong CRC. So `out` never grows.
+type Inflate {
+    pos: int = 0
+    buf: int = 0
+    nbits: int = 0
+    /// Bytes of output so far, and the cap.
+    count: int = 0
+    most: int
+    /// Where the output of the current stream starts: no distance
+    /// reaches back past it.
+    base: int = 0
+    /// Off during the first pass, which writes nothing.
+    write: bool = false
+    out: Text = Text(block: ptr.null(), count: 0, room: 0)
+
+    fc all(mut self, data: Slice<u8>, mut c: Codes, form: Form): bool ! CompressError {
+        match form {
+            Raw -> try raw(mut self, data, mut c)
+            Part -> return try self.stream(data, mut c, true)
+            Gzip -> try members(mut self, data, mut c)
+        }
+        true
+    }
+
+    /// Moves bytes into the bit buffer while there are any and it has room.
+    fc fill(mut self, data: Slice<u8>) {
+        loop self.nbits <= 48 && self.pos < data.len() {
+            self.buf |= data.get(self.pos).to_int() << self.nbits
+            self.pos += 1
+            self.nbits += 8
+        }
+    }
+
+    fc bits(mut self, data: Slice<u8>, n: int): int ! CompressError {
+        if self.nbits < n {
+            self.fill(data)
+            if self.nbits < n { fail corrupt("the data ends too soon") }
+        }
+        fix v = self.buf & ((1 << n) - 1)
+        self.buf >>= n
+        self.nbits -= n
+        v
+    }
+
+    /// Goes back to a byte boundary, returning whole bytes left in the bit buffer.
+    fc align(mut self) {
+        self.pos -= self.nbits / 8
+        self.buf = 0
+        self.nbits = 0
+    }
+
+    fc symbol(mut self, data: Slice<u8>, c: Code): int ! CompressError {
+        self.fill(data)
+        fix e = c.find(self.buf, self.nbits)
+        if e < 0 { fail no_symbol(e) }
+        self.buf >>= e & 15
+        self.nbits -= e & 15
+        e >> 4
+    }
+
+    /// Reads one DEFLATE stream from `pos`; returns whether it had a final block. A missing one is
+    /// an error unless `part` allows the data to end between two blocks.
+    fc stream(mut self, data: Slice<u8>, mut c: Codes, part: bool): bool ! CompressError {
+        self.base = self.count
+        loop {
+            if part && self.nbits == 0 && self.pos == data.len() { return false }
+            fix last = try self.bits(data, 1)
+            fix kind = try self.bits(data, 2)
+            if kind == 0 {
+                try self.stored(data)
+            } else if kind == 1 {
+                try self.codes(data, FixedLit(), FixedDist())
+            } else if kind == 2 {
+                try self.dynamic(data, mut c)
+                try self.codes(data, c.lit, c.dist)
+            } else {
+                fail corrupt("a block of type 3")
+            }
+            if last == 1 { break }
+        }
+        self.align()
+        true
+    }
+
+    fc stored(mut self, data: Slice<u8>) ! CompressError {
+        self.align()
+        if self.pos + 4 > data.len() { fail corrupt("the data ends too soon") }
+        fix len = le16(data, self.pos)
+        if le16(data, self.pos + 2) != (len ^ 0xFFFF) {
+            fail corrupt("a stored block whose length does not match its complement")
+        }
+        self.pos += 4
+        if self.pos + len > data.len() { fail corrupt("the data ends too soon") }
+        if self.count + len > self.most { fail CompressError.TooBig(most: self.most) }
+        if self.write { loop b in data.slice(self.pos, self.pos + len) { self.out.add_byte(b) } }
+        self.count += len
+        self.pos += len
+    }
+
+    /// Reads the codes at the start of a type 2 block.
+    fc dynamic(mut self, data: Slice<u8>, mut c: Codes) ! CompressError {
+        fix nlen = try self.bits(data, 5) + 257
+        fix ndist = try self.bits(data, 5) + 1
+        fix ncode = try self.bits(data, 4) + 4
+        if nlen > 286 || ndist > 30 { fail corrupt("too many length or distance codes") }
+        fix all = nlen + ndist
+        var lengths: [int; 320] = [0; 320]
+        loop k in 0..ncode { lengths[CLEN_ORDER[k]] = try self.bits(data, 3) }
+        // The code for the lengths is finished with before the other two are built.
+        if c.lit.set(lengths, 0, 19) != 0 {
+            fail corrupt("a code length code that is not complete")
+        }
+        var n = 0
+        loop n < all {
+            fix sym = try self.symbol(data, c.lit)
+            if sym < 16 {
+                lengths[n] = sym
+                n += 1
+                continue
+            }
+            var len = 0
+            var rep = 0
+            if sym == 16 {
+                if n == 0 { fail corrupt("a repeat with nothing before it") }
+                len = lengths[n - 1]
+                rep = 3 + try self.bits(data, 2)
+            } else if sym == 17 {
+                rep = 3 + try self.bits(data, 3)
+            } else {
+                rep = 11 + try self.bits(data, 7)
+            }
+            if n + rep > all { fail corrupt("code lengths that run past their end") }
+            loop k in n..n + rep { lengths[k] = len }
+            n += rep
+        }
+        if lengths[256] == 0 { fail corrupt("no code for the end of the block") }
+        // Like zlib, accept an incomplete code only if no length is above 1, which means a single
+        // one-bit code, or none.
+        fix l = c.lit.set(lengths, 0, nlen)
+        if l < 0 || (l > 0 && longest_of(lengths, 0, nlen) > 1) {
+            fail corrupt("a literal and length code that is not complete")
+        }
+        fix d = c.dist.set(lengths, nlen, all)
+        if d < 0 || (d > 0 && longest_of(lengths, nlen, all) > 1) {
+            fail corrupt("a distance code that is not complete")
+        }
+    }
+
+    /// Decodes the contents of a type 1 or type 2 block.
+    fc codes<L: Finder, D: Finder>(mut self, data: Slice<u8>, lit: L, dist: D) ! CompressError {
+        // Local copies of the bit buffer, which can stay in registers.
+        var (buf, nbits, pos) = (self.buf, self.nbits, self.pos)
+        loop {
+            // One round looks at 48 bits at most: 15 and 5 for a length, 15 and 13
+            // for a distance.
+            loop nbits < 48 && pos < data.len() {
+                buf |= data.get(pos).to_int() << nbits
+                pos += 1
+                nbits += 8
+            }
+            fix e = lit.find(buf, nbits)
+            if e < 0 { fail no_symbol(e) }
+            buf >>= e & 15
+            nbits -= e & 15
+            fix sym = e >> 4
+            if sym < 256 {
+                if self.count >= self.most { fail CompressError.TooBig(most: self.most) }
+                if self.write { self.out.add_byte(sym.to_u8()) }
+                self.count += 1
+                continue
+            }
+            if sym == 256 { break }
+            fix s = sym - 257
+            if s >= 29 { fail corrupt("a length symbol that does not exist") }
+            fix lx = LEN_EXTRA[s]
+            if lx > nbits { fail corrupt("the data ends too soon") }
+            fix len = LEN_BASE[s] + (buf & ((1 << lx) - 1))
+            buf >>= lx
+            nbits -= lx
+            fix f = dist.find(buf, nbits)
+            if f < 0 { fail no_symbol(f) }
+            buf >>= f & 15
+            nbits -= f & 15
+            fix ds = f >> 4
+            if ds >= 30 { fail corrupt("a distance symbol that does not exist") }
+            fix dx = DIST_EXTRA[ds]
+            if dx > nbits { fail corrupt("the data ends too soon") }
+            fix back = DIST_BASE[ds] + (buf & ((1 << dx) - 1))
+            buf >>= dx
+            nbits -= dx
+            if back > self.count - self.base { fail corrupt("a distance back past the start") }
+            if self.count + len > self.most { fail CompressError.TooBig(most: self.most) }
+            if self.write { self.out.again(back, len) }
+            self.count += len
+        }
+        self.buf = buf
+        self.nbits = nbits
+        self.pos = pos
+    }
+}
+
+fc no_symbol(e: int): CompressError {
+    corrupt(if e == -1 { "the data ends too soon" } else { "a code that is not in the table" })
+}
+
+fc longest_of(l: [int; 320], a: int, b: int): int {
+    var n = 0
+    loop k in a..b { n = n.max(l[k]) }
+    n
+}
+
+fc le16(d: Slice<u8>, at: int): int { d.get(at).to_int() | d.get(at + 1).to_int() << 8 }
+
+fc le32(d: Slice<u8>, at: int): int { le16(d, at) | le16(d, at + 2) << 16 }
+
+/// How to interpret `data`.
+type Form: Eq, Copy {
+    | Raw
+    | Part
+    | Gzip
+}
+
+/// Runs both passes over `data`, one to count and one to write. Also returns how many bytes were
+/// read and whether there was a final block.
+fc unpack(data: Slice<u8>, most: int, form: Form): (bytes, int, bool) ! CompressError {
+    var st = Inflate(most: most.max(0))
+    var c = Codes()
+    fix ended = try st.all(data, mut c, form)
+    fix n = st.count
+    if n == 0 && form != Form.Gzip { return ("".to_bytes(), st.pos, ended) }
+    st.out = new_text(n)
+    st.write = true
+    st.pos = 0
+    st.count = 0
+    try st.all(data, mut c, form)
+    (st.out.finish().to_bytes(), st.pos, ended)
+}
+
+/// A raw DEFLATE stream. Bytes after its end are an error.
+fc raw(mut st: Inflate, data: Slice<u8>, mut c: Codes) ! CompressError {
+    try st.stream(data, mut c, false)
+    if st.pos != data.len() { fail corrupt("bytes after the end of the stream") }
+}
+
+/// The members of gzip data, one after another; zero bytes after the last
+/// one are padding.
+fc members(mut st: Inflate, data: Slice<u8>, mut c: Codes) ! CompressError {
+    if data.is_empty() { fail corrupt("no gzip header") }
+    loop {
+        try member(mut st, data, mut c)
+        if st.pos >= data.len() { break }
+        // Zero padding after the last member.
+        var k = st.pos
+        loop k < data.len() && data.get(k) == 0 { k += 1 }
+        if k == data.len() { break }
+    }
+}
+
+fc member(mut st: Inflate, data: Slice<u8>, mut c: Codes) ! CompressError {
+    fix n = data.len()
+    fix at = st.pos
+    if at + 10 > n { fail corrupt("a gzip header that ends too soon") }
+    if le16(data, at) != 0x8B1F { fail corrupt("no gzip header") }
+    if data.get(at + 2) != 8 { fail corrupt("a method other than deflate") }
+    fix flags = data.get(at + 3).to_int()
+    if (flags & 0xE0) != 0 { fail corrupt("reserved gzip flags") }
+    var p = at + 10
+    if (flags & 4) != 0 {
+        if p + 2 > n { fail corrupt("a gzip header that ends too soon") }
+        p += 2 + le16(data, p)
+    }
+    if (flags & 8) != 0 { p = try past_zero(data, p) }
+    if (flags & 16) != 0 { p = try past_zero(data, p) }
+    if (flags & 2) != 0 {
+        if p + 2 > n { fail corrupt("a gzip header that ends too soon") }
+        fix got = hash.crc32(data.slice(at, p)).to_int() & 0xFFFF
+        if le16(data, p) != got { fail corrupt("the CRC of the gzip header does not match") }
+        p += 2
+    }
+    if p > n { fail corrupt("a gzip header that ends too soon") }
+    st.pos = p
+    fix start = st.count
+    try st.stream(data, mut c, false)
+    if st.pos + 8 > n { fail corrupt("a gzip trailer that ends too soon") }
+    fix crc = le32(data, st.pos)
+    fix size = le32(data, st.pos + 4)
+    st.pos += 8
+    if size != ((st.count - start) & 0xFFFFFFFF) { fail corrupt("the size does not match") }
+    // The output only exists on the second pass.
+    if st.write && crc != st.out.shown(start, fc(b) { hash.crc32(b.view()) }).to_int() {
+        fail corrupt("the CRC does not match")
+    }
+}
+
+fc past_zero(d: Slice<u8>, from: int): int ! CompressError {
+    var p = from
+    loop {
+        if p >= d.len() { fail corrupt("a gzip header that ends too soon") }
+        p += 1
+        if d.get(p - 1) == 0 { return p }
+    }
+}
+
+// ------------------------------------------------------------ packing
+
+/// A bit writer, filling each byte from its low end.
+type Bits {
+    out: [u8] = []
+    buf: int = 0
+    n: int = 0
+
+    fc put(mut self, v: int, count: int) {
+        self.buf |= v << self.n
+        self.n += count
+        loop self.n >= 8 {
+            self.out.push((self.buf & 0xFF).to_u8())
+            self.buf >>= 8
+            self.n -= 8
+        }
+    }
+
+    fc flush(mut self) {
+        if self.n > 0 { self.out.push((self.buf & 0xFF).to_u8()) }
+        self.buf = 0
+        self.n = 0
+    }
+}
+
+/// Huffman code lengths for `freq`, none longer than `limit`. The code is complete (at least two
+/// codes, so that every decoder accepts it).
+fc code_lengths(freq: [int], limit: int): [int] {
+    fix n = freq.len()
+    var lens: [int] = []
+    loop _ in 0..n { lens.push(0) }
+    var used: [int] = []
+    loop (s, f) in freq.enumerate() {
+        if f > 0 { used.push(s) }
+    }
+    if used.len() == 0 {
+        lens[0] = 1
+        lens[1] = 1
+        return lens
+    }
+    if used.len() == 1 {
+        lens[used[0]] = 1
+        lens[if used[0] == 0 { 1 } else { 0 }] = 1
+        return lens
+    }
+    // Huffman's tree, with a list as the queue: there are at most 288 symbols.
+    var w: [int] = []
+    var parent: [int] = []
+    var live: [int] = []
+    loop s in used {
+        w.push(freq[s])
+        parent.push(-1)
+        live.push(w.len() - 1)
+    }
+    loop live.len() > 1 {
+        fix a = take_least(mut live, w)
+        fix b = take_least(mut live, w)
+        w.push(w[a] + w[b])
+        parent.push(-1)
+        parent[a] = w.len() - 1
+        parent[b] = w.len() - 1
+        live.push(w.len() - 1)
+    }
+    var most = 0
+    loop (k, s) in used.enumerate() {
+        var d = 0
+        var x = k
+        loop parent[x] >= 0 {
+            x = parent[x]
+            d += 1
+        }
+        lens[s] = d
+        if d > most { most = d }
+    }
+    if most > limit { limit_lengths(mut lens, used, freq, limit) }
+    lens
+}
+
+fc take_least(mut live: [int], w: [int]): int {
+    var best = 0
+    loop k in 1..live.len() {
+        if w[live[k]] < w[live[best]] { best = k }
+    }
+    live.remove(best)
+}
+
+/// Cuts the code lengths to at most `limit`, keeping the code complete.
+fc limit_lengths(mut lens: [int], used: [int], freq: [int], limit: int) {
+    fix full = 1 << limit
+    var total = 0
+    loop s in used {
+        if lens[s] > limit { lens[s] = limit }
+        total += 1 << (limit - lens[s])
+    }
+    // Too much: lengthen the longest codes below the limit, rarest first.
+    loop total > full {
+        var pick = -1
+        loop s in used {
+            if lens[s] < limit &&
+                    (pick < 0 || lens[s] > lens[pick] ||
+                        (lens[s] == lens[pick] && freq[s] < freq[pick])) {
+                pick = s
+            }
+        }
+        lens[pick] += 1
+        total -= 1 << (limit - lens[pick])
+    }
+    // Too little: shorten the longest codes while that fits.
+    loop total < full {
+        var pick = -1
+        loop s in used {
+            if lens[s] > 1 && total + (1 << (limit - lens[s])) <= full &&
+                    (pick < 0 || lens[s] > lens[pick]) {
+                pick = s
+            }
+        }
+        if pick < 0 { break }
+        total += 1 << (limit - lens[pick])
+        lens[pick] -= 1
+    }
+}
+
+/// The codes for `lens`, bit-reversed for writing.
+fc codes_of(lens: [int]): [int] {
+    var count: [int] = []
+    loop _ in 0..16 { count.push(0) }
+    loop l in lens { count[l] += 1 }
+    count[0] = 0
+    var next: [int] = [0]
+    var code = 0
+    loop b in 1..16 {
+        code = (code + count[b - 1]) << 1
+        next.push(code)
+    }
+    var out: [int] = []
+    loop l in lens {
+        if l == 0 {
+            out.push(0)
+        } else {
+            out.push(reverse(next[l], l))
+            next[l] += 1
+        }
+    }
+    out
+}
+
+fc reverse(v: int, n: int): int {
+    var r = 0
+    var x = v
+    loop _ in 0..n {
+        r = (r << 1) | (x & 1)
+        x >>= 1
+    }
+    r
+}
+
+fc len_symbol(len: int): int {
+    var s = 28
+    loop LEN_BASE[s] > len { s -= 1 }
+    s
+}
+
+fc dist_symbol(dist: int): int {
+    var s = 29
+    loop DIST_BASE[s] > dist { s -= 1 }
+    s
+}
+
+/// Run-length form of code lengths: symbols 0..18 and their extra values.
+fc clen_runs(lens: [int]): ([int], [int]) {
+    var syms: [int] = []
+    var extra: [int] = []
+    var i = 0
+    loop i < lens.len() {
+        fix l = lens[i]
+        var run = 1
+        loop i + run < lens.len() && lens[i + run] == l { run += 1 }
+        if l == 0 && run >= 3 {
+            fix r = run.min(138)
+            if r >= 11 {
+                syms.push(18)
+                extra.push(r - 11)
+            } else {
+                syms.push(17)
+                extra.push(r - 3)
+            }
+            i += r
+        } else if l != 0 && run >= 4 {
+            syms.push(l)
+            extra.push(0)
+            fix r = (run - 1).min(6)
+            syms.push(16)
+            extra.push(r - 3)
+            i += 1 + r
+        } else {
+            syms.push(l)
+            extra.push(0)
+            i += 1
+        }
+    }
+    (own syms, own extra)
+}
+
+/// The contents of a block: for each entry a literal (`dist` 0), or a length and a distance.
+type Block {
+    lits: [int] = []
+    dists: [int] = []
+}
+
+/// Writes `b`, which represents `data[from..to]`, as a stored, fixed or dynamic block,
+/// whichever is smallest.
+fc put_block(mut w: Bits, b: Block, data: [u8], from: int, to: int, last: bool) {
+    var lf: [int] = []
+    loop _ in 0..286 { lf.push(0) }
+    var df: [int] = []
+    loop _ in 0..30 { df.push(0) }
+    loop (k, x) in b.lits.enumerate() {
+        if b.dists[k] == 0 {
+            lf[x] += 1
+        } else {
+            lf[257 + len_symbol(x)] += 1
+            df[dist_symbol(b.dists[k])] += 1
+        }
+    }
+    lf[256] += 1
+    fix ll = code_lengths(lf, 15)
+    fix dl = code_lengths(df, 15)
+    // The lengths to send: trailing zeros dropped, at least 257 and 1.
+    var nlen = 286
+    loop nlen > 257 && ll[nlen - 1] == 0 { nlen -= 1 }
+    var ndist = 30
+    loop ndist > 1 && dl[ndist - 1] == 0 { ndist -= 1 }
+    var all: [int] = []
+    loop k in 0..nlen { all.push(ll[k]) }
+    loop k in 0..ndist { all.push(dl[k]) }
+    fix (rs, rx) = clen_runs(all)
+    var cf: [int] = []
+    loop _ in 0..19 { cf.push(0) }
+    loop s in rs { cf[s] += 1 }
+    fix cl = code_lengths(cf, 7)
+    var ncode = 19
+    loop ncode > 4 && cl[CLEN_ORDER[ncode - 1]] == 0 { ncode -= 1 }
+
+    fix flit = fixed_lit_lengths()
+    fix fdist = fixed_dist_lengths()
+    var dyn_bits = 14 + 3 * ncode
+    loop s in rs {
+        dyn_bits += cl[s] +
+            (if s == 16 { 2 } else if s == 17 { 3 } else if s == 18 { 7 } else { 0 })
+    }
+    dyn_bits += body_bits(b, ll, dl)
+    fix fixed_bits = body_bits(b, flit, fdist)
+    fix stored_bits = (to - from) * 8 + 32 * ((to - from) / 65535 + 1) + 8
+
+    fix head = if last { 1 } else { 0 }
+    if stored_bits <= dyn_bits && stored_bits <= fixed_bits {
+        var at = from
+        loop {
+            fix n = (to - at).min(65535)
+            fix end = last && at + n == to
+            w.put(if end { 1 } else { 0 }, 1)
+            w.put(0, 2)
+            w.flush()
+            w.put(n, 16)
+            w.put(n ^ 0xFFFF, 16)
+            loop k in at..at + n { w.out.push(data[k]) }
+            at += n
+            if at >= to { break }
+        }
+        return
+    }
+    if fixed_bits <= dyn_bits {
+        w.put(head, 1)
+        w.put(1, 2)
+        put_body(mut w, b, codes_of(flit), flit, codes_of(fdist), fdist)
+        return
+    }
+    w.put(head, 1)
+    w.put(2, 2)
+    w.put(nlen - 257, 5)
+    w.put(ndist - 1, 5)
+    w.put(ncode - 4, 4)
+    loop k in 0..ncode { w.put(cl[CLEN_ORDER[k]], 3) }
+    fix cc = codes_of(cl)
+    loop (k, s) in rs.enumerate() {
+        w.put(cc[s], cl[s])
+        if s == 16 {
+            w.put(rx[k], 2)
+        } else if s == 17 {
+            w.put(rx[k], 3)
+        } else if s == 18 {
+            w.put(rx[k], 7)
+        }
+    }
+    put_body(mut w, b, codes_of(ll), ll, codes_of(dl), dl)
+}
+
+fc body_bits(b: Block, ll: [int], dl: [int]): int {
+    var n = ll[256]
+    loop (k, x) in b.lits.enumerate() {
+        if b.dists[k] == 0 {
+            n += ll[x]
+        } else {
+            fix s = len_symbol(x)
+            fix d = dist_symbol(b.dists[k])
+            n += ll[257 + s] + LEN_EXTRA[s] + dl[d] + DIST_EXTRA[d]
+        }
+    }
+    n
+}
+
+fc put_body(mut w: Bits, b: Block, lc: [int], ll: [int], dc: [int], dl: [int]) {
+    loop (k, x) in b.lits.enumerate() {
+        fix dist = b.dists[k]
+        if dist == 0 {
+            w.put(lc[x], ll[x])
+        } else {
+            fix s = len_symbol(x)
+            w.put(lc[257 + s], ll[257 + s])
+            w.put(x - LEN_BASE[s], LEN_EXTRA[s])
+            fix d = dist_symbol(dist)
+            w.put(dc[d], dl[d])
+            w.put(dist - DIST_BASE[d], DIST_EXTRA[d])
+        }
+    }
+    w.put(lc[256], ll[256])
+}
+
+const WINDOW: int = 32768
+const HASH: int = 32768
+const MOST_CHAIN: int = 64
+const NICE: int = 128
+const BLOCK_SYMBOLS: int = 16384
+
+fc hash3(d: [u8], i: int): int {
+    ((d[i].to_int() << 10) ^ (d[i + 1].to_int() << 5) ^ d[i + 2].to_int()) & (HASH - 1)
+}
+
+/// The longest match for `i` among the earlier positions in its chain.
+fc longest(d: [u8], i: int, head: [int], prev: [int]): (int, int) {
+    fix n = d.len()
+    if i + 3 > n { return (0, 0) }
+    fix most = (n - i).min(258)
+    var best = 0
+    var bdist = 0
+    var c = head[hash3(d, i)]
+    var chain = 0
+    loop c >= 0 && i - c <= WINDOW && chain < MOST_CHAIN {
+        if d[c + best] == d[i + best] {
+            var l = 0
+            loop l < most && d[c + l] == d[i + l] { l += 1 }
+            if l > best {
+                best = l
+                bdist = i - c
+                if l >= NICE || l == most { break }
+            }
+        }
+        fix p = prev[c % WINDOW]
+        if p >= c { break }
+        c = p
+        chain += 1
+    }
+    if best < 3 { (0, 0) } else { (best, bdist) }
+}
+
+fc insert(d: [u8], i: int, mut head: [int], mut prev: [int]) {
+    if i + 3 > d.len() { return }
+    fix h = hash3(d, i)
+    prev[i % WINDOW] = head[h]
+    head[h] = i
+}
+
+/// `data` as one raw DEFLATE stream, or as a piece of one if not `last`.
+fc deflate_list(data: [u8], last: bool): [u8] {
+    var w = Bits()
+    var head: [int] = []
+    loop _ in 0..HASH { head.push(-1) }
+    var prev: [int] = []
+    loop _ in 0..WINDOW { prev.push(-1) }
+    fix n = data.len()
+    var b = Block()
+    var from = 0
+    var i = 0
+    loop i < n {
+        var (len, dist) = longest(data, i, head, prev)
+        insert(data, i, mut head, mut prev)
+        if len >= 3 && len < 32 && i + 1 < n {
+            // Lazy matching: a longer match one position further wins.
+            fix (l2, d2) = longest(data, i + 1, head, prev)
+            if l2 > len {
+                b.lits.push(data[i].to_int())
+                b.dists.push(0)
+                i += 1
+                insert(data, i, mut head, mut prev)
+                len = l2
+                dist = d2
+            }
+        }
+        if len >= 3 {
+            b.lits.push(len)
+            b.dists.push(dist)
+            loop k in i + 1..i + len { insert(data, k, mut head, mut prev) }
+            i += len
+        } else {
+            b.lits.push(data[i].to_int())
+            b.dists.push(0)
+            i += 1
+        }
+        if b.lits.len() >= BLOCK_SYMBOLS {
+            put_block(mut w, b, data, from, i, false)
+            from = i
+            b = Block()
+        }
+    }
+    if last {
+        put_block(mut w, b, data, from, n, true)
+    } else {
+        if from < n { put_block(mut w, b, data, from, n, false) }
+        // An empty stored block; its length follows on a byte boundary.
+        w.put(0, 3)
+        w.flush()
+        w.put(0, 16)
+        w.put(0xFFFF, 16)
+    }
+    w.flush()
+    w.out.clone()
+}
+
+/// `data` as a single gzip member.
+fc gzip_list(data: [u8]): [u8] {
+    var out: [u8] = []
+    fix header: [int] = [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255]
+    loop x in header { out.push(x.to_u8()) }
+    fix body = deflate_list(data, true)
+    loop x in body { out.push(x) }
+    fix crc = hash_crc(data, 0, data.len()).to_int()
+    fix size = data.len() & 0xFFFFFFFF
+    loop k in 0..4 { out.push(((crc >> (8 * k)) & 0xFF).to_u8()) }
+    loop k in 0..4 { out.push(((size >> (8 * k)) & 0xFF).to_u8()) }
+    out
+}
+
+/// CRC-32 (IEEE) of `d[a..b]`.
+fc hash_crc(d: [u8], a: int, b: int): u32 { hash.crc32(d[a..b]) }

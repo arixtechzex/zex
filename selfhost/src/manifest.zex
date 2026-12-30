@@ -1,0 +1,720 @@
+// `zex.toml` (spec §38.2): the subset of TOML it needs, and the meaning of its keys. Unknown keys
+// are an error.
+
+import std.mem
+
+import app.build.{Tier}
+import app.diag
+import app.diag.{Diags}
+import app.paths
+import app.span.{FileId, Span}
+import app.toml
+import app.toml.{Entry, Key, Table, Value}
+
+/// The version of the language that this compiler implements.
+pub const LANGUAGE: (int, int) = (0, 2)
+
+const NOWHERE: Span = Span(file: FileId(n: 0), lo: 0, hi: 0)
+
+/// A string from the file, and where it is.
+pub type Placed: Copy {
+    pub text: str = ""
+    pub span: Span = NOWHERE
+}
+
+/// The contents of a package's manifest.
+pub type Manifest {
+    pub name: str = ""
+    /// The value of `name`, or the start of the file.
+    pub name_span: Span = NOWHERE
+    pub version: Version = Version()
+    pub version_span: Span = NOWHERE
+    pub tier: Tier = Tier.Std
+    pub deny_unsafe: bool = false
+    /// `panic = "abort"`, or the tier is `core`.
+    pub abort: bool = false
+    /// Every feature, and whether it is on.
+    pub features: [(str, bool)] = []
+    /// Each feature and what it turns on, as written.
+    pub feature_table: [Feature] = []
+    /// From both tables, in the order they are written.
+    pub dependencies: [Dependency] = []
+    pub libs: [str] = []
+    pub c_sources: [Placed] = []
+    pub c_include: [Placed] = []
+    /// `[ui]`: the pages of a `std.ui.webview` app.
+    pub ui: Ui? = none
+    /// `[bundle]`, each string with its location.
+    pub bundle: [(str, Placed)] = []
+
+    /// A copy of the contents, even if this is behind a `shared`.
+    pub fc copied(self): Manifest { self.clone() }
+
+    /// A feature is on if it is named by `default`, by `asked`, or by another one that is on.
+    pub fc turn_on(self, asked: [str]): Turned {
+        var t = Turned()
+        var table: {str: shared [str]} = {}
+        loop f in self.feature_table { table[f.name] = f.more }
+        var on: Set<str> = Set()
+        // What is on, in the order it was turned on; `todo[at..]` has not been processed
+        // yet.
+        var todo: [str] = []
+        turn(mut on, mut todo, "default")
+        loop x in asked { turn(mut on, mut todo, x) }
+        var at = 0
+        loop at < todo.len() {
+            fix x = todo[at]
+            at += 1
+            fix more = table.get(x)
+            fix slash = x.find("/")
+            if more != none {
+                loop i in 0..more.len() { turn(mut on, mut todo, more[i]) }
+            } else if x.starts_with("dep:") {
+                t.optional.push(x.slice(4, x.len()))
+            } else if slash != none {
+                fix d = x.slice(0, slash)
+                t.optional.push(d)
+                t.of_deps.push((d, x.slice(slash + 1, x.len())))
+            } else if x != "default" {
+                t.unknown.push(x)
+            }
+        }
+        loop f in self.feature_table { t.features.push((f.name, on.contains(f.name))) }
+        t
+    }
+}
+
+pub fc no_manifest(): Manifest { Manifest() }
+
+/// Adds `x` to both if it was not on yet.
+fc turn(mut on: Set<str>, mut todo: [str], x: str) {
+    if on.contains(x) { return }
+    on.add(x)
+    todo.push(x)
+}
+
+/// A feature and what it turns on, as written.
+pub type Feature: Copy {
+    pub name: str
+    pub more: shared [str]
+}
+
+/// `[ui]` in `zex.toml`. The strings are as written; `zex build` checks them.
+pub type Ui {
+    /// The directory of the pages, inside the package but not its root.
+    pub dir: Placed = Placed()
+    /// Addresses that a link may open in the browser: `https://host[:port][/path]`.
+    pub open: [Placed] = []
+    /// Origins added to `connect-src` and `img-src`: `https://host[:port]`.
+    pub connect: [Placed] = []
+    pub img: [Placed] = []
+}
+
+/// `MAJOR.MINOR.PATCH` (spec §38.3).
+pub type Version: Copy {
+    pub major: int = 0
+    pub minor: int = 0
+    pub patch: int = 0
+
+    pub fc to_str(self): str { "{self.major}.{self.minor}.{self.patch}" }
+
+    /// Negative if `self` is older.
+    pub fc compare(self, o: Version): int {
+        if self.major != o.major { return self.major - o.major }
+        if self.minor != o.minor { return self.minor - o.minor }
+        self.patch - o.patch
+    }
+}
+
+/// `Version::parse`. Accepts only the canonical form: no `+1`, no `01`.
+pub fc parse_version(s: str): Version? {
+    fix n = s.split(".").to_list()
+    if n.len() != 3 { return none }
+    fix major = small(n[0]) else { return none }
+    fix minor = small(n[1]) else { return none }
+    fix patch = small(n[2]) else { return none }
+    fix v = Version(major: major, minor: minor, patch: patch)
+    if v.to_str() == s { v } else { none }
+}
+
+/// `str::parse::<u32>`: digits with an optional `+` in front.
+fc small(s: str): int? {
+    fix b = s.to_bytes()
+    fix from = if b.len() > 0 && b[0] == 43 { 1 } else { 0 }
+    if from == b.len() { return none }
+    var n = 0
+    loop i in from..b.len() {
+        fix d = b[i].to_int() - 48
+        if d < 0 || d > 9 { return none }
+        n = n * 10 + d
+        if n > 0xFFFF_FFFF { return none }
+    }
+    n
+}
+
+/// An entry of `[dependencies]` or `[dev-dependencies]` (spec §38.3). Problems with the entry
+/// itself have been reported; whether its address is acceptable is up to whoever uses it.
+pub type Dependency {
+    pub name: str
+    pub name_span: Span
+    pub source: Source
+    pub features: [str] = []
+    pub optional: bool = false
+    /// From `[dev-dependencies]`.
+    pub dev: bool
+    /// The whole value.
+    pub span: Span
+}
+
+pub type Source: Copy {
+    | Git(url: str, at: GitRef)
+    | Path(path: str)
+}
+
+pub type GitRef: Copy {
+    | Tag(name: str)
+    | Rev(name: str)
+}
+
+/// What is on in a package given `default` and some requested features.
+pub type Turned {
+    /// Every feature, and whether it is on.
+    pub features: [(str, bool)] = []
+    /// `optional` dependencies that are needed.
+    pub optional: [str] = []
+    /// Features to request from dependencies: (dependency, feature).
+    pub of_deps: [(str, str)] = []
+    /// Requested features that don't exist.
+    pub unknown: [str] = []
+}
+
+/// Reads the text of a `zex.toml`.
+pub fc read(text: str, file: FileId, mut diags: Diags): Manifest {
+    fix before = diags.list.len()
+    fix m = read_tables(text, file, mut diags)
+    diags.change_labels(before, fc(l) { toml.without_addresses(l) })
+    // Done last, because this message is fixed text without a name from the file, and
+    // `without_addresses` would hide its `@`.
+    loop f in m.c_sources {
+        if at_name(f.text) { diags.error("E1003", f.span, AT_NAME) }
+    }
+    m
+}
+
+fc read_tables(text: str, file: FileId, mut diags: Diags): Manifest {
+    fix ts = toml.parse(text, file) else {
+        diags.error("E1001", err.span, err.msg)
+        return Manifest()
+    }
+    var r = Reader(m: Manifest(), diags: diag.no_diags())
+    // A record cannot hold a borrow, so the diagnostics are swapped in and out again.
+    mem.swap(mut r.diags, mut diags)
+    r.tables(ts, Span(file: file, lo: 0, hi: 0))
+    mem.swap(mut r.diags, mut diags)
+    fix Reader(m, _) = own r
+    m
+}
+
+// -------------------------------------------------------------- meaning
+
+type Reader {
+    m: Manifest
+    diags: Diags
+    fc err(mut self, code: str, span: Span, msg: str) { self.diags.error(code, span, msg) }
+
+    fc help(mut self, code: str, span: Span, msg: str, help: str) {
+        self.diags.error_help(code, span, msg, help)
+    }
+
+    /// Reports each key that is not one of `keys`.
+    fc known(mut self, what: str, es: [Entry], keys: [str]) {
+        loop e in es { self.known_one(what, e, keys) }
+    }
+
+    fc known_one(mut self, what: str, e: Entry, keys: [str]) {
+        if keys.contains(e.key.text) { return }
+        fix all = keys.map(fc(k) { "`{k}`" }).join(", ")
+        self.help("E1002", e.key.span, "{what} has no key `{e.key.text}`", "it has {all}")
+    }
+
+    fc text(mut self, k: Key, v: Value): str {
+        match v.val {
+            Str(s) -> s
+            _ -> {
+                self.err("E1003", v.span, "`{k.text}` is a text in quotes")
+                ""
+            }
+        }
+    }
+
+    fc texts(mut self, k: Key, v: Value): [Placed] {
+        match v.val {
+            Array(xs) -> {
+                var out: [Placed] = []
+                loop x in xs { out.push(Placed(text: self.text(k, x), span: x.span)) }
+                out
+            }
+            _ -> {
+                self.err("E1003", v.span, "`{k.text}` is a list of texts: [\"...\"]")
+                []
+            }
+        }
+    }
+
+    fc number(mut self, k: Key, v: Value) {
+        fix ok = match v.val {
+            Int(n) -> n >= 1
+            _ -> false
+        }
+        if !ok { self.err("E1003", v.span, "`{k.text}` is a number above 0") }
+    }
+
+    /// The string in `v`, if it is one of `all`.
+    fc one_of(mut self, k: Key, v: Value, all: [str]): str {
+        match v.val {
+            Str(s) if all.contains(s) -> s
+            _ -> {
+                fix shown = all.map(fc(a) { "\"{a}\"" }).join(" or ")
+                self.err("E1003", v.span, "`{k.text}` is {shown}")
+                ""
+            }
+        }
+    }
+
+    fc tables(mut self, ts: [Table], start: Span) {
+        loop e in ts[0].entries {
+            self.help(
+                "E1002",
+                e.key.span,
+                "`{e.key.text}` stands before every table",
+                "put it under `[package]`",
+            )
+        }
+        if find(ts, "package") < 0 && find(ts, "workspace") < 0 {
+            self.err("E1003", start, "there is no `[package]` table")
+        }
+        loop i in 1..ts.len() { self.table(ts[i]) }
+        fix f = find(ts, "features")
+        if f >= 0 { self.features(ts[f]) }
+    }
+
+    fc table(mut self, t: Table) {
+        fix first = t.path[0].text
+        fix n = t.path.len()
+        fix second = if n == 2 { t.path[1].text } else { "" }
+        match first {
+            "package" if n == 1 -> self.package(t)
+            "dependencies" | "dev-dependencies" if n == 1 -> {
+                loop e in t.entries {
+                    match e.value.val {
+                        Table(es) -> {
+                            self.dependency(e.key, es, e.value.span, first != "dependencies")
+                        }
+                        _ -> self.help(
+                            "E1003",
+                            e.value.span,
+                            "where `{e.key.text}` comes from is a table",
+                            "write `\{ git = \"...\", tag = \"...\" }` or `\{ path = \"...\" }`",
+                        )
+                    }
+                }
+            }
+            "dependencies" | "dev-dependencies" if n == 2 -> {
+                self.dependency(t.path[1], t.entries, t.span, first != "dependencies")
+            }
+            "runtime" if n == 1 -> {
+                self.known(
+                    "`[runtime]`",
+                    t.entries,
+                    ["workers", "blocking_threads", "stack", "exit_grace"],
+                )
+                loop e in t.entries {
+                    match e.key.text {
+                        "workers" | "blocking_threads" -> self.number(e.key, e.value)
+                        "stack" | "exit_grace" -> { self.text(e.key, e.value) }
+                        _ -> {}
+                    }
+                }
+            }
+            "link" if n == 1 -> self.link(t)
+            "target" if n == 2 -> {
+                self.known("`[target.<name>]`", t.entries, ["memory", "runner"])
+                loop e in t.entries {
+                    match e.key.text {
+                        "runner" -> { self.text(e.key, e.value) }
+                        "memory" -> match e.value.val {
+                            Table(es) -> { loop x in es { self.text(x.key, x.value) } }
+                            _ -> self.err(
+                                "E1003",
+                                e.value.span,
+                                "`memory` is a table: \{ flash = \"...\", ram = \"...\" }",
+                            )
+                        }
+                        _ -> {}
+                    }
+                }
+            }
+            "bundle" if n == 1 -> self.bundle(t)
+            "ui" if n == 1 -> self.ui(t)
+            "deploy" if n == 2 && (second == "cpanel" || second == "ssh") -> {
+                self.known("`[deploy.*]`", t.entries, ["host", "user", "domain", "path", "service"])
+                loop e in t.entries { self.text(e.key, e.value) }
+            }
+            "workspace" if n == 1 -> {
+                self.known("`[workspace]`", t.entries, ["members"])
+                self.err("E1004", t.span, "several packages in one repository")
+            }
+            "features" if n == 1 -> {}
+            _ -> {
+                fix path = t.path.map(fc(k) { k.text }).join(".")
+                self.help(
+                    "E1002",
+                    t.span,
+                    "there is no table `[{path}]`",
+                    "the tables are {TABLES}",
+                )
+            }
+        }
+    }
+
+    fc link(mut self, t: Table) {
+        self.known("`[link]`", t.entries, ["libs", "c_sources", "c_include"])
+        loop e in t.entries {
+            match e.key.text {
+                "libs" -> {
+                    loop l in self.texts(e.key, e.value) {
+                        fix last = self.diags.list.len() - 1
+                        fix said = last >= 0 && self.diags.list[last].span == l.span
+                        if !lib_name(l.text) && !said {
+                            fix msg = "`{l.text}` is not the name of a C library: {LIB_NAME}"
+                            self.err("E1003", l.span, msg)
+                        }
+                        self.m.libs.push(l.text)
+                    }
+                }
+                "c_sources" -> { self.m.c_sources = self.texts(e.key, e.value) }
+                "c_include" -> {
+                    var seen: Set<str> = Set()
+                    fix all = self.texts(e.key, e.value)
+                    loop d in all {
+                        fix again = seen.contains(d.text)
+                        seen.add(d.text)
+                        if again || seen.len() > MAX_INCLUDE {
+                            fix msg = "`c_include` has each directory once, and at most {MAX_INCLUDE}"
+                            self.err("E1003", d.span, msg)
+                            break
+                        }
+                    }
+                    self.m.c_include = own all
+                }
+                _ -> {}
+            }
+        }
+    }
+
+    fc bundle(mut self, t: Table) {
+        self.known(
+            "`[bundle]`",
+            t.entries,
+            ["id", "name", "icon", "version", "file_types", "url_schemes"],
+        )
+        loop e in t.entries {
+            fix s = e.key.text
+            match s {
+                "file_types" | "url_schemes" -> {
+                    fix l = self.texts(e.key, e.value).map(fc(x) { x.text }).join(",")
+                    self.m.bundle.push((s, Placed(text: l, span: e.value.span)))
+                }
+                "id" | "name" | "icon" | "version" -> {
+                    fix x = self.text(e.key, e.value)
+                    self.m.bundle.push((s, Placed(text: x, span: e.value.span)))
+                }
+                _ -> {}
+            }
+        }
+    }
+
+    fc ui(mut self, t: Table) {
+        self.known("`[ui]`", t.entries, ["dir", "open", "connect", "img"])
+        var ui = Ui()
+        var dir = false
+        loop e in t.entries {
+            match e.key.text {
+                "dir" -> {
+                    ui.dir = Placed(text: self.text(e.key, e.value), span: e.value.span)
+                    dir = true
+                }
+                "open" -> { ui.open = self.texts(e.key, e.value) }
+                "connect" -> { ui.connect = self.texts(e.key, e.value) }
+                "img" -> { ui.img = self.texts(e.key, e.value) }
+                _ -> {}
+            }
+        }
+        if !dir { self.err("E1003", t.span, "`[ui]` needs a `dir`: the directory of the pages") }
+        self.m.ui = own ui
+    }
+
+    fc package(mut self, t: Table) {
+        self.known(
+            "`[package]`",
+            t.entries,
+            [
+                "name",
+                "version",
+                "zex",
+                "description",
+                "license",
+                "tier",
+                "unsafe",
+                "panic",
+                "const_steps",
+            ],
+        )
+        loop e in t.entries {
+            match e.key.text {
+                "name" -> {
+                    fix s = self.text(e.key, e.value)
+                    // `text` already reported a value that is not a string.
+                    fix is_text = match e.value.val {
+                        Str(_) -> true
+                        _ -> false
+                    }
+                    if is_text && (s == "" || s.char_count() > NAME_MAX) {
+                        self.err(
+                            "E1003",
+                            e.value.span,
+                            "the name of a package has 1 to {NAME_MAX} characters",
+                        )
+                    } else if is_text && !valid_name(s) {
+                        self.help(
+                            "E1003",
+                            e.value.span,
+                            "`{s}` cannot be the name of a package",
+                            "use small letters, digits and `_`, starting with a letter, and none of app, std, core, build, alloc",
+                        )
+                    }
+                    self.m.name = s
+                    self.m.name_span = e.value.span
+                }
+                "version" -> {
+                    fix s = self.text(e.key, e.value)
+                    self.m.version_span = e.value.span
+                    fix n = parse_version(s)
+                    if n != none {
+                        self.m.version = n
+                    } else if s != "" {
+                        self.err("E1003", e.value.span, "a version is three numbers: \"1.0.0\"")
+                    }
+                }
+                "zex" -> self.language(self.text(e.key, e.value), e.value.span)
+                "description" | "license" -> { self.text(e.key, e.value) }
+                "tier" -> {
+                    self.m.tier = match self.one_of(e.key, e.value, ["core", "alloc", "std"]) {
+                        "core" -> Tier.Core
+                        "alloc" -> Tier.Alloc
+                        _ -> Tier.Std
+                    }
+                }
+                "unsafe" -> {
+                    self.m.deny_unsafe = self.one_of(e.key, e.value, ["allow", "deny"]) == "deny"
+                }
+                "panic" -> {
+                    self.m.abort = self.one_of(e.key, e.value, ["unwind", "abort"]) == "abort"
+                }
+                "const_steps" -> self.number(e.key, e.value)
+                _ -> {}
+            }
+        }
+        if !has(t.entries, "name") { self.err("E1003", t.span, "`[package]` needs a `name`") }
+        if self.m.tier == Tier.Core { self.m.abort = true }
+    }
+
+    /// The value of the key `zex`.
+    fc language(mut self, s: str, span: Span) {
+        fix n = s.split(".").to_list()
+        fix a = if n.len() == 2 { small(n[0]) else -1 } else { -1 }
+        fix b = if n.len() == 2 { small(n[1]) else -1 } else { -1 }
+        if a >= 0 && b >= 0 {
+            fix (x, y) = LANGUAGE
+            if a > x || (a == x && b > y) {
+                self.help(
+                    "E1003",
+                    span,
+                    "this package needs Zex {s}",
+                    "this is Zex {x}.{y}: use a newer one",
+                )
+            }
+        } else if s != "" {
+            self.err("E1003", span, "a version of Zex is two numbers: \"0.2\"")
+        }
+    }
+
+    fc dependency(mut self, name: Key, es: [Entry], span: Span, dev: bool) {
+        if name.text.char_count() > NAME_MAX {
+            self.err("E1003", name.span, "the name of a package has 1 to {NAME_MAX} characters")
+        } else if !valid_name(name.text) {
+            self.err("E1003", name.span, "`{name.text}` cannot be the name of a package")
+        }
+        var d = Dependency(
+            name: name.text,
+            name_span: name.span,
+            source: Source.Path(path: ""),
+            dev: dev,
+            span: span,
+        )
+        var url = ""
+        var at: GitRef? = none
+        loop e in es {
+            match e.key.text {
+                "branch" -> self.help(
+                    "E1003",
+                    e.key.span,
+                    "a branch is not the same at each build",
+                    "use `tag` or `rev`",
+                )
+                "optional" -> match e.value.val {
+                    Bool(yes) -> { d.optional = yes }
+                    _ -> self.err("E1003", e.value.span, "`optional` is `true` or `false`")
+                }
+                "features" -> { d.features = self.texts(e.key, e.value).map(fc(x) { x.text }) }
+                "git" -> { url = self.text(e.key, e.value) }
+                "tag" -> { at = GitRef.Tag(name: self.text(e.key, e.value)) }
+                "rev" -> { at = GitRef.Rev(name: self.text(e.key, e.value)) }
+                "path" -> { d.source = Source.Path(path: self.text(e.key, e.value)) }
+                _ -> {}
+            }
+        }
+        loop e in es {
+            if e.key.text != "branch" {
+                self.known_one(
+                    "a dependency",
+                    e,
+                    ["git", "tag", "rev", "path", "features", "optional"],
+                )
+            }
+        }
+        if has(es, "git") == has(es, "path") {
+            self.err("E1003", span, "a dependency has either `git` or `path`")
+        } else if has(es, "git") && !has(es, "branch") && has(es, "tag") == has(es, "rev") {
+            self.err("E1003", span, "a dependency with `git` has either `tag` or `rev`")
+        }
+        fix which = at
+        if has(es, "git") && which != none { d.source = Source.Git(url: url, at: which) }
+        self.m.dependencies.push(own d)
+    }
+
+    fc features(mut self, t: Table) {
+        var all: [(Key, [Placed])] = []
+        var names: Set<str> = Set()
+        loop e in t.entries {
+            all.push((e.key, self.texts(e.key, e.value)))
+            names.add(e.key.text)
+        }
+        var deps: Set<str> = Set()
+        loop d in self.m.dependencies { deps.add(d.name) }
+        loop f in all {
+            loop x in f.1 {
+                if !names_one(x.text, names, deps) {
+                    self.err("E1003", x.span, "there is no feature or dependency `{x.text}`")
+                }
+            }
+        }
+        self.m.feature_table = all.map(fc(f) {
+            Feature(name: f.0.text, more: shared f.1.map(fc(x) { x.text }))
+        })
+        self.m.features = self.m.turn_on([]).features
+    }
+}
+
+/// Whether a feature may turn on `x`: another feature, `dep:` plus a dependency, or a dependency,
+/// `/` and one of its features.
+fc names_one(x: str, names: Set<str>, deps: Set<str>): bool {
+    if x.starts_with("dep:") { return deps.contains(x.slice(4, x.len())) }
+    fix slash = x.find("/") else { return names.contains(x) }
+    fix a = x.slice(0, slash)
+    if slash + 1 == x.len() { names.contains(a) } else { deps.contains(a) }
+}
+
+/// The index of the table with just this name, or -1.
+fc find(ts: [Table], name: str): int {
+    loop i in 0..ts.len() {
+        if ts[i].path.len() == 1 && ts[i].path[0].text == name { return i }
+    }
+    -1
+}
+
+fc has(es: [Entry], name: str): bool {
+    loop e in es { if e.key.text == name { return true } }
+    false
+}
+
+/// Every C file is compiled with all of them.
+const MAX_INCLUDE: int = 64
+
+/// The names accepted by `lib_name`.
+pub const LIB_NAME: str = "letters, digits, `_`, `+`, `.`, `-`, and it does not start with `-`"
+
+/// Whether `name` may name a C library, in `[link] libs` and in `@link`: part of a file name
+/// (`lib<name>.so`), never a path or a flag (spec §39.2).
+pub fc lib_name(name: str): bool {
+    if name == "" || name.starts_with("-") { return false }
+    fix b = name.to_bytes()
+    loop i in 0..b.len() {
+        match b[i].to_int() {
+            // Digits; letters; `_`, `+`, `.`, `-`
+            48..=57 | 65..=90 | 97..=122 | 95 | 43 | 46 | 45 -> {}
+            _ -> { return false }
+        }
+    }
+    true
+}
+
+const TABLES: str = "`package`, `dependencies`, `dev-dependencies`, `features`, `runtime`, `link`, `target.<name>`, `bundle`, `ui`, `deploy.cpanel`, `deploy.ssh`, `workspace`"
+
+/// Names a package cannot have, since module paths already start with them.
+pub const TAKEN: [str; 5] = ["app", "std", "core", "build", "alloc"]
+
+/// Maximum length of a package name, which is used in file names.
+pub const NAME_MAX: int = 64
+
+/// Whether a package can have this name (spec §38.1): 1 to `NAME_MAX` characters.
+pub fc valid_name(s: str): bool {
+    fix b = s.to_bytes()
+    if b.len() == 0 || b.len() > NAME_MAX || b[0] < 97 || b[0] > 122 { return false }
+    loop i in 0..b.len() {
+        match b[i].to_int() {
+            97..=122 | 48..=57 | 95 -> {}
+            _ -> { return false }
+        }
+    }
+    !TAKEN.contains(s)
+}
+
+/// Whether the name of a C source starts with `@`. clang passes the bare file name to its compiler
+/// (`-main-file-name @x.c`), which reads `@x.c` as a response file, `x.c` in its working directory,
+/// whatever path zex passes. Such a name is therefore rejected when `zex.toml` is read, both for
+/// the package being built and for every dependency.
+pub fc at_name(f: str): bool {
+    fix n = paths.file_name(f) else { return false }
+    n.starts_with("@")
+}
+
+/// The message for a C source whose name starts with `@` (`at_name`). (No `:` before the `@`:
+/// messages about packages go through the removal of addresses, which would take `a:b@` for a
+/// password.)
+pub const AT_NAME: str = "the name of a C source cannot start with `@`, which clang reads as a file of arguments"
+
+test "versions" {
+    assert_eq((parse_version("1.20.3") else Version()).to_str(), "1.20.3")
+    assert(parse_version("1.2") == none && parse_version("01.2.3") == none)
+    assert(parse_version("+1.2.3") == none && parse_version("4294967296.0.0") == none)
+}
+
+test "features" {
+    var ds = diag.no_diags()
+    fix text = "[package]\nname = \"a\"\nversion = \"1.0.0\"\n[features]\ndefault = [\"x\"]\nx = [\"y\"]\ny = []\nz = []\n"
+    fix m = read(text, FileId(n: 0), mut ds)
+    assert(!ds.has_errors())
+    assert_eq(m.features, [("default", true), ("x", true), ("y", true), ("z", false)])
+    assert_eq(m.turn_on(["z", "q", "d/f"]).unknown, ["q"])
+}

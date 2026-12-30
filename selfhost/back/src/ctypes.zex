@@ -1,0 +1,465 @@
+// Maps ZIR types to C types: names, definitions and access to the parts of a value. Port of
+// `types.rs` in zex_cgen.
+//
+// The code that emits C reads the module and the names through handles, `shared Module` and `shared
+// Names`, because a type cannot hold a borrow of them. Nothing modifies them at this stage.
+
+import std.text.{StrBuilder}
+
+import app.ir.{FieldDef, FuncKind, IfaceId, IntK, Module, TyId}
+import app.layout
+import app.limits.{pay}
+
+/// The C names of everything in a module. They are stable from build to build because they are
+/// derived from source names, never from numbering. All names belonging to the program (`zt_`,
+/// `zi_`, `zv_`, `zg_`, `zc_`, `zx_f_`) come from `c_name`, which never returns the same one twice.
+/// Each list parallels the module's list.
+pub type Names {
+    /// The C type of a value, by type id.
+    pub tys: [str]
+    pub funcs: [str]
+    pub ifaces: [str]
+    pub vtables: [str]
+    pub globals: [str]
+    pub cfuncs: [str]
+    /// The spelled-out form of every type, unique within the module.
+    pub keys: [str]
+
+    pub fc new(m: shared Module): Names {
+        var used: Set<str> = Set()
+        // Tells apart types of the same name from different modules.
+        var seen: {str: int} = {}
+        var adts: [str] = []
+        loop a in m.adts {
+            fix n = (seen.get(a.name) else 0) + 1
+            seen[a.name] = n
+            adts.push(if n == 1 { a.name } else { "{a.name}#{n}" })
+        }
+        var known: {TyId: str} = {}
+        loop i in 0..m.tys.len() { key(m, adts, TyId(n: i), mut known) }
+        fix keys = known.clone()
+        var made: [str?] = []
+        loop _t in m.tys { made.push(none) }
+        loop i in 0..m.tys.len() { c_ty(m, TyId(n: i), keys, mut made, mut used) }
+        var ifaces: [str] = []
+        loop i in m.ifaces { ifaces.push(c_name("zi_", i.name, mut used)) }
+        var vtables: [str] = []
+        loop v in m.vtables {
+            vtables.push(c_name("zv_", "{keys[v.ty]} as {m.ifaces[v.iface.n].name}", mut used))
+        }
+        var globals: [str] = []
+        loop g in m.globals { globals.push(c_name("zg_", g.name, mut used)) }
+        var cfuncs: [str] = []
+        loop c in m.cfuncs { cfuncs.push(c_name("zc_", c.name, mut used)) }
+        var funcs: [str] = []
+        loop f in m.funcs {
+            fix home = module_of(f.loc)
+            // Library code has its module in its name.
+            fix plain = home == "" || f.is_lib() || f.kind == FuncKind.Glue
+            funcs.push(c_name("zx_f_", if plain { f.name } else { "{home}_{f.name}" }, mut used))
+        }
+        var all: [str] = []
+        loop i in 0..m.tys.len() { all.push(keys[TyId(n: i)]) }
+        Names(
+            tys: made.map(fc(t) { t else "" }),
+            funcs: own funcs,
+            ifaces: own ifaces,
+            vtables: own vtables,
+            globals: own globals,
+            cfuncs: own cfuncs,
+            keys: own all,
+        )
+    }
+}
+
+pub fc is_word(c: char): bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+/// Turns text into part of a C identifier: ASCII letters, digits and `_`. The flag says whether it
+/// survived unchanged.
+fc ident(s: str): (str, bool) {
+    var out = StrBuilder()
+    var same = true
+    var low = false
+    loop c in s.chars() {
+        if is_word(c) || c == '_' {
+            out.add_char(c)
+            low = c == '_'
+        } else {
+            same = false
+            if !low { out.add_char('_') }
+            low = true
+        }
+    }
+    fix id = out.to_str()
+    if id.len() > 40 { (id.slice(0, 40), false) } else { (id, same) }
+}
+
+/// FNV-1a. Has to give the same result on every machine and in every compiler version.
+pub fc fnv(s: str): u64 {
+    var h: u64 = 0xcbf2_9ce4_8422_2325
+    fix b = s.to_bytes()
+    loop i in 0..b.len() { h = (h ^ b[i].to_u64()).wrapping_mul(0x0100_0000_01b3) }
+    h
+}
+
+/// The lower half of `fnv` as eight hex digits.
+pub fc fnv32(s: str): str { "{fnv(s) & 0xFFFF_FFFF:08x}" }
+
+/// `prefix` plus a readable form of `key`, with a hash if several keys could share that form.
+/// `used` resolves any remaining collision.
+fc c_name(prefix: str, key: str, mut used: Set<str>): str {
+    fix (id, same) = ident(key)
+    fix base = if same { "{prefix}{id}" } else { "{prefix}{id}_{fnv32(key)}" }
+    // A name disambiguated here may itself be the name of something else.
+    var name = base
+    var n = 1
+    loop used.contains(name) {
+        n += 1
+        name = "{base}__{n}"
+    }
+    used.add(name)
+    name
+}
+
+/// The file in `file:line:col`. `rsplitn(3, ':').last()` in Rust.
+pub fc file_of(loc: str): str {
+    fix b = loc.to_bytes()
+    var colons = 0
+    var i = b.len()
+    loop i > 0 {
+        i -= 1
+        if b[i] == 58 {
+            colons += 1
+            if colons == 2 { return loc.slice(0, i) }
+        }
+    }
+    // Fewer than two colons: up to the first one.
+    fix at = loc.find(":") else { return loc }
+    loc.slice(0, at)
+}
+
+/// Whatever follows the last `/`.
+pub fc last_part(path: str): str {
+    fix b = path.to_bytes()
+    var i = b.len()
+    loop i > 0 && b[i - 1] != 47 { i -= 1 }
+    path.slice(i, path.len())
+}
+
+/// The module a function was written in, from its `file:line:col`.
+fc module_of(loc: str): str {
+    fix base = last_part(file_of(loc))
+    if base.ends_with(".zex") { base.slice(0, base.len() - 4) } else { base }
+}
+
+fc key_list(m: shared Module, adts: [str], ts: shared [TyId], mut keys: {TyId: str}): str {
+    var out: [str] = []
+    loop t in ts.each() { out.push(key(m, adts, t, mut keys)) }
+    out.join(", ")
+}
+
+/// The spelled-out form of a type, with record and choice names made unique.
+fc key(m: shared Module, adts: [str], t: TyId, mut keys: {TyId: str}): str {
+    fix have = keys.get(t)
+    if have != none {
+        pay(have.len() / 64)
+        return have
+    }
+    fix k: str = match m.ty(t) {
+        Adt(a) -> adts[a.n]
+        Tuple(ts) -> "({key_list(m, adts, ts, mut keys)})"
+        Opt(a) -> "{key(m, adts, a, mut keys)}?"
+        Res(a, b) -> {
+            fix x = key(m, adts, a, mut keys)
+            "{x} ! {key(m, adts, b, mut keys)}"
+        }
+        List(a) -> "List<{key(m, adts, a, mut keys)}>"
+        Map(a, b) -> {
+            fix x = key(m, adts, a, mut keys)
+            "Map<{x}, {key(m, adts, b, mut keys)}>"
+        }
+        Set(a) -> "Set<{key(m, adts, a, mut keys)}>"
+        Range(a) -> "Range<{key(m, adts, a, mut keys)}>"
+        Array(a, n) -> "[{key(m, adts, a, mut keys)}; {n}]"
+        Shared(a) -> "shared {key(m, adts, a, mut keys)}"
+        Weak(a) -> "weak {key(m, adts, a, mut keys)}"
+        Cell(a) -> "Cell<{key(m, adts, a, mut keys)}>"
+        Ptr(a, true) -> "&mut {key(m, adts, a, mut keys)}"
+        Ptr(a, false) -> "&{key(m, adts, a, mut keys)}"
+        Raw(a) -> "*{key(m, adts, a, mut keys)}"
+        Box(a) -> "box {key(m, adts, a, mut keys)}"
+        _ -> m.ty_name(t)
+    }
+    pay(1 + k.len() / 16)
+    keys[t] = k
+    k
+}
+
+pub fc int_c(k: IntK): str { "{if k.signed() { "" } else { "u" }}int{k.bits()}_t" }
+
+/// The suffix of the runtime's integer helpers.
+pub fc int_s(k: IntK): str { "{if k.signed() { "i" } else { "u" }}{k.bits()}" }
+
+fc tag_c(n: int): str {
+    match layout.tag_bytes(n) {
+        1 -> "uint8_t"
+        2 -> "uint16_t"
+        _ -> "uint32_t"
+    }
+}
+
+/// `c_void` from `std.c`. Behind a pointer it must be C's `void`: function types that differ in a
+/// pointer type are distinct, so C may not call one as if it took a `void *`.
+fc is_c_void(m: shared Module, t: TyId): bool {
+    match m.ty(t) {
+        Adt(a) -> m.adts[a.n].lib && m.adts[a.n].name == "c_void"
+        _ -> false
+    }
+}
+
+fc c_ty(m: shared Module, t: TyId, keys: {TyId: str}, mut out: [str?], mut used: Set<str>): str {
+    fix have = out[t.n]
+    if have != none { return have }
+    fix n: str = match m.ty(t) {
+        Void | Never -> "zx_void"
+        Bool -> "bool"
+        Char -> "uint32_t"
+        Int(k) -> int_c(k)
+        F32 -> "float"
+        F64 -> "double"
+        Str | Bytes -> "zx_str"
+        Duration | Size -> "int64_t"
+        Fn(..) | Seq(..) -> "zx_fn"
+        FnPtr(..) | CFn(..) -> "zx_code"
+        Dyn(_) -> "zx_dyn"
+        Ptr(a, _) | Raw(a) if is_c_void(m, a) -> "void *"
+        Ptr(a, _) | Raw(a) | Box(a) -> "{c_ty(m, a, keys, mut out, mut used)} *"
+        // Told apart from its value by that value's own niche.
+        Opt(a) if niche(m, a) != none -> c_ty(m, a, keys, mut out, mut used)
+        Adt(a) if m.is_bare(a) -> int_c(m.tag_int(a).0)
+        // `shared T` and `weak T` use the same block.
+        Shared(a) | Weak(a) -> {
+            fix k = "shared {keys[a]}"
+            "struct zb_{ident(k).0}_{fnv(k):016x} *"
+        }
+        _ -> c_name("zt_", keys[t], mut used)
+    }
+    out[t.n] = n
+    n
+}
+
+/// For a type with a niche, the expression to compare with zero to detect "no value".
+pub fc niche(m: shared Module, t: TyId): str? {
+    match m.ty(t) {
+        Ptr(..) | Box(_) | Shared(_) | Weak(_) | FnPtr(..) | CFn(..) -> ""
+        Str | Bytes -> ".ptr"
+        List(_) -> ".zm_data"
+        Map(..) -> ".zm_entries"
+        Set(_) -> ".zm_map.zm_entries"
+        Dyn(_) -> ".vt"
+        Fn(..) | Seq(..) -> ".code"
+        _ -> none
+    }
+}
+
+/// The C name of field `i`.
+pub fc field_name(f: FieldDef, i: int): str {
+    fix (id, same) = ident(f.name)
+    if same { "zm_{id}" } else { "zm{i}" }
+}
+
+/// The definitions of the types used by a C file.
+///
+///  1. `done` is a subset of `open`. A type in `open` but not in `done` is being written by a
+///     `value` call further up the stack. No type contains itself without a pointer in between
+///     (`Module.layout`), so that call never needs it.
+///  2. When a struct is added to `defs`, all types stored in it are already there, as C
+///     requires. Types only behind a pointer go to `later`, and `need` runs until that is
+///     empty.
+///  3. `shares` has the names of the structs in `blocks`. `shared T` and `weak T` share one.
+pub type TypeDefs {
+    m: shared Module
+    n: shared Names
+    done: Set<TyId>
+    open: Set<TyId>
+    ifaces: Set<IfaceId>
+    /// Forward declarations of every struct, so that definitions can come in any order.
+    pub forward: StrBuilder
+    pub defs: StrBuilder
+    /// The blocks behind `shared T`; nothing stores one inline.
+    pub blocks: StrBuilder
+    later: [TyId] = []
+    /// The names of the blocks already written.
+    shares: Set<str>
+
+    pub fc new(m: shared Module, n: shared Names): TypeDefs {
+        TypeDefs(
+            m: m,
+            n: n,
+            done: Set(),
+            open: Set(),
+            ifaces: Set(),
+            forward: StrBuilder(),
+            defs: StrBuilder(),
+            blocks: StrBuilder(),
+            shares: Set(),
+        )
+    }
+
+    /// Emits the definitions needed by a value of type `t`, including those behind its pointers.
+    pub fc need(mut self, t: TyId) {
+        self.value(t)
+        loop {
+            fix x = self.later.pop() else { break }
+            self.value(x)
+        }
+    }
+
+    /// The C return type of a function.
+    pub fc ret(self, t: TyId): str {
+        match self.m.ty(t) {
+            Void | Never -> "void"
+            _ -> self.n.tys[t.n]
+        }
+    }
+
+    /// The methods of an interface as a C struct.
+    pub fc need_iface(mut self, i: IfaceId) {
+        if self.ifaces.contains(i) { return }
+        self.ifaces.add(i)
+        fix m = self.m
+        loop x in m.ifaces[i.n].methods {
+            loop p in x.params.each() { self.need(p) }
+            self.need(x.ret)
+        }
+        var s = StrBuilder()
+        s.add("struct {self.n.ifaces[i.n]} \{\n    zx_vt zm_base;\n")
+        loop (k, x) in m.ifaces[i.n].methods.enumerate() {
+            var ps = ["void *"]
+            loop p in x.params.each() { ps.push(self.n.tys[p.n]) }
+            s.add("    {self.ret(x.ret)} (*zm_m{k})({ps.join(", ")});\n")
+        }
+        s.add("};\n")
+        self.defs.add(s.to_str())
+    }
+
+    fc value(mut self, t: TyId) {
+        if self.done.contains(t) || self.open.contains(t) { return }
+        self.open.add(t)
+        fix (m, n) = (self.m, self.n)
+        fix name = n.tys[t.n]
+        var body = StrBuilder()
+        var attrs = ""
+        // Whatever is stored inline has to be defined first. Behind a pointer the name is enough,
+        // and the definition follows later.
+        var inside: [TyId] = []
+        match m.ty(t) {
+            Ptr(a, _) | Raw(a) | Box(a) -> self.later.push(a)
+            Shared(a) | Weak(a) -> {
+                self.later.push(a)
+                fix st = if name.ends_with(" *") { name.slice(0, name.len() - 2) } else { name }
+                if !self.shares.contains(st) {
+                    self.shares.add(st)
+                    self.forward.add("{st};\n")
+                    self.blocks.add(
+                        "{st} \{\n    int64_t zm_strong, zm_weak;\n    {n.tys[a.n]} zm_val;\n};\n",
+                    )
+                }
+            }
+            Tuple(ts) -> {
+                loop x in ts.each() { inside.push(x) }
+                loop (i, x) in m.by_align(inside) { body.add("    {n.tys[x.n]} zm_f{i};\n") }
+            }
+            Opt(a) -> {
+                inside.push(a)
+                body.add("    {n.tys[a.n]} zm_val;\n    bool zm_some;\n")
+            }
+            Res(a, b) -> {
+                inside.push(a)
+                inside.push(b)
+                body.add(
+                    "    union \{\n        {n.tys[a.n]} zm_ok;\n        {n.tys[b.n]} zm_err;\n",
+                )
+                body.add("    } zm_u;\n    bool zm_failed;\n")
+            }
+            Range(a) -> {
+                inside.push(a)
+                fix x = n.tys[a.n]
+                body.add("    {x} zm_lo;\n    {x} zm_hi;\n    bool zm_incl;\n")
+            }
+            Array(a, k) -> {
+                inside.push(a)
+                body.add("    {n.tys[a.n]} zm_a[{k}];\n")
+            }
+            Cell(a) -> {
+                inside.push(a)
+                body.add("    {n.tys[a.n]} zm_val;\n    int32_t zm_lent;\n")
+            }
+            List(_) | Map(..) | Set(_) -> {
+                fix fs = m.colls.get(t)
+                if fs != none {
+                    loop (i, f) in fs.enumerate() {
+                        inside.push(f.ty)
+                        body.add("    {n.tys[f.ty.n]} {field_name(f, i)};\n")
+                    }
+                }
+            }
+            Adt(id) -> {
+                fix d = m.adts[id.n]
+                match d.kind {
+                    Record(fs) -> {
+                        loop f in fs.each() { inside.push(f.ty) }
+                        loop (i, x) in m.field_order(id, fs) {
+                            body.add("    {n.tys[x.n]} {field_name(fs[i], i)};\n")
+                        }
+                        if d.layout.packed { attrs = " __attribute__((packed))" }
+                        fix align = d.layout.align
+                        if align != none { attrs = "{attrs} __attribute__((aligned({align})))" }
+                    }
+                    Choice(_) if m.is_bare(id) -> {}
+                    Choice(vs) -> {
+                        body.add("    {tag_c(vs.len())} zm_tag;\n    union \{\n")
+                        loop (k, v) in vs.enumerate() {
+                            if v.fields.is_empty() { continue }
+                            fix ts = v.fields.map(fc(f) { f.ty })
+                            loop x in ts { inside.push(x) }
+                            body.add("        struct \{\n")
+                            loop (i, x) in m.by_align(ts) {
+                                body.add("            {n.tys[x.n]} {field_name(v.fields[i], i)};\n")
+                            }
+                            body.add("        } zm_v{k};\n")
+                        }
+                        body.add("    } zm_u;\n")
+                    }
+                }
+            }
+            _ -> {}
+        }
+        loop x in inside { self.value(x) }
+        fix written = match m.ty(t) {
+            Adt(id) -> !m.is_bare(id)
+            Opt(a) -> niche(m, a) == none
+            Tuple(_) | Res(..) | Range(_) | Array(..) | Cell(_) | List(_) | Map(..) | Set(_) -> true
+            _ -> false
+        }
+        if written {
+            self.forward.add("typedef struct {name} {name};\n")
+            self.defs.add("struct {name} \{\n{body.to_str()}}{attrs};\n")
+            fix (size, align) = m.layout(t)
+            self.defs.add("ZX_LAYOUT({name}, {size}, {align});\n")
+        }
+        self.done.add(t)
+    }
+}
+
+test "names" {
+    assert_eq(ident("Pair<int, str>"), ("Pair_int_str_", false))
+    assert_eq(ident("a_b1"), ("a_b1", true))
+    assert_eq(fnv(""), 0xcbf2_9ce4_8422_2325)
+    assert_eq(fnv("a"), 0xaf63_dc4c_8601_ec8c)
+    assert_eq(module_of("src/a/list.zex:3:4"), "list")
+    assert_eq((file_of("a:b.zex:3:4"), file_of(""), file_of("x:1")), ("a:b.zex", "", "x"))
+    assert_eq((int_c(IntK.U8), int_s(IntK.Int)), ("uint8_t", "i64"))
+}

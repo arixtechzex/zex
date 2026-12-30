@@ -1,0 +1,207 @@
+// The back end alone, for tests. Reads what `zex dump-zir [--release] <path>...` in Rust
+// writes.
+//
+//     back dump-zir <file>    prints it as `zex dump-zir --text` does
+//     back dump-c <file>      prints the C made from it as `zex dump-zir --c` does
+//     back dump-steps <file>  for a file written with `--steps`: runs each step on the state before
+//                             it and prints the result as `--steps --text` does
+//     back dump-all <file>    for a file written with `--steps`: runs all steps in a row from the
+//                             state `marked` on and prints the C as `dump-c` does
+
+import std.env
+import std.io
+import std.mem
+import std.proc
+
+import app.again
+import app.borrow
+import app.cgen
+import app.cgen.{Profile}
+import app.elab
+import app.inline
+import app.ir.{Module}
+import app.known
+import app.known_way
+import app.print
+import app.range
+import app.read
+import app.read.{Reader}
+import app.rights
+import app.sure
+import app.verify
+
+type Out = io.BufWriter<io.Stdout>
+
+fc main() {
+    fix args = env.args()
+    fix cmd = args.get(0) else ""
+    if args.len() != 2 || !["dump-zir", "dump-c", "dump-steps", "dump-all"].contains(cmd) {
+        eprint("usage: back dump-zir | dump-c | dump-steps | dump-all <file>")
+        proc.exit(2)
+    }
+    var out = io.BufWriter(io.stdout())
+    fix done = match cmd {
+        "dump-steps" -> steps(args[1], mut out)
+        "dump-all" -> all(args[1], mut out)
+        _ -> dump(args[1], cmd == "dump-c", mut out)
+    }
+    done else {
+        eprint("error: {err.message()}")
+        proc.exit(1)
+    }
+    out.flush() else proc.exit(1)
+    mem.drop(own out)
+}
+
+fc dump(path: str, c: bool, mut out: Out) ! {
+    var r = try Reader.open(path)
+    loop {
+        fix program = r.program() else { break }
+        try out.write_str("== {program}\n")
+        loop {
+            fix (name, there) = r.state() else { break }
+            try out.write_str("-- {name}\n")
+            if !there {
+                try out.write_str("failed\n")
+                continue
+            }
+            fix m = read.module(mut r)
+            if c {
+                try c_code(name, shared own m, mut out)
+            } else {
+                try out.write_str(print.module(m, true))
+            }
+        }
+    }
+}
+
+/// Runs the steps.
+fc steps(path: str, mut out: Out) ! {
+    var r = try Reader.open(path)
+    loop {
+        fix program = r.program() else { break }
+        try out.write_str("== {program}\n")
+        // The state `lower` built here, checked where the Rust compiler rejects its own.
+        var made = Module.new()
+        loop {
+            fix (name, there) = r.state() else { break }
+            if !there {
+                if name == "lower" { try said("verify", verify.check(made), mut out) }
+                continue
+            }
+            var m = read.module(mut r)
+            match name {
+                "raw" -> {
+                    if env.get("ZIR_TYPES") != none { try state(m, "raw", mut out) }
+                    try said("rights", rights.check(m), mut out)
+                }
+                "marked" -> {
+                    elab.elab(mut m)
+                    try state(m, "elab", mut out)
+                }
+                "elab" -> {
+                    inline.inline(mut m)
+                    try state(m, "inline", mut out)
+                }
+                "inline" -> {
+                    fix before = known_way.leave_out(mut m)
+                    try state(m, "known_way", mut out)
+                    try said("borrows", borrow_lines(borrow.check(mut m, false)), mut out)
+                    known_way.put_back(mut m, own before)
+                    again.again(mut m)
+                    try state(m, "lower", mut out)
+                    mem.swap(mut made, mut m)
+                }
+                "lower" -> {
+                    try said("verify", verify.check(m), mut out)
+                    if r.state_follows() {
+                        known.known(mut m)
+                        try state(m, "known", mut out)
+                    }
+                }
+                "known" -> {
+                    range.range(mut m)
+                    try state(m, "range", mut out)
+                }
+                "range" -> {
+                    sure.leave_out(mut m)
+                    try state(m, "release", mut out)
+                }
+                _ -> {}
+            }
+        }
+    }
+}
+
+/// Runs all steps, each on the result of the previous one: those of a debug build and its C, or, if
+/// the Rust compiler got to the state `release`, those of a release build and its C.
+fc all(path: str, mut out: Out) ! {
+    var r = try Reader.open(path)
+    loop {
+        fix program = r.program() else { break }
+        try out.write_str("== {program}\n")
+        var m = Module.new()
+        var release = false
+        var good = false
+        loop {
+            fix (name, there) = r.state() else { break }
+            if name == "release" { release = true }
+            if name == "lower" { good = there }
+            if !there { continue }
+            var x = read.module(mut r)
+            if name == "marked" { mem.swap(mut m, mut x) }
+        }
+        if !good {
+            try out.write_str("-- lower\nfailed\n")
+            continue
+        }
+        elab.elab(mut m)
+        inline.inline(mut m)
+        again.again(mut m)
+        if release {
+            known.known(mut m)
+            range.range(mut m)
+            sure.leave_out(mut m)
+        }
+        fix end = if release { "release" } else { "lower" }
+        try out.write_str("-- {end}\n")
+        try c_code(end, shared own m, mut out)
+    }
+}
+
+fc borrow_lines(own found: borrow.Found): [str] {
+    var out: [str] = []
+    loop e in found.wrong { out.push("wrong {e}") }
+    loop e in found.large { out.push("large {e}") }
+    loop (f, l, e) in found.at { out.push("at {f} {l} {e}") }
+    out
+}
+
+/// The messages of a check.
+fc said(name: str, lines: [str], mut out: Out) ! {
+    try out.write_str("-- {name}\n")
+    loop l in lines { try out.write_str("{l}\n") }
+}
+
+/// A state, including what `print` leaves out.
+fc state(m: Module, name: str, mut out: Out) ! { try out.write_str("-- {name}\n{print.state(m)}") }
+
+/// The C generated from a state, each file with its name and size in bytes. From `release` this is
+/// a release build, from `lower` a debug build.
+fc c_code(state: str, m: shared Module, mut out: Out) ! {
+    fix made = cgen.generate(m, if state == "release" { Profile.Release } else { Profile.Debug })
+    fix t = made.too_much
+    fix refused = if t != none {
+        "{t.at.lo}..{t.at.hi}: {t.what}\n{t.help}"
+    } else {
+        made.unsupported.join("\n")
+    }
+    if refused != "" {
+        try out.write_str("refused {refused.len()}\n{refused}")
+        return
+    }
+    loop f in made.files {
+        try out.write_str(">> {f.name} {f.text.len()}\n")
+        try out.write_str(f.text)
+    }
+}

@@ -1,0 +1,193 @@
+// What zex stores in `ZEX_HOME` for all projects, and how it recognizes a file without reading it.
+// Port of zex_build's `shared.rs` without the objects, which are in `objects.zex`, and of
+// `file_id`, `stat_of`, `read_hash` in its `lib.rs`.
+//
+// Nothing here can make a build fail: if something goes wrong, nothing is stored.
+
+import std.env
+import std.proc
+import std.text.{StrBuilder}
+
+import app.build
+import app.chars
+import app.paths
+import app.sys
+import app.trust
+
+/// Variables that tools only see on macOS (`target.tool_env`), and that affect what a C compiler
+/// reads or produces.
+pub const MAC_ENV: [str; 3] = ["SDKROOT", "DEVELOPER_DIR", "MACOSX_DEPLOYMENT_TARGET"]
+
+/// `cfg!(target_os = "macos")`
+pub fc on_macos(): bool { build.host_os() == "macos" }
+
+/// The variable's value, if it is set and not empty.
+pub fc set(name: str): str? {
+    fix v = env.get(name) else { return none }
+    if v == "" { none } else { v }
+}
+
+/// `home` in `Options::from_env` of zex_pkg.
+pub fc home(): str { set("ZEX_HOME") else paths.join(set("HOME") else "", ".zex") }
+
+// ------------------------------------------------------------------ hashes
+
+const FNV: u64 = 0xcbf2_9ce4_8422_2325
+
+/// The hash of the bytes starting at `from`, continuing from `h`.
+fc fnv_on(h: u64, b: bytes, from: int): u64 {
+    var x = h
+    loop i in from..b.len() { x = (x ^ b[i].to_u64()).wrapping_mul(0x0100_0000_01b3) }
+    x
+}
+
+pub fc fnv(b: bytes): u64 { fnv_on(FNV, b, 0) }
+
+/// The hashes of a text and of the text without its first byte, as 32 digits. Two different hashes,
+/// because 64 bits alone could collide.
+pub fc two(b: bytes): str { "{fnv(b):016x}{fnv_on(FNV, b, 1):016x}" }
+
+/// A hash that isn't safe against deliberate collisions: the objects and headers are the user's own
+/// files.
+pub fc hash(b: bytes): str {
+    fix dot = fnv(".".to_bytes())
+    "{fnv(b):016x}{fnv_on(dot, b, 0):016x}"
+}
+
+// --------------------------------------------------------- texts as Rust has them
+
+/// `{:?}` of a string; for a path or a variable (`os`) it also escapes `'`.
+pub fc quoted(s: str, os: bool = true): str {
+    var o = StrBuilder()
+    o.add("\"")
+    loop c in s.chars() {
+        if c == '\'' && !os { o.add_char(c) } else { o.add(chars.escape_debug(c)) }
+    }
+    o.add("\"")
+    o.to_str()
+}
+
+/// `String::from_utf8_lossy`
+pub fc lossy(b: bytes): str { proc.Output(code: 0, stdout: b, stderr: "".to_bytes()).stdout_str() }
+
+/// `str::lines().next()`, or empty if there is none.
+pub fc first_line(s: str): str {
+    fix end = s.find("\n") else { return s }
+    if end > 0 && s.slice(end - 1, end) == "\r" { s.slice(0, end - 1) } else { s.slice(0, end) }
+}
+
+// ----------------------------------------------------------- a file, known again
+
+/// Identifies a file, so that we notice if another build replaced it. Renaming the file doesn't
+/// change it.
+pub fc file_id(p: str): str? {
+    fix m = sys.metadata(p) else { return none }
+    if m.sec < 0 { return none }
+    "{m.ino} {m.size} {m.sec * 1_000_000_000 + m.nsec}"
+}
+
+/// What `stat_of` returns if a file cannot be recognized without reading it. Never equal to the
+/// result for a real file.
+pub const NOT_KNOWN: str = "-"
+
+/// The metadata used to tell that a file's contents are unchanged without reading them, like
+/// ccache does: device and inode, size, and the modification and inode change times in
+/// nanoseconds. Writing a file updates its inode change time, which nobody can set back. Both
+/// times must be more than 2 s in the past, because on a disk with one-second timestamps a file
+/// rewritten within the same second would look unchanged. Otherwise, or if it cannot be
+/// determined, this is `NOT_KNOWN`.
+pub fc stat_of(p: str): str {
+    fix m = sys.metadata(p) else { return NOT_KNOWN }
+    fix now = sys.now() / 1_000_000_000
+    if m.sec + 2 >= now || m.inode_sec + 2 >= now { return NOT_KNOWN }
+    "{m.dev}:{m.ino}:{m.size}:{m.sec}.{m.nsec:09}:{m.inode_sec}.{m.inode_nsec:09}"
+}
+
+/// A file as it was when read: the hash of its contents, and its metadata from before that
+/// (`stat_of`).
+pub type Seen: Copy {
+    pub hash: str
+    pub stat: str
+}
+
+pub fc read_hash(p: str): Seen? {
+    fix stat = stat_of(p)
+    fix b = sys.read(p) else { return none }
+    Seen(hash: hash(b), stat: stat)
+}
+
+/// Whether a file still has the contents with hash `seen.hash`. It isn't read if its metadata
+/// equals `seen.stat`, as for the headers recorded by the project's build cache.
+pub fc same_text(p: str, seen: Seen): bool {
+    if seen.stat != NOT_KNOWN && stat_of(p) == seen.stat { return true }
+    fix now = read_hash(p) else { return false }
+    now.hash == seen.hash
+}
+
+// ------------------------------------------------------------- `ZEX_HOME`
+
+/// The directory `name` in `home` for what zex shares between projects, if nobody else can write
+/// there (`trust.kept_dir`). If others can, this is reported once, and everything is built as if
+/// the directory did not exist.
+pub fc kept_dir(home: str, name: str): str? {
+    if !paths.is_absolute(home) {
+        // Without `HOME` the location would be relative, so nothing is stored.
+        fix h = set("ZEX_HOME")
+        fix why = if h != none {
+            "`ZEX_HOME` ({sys.shown(h)}) is not a full path"
+        } else {
+            "neither `HOME` nor `ZEX_HOME` is set"
+        }
+        warn_once("zex keeps nothing between builds: {why}")
+        return none
+    }
+    trust.kept_dir(home, name) else {
+        if err.why.is_security() {
+            fix at = trust.where_kept(err.at, home)
+            fix remedy = err.why.remedy(err.at, home)
+            warn_once("zex does not use what it keeps in {at}: {err.why.message()}; {remedy}")
+        }
+        return none
+    }
+}
+
+/// Whether `warn_once` has reported it.
+@thread_local static var SAID: bool = false
+
+/// Silences `warn_once` from now on, because a note about `target/` covers it.
+pub fc do_not_warn() {
+    // SAFETY: only this function and the next touch it
+    unsafe { SAID = true }
+}
+
+/// Reports, once per run of zex, that stored files are not used and what that costs (spec §39.2).
+fc warn_once(what: str) {
+    // SAFETY: only this function and the one before touch it
+    fix said = unsafe { SAID }
+    if said { return }
+    do_not_warn()
+    eprint("warning: {what}; until then every build compiles everything again")
+}
+
+/// The environment variables that affect what a C compiler reads or produces, with their values, as
+/// text for the keys of everything zex stores. Tools only get the variables in `target.tool_env`,
+/// and of those only the ones for macOS matter.
+pub fc env_text(): str {
+    var o = StrBuilder()
+    if on_macos() {
+        loop e in MAC_ENV {
+            fix v = env.get(e) else { continue }
+            o.add("{e}={quoted(v)}\n")
+        }
+    }
+    o.to_str()
+}
+
+test "hashes and texts" {
+    assert_eq(hash("".to_bytes()), "cbf29ce484222325af63a34c86018bb1")
+    assert_eq(two("a".to_bytes()), "af63dc4c8601ec8ccbf29ce484222325")
+    assert_eq(quoted("a'b\"\n"), "\"a\\'b\\\"\\n\"")
+    assert_eq(quoted("a'b", false), "\"a'b\"")
+    assert_eq(first_line("a\r\nb"), "a")
+    assert_eq(first_line(""), "")
+}

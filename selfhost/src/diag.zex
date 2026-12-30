@@ -1,0 +1,227 @@
+// Diagnostics and their rendering (spec §39.4).
+
+import std.text.{StrBuilder}
+
+import base.lists
+
+import app.chars
+import app.codes
+import app.limits
+import app.span.{SourceFile, SourceMap, Span}
+
+pub type Severity {
+    | Error
+    | Warning
+}
+
+pub type Diagnostic {
+    pub code: str
+    pub severity: Severity
+    pub span: Span
+    /// Text printed next to the `^^^` marker.
+    pub label: str
+    pub help: str? = none
+    /// Extra `= note:` lines.
+    pub notes: [str] = []
+
+    pub fc with_help(own self, help: str): Diagnostic {
+        var d = own self
+        d.help = help
+        d
+    }
+
+    pub fc with_note(own self, note: str): Diagnostic {
+        var d = own self
+        d.notes.push(note)
+        d
+    }
+
+    pub fc is_error(self): bool { self.severity == Severity.Error }
+
+    /// Renders in the format of spec §39.4. Of a very long line, only the part around the location
+    /// is shown.
+    pub fc render(self, sm: SourceMap): str { self.render_at(sm.file(self.span.file)) }
+
+    /// The same, given the file it is in. Callers that hold the source map as a handle get the file
+    /// from that.
+    pub fc render_at(self, file: shared SourceFile): str {
+        fix kind = match self.severity {
+            Error -> "error"
+            Warning -> "warning"
+        }
+        fix title = codes.title(self.code)
+        fix (line, col) = file.line_col(self.span.lo)
+        fix num = "{line}"
+        fix pad = " ".repeat(num.len())
+        var out = StrBuilder()
+        out.add("{kind}[{self.code}]: {title}\n")
+        fix name = plain(file.name).replace("\n", "\u{fffd}")
+        out.add("{pad}--> {name}:{line}:{col}\n")
+        out.add("{pad} |\n")
+        fix text = file.line_text(line)
+        // For a long line, only the part around the location.
+        fix n = file.line_chars(line)
+        fix long = n > limits.SHOWN_LINE
+        fix from = if long { (col - 1 - limits.SHOWN_LINE / 2).max(0) } else { 0 }
+        fix shown = if long { around(text, self.span.lo - file.line_start(line)) } else { text }
+        out.add("{num} | {plain(shown)}\n")
+        // Marker width: characters of the span on this line, at least 1.
+        fix (end_line, end_col) = file.line_col(self.span.hi)
+        var wide = if end_line == line { end_col - col } else { n + 1 - col }
+        wide = wide.max(1)
+        if long { wide = wide.min((from + limits.SHOWN_LINE + 1 - col).max(1)) }
+        fix marker = "{" ".repeat(col - 1 - from)}{"^".repeat(wide)}"
+        if self.label.is_empty() {
+            out.add("{pad} | {marker}\n")
+        } else {
+            out.add("{pad} | {marker} {plain(clip(self.label))}\n")
+        }
+        loop note in self.notes { out.add("{pad} = note: {plain(clip(note))}\n") }
+        fix help = self.help
+        if help != none { out.add("{pad} = help: {plain(clip(help))}\n") }
+        out.to_str()
+    }
+}
+
+/// The visible part of a long line: starts half of `SHOWN_LINE` characters before byte `lo`.
+fc around(text: str, lo: int): str {
+    fix b = text.to_bytes()
+    fix at = lo.max(0)
+    // `lo` is at the start of a character, or past the end of the line.
+    var start = if at <= b.len() { at } else { b.len() }
+    loop _ in 0..limits.SHOWN_LINE / 2 {
+        if start == 0 { break }
+        start = chars.before(b, start)
+    }
+    var end = start
+    loop _ in 0..limits.SHOWN_LINE {
+        if end >= b.len() { break }
+        end += chars.width(chars.char_at(b, end))
+    }
+    text.slice(start, end)
+}
+
+/// The message, cut off if it is too long to read.
+fc clip(s: str): str {
+    // If it is short enough in bytes, it is in characters too.
+    if s.len() <= limits.SHOWN_TEXT { return s }
+    fix b = s.to_bytes()
+    var i = 0
+    loop _ in 0..limits.SHOWN_TEXT {
+        if i >= b.len() { return s }
+        i += chars.width(chars.char_at(b, i))
+    }
+    if i >= b.len() { s } else { "{s.slice(0, i)}..." }
+}
+
+/// The text with one visible character in place of each one that moves the cursor, controls the
+/// terminal or changes the direction of the text around it, so that a package's file cannot
+/// overwrite the messages. A tab becomes a space.
+pub fc plain(s: str): str {
+    var out = StrBuilder.with_capacity(s.len())
+    loop c in s.chars() {
+        if c == '\t' {
+            out.add_char(' ')
+        } else if c != '\n' && (chars.is_control(c) || turns(c.to_int())) {
+            out.add_char('\u{fffd}')
+        } else {
+            out.add_char(c)
+        }
+    }
+    out.to_str()
+}
+
+/// Whether it changes the direction of the characters around it.
+fc turns(n: int): bool {
+    n == 0x61C || n == 0x200E || n == 0x200F || (n >= 0x202A && n <= 0x202E) ||
+        (n >= 0x2066 && n <= 0x2069)
+}
+
+pub fc an_error(code: str, span: Span, label: str): Diagnostic {
+    Diagnostic(code: code, severity: Severity.Error, span: span, label: label)
+}
+
+pub fc a_warning(code: str, span: Span, label: str): Diagnostic {
+    Diagnostic(code: code, severity: Severity.Warning, span: span, label: label)
+}
+
+pub fc no_diags(): Diags { Diags() }
+
+/// Collects the diagnostics of a phase, up to `limits.DIAGNOSTICS`.
+pub type Diags {
+    /// Only for reading: `has_errors` uses the count below, which would not notice a change from
+    /// outside.
+    pub list: [Diagnostic] = []
+    /// How many of `list` are errors.
+    errors: int = 0
+    /// The number of errors that are not in `list`.
+    pub more: int = 0
+
+    pub fc push(mut self, own d: Diagnostic) {
+        fix wrong = d.is_error()
+        fix same = if wrong { self.errors } else { self.list.len() - self.errors }
+        if same >= limits.DIAGNOSTICS {
+            if wrong { self.more += 1 }
+            return
+        }
+        if wrong { self.errors += 1 }
+        self.list.push(own d)
+    }
+
+    pub fc error(mut self, code: str, span: Span, label: str) {
+        self.push(an_error(code, span, label))
+    }
+
+    pub fc warning(mut self, code: str, span: Span, label: str) {
+        self.push(a_warning(code, span, label))
+    }
+
+    /// An error with a help line.
+    pub fc error_help(mut self, code: str, span: Span, label: str, help: str) {
+        self.push(an_error(code, span, label).with_help(help))
+    }
+
+    /// Keeps only those for which `f` holds.
+    pub fc retain(mut self, f: fc(Diagnostic): bool) {
+        lists.keep(mut self.list, f)
+        self.errors = 0
+        loop d in self.list { if d.is_error() { self.errors += 1 } }
+    }
+
+    /// Modifies the labels of everything reported after the first `n`.
+    pub fc change_labels(mut self, n: int, f: fc(str): str) {
+        loop i in n..self.list.len() { self.list[i].label = f(self.list[i].label) }
+    }
+
+    /// Drops everything reported after the first `n`.
+    pub fc truncate(mut self, n: int) {
+        loop self.list.len() > n {
+            fix d = self.list.pop() else { return }
+            if d.is_error() { self.errors -= 1 }
+        }
+    }
+
+    pub fc has_errors(self): bool { self.errors > 0 }
+
+    /// Whether an error was reported after the first `n`.
+    pub fc error_after(self, n: int): bool {
+        loop i in n..self.list.len() {
+            if self.list[i].is_error() { return true }
+        }
+        false
+    }
+
+    pub fc said(self, code: str): bool {
+        loop d in self.list {
+            if d.code == code { return true }
+        }
+        false
+    }
+
+    /// Adds the diagnostics of another phase.
+    pub fc extend(mut self, own o: Diags) {
+        fix Diags(list, _, more) = own o
+        loop d in own list { self.push(own d) }
+        self.more += more
+    }
+}

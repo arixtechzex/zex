@@ -1,0 +1,1534 @@
+// The ZIR data structures.
+//
+// A `Module` holds monomorphic types, interfaces with their vtables, globals and functions. A
+// function is a graph of basic blocks over typed locals; every block ends in one terminator.
+// Everything implicit in the source is explicit here: drops, drop flags, overflow, index and
+// `where` checks, wrapping into `T?`/`T!`, `defer`, reference counting, boxing of recursive
+// fields.
+//
+// What is `Copy`, what moves and what is `shared`:
+//
+//  1. `Module`, `Func`, `Block` and the declarations that hold lists (`IfaceDef`, `Vtable`,
+//     `CFunc`, `Known`) move and have a single owner. Lowering fills them, passes update them
+//     in place: `m.funcs[f].blocks[b].stmts.push(s)`, `m.funcs[f].blocks[b].term = t`,
+//     `m.funcs[f].locals[l].kind = k`.
+//  2. The contents of a block are plain values: `Stmt`, `Terminator`, `Rvalue`, `Operand`,
+//     `Place`, `Const` and everything below them are `Copy`. A pass reads one out (`fix s =
+//     m.funcs[f].blocks[b].stmts[i]`), can then mutate the module freely, and stores a
+//     replacement. Edits build a new value (`map_operands`, `map_successors`, `p.plus(proj)`),
+//     so a change is never visible through another copy.
+//  3. Lists inside those values are therefore immutable and sit behind a handle: `shared
+//     [Operand]`, `shared [TyId]`, `Projs`. Copying one bumps a refcount instead of allocating.
+//     `Projs` allocates nothing when empty, which is the common case.
+//  4. `Ty` is `Copy` for the same reason and is used as a key. Equality is structural; the
+//     identity of the handles is irrelevant.
+//  5. `AdtDef`, `VariantDef`, `FieldDef`, `Global` and `LocalDecl` are `Copy`: small, and often
+//     read while the module is being changed. Their lists are handles too, so the fields of a
+//     type, which are only known after the type exists, are set in one go: `m.adts[a].kind =
+//     AdtKind.Record(fs: shared own fields)`.
+//  6. A variant with more than one optional field keeps them in a separate record (`Call`,
+//     `Drop`): a pattern like `Call(.., target, unwind)` would only match when both are
+//     present.
+//  7. Cached facts about types (`Known`) live in `Cell`s, so queries only need `self`.
+
+import base.wide.{Wide}
+
+import app.layout
+import app.layout.{Extent}
+import app.limits
+import app.limits.{Span}
+
+/// Integer types: `zex_check.types.IntK`.
+pub type IntK {
+    | Int
+    | I8
+    | I16
+    | I32
+    | I64
+    | U8
+    | U16
+    | U32
+    | U64
+    | Isize
+    | Usize
+
+    pub fc name(self): str {
+        match self {
+            Int -> "int"
+            I8 -> "i8"
+            I16 -> "i16"
+            I32 -> "i32"
+            I64 -> "i64"
+            U8 -> "u8"
+            U16 -> "u16"
+            U32 -> "u32"
+            U64 -> "u64"
+            Isize -> "isize"
+            Usize -> "usize"
+        }
+    }
+
+    pub fc bits(self): int {
+        match self {
+            I8 | U8 -> 8
+            I16 | U16 -> 16
+            I32 | U32 -> 32
+            Int | I64 | U64 | Isize | Usize -> 64
+        }
+    }
+
+    pub fc signed(self): bool {
+        match self {
+            Int | I8 | I16 | I32 | I64 | Isize -> true
+            U8 | U16 | U32 | U64 | Usize -> false
+        }
+    }
+}
+
+/// Layout attributes of a type: `@repr`, `@packed` and `@align` (spec §25.1). Mirrors
+/// `zex_check.program.Layout`.
+pub type Layout: Copy {
+    /// `@repr(c)`: declaration order, C padding.
+    pub c: bool = false
+    /// `@repr(u8)` and friends: the integer type of a choice that carries no data.
+    pub int: IntK? = none
+    pub packed: bool = false
+    pub align: int? = none
+}
+
+pub type TyId: Copy, Ord {
+    pub n: int
+    pub fc compare(self, o: TyId): int { self.n - o.n }
+    pub fc show(self): str { "t{self.n}" }
+}
+
+pub type AdtId: Copy, Ord {
+    pub n: int
+    pub fc compare(self, o: AdtId): int { self.n - o.n }
+    pub fc show(self): str { "adt{self.n}" }
+}
+
+pub type IfaceId: Copy, Ord {
+    pub n: int
+    pub fc compare(self, o: IfaceId): int { self.n - o.n }
+    pub fc show(self): str { "iface{self.n}" }
+}
+
+pub type VtableId: Copy, Ord {
+    pub n: int
+    pub fc compare(self, o: VtableId): int { self.n - o.n }
+    pub fc show(self): str { "vt{self.n}" }
+}
+
+pub type FuncId: Copy, Ord {
+    pub n: int
+    pub fc compare(self, o: FuncId): int { self.n - o.n }
+    pub fc show(self): str { "fn{self.n}" }
+}
+
+pub type GlobalId: Copy, Ord {
+    pub n: int
+    pub fc compare(self, o: GlobalId): int { self.n - o.n }
+    pub fc show(self): str { "g{self.n}" }
+}
+
+pub type CFuncId: Copy, Ord {
+    pub n: int
+    pub fc compare(self, o: CFuncId): int { self.n - o.n }
+    pub fc show(self): str { "c{self.n}" }
+}
+
+pub type LocalId: Copy, Ord {
+    pub n: int
+    pub fc compare(self, o: LocalId): int { self.n - o.n }
+    pub fc show(self): str { "_{self.n}" }
+}
+
+pub type BlockId: Copy, Ord {
+    pub n: int
+    pub fc compare(self, o: BlockId): int { self.n - o.n }
+    pub fc show(self): str { "bb{self.n}" }
+}
+
+/// How a sequence or lent item is passed to the body (spec §18).
+pub type ItemMode {
+    | Read
+    | Mut
+    | Own
+}
+
+/// An immutable list of types.
+pub type Tys = shared [TyId]
+
+/// A monomorphic type.
+pub type Ty: Copy {
+    | Void
+    | Never
+    | Bool
+    | Char
+    | Int(k: IntK)
+    | F32
+    | F64
+    | Str
+    | Bytes
+    | Duration
+    | Size
+    | Tuple(ts: Tys)
+    /// A record or choice instance.
+    | Adt(a: AdtId)
+    /// `T?`: variant 0 is `none`, variant 1 is `some` with one field.
+    | Opt(t: TyId)
+    /// `T ! E`: variant 0 is `ok`, variant 1 is `err`, one field each.
+    | Res(t: TyId, e: TyId)
+    | List(t: TyId)
+    | Map(k: TyId, v: TyId)
+    | Set(t: TyId)
+    /// `{lo, hi, inclusive}`.
+    | Range(t: TyId)
+    | Array(t: TyId, n: int)
+    /// Pointer to a block `{strong, weak, T}`.
+    | Shared(t: TyId)
+    | Weak(t: TyId)
+    | Cell(t: TyId)
+    /// A borrow: `&T` or `&mut T`. Never owns.
+    | Ptr(t: TyId, m: bool)
+    /// `*T`: a raw pointer (spec §22.2). Freely copied, may be null.
+    | Raw(t: TyId)
+    /// An owning pointer to a heap value (recursive fields, `dyn` data).
+    | Box(t: TyId)
+    /// A function value `{code, env, drop_env}`, with the parameters as passed and the result.
+    /// Dropping it drops the environment if it is owned (`own fn`).
+    | Fn(ps: Tys, r: TyId)
+    /// A bare code pointer (callbacks, thunks).
+    | FnPtr(ps: Tys, r: TyId)
+    /// `extern fn`: a pointer to a C function. Parameters go by value.
+    | CFn(ps: Tys, r: TyId)
+    /// An interface value: fat pointer `{data: box, vtable}`.
+    | Dyn(i: IfaceId)
+    /// `Seq<T>`: `{code, env}`, a borrowing function value of type `fn(fn(item) ->
+    /// i32) -> i32`. Owns nothing; the environment lives in the frame that created
+    /// it.
+    | Seq(t: TyId, m: ItemMode)
+}
+
+pub type FieldDef: Copy {
+    pub name: str
+    pub ty: TyId
+}
+
+pub type Fields = shared [FieldDef]
+
+pub type VariantDef: Copy {
+    pub name: str
+    /// The integer value of the tag (`Kind.to_int`).
+    pub value: Wide
+    pub fields: Fields
+}
+
+pub type AdtKind: Copy {
+    | Record(fs: Fields)
+    | Choice(vs: shared [VariantDef])
+
+    /// The types of all fields, variant by variant.
+    pub fc parts(self): [TyId] {
+        var out: [TyId] = []
+        match self {
+            Record(fs) -> { loop f in fs.each() { out.push(f.ty) } }
+            Choice(vs) -> { loop v in vs.each() { loop f in v.fields.each() { out.push(f.ty) } } }
+        }
+        out
+    }
+}
+
+pub type AdtDef: Copy {
+    /// Display name with type arguments: `Pair<int, str>`.
+    pub name: str
+    pub kind: AdtKind
+    /// `@repr`, `@packed` and `@align` (spec §25.1).
+    pub layout: Layout
+    /// The user's `drop` method (spec §17), run before the fields are dropped.
+    pub user_drop: FuncId?
+    /// The type defines its own `clone` (spec §8) and every copy goes through it, so its values
+    /// have an owner just like those of a type with `drop`.
+    pub own_clone: bool
+    /// Declared in `lib/`.
+    pub lib: bool
+    /// A `view type` (spec §19), i.e. one that may contain other views.
+    pub view: bool
+}
+
+pub type IfaceMethod: Copy {
+    pub name: str
+    /// Parameters as passed, after the receiver.
+    pub params: Tys
+    pub ret: TyId
+    /// How the receiver is passed: `Read`/`Mut` is a pointer to the data, `Own` is the interface
+    /// value itself, consumed by the method.
+    pub recv: ItemMode
+    /// Not a method but an upcast: the same data as a value of an interface this one
+    /// extends. Takes the value or a pointer to it; the result owns or borrows the data
+    /// accordingly.
+    pub up: bool
+}
+
+pub type IfaceDef {
+    pub name: str
+    pub methods: [IfaceMethod]
+}
+
+/// The method table of one concrete type for one interface.
+pub type Vtable {
+    pub iface: IfaceId
+    pub ty: TyId
+    /// Shims in `IfaceDef.methods` order. Each takes the data as `&T`/`&mut T`, followed by the
+    /// method's other parameters.
+    pub methods: [FuncId]
+    /// Drops the data and frees its block.
+    pub free: FuncId
+}
+
+pub type Global: Copy {
+    pub name: str
+    pub ty: TyId
+    /// `static var`: values can be moved out and stored back.
+    pub mutable: bool
+    /// One instance per thread.
+    pub per_thread: bool
+    /// `@align(n)`.
+    pub align: int?
+    /// Constant initial value; `none` means `static$init` stores it.
+    pub data: Data?
+    /// Declared in `lib/`.
+    pub lib: bool
+}
+
+/// A value laid out in the binary itself.
+pub type Data: Copy {
+    | One(c: Const)
+    /// The elements of a fixed array.
+    | Many(ds: shared [Data])
+    /// The same value in every element of a fixed array.
+    | Repeat(d: shared Data)
+    /// The parts of a record, tuple, range or empty collection.
+    | Fields(ds: shared [Data])
+    /// A variant and its fields.
+    | Variant(v: int, ds: shared [Data])
+    | Opt(d: (shared Data)?)
+    /// A raw pointer with this address.
+    | Addr(a: u64)
+
+    /// Dereferences a `shared Data` handle: `d.it()`.
+    pub fc it(self): Data { self }
+
+    /// Whether the value is all zero bytes.
+    pub fc is_zero(self): bool {
+        match self {
+            One(c) -> match c {
+                Int(v, _) -> v.is_zero()
+                Bool(b) -> !b
+                Char(x) -> x == '\0'
+                // `-0.0` has its sign bit set.
+                Float(x, _) -> x == 0.0 && 1.0 / x > 0.0
+                Duration(n) | Size(n) -> n == 0
+                Void | Str(_) | Bytes(_) | Func(_) | CFunc(_) | CStr(_) -> false
+            }
+            Addr(a) -> a == 0
+            Opt(none) -> true
+            Opt(_) -> false
+            Many(ds) | Fields(ds) -> ds.each().all(fc(d) { d.is_zero() })
+            Repeat(d) -> d.is_zero()
+            Variant(..) -> false
+        }
+    }
+}
+
+pub type LocalKind {
+    /// `_0`, the return value.
+    | Ret
+    /// Owns its value: dropped or moved exactly once on every path.
+    | Owner
+    /// Never dropped: borrows, plain copies, parameters passed by borrow.
+    | Plain
+    /// A drop flag.
+    | Flag
+}
+
+pub type LocalDecl: Copy {
+    pub ty: TyId
+    pub kind: LocalKind
+    pub name: str?
+}
+
+pub type Proj: Copy {
+    /// Field of a record, tuple, or of the current variant after `Variant`.
+    | Field(i: int)
+    /// View the value as variant `n` of a choice, `T?` or `T!`.
+    | Variant(v: int)
+    /// Element `local` (an `int` already bounds-checked).
+    | Index(l: LocalId)
+    /// Element at a constant index (arrays, tuples).
+    | ConstIndex(k: int)
+    /// Dereference of a `&T`, `&mut T`, `*T`, `box T`, `shared T` or `Cell<T>`.
+    | Deref
+
+    /// For diagnostics.
+    fc show(self): str {
+        match self {
+            Field(i) -> "Field({i})"
+            Variant(v) -> "Variant({v})"
+            Index(l) -> "Index(LocalId({l.n}))"
+            ConstIndex(k) -> "ConstIndex({k})"
+            Deref -> "Deref"
+        }
+    }
+}
+
+/// The projection from a place's root. `Vec<Proj>` in Rust.
+pub type Projs: Copy {
+    /// `none` for an empty projection, never an empty list, so that `==` works.
+    list: (shared [Proj])? = none
+
+    pub fc of(own ps: [Proj]): Projs {
+        if ps.is_empty() { Projs() } else { Projs(list: shared own ps) }
+    }
+
+    pub fc len(self): int {
+        fix ps = self.list else { return 0 }
+        ps.len()
+    }
+
+    pub fc is_empty(self): bool { self.list == none }
+
+    pub fc get(self, i: int): Proj? {
+        fix ps = self.list else { return none }
+        ps.get(i)
+    }
+
+    pub fc last(self): Proj? { self.get(self.len() - 1) }
+
+    pub fc each(self): Seq<Proj> {
+        fix ps = self.list
+        if ps != none { loop p in ps.each() { yield p } }
+    }
+
+    /// Appends one step.
+    pub fc plus(self, p: Proj): Projs {
+        var out: [Proj] = []
+        loop x in self.each() { out.push(x) }
+        out.push(p)
+        Projs.of(own out)
+    }
+
+    /// The first `n` steps.
+    pub fc first(self, n: int): Projs {
+        if n >= self.len() { return self }
+        var out: [Proj] = []
+        loop i in 0..n { out.push(self.get(i) else break) }
+        Projs.of(own out)
+    }
+}
+
+pub type Root: Copy {
+    | Local(l: LocalId)
+    | Global(g: GlobalId)
+}
+
+pub type Place: Copy {
+    pub root: Root
+    pub proj: Projs
+
+    pub fc local(l: LocalId): Place { Place(root: Root.Local(l: l), proj: Projs()) }
+
+    /// `with` in the Rust version.
+    pub fc plus(self, p: Proj): Place { Place(root: self.root, proj: self.proj.plus(p)) }
+
+    pub fc field(self, i: int): Place { self.plus(Proj.Field(i: i)) }
+
+    pub fc deref(self): Place { self.plus(Proj.Deref) }
+
+    pub fc as_local(self): LocalId? {
+        match self.root {
+            Local(l) if self.proj.is_empty() -> l
+            _ -> none
+        }
+    }
+
+    pub fc root_local(self): LocalId? {
+        match self.root {
+            Local(l) -> l
+            Global(_) -> none
+        }
+    }
+}
+
+pub type Const: Copy {
+    | Void
+    | Bool(b: bool)
+    | Char(c: char)
+    | Int(v: Wide, k: IntK)
+    /// `single` marks an `f32`.
+    | Float(x: f64, single: bool)
+    | Str(s: str)
+    | Bytes(b: bytes)
+    /// Nanoseconds.
+    | Duration(n: int)
+    /// Bytes.
+    | Size(n: int)
+    /// The code of a function, as a `FnPtr`.
+    | Func(f: FuncId)
+    /// The address of a C function, as a `CFn`.
+    | CFunc(c: CFuncId)
+    /// The address of a NUL-terminated string, as a `Raw`.
+    | CStr(s: str)
+}
+
+pub type Operand: Copy {
+    /// A bitwise copy. If the type needs dropping, only into a `Plain` local.
+    | Copy(p: Place)
+    /// Transfer of ownership; the place is uninitialized afterwards.
+    | Move(p: Place)
+    | Const(c: Const, t: TyId)
+}
+
+pub type BinOp {
+    | Add
+    | Sub
+    | Mul
+    | Div
+    | Rem
+    | BitAnd
+    | BitOr
+    | BitXor
+    | Shl
+    | Shr
+    | Eq
+    | Ne
+    | Lt
+    | Le
+    | Gt
+    | Ge
+
+    pub fc name(self): str {
+        match self {
+            Add -> "add"
+            Sub -> "sub"
+            Mul -> "mul"
+            Div -> "div"
+            Rem -> "rem"
+            BitAnd -> "and"
+            BitOr -> "or"
+            BitXor -> "xor"
+            Shl -> "shl"
+            Shr -> "shr"
+            Eq -> "eq"
+            Ne -> "ne"
+            Lt -> "lt"
+            Le -> "le"
+            Gt -> "gt"
+            Ge -> "ge"
+        }
+    }
+
+    pub fc is_cmp(self): bool {
+        match self {
+            Eq | Ne | Lt | Le | Gt | Ge -> true
+            Add | Sub | Mul | Div | Rem | BitAnd | BitOr | BitXor | Shl | Shr -> false
+        }
+    }
+}
+
+pub type UnOp {
+    | Neg
+    | Not
+    | BitNot
+}
+
+pub type AggKind: Copy {
+    | Tuple
+    /// A record, or variant `n` of a choice.
+    | Adt(a: AdtId, v: int?)
+    /// `none` (no operands) or `some(x)` of `T?`.
+    | Opt
+    /// `ok(x)` (false) or `err(e)` (true) of `T!`.
+    | Res(err: bool)
+    | Range
+    | Array
+    /// A library collection, built from its fields.
+    | Coll
+}
+
+pub type Rvalue: Copy {
+    | Use(o: Operand)
+    /// A copy with its reference counts bumped (`str`, `bytes`, `shared`, `weak`, and anything
+    /// containing them).
+    | Retain(p: Place)
+    /// `&place` or `&mut place`.
+    | Ref(p: Place, m: bool)
+    /// Cannot overflow: floats, bitwise operations, scalar comparisons.
+    | BinOp(op: BinOp, a: Operand, b: Operand)
+    /// Integer `+ - *`: a `(T, bool)` pair, the flag set on overflow.
+    | CheckedBinOp(op: BinOp, a: Operand, b: Operand)
+    | UnOp(op: UnOp, a: Operand)
+    /// Infallible numeric conversion; any check has already been emitted.
+    | Cast(o: Operand, t: TyId)
+    | Aggregate(k: AggKind, os: shared [Operand])
+    /// The variant index of a choice, `T?` or `T!`.
+    | Discriminant(p: Place)
+    /// Length of a list, array, string (bytes), map or set.
+    | Len(p: Place)
+    /// Moves a value into a heap block (the first operand, from `block.new`), which becomes a box.
+    /// Only calls allocate in ZIR.
+    | BoxNew(a: Operand, b: Operand)
+    /// An interface value from a boxed concrete value.
+    | MakeDyn(o: Operand, v: VtableId)
+    /// Whether an interface value's concrete type is the one of this vtable.
+    | DynIs(p: Place, v: VtableId)
+    /// Pointer to an interface value's data, whose concrete type is the one of this vtable.
+    | DynData(p: Place, v: VtableId)
+    /// A function value: code (an `FnPtr` taking `&Env` first) and environment (`&Env` borrowed
+    /// from the frame, or `box Env` if `owned`). A plain named function has no environment; the
+    /// slot points to an empty static string instead.
+    | MakeFn(a: Operand, b: Operand, owned: bool)
+    /// The same for a `shared T`: both counts start at 1, then the value.
+    | SharedNew(a: Operand, b: Operand)
+
+    /// Applies `f` to each operand in order. `operands_mut` in Rust.
+    pub fc map_operands(self, f: fc(Operand): Operand): Rvalue {
+        match self {
+            Use(o) -> Rvalue.Use(o: f(o))
+            UnOp(op, a) -> Rvalue.UnOp(op: op, a: f(a))
+            Cast(o, t) -> Rvalue.Cast(o: f(o), t: t)
+            MakeDyn(o, v) -> Rvalue.MakeDyn(o: f(o), v: v)
+            BinOp(op, a, b) -> {
+                fix x = f(a)
+                Rvalue.BinOp(op: op, a: x, b: f(b))
+            }
+            CheckedBinOp(op, a, b) -> {
+                fix x = f(a)
+                Rvalue.CheckedBinOp(op: op, a: x, b: f(b))
+            }
+            MakeFn(a, b, owned) -> {
+                fix x = f(a)
+                Rvalue.MakeFn(a: x, b: f(b), owned: owned)
+            }
+            BoxNew(a, b) -> {
+                fix x = f(a)
+                Rvalue.BoxNew(a: x, b: f(b))
+            }
+            SharedNew(a, b) -> {
+                fix x = f(a)
+                Rvalue.SharedNew(a: x, b: f(b))
+            }
+            Aggregate(k, os) -> Rvalue.Aggregate(k: k, os: shared os.map(f))
+            Retain(_) | Ref(..) | Discriminant(_) | Len(_) | DynIs(..) | DynData(..) -> self
+        }
+    }
+}
+
+pub type Stmt: Copy {
+    | Assign(p: Place, r: Rvalue)
+    /// Ends the life of an owner whose parts were all moved or dropped individually (`match own`).
+    /// Nothing is dropped.
+    | Forget(l: LocalId)
+    /// Marks a local as initialized by code outlined into a body function, which stored it through
+    /// a pointer.
+    | Init(l: LocalId)
+    /// No-op: the code that follows belongs to this line of `Module.files[file]`.
+    | Line(file: int, n: int)
+}
+
+pub type Callee: Copy {
+    | Func(f: FuncId)
+    /// A C function. Arguments go by value; never panics.
+    | C(c: CFuncId)
+    /// Calls an `extern fn` value, passed as the first argument.
+    | CValue
+    /// A runtime operation, named `Type.method`.
+    | Intrinsic(name: str, ts: Tys)
+    /// Calls a function value (`Fn` or `Seq`), passed as the first argument.
+    | Value
+    /// The same, but the code is statically known to be this function: a closure literal or a
+    /// thunk.
+    | Known(f: FuncId)
+    /// An interface method; the first argument is `&dyn`/`&mut dyn`.
+    | Virtual(i: IfaceId, k: int)
+}
+
+/// The fields of `Terminator.Call`.
+pub type CallTerm: Copy {
+    pub callee: Callee
+    pub args: shared [Operand]
+    pub dest: Place
+    /// `none` if the call never returns (type `never`).
+    pub target: BlockId?
+    /// Where cleanup continues if the call panics; `none` if this frame has nothing to clean
+    /// up.
+    pub unwind: BlockId?
+}
+
+/// The fields of `Terminator.Drop`.
+pub type DropTerm: Copy {
+    pub place: Place
+    pub flag: LocalId?
+    pub target: BlockId
+    pub unwind: BlockId?
+}
+
+/// The fields of `Terminator.Panic`.
+pub type PanicTerm: Copy {
+    pub msg: Operand
+    pub loc: str
+    /// `lib/` guarantees this cannot happen (`@no_overflow`). Debug builds check
+    /// anyway.
+    pub never_said: bool
+    pub unwind: BlockId?
+}
+
+pub type Terminator: Copy {
+    | Goto(b: BlockId)
+    /// `c` is a `bool` operand.
+    | Branch(c: Operand, a: BlockId, b: BlockId)
+    /// Jump table on an integer: `(value, target)` cases, then the default.
+    | Switch(v: Operand, cases: shared [(Wide, BlockId)], other: BlockId)
+    | Call(c: CallTerm)
+    /// Drops the value at `place`: the user's `drop`, then the parts. With a flag, only if the flag
+    /// is set; the flag is cleared first so that a panic inside the drop does not drop the value
+    /// again.
+    | Drop(d: DropTerm)
+    | Return
+    /// Starts a panic with a `str` message and a source location.
+    | Panic(p: PanicTerm)
+    /// Ends a cleanup block; unwinding continues in the caller.
+    | Resume
+    | Unreachable
+
+    /// Applies `f` to each operand in order. `operands_mut` in Rust.
+    pub fc map_operands(self, f: fc(Operand): Operand): Terminator {
+        match self {
+            Branch(c, a, b) -> Terminator.Branch(c: f(c), a: a, b: b)
+            Switch(v, cases, other) -> Terminator.Switch(v: f(v), cases: cases, other: other)
+            Call(c) -> {
+                var t = c
+                t.args = shared c.args.map(f)
+                Terminator.Call(c: t)
+            }
+            Panic(p) -> {
+                var t = p
+                t.msg = f(p.msg)
+                Terminator.Panic(p: t)
+            }
+            Goto(_) | Drop(_) | Return | Resume | Unreachable -> self
+        }
+    }
+
+    pub fc successors(self): [BlockId] {
+        var out: [BlockId] = []
+        match self {
+            Goto(b) -> out.push(b)
+            Branch(_, a, b) -> {
+                out.push(a)
+                out.push(b)
+            }
+            Switch(_, cases, other) -> {
+                loop (_, b) in cases.each() { out.push(b) }
+                out.push(other)
+            }
+            Call(c) -> {
+                add_to(mut out, c.target)
+                add_to(mut out, c.unwind)
+            }
+            Drop(d) -> {
+                out.push(d.target)
+                add_to(mut out, d.unwind)
+            }
+            Panic(p) -> add_to(mut out, p.unwind)
+            Return | Resume | Unreachable -> {}
+        }
+        out
+    }
+
+    /// Applies `f` to each successor block, in the order of `successors`. `successors_mut` in
+    /// Rust.
+    pub fc map_successors(self, f: fc(BlockId): BlockId): Terminator {
+        match self {
+            Goto(b) -> Terminator.Goto(b: f(b))
+            Branch(c, a, b) -> {
+                fix x = f(a)
+                Terminator.Branch(c: c, a: x, b: f(b))
+            }
+            Switch(v, cases, other) -> {
+                fix cs = cases.map(fc(c) { (c.0, f(c.1)) })
+                Terminator.Switch(v: v, cases: shared own cs, other: f(other))
+            }
+            Call(c) -> {
+                var t = c
+                t.target = mapped(c.target, f)
+                t.unwind = mapped(c.unwind, f)
+                Terminator.Call(c: t)
+            }
+            Drop(d) -> {
+                var t = d
+                t.target = f(d.target)
+                t.unwind = mapped(d.unwind, f)
+                Terminator.Drop(d: t)
+            }
+            Panic(p) -> {
+                var t = p
+                t.unwind = mapped(p.unwind, f)
+                Terminator.Panic(p: t)
+            }
+            Return | Resume | Unreachable -> self
+        }
+    }
+}
+
+fc add_to(mut out: [BlockId], b: BlockId?) { if b != none { out.push(b) } }
+
+fc mapped(b: BlockId?, f: fc(BlockId): BlockId): BlockId? { if b != none { f(b) } else { none } }
+
+pub type Block {
+    pub stmts: [Stmt]
+    pub term: Terminator
+    /// Part of a cleanup path, i.e. runs while unwinding.
+    pub cleanup: bool
+}
+
+pub type FuncKind {
+    /// A user-written function or method.
+    | User
+    /// A `test` block.
+    | Test
+    /// The body of a closure literal. Parameter 1 is the environment.
+    | Closure
+    /// A loop body, `with` body or rest of a statement, called by a generator or lending function
+    /// (spec §18). Parameter 1 is the environment, parameter 2 the item. Returns an exit code; 0
+    /// means continue.
+    | Body
+    /// A generator or lending function, lowered to take its continuation as the last parameter.
+    | Generator
+    /// Compiler-generated: drop glue, `to_str`, `eq`, shims, thunks.
+    | Glue
+}
+
+pub type Hint {
+    | None
+    /// `@inline`
+    | Inline
+    /// `@noinline`
+    | Noinline
+    /// `@cold`; also never inlined.
+    | Cold
+}
+
+pub type Func {
+    pub name: str
+    pub kind: FuncKind
+    /// Locals `_1 ..= _n` are the parameters, in order.
+    pub params: int
+    pub locals: [LocalDecl]
+    pub blocks: [Block]
+    /// Source position of the declaration (`file:line:col`).
+    pub loc: str
+    /// Comes from the library; copied from the flag the loader sets on its module. Not set for
+    /// compiler-generated code.
+    pub lib: bool
+    /// Whatever the returned pointer points to is only reachable through that pointer from then on
+    /// (`@fresh`, `lib/` only).
+    pub fresh: bool
+    /// The result depends only on the arguments and on memory, and the call has no side effects, so
+    /// two calls in a row agree (`@pure`, `lib/` only, and only if the first type argument is a
+    /// string).
+    pub pure: bool
+    /// The body of a lending call inside a `defer` that runs after a panic. A second panic in it
+    /// aborts, so it has nothing to clean up.
+    pub cleaning: bool
+    /// Inlining hint for the C compiler.
+    pub hint: Hint
+
+    /// Whether there are at most `n` statements and blocks.
+    pub fc at_most(self, n: int): bool {
+        var sum = 0
+        loop b in self.blocks {
+            sum += b.stmts.len() + 1
+            if sum > n { return false }
+        }
+        true
+    }
+
+    /// Size measure used to charge for work.
+    pub fc weight(self): int {
+        var stmts = 0
+        loop b in self.blocks { stmts += b.stmts.len() }
+        1 + (self.locals.len() + stmts) / 4 + self.blocks.len()
+    }
+
+    /// Whether the function comes from `lib/`. This is the only place in ZIR that
+    /// knows.
+    pub fc is_lib(self): bool { self.lib }
+
+    pub fc ret_ty(self): TyId { self.locals[0].ty }
+}
+
+/// A function as seen from C (spec §23): either an external one, or the entry point through which C
+/// calls `body`.
+pub type CFunc {
+    /// The linker symbol, if there is one.
+    pub link: str?
+    pub name: str
+    pub params: [TyId]
+    /// Accepts extra arguments (`...`).
+    pub variadic: bool
+    pub ret: TyId
+    pub body: FuncId?
+    /// Declared by `lib/` only.
+    pub lib: bool
+}
+
+pub type GlueKind {
+    | Drop
+    /// Drops the parts of a choice, after the user's `drop`.
+    | Parts
+    /// Drops a value that has a heap block of its own and frees the block: behind a `box`, an
+    /// interface value or an `own` closure.
+    | Free
+    | ToStr
+    | Eq
+    | Cmp
+    | Hash
+    | Clone
+    /// Moves everything the value owns to another allocator's memory (spec §21.3).
+    | Rehome
+    /// The same for a boxed value, including its block.
+    | Move
+}
+
+pub type TestEntry: Copy {
+    pub name: str
+    pub module: str
+    pub func: FuncId
+    /// Runs `func`, reports its error and returns 0 or 1.
+    pub start: FuncId
+    /// Where its name appears in the source.
+    pub loc: str
+    pub skip: str?
+}
+
+/// Cached facts about types. Invalidated when a type gets its fields.
+pub type Known {
+    pub layout: Cell<{TyId: Extent}>
+    cell: Cell<{TyId: bool}>
+    drop_of: Cell<{TyId: bool}>
+    code: Cell<{TyId: bool}>
+    by_mut: Cell<{TyId: bool}>
+    empty: Cell<{TyId: bool}>
+    /// Current nesting depth of layout computation (`Module.layout`).
+    pub depth: Cell<int>
+
+    pub fc new(): Known {
+        Known(
+            layout: Cell({}),
+            cell: Cell({}),
+            drop_of: Cell({}),
+            code: Cell({}),
+            by_mut: Cell({}),
+            empty: Cell({}),
+            depth: Cell(0),
+        )
+    }
+
+    pub fc forget(mut self) { self = Known.new() }
+}
+
+pub type Module {
+    pub tys: [Ty] = []
+    pub ty_map: {Ty: TyId} = {}
+    pub adts: [AdtDef] = []
+    pub ifaces: [IfaceDef] = []
+    pub vtables: [Vtable] = []
+    pub globals: [Global] = []
+    pub cfuncs: [CFunc] = []
+    /// Libraries named by `@link`.
+    pub links: [str] = []
+    pub funcs: [Func] = []
+    pub glue: {(TyId, GlueKind): FuncId} = {}
+    /// The fields of the collection types, which `lib/` declares as records.
+    pub colls: {TyId: Fields} = {}
+    pub main: FuncId? = none
+    /// Runs a fallible `main`, prints its error and returns the exit code.
+    pub start: FuncId? = none
+    /// Initializes the statics; runs before `main` and before the tests.
+    pub init: FuncId? = none
+    /// Runs after each test: moves what the statics own to process-lifetime memory.
+    pub keep: FuncId? = none
+    pub tests: [TestEntry] = []
+    /// The source files that `Stmt.Line` refers to.
+    pub files: [str] = []
+    /// Which of them are library modules.
+    pub lib_files: Set<int>
+    /// Functions that never panic, filled in by `elab`.
+    pub quiet: Set<FuncId>
+    /// Where each function is declared, or what instantiated it.
+    pub spans: [Span] = []
+    /// Source size in bytes.
+    pub bytes: int = 0
+    /// Cached facts about types.
+    pub known: Known
+
+    pub fc new(): Module { Module(lib_files: Set(), quiet: Set(), known: Known.new()) }
+
+    /// Sets the function that diagnostics from here on refer to.
+    pub fc at(self, f: int) {
+        fix s = self.spans.get(f)
+        limits.at(if s != none { s } else { Span() })
+    }
+
+    pub fc intern(mut self, t: Ty): TyId {
+        fix have = self.ty_map.get(t)
+        if have != none { return have }
+        fix id = TyId(n: self.tys.len())
+        self.tys.push(t)
+        self.ty_map[t] = id
+        id
+    }
+
+    pub fc ty(self, t: TyId): Ty {
+        limits.pay(1)
+        self.tys[t.n]
+    }
+
+    /// Borrows the function: `with f = m.func(id) { .. }`. To read a single field, use
+    /// `m.funcs[id.n].name`.
+    pub fc func(self, f: FuncId): Lend<Func> { yield self.funcs[f.n] }
+
+    /// Whether the program is single-threaded. The language version handled here starts no threads
+    /// itself, so a second one can only come from C, through a function the program passes to it.
+    pub fc one_thread(self): bool {
+        loop c in self.cfuncs { if c.body != none && !c.lib { return false } }
+        true
+    }
+
+    /// Whether values of the type have an owner: dropping one does something, copying one calls a
+    /// user `clone`, or it contains a `Cell`. A `Cell` must not be duplicated, since everyone
+    /// borrowing it has to see the same contents.
+    pub fc needs_drop(self, t: TyId): bool {
+        fix have = self.known.drop_of.read().get(t)
+        if have != none { return have }
+        var seen: Set<TyId> = Set()
+        fix x = self.needs_drop_in(t, mut seen)
+        self.known.drop_of.edit()[t] = x
+        x
+    }
+
+    fc needs_drop_in(self, t: TyId, mut seen: Set<TyId>): bool {
+        match self.ty(t) {
+            Str | Bytes | List(_) | Map(..) | Set(_) | Shared(_) | Weak(_) | Box(_) | Dyn(_) |
+                    Cell(_) | Fn(..) -> true
+            Tuple(ts) -> {
+                loop x in ts.each() { if self.needs_drop_in(x, mut seen) { return true } }
+                false
+            }
+            Opt(a) | Range(a) | Array(a, _) -> self.needs_drop_in(a, mut seen)
+            Res(a, b) -> self.needs_drop_in(a, mut seen) || self.needs_drop_in(b, mut seen)
+            Adt(a) -> {
+                if seen.contains(t) { return false }
+                seen.add(t)
+                fix d = self.adts[a.n]
+                if d.user_drop != none || d.own_clone { return true }
+                loop x in d.kind.parts() { if self.needs_drop_in(x, mut seen) { return true } }
+                false
+            }
+            // A borrow owns nothing. Neither does a raw pointer, which is freely copied: library
+            // types that own memory through one have a `drop` of their own. A `Seq` lives in the
+            // frame that created it.
+            Ptr(..) | Raw(_) | FnPtr(..) | CFn(..) | Seq(..) | Void | Never | Bool | Char | Int(_) |
+                    F32 | F64 | Duration | Size -> false
+        }
+    }
+
+    /// Whether a value of type `t` contains a `&mut`, directly or in memory it owns: a view with a
+    /// `mut` field, a tuple or `T?` holding one, a closure environment. Whatever is behind a handle
+    /// or a pointer does not count.
+    pub fc holds_mut(self, t: TyId): bool {
+        fix have = self.known.by_mut.read().get(t)
+        if have != none { return have }
+        // Types can be recursive through a box, so only the answer for `t` itself is final; those
+        // for parts visited on the way are not.
+        var seen: Set<TyId> = Set()
+        seen.add(t)
+        var todo = [t]
+        var x = false
+        loop {
+            fix at = todo.pop() else { break }
+            fix parts: [TyId] = match self.ty(at) {
+                Ptr(_, true) -> {
+                    x = true
+                    break
+                }
+                Tuple(ts) -> ts.map(fc(t) { t })
+                Array(a, _) | Opt(a) | Range(a) | Box(a) -> [a]
+                List(a) | Set(a) -> [a]
+                Res(a, b) | Map(a, b) -> [a, b]
+                Adt(a) -> self.adts[a.n].kind.parts()
+                // `Cell` cannot hold views, but a `&mut` in it would count.
+                Cell(a) -> [a]
+                // These either point to things they do not own or are plain data. A function
+                // value's or `Seq`'s environment and an interface value's data are opaque at this
+                // level; the loans in the borrow check decide who may copy those.
+                Ptr(_, false) | Raw(_) | Shared(_) | Weak(_) -> []
+                Fn(..) | FnPtr(..) | CFn(..) | Dyn(_) | Seq(..) -> []
+                Void | Never | Bool | Char | Int(_) | F32 | F64 -> []
+                Str | Bytes | Duration | Size -> []
+            }
+            loop p in parts {
+                if !seen.contains(p) {
+                    seen.add(p)
+                    todo.push(p)
+                }
+            }
+        }
+        self.known.by_mut.edit()[t] = x
+        x
+    }
+
+    /// Whether some part of the value itself, not of what it points to, can change while the value
+    /// is only borrowed for reading, i.e. a `Cell`.
+    pub fc holds_cell(self, t: TyId): bool {
+        fix have = self.known.cell.read().get(t)
+        if have != none { return have }
+        fix x = self.find_cell(t)
+        self.known.cell.edit()[t] = x
+        x
+    }
+
+    fc find_cell(self, t: TyId): bool {
+        match self.ty(t) {
+            Cell(_) -> true
+            Tuple(ts) -> ts.each().any(fc(t) { self.holds_cell(t) })
+            Opt(a) | Range(a) | Array(a, _) -> self.holds_cell(a)
+            Res(a, b) -> self.holds_cell(a) || self.holds_cell(b)
+            Adt(id) -> self.adts[id.n].kind.parts().each().any(fc(t) { self.holds_cell(t) })
+            // Behind a pointer, or no parts at all. What is behind a pointer is checked where it is
+            // reached.
+            List(_) | Map(..) | Set(_) | Shared(_) | Weak(_) | Box(_) | Ptr(..) | Raw(_) | Fn(..) |
+                    FnPtr(..) | CFn(..) | Dyn(_) | Seq(..) | Void | Never | Bool | Char | Int(_) |
+                    F32 | F64 | Str | Bytes | Duration | Size -> false
+        }
+    }
+
+    /// Whether the type is zero-sized in C.
+    pub fc is_empty(self, t: TyId): bool {
+        fix have = self.known.empty.read().get(t)
+        if have != none { return have }
+        fix x = match self.ty(t) {
+            Void | Never -> true
+            Tuple(ts) -> ts.each().all(fc(t) { self.is_empty(t) })
+            Array(a, _) -> self.is_empty(a)
+            Adt(id) -> match self.adts[id.n].kind {
+                Record(fs) -> fs.each().all(fc(f) { self.is_empty(f.ty) })
+                Choice(_) -> false
+            }
+            _ -> false
+        }
+        self.known.empty.edit()[t] = x
+        x
+    }
+
+    /// Whether dropping the type can run user code (and therefore panic).
+    pub fc drop_runs_code(self, t: TyId): bool {
+        fix have = self.known.code.read().get(t)
+        if have != none { return have }
+        var seen: Set<TyId> = Set()
+        fix x = self.drop_code_in(t, mut seen)
+        self.known.code.edit()[t] = x
+        x
+    }
+
+    fc drop_code_in(self, t: TyId, mut seen: Set<TyId>): bool {
+        match self.ty(t) {
+            Dyn(_) | Fn(..) -> true
+            Tuple(ts) -> {
+                loop x in ts.each() { if self.drop_code_in(x, mut seen) { return true } }
+                false
+            }
+            Opt(a) | Range(a) | Array(a, _) | Cell(a) | List(a) | Set(a) | Shared(a) |
+                    Box(a) -> self.drop_code_in(a, mut seen)
+            Res(a, b) | Map(a, b) -> self.drop_code_in(a, mut seen) ||
+                self.drop_code_in(b, mut seen)
+            Adt(a) -> {
+                if seen.contains(t) { return false }
+                seen.add(t)
+                fix d = self.adts[a.n]
+                if d.user_drop != none { return true }
+                loop x in d.kind.parts() { if self.drop_code_in(x, mut seen) { return true } }
+                false
+            }
+            // Dropping these runs no user code: a `weak` frees at most the block, raw pointers and
+            // borrows own nothing.
+            Weak(_) | Ptr(..) | Raw(_) | FnPtr(..) | CFn(..) | Seq(..) | Void | Never | Bool |
+                    Char | Int(_) | F32 | F64 | Str | Bytes | Duration | Size -> false
+        }
+    }
+
+    /// The type of a place within a function.
+    pub fc place_ty(self, f: Func, p: Place): TyId! { self.place_ty_in(f.locals, p) }
+
+    /// Whether `p` is part of a `@packed` record and may be misaligned for its type. Such a part is
+    /// never borrowed.
+    pub fc misaligned(self, locals: [LocalDecl], p: Place): bool {
+        var packed = false
+        var i = 0
+        loop pr in p.proj.each() {
+            if pr == Proj.Deref {
+                packed = false
+            } else {
+                fix q = Place(root: p.root, proj: p.proj.first(i))
+                fix t = self.place_ty_in(locals, q) else TyId(n: -1)
+                if t.n >= 0 {
+                    match self.ty(t) {
+                        Adt(a) -> { if self.adts[a.n].layout.packed { packed = true } }
+                        _ -> {}
+                    }
+                }
+            }
+            i += 1
+        }
+        if !packed { return false }
+        fix t = self.place_ty_in(locals, p) else { return false }
+        self.layout(t).1 > 1
+    }
+
+    /// The type of a place, given the list of locals.
+    pub fc place_ty_in(self, locals: [LocalDecl], p: Place): TyId! {
+        var t = match p.root {
+            Local(l) -> {
+                fix d = locals.get(l.n) else { fail error("no local {l.show()}") }
+                d.ty
+            }
+            Global(g) -> self.globals[g.n].ty
+        }
+        // -1: none.
+        var variant = -1
+        loop pr in p.proj.each() {
+            fix next: TyId = match (pr, self.ty(t)) {
+                (Deref, Ptr(a, _)) | (Deref, Raw(a)) | (Deref, Box(a)) | (Deref, Shared(a)) |
+                        (Deref, Cell(a)) -> a
+                (Variant(v), Adt(_)) | (Variant(v), Opt(_)) | (Variant(v), Res(..)) -> {
+                    variant = v
+                    continue
+                }
+                (Field(i), Tuple(ts)) -> ts.get(i) else { fail self.no_field(i, t) }
+                (Field(i), Range(a)) if i < 2 -> a
+                (Field(2), Range(_)) -> self.ty_map[Ty.Bool]
+                (Field(0), Opt(a)) if variant == 1 -> a
+                (Field(0), Res(a, _)) if variant == 0 -> a
+                (Field(0), Res(_, b)) if variant == 1 -> b
+                (Field(i), Adt(a)) -> {
+                    fix fs: Fields = match self.adts[a.n].kind {
+                        Record(fs) if variant < 0 -> fs
+                        Choice(vs) if variant >= 0 -> {
+                            fix v = vs.get(variant) else { fail error("no variant {variant}") }
+                            v.fields
+                        }
+                        _ -> fail error("field of choice {self.ty_name(t)} without variant")
+                    }
+                    fix f = fs.get(i) else { fail self.no_field(i, t) }
+                    f.ty
+                }
+                (Index(_), Array(a, _)) | (Index(_), List(a)) | (Index(_), Raw(a)) -> a
+                (ConstIndex(_), Array(a, _)) | (ConstIndex(_), List(a)) |
+                        (ConstIndex(_), Raw(a)) -> a
+                (Field(i), List(_)) | (Field(i), Map(..)) | (Field(i), Set(_)) -> {
+                    fix fs = self.colls.get(t) else { fail self.no_field(i, t) }
+                    fix f = fs.get(i) else { fail self.no_field(i, t) }
+                    f.ty
+                }
+                _ -> fail error("projection {pr.show()} on {self.ty_name(t)}")
+            }
+            t = next
+            variant = -1
+        }
+        if variant >= 0 { fail error("place ends with a variant projection") }
+        t
+    }
+
+    fc no_field(self, i: int, t: TyId): Error { error("no field {i} in {self.ty_name(t)}") }
+
+    fc ty_names(self, ts: Tys): str { ts.map(fc(t) { self.ty_name(t) }).join(", ") }
+
+    pub fc ty_name(self, t: TyId): str {
+        match self.ty(t) {
+            Void -> "void"
+            Never -> "never"
+            Bool -> "bool"
+            Char -> "char"
+            Int(k) -> k.name()
+            F32 -> "f32"
+            F64 -> "f64"
+            Str -> "str"
+            Bytes -> "bytes"
+            Duration -> "Duration"
+            Size -> "Size"
+            Tuple(ts) -> "({self.ty_names(ts)})"
+            Adt(a) -> self.adts[a.n].name
+            Opt(a) -> "{self.ty_name(a)}?"
+            Res(a, b) -> "{self.ty_name(a)} ! {self.ty_name(b)}"
+            List(a) -> "List<{self.ty_name(a)}>"
+            Map(a, b) -> "Map<{self.ty_name(a)}, {self.ty_name(b)}>"
+            Set(a) -> "Set<{self.ty_name(a)}>"
+            Range(a) -> "Range<{self.ty_name(a)}>"
+            Array(a, k) -> "[{self.ty_name(a)}; {k}]"
+            Shared(a) -> "shared {self.ty_name(a)}"
+            Weak(a) -> "weak {self.ty_name(a)}"
+            Cell(a) -> "Cell<{self.ty_name(a)}>"
+            Ptr(a, m) -> if m { "&mut {self.ty_name(a)}" } else { "&{self.ty_name(a)}" }
+            Raw(a) -> "*{self.ty_name(a)}"
+            Box(a) -> "box {self.ty_name(a)}"
+            Fn(ps, r) -> "fn({self.ty_names(ps)}) -> {self.ty_name(r)}"
+            FnPtr(ps, r) -> "fnptr({self.ty_names(ps)}) -> {self.ty_name(r)}"
+            CFn(ps, r) -> "extern fn({self.ty_names(ps)}) -> {self.ty_name(r)}"
+            Dyn(i) -> "dyn {self.ifaces[i.n].name}"
+            Seq(a, m) -> match m {
+                Read -> "Seq<{self.ty_name(a)}>"
+                Mut -> "Seq<mut {self.ty_name(a)}>"
+                Own -> "Seq<own {self.ty_name(a)}>"
+            }
+        }
+    }
+
+    /// The drop glue for a type.
+    pub fc drop_glue(self, t: TyId): FuncId? {
+        match self.ty(t) {
+            Box(x) -> self.glue.get((x, GlueKind.Free))
+            _ -> self.glue.get((t, GlueKind.Drop))
+        }
+    }
+
+    fc drop_can_panic(self, t: TyId): bool {
+        match self.ty(t) {
+            Str | Bytes -> return false
+            Dyn(_) | Fn(..) | Seq(..) -> return self.drop_runs_code(t)
+            _ -> {}
+        }
+        fix g = self.drop_glue(t)
+        if g != none { !self.quiet.contains(g) } else { self.drop_runs_code(t) }
+    }
+
+    /// Whether the terminator can start or propagate a panic.
+    pub fc can_panic(self, f: Func, t: Terminator): bool {
+        match t {
+            Panic(_) -> true
+            Call(c) -> match c.callee {
+                Intrinsic(n, _) -> !no_panic(n)
+                C(_) | CValue -> false
+                Func(g) | Known(g) -> !self.quiet.contains(g)
+                Value | Virtual(..) -> true
+            }
+            Drop(d) -> {
+                fix t = self.place_ty(f, d.place) else { return true }
+                self.drop_can_panic(t)
+            }
+            Goto(_) | Branch(..) | Switch(..) | Return | Resume | Unreachable -> false
+        }
+    }
+
+    // -------------------------------------------------------- layout.rs
+
+    /// Whether a choice is nothing but a tag.
+    pub fc is_bare(self, a: AdtId): bool {
+        match self.adts[a.n].kind {
+            Choice(vs) -> vs.each().all(fc(v) { v.fields.is_empty() })
+            Record(_) -> false
+        }
+    }
+
+    /// Whether the type has a spare bit pattern for `none`, so that `T?` needs no tag.
+    pub fc has_niche(self, t: TyId): bool {
+        match self.ty(t) {
+            Ptr(..) | Box(_) | Shared(_) | Weak(_) | FnPtr(..) | CFn(..) | Str | Bytes | List(_) |
+                    Map(..) | Set(_) | Dyn(_) | Fn(..) | Seq(..) -> true
+            _ -> false
+        }
+    }
+
+    /// The integer type of a tag-only choice, and whether it stores the variant's declared number
+    /// rather than its index.
+    pub fc tag_int(self, a: AdtId): (IntK, bool) {
+        fix d = self.adts[a.n]
+        fix n = match d.kind {
+            Choice(vs) -> vs.len()
+            Record(_) -> 0
+        }
+        fix k = d.layout.int
+        if k != none { return (k, true) }
+        match layout.tag_bytes(n) {
+            1 -> (IntK.U8, false)
+            2 -> (IntK.U16, false)
+            _ -> (IntK.U32, false)
+        }
+    }
+
+    /// Storage order of a record's fields.
+    pub fc field_order(self, a: AdtId, fs: Fields): [(int, TyId)] {
+        fix ts = fs.map(fc(f) { f.ty })
+        fix l = self.adts[a.n].layout
+        if !(l.c || l.packed) { return self.by_align(ts) }
+        var out: [(int, TyId)] = []
+        loop (i, t) in ts.enumerate() { out.push((i, t)) }
+        out
+    }
+
+    /// Storage order by decreasing alignment.
+    pub fc by_align(self, ts: [TyId]): [(int, TyId)] {
+        var out: [(int, TyId)] = []
+        // Stable within one alignment.
+        loop a in self.aligns(ts) {
+            loop (i, t) in ts.enumerate() { if self.layout(t).1 == a { out.push((i, t)) } }
+        }
+        out
+    }
+
+    /// The distinct alignments, largest first.
+    fc aligns(self, ts: [TyId]): [int] {
+        var out: [int] = []
+        loop t in ts {
+            fix a = self.layout(t).1
+            if !out.contains(a) { out.push(a) }
+        }
+        out.sort_by(fc(a, b) { b - a })
+        out
+    }
+
+    fc stored(self, ts: [TyId]): Extent {
+        layout.seq(self.by_align(ts).map(fc(x) { self.layout(x.1) }))
+    }
+
+    /// The heap block of a `shared T`: strong count, weak count, value.
+    pub fc shared_block(self, t: TyId): Extent { layout.seq([(8, 8), (8, 8), self.layout(t)]) }
+
+    pub fc layout(self, t: TyId): Extent {
+        fix have = self.known.layout.read().get(t)
+        if have != none { return have }
+        // Valid ZIR never nests types deeper than this. Beyond it, a type contains itself without
+        // indirection, and recursing further would overflow the compiler's own stack.
+        fix depth = self.known.depth.get()
+        if depth > layout.MOST_DEPTH {
+            limits.stop(
+                "internal error: a type holds itself without a pointer in between",
+                "this is a fault of the compiler; please report it",
+            )
+        }
+        self.known.depth.set(depth + 1)
+        fix x = self.find_layout(t)
+        self.known.depth.set(depth)
+        if x.0 >= limits.VALUE_BYTES {
+            limits.stop(
+                "a value of this type would have 2^31 bytes or more",
+                "use smaller arrays, or a `List`, which is as large as what is in it",
+            )
+        }
+        self.known.layout.edit()[t] = x
+        x
+    }
+
+    fc find_layout(self, t: TyId): Extent {
+        match self.ty(t) {
+            Void | Never -> (0, 1)
+            Bool -> (1, 1)
+            Char | F32 -> (4, 4)
+            Int(k) -> (k.bits() / 8, k.bits() / 8)
+            F64 | Duration | Size -> (8, 8)
+            Ptr(..) | Raw(_) | Box(_) | Shared(_) | Weak(_) | FnPtr(..) | CFn(..) -> (8, 8)
+            Dyn(_) -> (16, 8)
+            Map(..) | Set(_) -> (32, 8)
+            Str | Bytes | List(_) | Fn(..) | Seq(..) -> (24, 8)
+            Tuple(ts) -> self.stored(ts.map(fc(t) { t }))
+            Opt(a) if self.has_niche(a) -> self.layout(a)
+            Opt(a) -> layout.seq([self.layout(a), (1, 1)])
+            Res(a, b) -> {
+                fix x = self.layout(a)
+                layout.seq([layout.overlay([x, self.layout(b)]), (1, 1)])
+            }
+            Range(a) -> {
+                fix x = self.layout(a)
+                layout.seq([x, x, (1, 1)])
+            }
+            Array(a, n) -> {
+                fix (s, a) = self.layout(a)
+                (s.saturating_mul(n), a)
+            }
+            Cell(a) -> layout.seq([self.layout(a), (4, 4)])
+            Adt(id) -> match self.adts[id.n].kind {
+                Record(fs) -> {
+                    fix l = self.adts[id.n].layout
+                    fix parts = self.field_order(id, fs).map(fc(x) {
+                        fix (s, a) = self.layout(x.1)
+                        (s, if l.packed { 1 } else { a })
+                    })
+                    layout.raised(layout.seq(parts), l.align else 1)
+                }
+                Choice(vs) -> {
+                    if self.is_bare(id) {
+                        fix n = self.tag_int(id).0.bits() / 8
+                        return (n, n)
+                    }
+                    fix n = layout.tag_bytes(vs.len())
+                    fix parts = vs.map(fc(v) { self.stored(v.fields.map(fc(f) { f.ty })) })
+                    layout.seq([(n, n), layout.overlay(parts)])
+                }
+            }
+        }
+    }
+}
+
+/// Runtime operations that never panic: no checks, no allocation, no callback into the program. No
+/// cleanup path is generated for them, so they are safe to run while a value is partially taken
+/// apart.
+const NO_PANIC: [str; 20] = [
+    "array.len",
+    "bytes.len",
+    "bytes.ptr",
+    "cell.end_edit",
+    "cell.end_read",
+    "cell.new",
+    "hash.bits",
+    "hash.key",
+    "hash.mix",
+    "int.max",
+    "int.min",
+    "int.saturating_add",
+    "int.saturating_mul",
+    "int.saturating_sub",
+    "range.contains",
+    "range.is_empty",
+    "str.block",
+    "str.eq",
+    "str.len",
+    "str.ptr",
+]
+
+/// Positions of the arguments a runtime operation takes ownership of; the rest are borrowed.
+pub fc takes(name: str): [int] {
+    match name {
+        "cell.new" | "mem.transmute" | "panic.at" -> [0]
+        "ptr.write_volatile" -> [1]
+        _ -> []
+    }
+}
+
+/// Groups of purely arithmetic operations.
+const NO_PANIC_GROUPS: [str; 8] = [
+    "bits.",
+    "char.",
+    "count.",
+    "duration.",
+    "math.",
+    "mem.",
+    "ptr.",
+    "size.",
+]
+
+pub fc no_panic(name: str): bool {
+    loop x in NO_PANIC { if x == name { return true } }
+    loop g in NO_PANIC_GROUPS { if name.starts_with(g) { return true } }
+    name.starts_with("float.") && name != "float.to_int"
+}

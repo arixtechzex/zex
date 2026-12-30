@@ -1,0 +1,178 @@
+// More tasks wait to read at once than the runtime will bar stacks for when shuffling
+// (BARRED_MOST in zex_task.c, 4,096). The rest are filled with a pattern, which must still be
+// there when they come back. Beyond the first 1,024 the dice choose, and depending on the
+// seed they take from half of the stacks to all: only with all of them (seeds 3, 8, 13, ...)
+// is the limit certain to be reached. Most tasks only wait, two per connection, one at each
+// end, and hold nearly all of the places. The movers are woken
+// again and again, in changing numbers, and take the remaining places in a different order
+// each time, so their stacks go from one kind to the other.
+import std.c.{c_int}
+import std.fs
+import std.net
+import std.proc
+import std.sync.{Atomic}
+import std.time
+
+/// Two tasks each. Even when one copy in eight fails (28_pack_no_memory), more than 4,096
+/// stacks are packed: 7/8 of 4,800 is 4,200.
+const PAIRS: int = 2250
+const MOVERS: int = 300
+const ROUNDS: int = 8
+/// Two for each pair and each mover, and some for the runtime.
+const FILES: u64 = 5300
+
+extern "C" {
+    fc getrlimit(what: c_int, to: *u64): c_int
+    fc setrlimit(what: c_int, from: *u64): c_int
+}
+
+/// RLIMIT_NOFILE.
+@if(build.os == "macos")
+fc open_files(): c_int { 8 }
+
+@if(build.os != "macos")
+fc open_files(): c_int { 7 }
+
+/// The usual limit is 256 or 1,024 open files; a program may raise its own.
+fc more_files() ! {
+    var now: [u64; 2] = [0; 2]
+    // SAFETY: a `struct rlimit` is two 64-bit numbers, the soft limit and the hard limit
+    if unsafe { getrlimit(open_files(), now[..].ptr()) } != 0 { fail error("no limit of open files") }
+    if now[0] >= FILES { return }
+    now[0] = FILES
+    // SAFETY: as above
+    if unsafe { setrlimit(open_files(), now[..].ptr()) } != 0 {
+        fail error("this needs {FILES} open files, and at most {now[1]} may be")
+    }
+}
+
+type Seen {
+    there: Atomic<int>
+    wrong: Atomic<int>
+}
+
+fc sum(xs: Slice<int>): int { var t = 0; loop x in xs { t += x }; t }
+
+/// Waits until it is cancelled, then wakes the task at the other end.
+fc front(own conn: net.Conn, i: int, seen: shared Seen) ! {
+    var c = own conn
+    var room: [int; 32] = [i; 32]
+    room[i % 32] += 5
+    fix word = "front {i}"
+    defer {
+        if sum(room[..]) != 32 * i + 5 || word != "front {i}" { seen.wrong.add(1) }
+        fix b: [u8; 1] = [(i % 256).to_u8()]
+        c.write_all(b[..]) else { print(err.message()) }
+    }
+    var b: [u8; 8] = [0; 8]
+    seen.there.add(1)
+    fix n = try c.read(mut b[..])
+    print("not reached {n}")
+}
+
+fc back(own conn: net.Conn, i: int, seen: shared Seen): int! {
+    var c = own conn
+    var room: [int; 32] = [i; 32]
+    room[i % 32] += 6
+    fix word = "back {i}"
+    var b: [u8; 8] = [3; 8]
+    seen.there.add(1)
+    try c.read_exact(mut b[4..5])
+    if word != "back {i}" || b[3] + b[5] != 6 { seen.wrong.add(1) }
+    sum(room[..]) + b[4].to_int()
+}
+
+/// Echoes each byte plus one until the other end is closed. Returns how many there were.
+fc mover(own conn: net.Conn, i: int, seen: shared Seen): int! {
+    var c = own conn
+    var room: [int; 32] = [i; 32]
+    fix word = "mover {i}"
+    var n = 0
+    loop {
+        var b: [u8; 8] = [9; 8]
+        seen.there.add(1)
+        if try c.read(mut b[2..3]) == 0 { break }
+        room[n] += 1
+        n += 1
+        if sum(room[..]) != 32 * i + n || word != "mover {i}" || b[1] + b[3] != 18 { seen.wrong.add(1) }
+        b[2] += 1
+        try c.write_all(b[2..3])
+        // A task that had a place gives it up here, and another may get it at the next read.
+        time.sleep(1us * ((i * 37 + n * 101) % 8 * 50))
+    }
+    n
+}
+
+fc pair(l: net.Listener): (net.Conn, net.Conn)! {
+    fix a = try net.connect(l.addr(), timeout: 5s)
+    fix b = try l.accept()
+    (own a, own b)
+}
+
+fc until(at: shared Seen, n: int) {
+    loop { if at.there.load() == n { break }; time.sleep(100us) }
+    // Most of them rest by then.
+    time.sleep(500us)
+}
+
+/// Which movers are woken in round `r`: all, a third, or one half of them.
+fc moves(i: int, r: int): bool {
+    match r % 4 { 0 -> true; 1 -> i % 3 == r / 4; 2 -> i < MOVERS / 2; _ -> i >= MOVERS / 2 }
+}
+
+fc main() ! {
+    try more_files()
+    // The runtime starts with the first task; 28_pack_early has a connection from before.
+    try (spawn { }).wait()
+    fix l = try net.listen("unix:{fs.temp_dir()}/zex-pack-{proc.id()}.sock")
+    fix seen = shared Seen(there: Atomic(0), wrong: Atomic(0))
+    var fars: [net.Conn] = []
+    var movers: [Task<int>] = []
+    var fronts: [Task<void>] = []
+    var backs: [Task<int>] = []
+    loop i in 0..MOVERS {
+        fix (c, far) = try pair(l)
+        fars.push(own far)
+        movers.push(spawn mover(own c, i, seen))
+        // Half of the movers rest before all others.
+        if i != MOVERS / 2 - 1 { continue }
+        loop k in 0..PAIRS {
+            fix (a, b) = try pair(l)
+            fronts.push(spawn front(own a, k, seen))
+            backs.push(spawn back(own b, k, seen))
+        }
+        until(seen, i + 1 + 2 * PAIRS)
+    }
+    var there = MOVERS + 2 * PAIRS
+    until(seen, there)
+    var woken = 0
+    loop r in 0..ROUNDS {
+        loop i in 0..MOVERS {
+            if !moves(i, r) { continue }
+            fix b: [u8; 1] = [(i % 100 + r).to_u8()]
+            try fars[i].write_all(b[..])
+            woken += 1
+        }
+        loop i in 0..MOVERS {
+            if !moves(i, r) { continue }
+            var b: [u8; 1] = [0]
+            try fars[i].read_exact(mut b[..])
+            if b[0].to_int() != i % 100 + r + 1 { print("mover {i} sends {b[0]} in round {r}") }
+        }
+        until(seen, there + woken)
+    }
+    // Wake everyone: the fronts by the cancel, each back by its front, the movers by the close.
+    loop t in fronts { t.cancel() }
+    var (ended, good, moved) = (0, 0, 0)
+    loop t in own fronts {
+        t.wait() else { if err.message() == "the task was cancelled" { ended += 1 } else { print(err.message()) } }
+    }
+    var k = 0
+    loop t in own backs {
+        if try t.wait() == 32 * k + 6 + k % 256 { good += 1 }
+        k += 1
+    }
+    loop f in own fars { try f.close() }
+    loop t in own movers { moved += try t.wait() }
+    print("fronts {ended}, backs {good}, moved {moved} of {woken}, wrong {seen.wrong.load()}")
+}

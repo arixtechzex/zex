@@ -1,0 +1,134 @@
+// Spec §37.6 std.http for clients and for bodies that aren't kept: request heads,
+// trailer lines, and `BodyReader.take`.
+import std.http
+
+fc h(name: str, value: str): http.Header { http.Header(name: name, value: value) }
+
+fc shown(s: str): str { s.replace("\r", "\\r").replace("\n", "\\n").replace("\u{0}", "NUL").replace("\u{7F}", "DEL") }
+
+fc head(method: str, target: str, headers: [http.Header]) {
+    fix s = http.request_head(method, target, headers) else {
+        print("{shown(method)} {shown(target)}: {err.message()}")
+        return
+    }
+    // What is written is what is read.
+    fix back = http.parse_request(s.to_bytes()) else {
+        print("NOT READ: {err.message()}")
+        return
+    }
+    match back {
+        Done(q, used) -> print("{shown(s)} {if used == s.len() && q.method == method && q.target == target && q.headers.len() == headers.len() { "read back" } else { "READ AS ANOTHER" }}")
+        More -> print("NOT WHOLE")
+    }
+}
+
+fc fields(headers: [http.Header]) {
+    fix s = http.field_lines(headers) else {
+        print("fields: {err.message()}")
+        return
+    }
+    print("fields: {shown(s)}")
+}
+
+fc take(data: str, step: int, lim: http.Limits): str {
+    fix b = data.to_bytes()
+    var r = http.content_reader(http.Body.Chunked, lim) else return err.message()
+    var parts: [str] = []
+    var held = ""
+    var i = 0
+    loop !r.done() && i < b.len() {
+        held = "{held}{b.slice(i, (i + step).min(b.len())).to_str() else "?"}"
+        i += step
+        fix f = r.feed(held.to_bytes(), false) else return "{parts.join("|")} {err.message()}"
+        fix used = match f {
+            Done(n) -> n
+            More(n, _) -> n
+        }
+        held = held.slice(used, held.len())
+        fix got = r.take()
+        if got.len() > 0 { parts.push(got.to_str() else "?") }
+    }
+    "{parts.join("|")} done {r.done()}, content left {r.content().len()}, take again {r.take().len()}"
+}
+
+fc main() {
+    fix host = h("Host", "a.example")
+    head("GET", "/", [host.clone()])
+    head("GET", "/a%20b?c=[1]", [host.clone(), h("Accept", "*/*"), h("X", "")])
+    head("OPTIONS", "*", [host.clone()])
+    head("CONNECT", "a.example:443", [h("Host", "a.example:443")])
+    head("GET", "http://a.example/", [h("Host", "")])
+    head("POST", "/", [h("host", "[::1]:80"), h("Content-Length", "5")])
+    head("POST", "/", [host.clone(), h("Transfer-Encoding", "chunked")])
+    // Refused.
+    head("POST", "/", [host.clone(), h("Content-Length", "5"), h("Transfer-Encoding", "chunked")])
+    head("POST", "/", [host.clone(), h("Content-Length", "5"), h("Content-Length", "6")])
+    loop m in ["", "G T", "GET\r\nX:", "GET\u{0}", "G/T", "GÉT"] { head(m, "/", [host.clone()]) }
+    loop t in ["", " ", "/ ", "/a b", "/\r\nX: y", "/\u{0}", "/\u{7F}", "/é", "/a#b", "/%", "/%2", "/%zz", "a", "?a", "*", "a:80", "http://", "http://u@a/", "ftp://a/", "//a b", "/\"", "/<", "/\\", "/^", "/`", "/\{", "/|"] { head("GET", t, [host.clone()]) }
+    head("CONNECT", "a.example", [host.clone()])
+    head("CONNECT", "/", [host.clone()])
+    head("GET", "/", [])
+    head("GET", "/", [host.clone(), host.clone()])
+    loop v in ["a/b", "a b", "u@a", "a:x", "a:65536", "a?", "a#", "[::1", "a\r\nX: y", "%zz"] { head("GET", "/", [h("Host", v)]) }
+    loop (n, v) in [("", "a"), ("X Y", "a"), ("X:", "a"), ("X\r\n", "a"), ("É", "a"), ("X", "a\r\nY: b"), ("X", "a\nb"), ("X", "\u{0}"), ("X", " a"), ("X", "a\t"), ("X", "é\u{7F}"), ("X", "é")] { head("GET", "/", [host.clone(), h(n, v)]) }
+
+    fields([])
+    fields([h("X-Sum", "1"), h("Y", "é")])
+    fields([h("X", "a\r\n\r\nb")])
+    fields([h("X\n", "a")])
+
+    fix data = "3\r\nabc\r\n5;x\r\ndefgh\r\n0\r\nT: u\r\n\r\n"
+    loop step in [1, 2, 7, 100] { print("take, pieces of {step}: {take(data, step, http.Limits())}") }
+    // The limit counts the whole body, not what is held.
+    print("body 8: {take(data, 1, http.Limits(body_bytes: 8))}")
+    print("body 7: {take(data, 1, http.Limits(body_bytes: 7))}")
+    print("body 7, whole: {take(data, 100, http.Limits(body_bytes: 7))}")
+    // The part before an error, whole or in pieces.
+    loop (kind, data) in [(http.Body.UntilClose, "abcdef"), (http.Body.Chunked, "3\r\nabc\r\nx\r\n"), (http.Body.Chunked, "3\r\nabcd"), (http.Body.Chunked, "6\r\nabcdef")] {
+        loop step in [1, 100] {
+            var r = http.content_reader(kind, http.Limits(body_bytes: 5)) else panic(err.message())
+            var i = 0
+            var before = ""
+            var got = ""
+            loop i < data.len() {
+                fix piece = "{before}{data.slice(i, (i + step).min(data.len()))}"
+                i += step
+                match r.feed(piece.to_bytes()) else {
+                    got = "{got}{r.take().to_str() else "?"}, then {err.message()}"
+                    break
+                } {
+                    More(n, _) -> { before = piece.slice(n, piece.len()) }
+                    Done(_) -> { got = "{got} DONE" }
+                }
+                got = "{got}{r.take().to_str() else "?"}"
+            }
+            print("{kind.name()} in pieces of {step}: {got}")
+        }
+    }
+    var line = http.content_reader(http.Body.Chunked, http.Limits(chunk_line_bytes: 9, line_bytes: 8, head_bytes: 12)) else panic(err.message())
+    var limits = ["{line.line_limit()}"]
+    loop s in ["1\r\n", "a", "\r\n", "0\r\n", "A: b\r\n", "\r\n"] {
+        fix _ = line.feed(s.to_bytes()) else panic(err.message())
+        limits.push("{line.line_limit()}")
+    }
+    print("line limits: {limits.join(" ")}")
+    var u = http.content_reader(http.Body.UntilClose, http.Limits(body_bytes: 5)) else panic(err.message())
+    loop s in ["ab", "cd", "e", "f"] {
+        fix f = u.feed(s.to_bytes(), false) else {
+            print("until close: {err.message()}")
+            break
+        }
+        match f {
+            Done(_) -> print("done")
+            More(n, _) -> print("until close: used {n}, took {u.take().to_str() else "?"}")
+        }
+    }
+    var l = http.content_reader(http.Body.Length(n: 4)) else panic(err.message())
+    fix _ = l.feed("ab".to_bytes(), false) else panic(err.message())
+    fix _ = l.take()
+    fix _ = l.feed("c".to_bytes(), true) else {
+        print("length: {err.message()}")
+        return
+    }
+    print("TAKEN")
+}

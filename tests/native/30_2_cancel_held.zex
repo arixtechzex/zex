@@ -1,0 +1,176 @@
+// What a cancelled task holds at that moment (§30.2): locks, values with `drop`, arena
+// memory, places in queues. All of it is released, and others go on.
+import std.mem
+import std.sync.{Atomic, Mutex}
+import std.thread
+import std.time
+
+static ENDED: Atomic<int> = Atomic(0)
+static MADE: Atomic<int> = Atomic(0)
+
+type Res: Drop {
+    id: int
+    text: str
+    fc drop(mut self) { ENDED.add(1) }
+}
+
+fc res(id: int): Res {
+    MADE.add(1)
+    Res(id: id, text: "resource number {id}")
+}
+fc said(what: str) { print("{what}: {ENDED.swap(0)}") }
+fc until(at: shared Atomic<int>, n: int) { loop { if at.load() >= n { break }; time.sleep(1ms) } }
+fc ends(own t: Task<void>) { t.cancel(); t.wait() else { print(err.message()); return }; print("it ended by itself") }
+
+fc nap(at: shared Atomic<int>) {
+    at.add(1)
+    time.sleep(10000s)
+}
+
+fc nested(n: int, at: shared Atomic<int>) {
+    var arena = mem.Arena(inner: mem.heap())
+    with allocator(arena) {
+        fix xs = ["{n} of the arena, and long enough for a block", "second"]
+        fix r = [res(n), res(n + 1)]
+        if n == 0 { nap(at) } else { nested(n - 1, at) }
+        print(xs.len() + r.len())
+    }
+}
+
+fc main()! {
+    fix at = shared Atomic(0)
+
+    // Asleep with a lock held: the lock is free afterwards, and its changes stay.
+    fix m = shared Mutex([res(1)])
+    fix t1 = spawn {
+        with l = m.lock() {
+            l.push(res(2))
+            nap(at)
+            l.clear()
+        }
+    }
+    until(at, 1)
+    ends(own t1)
+    with l = m.lock() { print(l.len()) }
+    said("nothing")
+
+    // Waiting for a lock that another one holds.
+    at.store(0)
+    fix go = shared Atomic(0)
+    fix holder = thread.spawn(own fc() {
+        with l = m.lock() {
+            at.add(1)
+            loop { if go.load() == 1 { break }; thread.sleep(1ms) }
+            l.push(res(3))
+        }
+    })
+    until(at, 1)
+    fix t2 = spawn {
+        fix r = res(4)
+        at.add(1)
+        with l = m.lock() { l.push(own r) }
+    }
+    until(at, 2)
+    time.sleep(2ms)
+    ends(own t2)
+    said("what it wanted to put there")
+    go.store(1)
+    try holder.join()
+    with l = m.lock() { print(l.len()) }
+
+    // Four nested arenas, each with values that have a `drop`.
+    at.store(0)
+    fix t3 = spawn nested(3, at)
+    until(at, 1)
+    ends(own t3)
+    said("in the arenas")
+
+    // A value on its way: with the sender, in the channel, in a `select`.
+    at.store(0)
+    fix full = Channel<Res>(capacity: 1)
+    try full.send(res(5))
+    fix t4 = spawn {
+        at.add(1)
+        full.send(res(6)) else {}
+    }
+    fix t5 = spawn {
+        fix mine = res(7)
+        at.add(1)
+        select {
+            full.send(own mine) -> {}
+            after 10000s -> print(mine.id)
+        }
+    }
+    until(at, 2)
+    time.sleep(2ms)
+    ends(own t4)
+    ends(own t5)
+    said("two that did not go")
+    print(full.len())
+    print((full.recv() else res(0)).id)
+    said("one")
+
+    // A cancelled receiver is out of the queue: the next value is for somebody else.
+    fix ch = Channel<Res>()
+    fix t6 = spawn { fix r = ch.recv(); print(r != none) }
+    time.sleep(2ms)
+    ends(own t6)
+    fix t7 = spawn { print((ch.recv() else res(0)).id) }
+    try ch.send(res(8))
+    try t7.wait()
+    said("the one for the other")
+
+    // A task that waits for another one, which goes on: it ends only after that.
+    at.store(0)
+    go.store(0)
+    fix slow = spawn {
+        until(go, 1)
+        go.store(2)
+        9
+    }
+    fix t8 = spawn {
+        fix keep = res(10)
+        at.add(1)
+        print(slow.wait() else -1)
+        print(keep.id)
+    }
+    until(at, 1)
+    ends(own t8)
+    said("what it kept")
+    go.store(1)
+    until(go, 2)
+
+    // A group in a cancelled task: its tasks end first, with what they hold.
+    at.store(0)
+    fix t9 = spawn {
+        var xs = [res(11), res(12)]
+        fix ys = [res(13)]
+        group {
+            spawn { xs.push(res(14)); nap(at) }
+            spawn { print(ys[0].id); fix _r = res(15); nap(at) }
+        }
+        print("never")
+    }
+    until(at, 2)
+    ends(own t9)
+    said("of the group and around it")
+
+    // Over and over, at any moment: every value is dropped once.
+    MADE.store(0)
+    loop round in 0..200 {
+        fix c = Channel<Res>(capacity: round % 3)
+        fix a = spawn { loop i in 0..20 { c.send(res(i)) else break } }
+        fix b = spawn { loop r in c { if r.id < 0 { print("?") } } }
+        fix d = spawn { loop i in 0..20 { select { c.send(res(i)) -> {}, after 1ms -> {} } } }
+        if round % 4 == 0 { time.sleep(1ms) }
+        a.cancel()
+        b.cancel()
+        d.cancel()
+        a.wait() else {}
+        b.wait() else {}
+        d.wait() else {}
+    }
+    print("{MADE.load() > 0} {MADE.load() == ENDED.load()}")
+    fix left = with l = m.lock() { l.len() }
+    print(left)
+}

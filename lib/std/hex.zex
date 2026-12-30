@@ -1,0 +1,145 @@
+// Bytes as hexadecimal text (spec §37.4), two digits per byte.
+//
+// Both directions collect their output in a `List<u8>` and turn it into one block at the end
+// (`list.bytes_of`). In native builds the peak memory of a call is under twice the bytes in and
+// out (measured on texts of 13 to 67 MB). The interpreter stores a value for each byte of the
+// list, so it needs more.
+//
+// `encoder` and `decoder` do the same for data that arrives in pieces, for files and streams too
+// large for a single text. Between pieces they only keep a few numbers.
+//
+// Invariants:
+// - `decode` reverses `encode`. It accepts uppercase and lowercase, so the same bytes have more
+//   than one text: compare the bytes, not the texts.
+// - A `Decoder` gives the same bytes as `decode`, however the text was split, and the same
+//   errors, but reports a wrong digit before an odd length. Between pieces it keeps one digit.
+
+import alloc.list
+
+/// What is wrong with a text passed to `decode`.
+pub type HexError: Error {
+    /// The text has an odd number of bytes, so the last byte has only one digit.
+    | OddLength(len: int)
+    /// The byte at `at` (counted from 0) isn't one of `0-9`, `a-f`, `A-F`.
+    | BadDigit(at: int)
+
+    pub fc message(self): str {
+        match self {
+            OddLength(n) -> "hex: odd length {n}"
+            BadDigit(i) -> "hex: the byte at {i} is not a hex digit"
+        }
+    }
+}
+
+const DIGITS: str = "0123456789abcdef"
+
+/// Encodes each byte as two lowercase digits: the bytes 1 and 171 give `"01ab"`.
+pub fc encode(data: bytes): str {
+    fix n = data.len()
+    fix d = DIGITS.to_bytes()
+    var out = list.with_room<u8>(n * 2)
+    loop i in 0..n {
+        fix b = data[i].to_int()
+        out.push(d[b >> 4])
+        out.push(d[b & 15])
+    }
+    // Digits are ASCII, hence valid UTF-8.
+    list.bytes_of(own out).to_str() else panic("hex: the digits are not UTF-8")
+}
+
+/// Decodes `s`, two digits per byte, in lowercase or uppercase. Nothing else is accepted: no
+/// `0x`, no spaces. An odd length is `OddLength`; otherwise the first byte that isn't a
+/// digit is `BadDigit`.
+pub fc decode(s: str): bytes! {
+    fix n = s.len()
+    if n % 2 != 0 { fail HexError.OddLength(len: n) }
+    fix b = s.to_bytes()
+    var out = list.with_room<u8>(n / 2)
+    var i = 0
+    loop i < n {
+        fix hi = digit(b[i])
+        if hi < 0 { fail HexError.BadDigit(at: i) }
+        fix lo = digit(b[i + 1])
+        if lo < 0 { fail HexError.BadDigit(at: i + 1) }
+        out.push((hi * 16 + lo).to_u8())
+        i += 2
+    }
+    list.bytes_of(own out)
+}
+
+/// `encode` for data that arrives in pieces.
+pub fc encoder(): Encoder { Encoder() }
+
+/// `decode` for a text that arrives in pieces.
+pub fc decoder(): Decoder { Decoder() }
+
+/// Encodes data that arrives in pieces: the texts of the pieces, in order, form the
+/// text of all the data. Nothing carries over from one piece to the next, so there is
+/// nothing to finish.
+pub type Encoder {
+    /// The text of the next piece.
+    pub fc add(self, data: bytes): str { encode(data) }
+}
+
+/// Decodes a text that arrives in pieces of any size; a piece can end
+/// between the two digits of a byte. The bytes are what `decode` returns for
+/// the whole text, and so are the errors, with `at` and `len` counted from
+/// the start of the first piece. One difference: a wrong byte is reported as
+/// soon as it arrives, even if the length turns out odd as well, which
+/// `decode` reports first.
+///
+/// The text is only complete once `finish` says so. Until then, the output
+/// may be the start of a text that was cut off or is wrong further on.
+/// After an error, `add` keeps failing with the same error until `finish`.
+/// Created by `decoder`.
+pub type Decoder {
+    /// Digits so far.
+    count: int = 0
+    /// The first digit of a byte whose second one hasn't arrived, or -1.
+    high: int = -1
+    /// Position of the first wrong byte, or -1.
+    bad: int = -1
+
+    /// Adds a piece and returns the bytes that are now complete.
+    pub fc add(mut self, piece: bytes): bytes! {
+        if self.bad >= 0 { fail HexError.BadDigit(at: self.bad) }
+        fix n = piece.len()
+        var out = list.with_room<u8>(n / 2 + 1)
+        loop i in 0..n {
+            fix d = digit(piece[i])
+            if d < 0 {
+                self.bad = self.count + i
+                fail HexError.BadDigit(at: self.bad)
+            }
+            if self.high < 0 {
+                self.high = d
+            } else {
+                out.push((self.high * 16 + d).to_u8())
+                self.high = -1
+            }
+        }
+        self.count += n
+        list.bytes_of(own out)
+    }
+
+    /// Ends the text. Fails if a piece had an error, or if the text has an odd number of digits.
+    /// Afterwards the decoder can be used afresh.
+    pub fc finish(mut self) ! {
+        fix count = self.count
+        fix bad = self.bad
+        self.count = 0
+        self.high = -1
+        self.bad = -1
+        if bad >= 0 { fail HexError.BadDigit(at: bad) }
+        if count % 2 != 0 { fail HexError.OddLength(len: count) }
+    }
+}
+
+/// The value of a hex digit, or -1.
+fc digit(c: u8): int {
+    fix v = c.to_int()
+    if v >= 48 && v <= 57 { return v - 48 }     // 0-9
+    if v >= 97 && v <= 102 { return v - 87 }    // a-f
+    if v >= 65 && v <= 70 { return v - 55 }     // A-F
+    -1
+}

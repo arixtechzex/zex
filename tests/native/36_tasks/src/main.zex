@@ -1,0 +1,101 @@
+// Tests that start tasks and threads: a test's memory is shared by all of them (§36).
+import std.mem
+import std.sync.{Mutex}
+import std.thread
+import std.time
+
+fc main() { }
+
+fc fill(names: shared Mutex<[str]>, who: int) {
+    loop i in 0..500 {
+        with n = names.lock() {
+            n.push("{who} and {i}")
+            if i % 3 == 0 { n.remove(0) }
+        }
+    }
+}
+
+fc in_threads(names: shared Mutex<[str]>) ! {
+    var ths: [thread.Thread<void>] = []
+    loop who in 0..4 {
+        fix n = names
+        ths.push(thread.spawn(own fc() { fill(n, who) }))
+    }
+    fix t = spawn fill(names.clone(), 9)
+    try t.wait()
+    loop th in own ths { try th.join() }
+}
+
+test "threads in the memory of a test" {
+    fix names = shared Mutex(["t"])
+    try in_threads(names)
+    assert(names.lock().len() == 1666)
+}
+
+test "a Tracking with threads" {
+    fix th = thread.spawn(own fc() { loop i in 0..2000 { fix _s = "a{i}" } })
+    fix t = spawn { "task {1 + 1}" }
+    fix c = mem.Tracking(mem.heap())
+    with allocator(c) {
+        fix xs = [1, 2, 3]
+        assert(c.blocks() == 1 && c.total() == 1 && c.bytes() > 0 && c.peak() >= c.bytes())
+        assert(xs.len() == 3)
+    }
+    fix p = c.alloc(64, 8)
+    assert(c.bytes() == 64)
+    unsafe { c.free(p, 64, 8) }
+    assert(c.blocks() == 0 && c.bytes() == 0)
+    th.join() else { assert(false) }
+    assert(t.wait() else "" == "task 2")
+}
+
+test "a panic in a task is an error for the test" {
+    fix t = spawn { if 1 + 1 == 2 { panic("in the task") } }
+    t.wait() else {
+        assert(err.message() == "the task panicked: in the task")
+        return
+    }
+    assert(false)
+}
+
+test "a leak of a thread" {
+    fix kept = shared Mutex<Keep>(Keep())
+    fix k = kept
+    fix th = thread.spawn(own fc() { k.lock().held.push(k) })
+    th.join() else { }
+}
+
+type Keep { held: [shared Mutex<Keep>] = [] }
+
+test "what a task keeps of a region" {
+    fix kept = shared Mutex("")
+    fix k = kept
+    with allocator(mem.Arena(mem.heap())) {
+        with s = k.lock() { s = "made in the region, {1 + 1}" }
+    }
+    fix t = spawn { kept.lock().len() }
+    assert(t.wait() else 0 == 21)
+    stay(k)
+}
+
+// Held until the program ends. The task has begun when this returns: before that it also
+// holds its closure, and the block counts would depend on who is faster.
+fc stay(k: shared Mutex<str>) {
+    fix begun = Channel<int>()
+    spawn { begun.send(1) else { }; time.sleep(1h); with s = k.lock() { s = "" } }
+    fix _one = begun.recv() else 0
+}
+
+test "a task that goes on after its test" {
+    fix c = Channel<int>(capacity: 1)
+    spawn { c.send(1) else { }; time.sleep(1h); c.close() }
+    fix _one = c.recv() else 0
+}
+
+test "nothing is left of tasks that are done" {
+    fix t = spawn { time.sleep(1h) }
+    t.cancel()
+    t.wait() else { }
+    group { loop i in 0..50 { spawn { time.sleep(1ms); fix _s = "a{i}" } } }
+    time.timeout(1ms, fc() ! { time.sleep(1h) }) else { }
+}

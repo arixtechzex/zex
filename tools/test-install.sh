@@ -1,0 +1,389 @@
+#!/bin/bash
+# tools/test-install.sh <zex-<version>-<platform>.tar.gz>
+#
+# Tests tools/install.sh, and on macOS tools/dmg.sh, with a package that has its `.sha256` beside it. A package for the
+# system of this machine is needed, because its `zex` is run. Everything happens in one new folder, with a HOME in it.
+# The only network is a server on 127.0.0.1. Exit code 1 when a test fails.
+set -uo pipefail
+export LC_ALL=C COPYFILE_DISABLE=1
+PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin # python3 can be in the last one
+unset ZEX_VERSION ZEX_RELEASES_URL ZEX_INSTALL_DIR ZEX_BIN_DIR CDPATH
+
+[ $# = 1 ] && [ -f "$1" ] && [ -f "$1.sha256" ] || { echo "usage: tools/test-install.sh <package.tar.gz>" >&2; exit 2; }
+here=$(cd "$(dirname "$0")" && pwd)
+script=$here/install.sh
+given=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+archive=$(basename "$1")
+name=${archive%.tar.gz}
+[[ $name =~ ^zex-(.+)-(macos-arm64|linux-x64)$ ]] || { echo "not the name of a package: $archive" >&2; exit 2; }
+version=${BASH_REMATCH[1]}
+platform=${BASH_REMATCH[2]}
+
+work=$(mktemp -d) && work=$(cd "$work" && pwd -P) && [ -n "$work" ] || exit 1
+server='' mounted=''
+finish() {
+  if [ -n "$server" ]; then kill "$server" 2> /dev/null; wait "$server" 2> /dev/null; fi
+  if [ -n "$mounted" ] && ! hdiutil detach -quiet "$mounted"; then
+    echo "still mounted, so $work was not deleted" >&2
+    return
+  fi
+  rm -rf -- "${work:?}"
+}
+trap finish EXIT
+trap 'exit 130' INT TERM
+
+passed=0 failed=0
+ok() { echo "ok    $1"; passed=$((passed + 1)); }
+red() { echo "RED   $1"; failed=$((failed + 1)); sed 's/^/      /' "$work/out"; }
+check() { # check <what> <command>...
+  local what=$1
+  shift
+  if "$@"; then ok "$what"; else red "$what"; fi
+}
+says() { grep -qF -- "$1" "$work/out"; }
+sha() { if command -v shasum > /dev/null; then shasum -a 256 "$@"; else sha256sum "$@"; fi; }
+sum() { sha "$1" | cut -d' ' -f1; }
+
+# A new empty HOME for each test.
+homes=0
+new_home() {
+  homes=$((homes + 1))
+  home=$work/home$homes
+  mkdir "$home" "$work/tmp$homes"
+  dest=$home/.local/share/zex/$name
+  link=$home/.local/bin/zex
+}
+# inst [VAR=value]... -- [option]...: runs the installer in $home; its exit code is in $code.
+shell=sh
+inst() {
+  local env=()
+  while [ "$1" != -- ]; do env+=("$1"); shift; done
+  shift
+  env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$home" TMPDIR="$work/tmp$homes" ZEX_VERSION="$version" \
+    ZEX_RELEASES_URL="$url" ${env[@]+"${env[@]}"} /bin/$shell "$script" "$@" > "$work/out" 2>&1 < /dev/null
+  code=$?
+}
+untouched() { [ -z "$(ls -A "$home")" ] && [ -z "$(ls -A "$work/tmp$homes")" ]; }
+refused() { [ "$code" = 1 ] && untouched; }
+installed() {
+  [ "$code" = 0 ] && [ "$("$link" --version)" = "zex $version" ] && [ "$(readlink "$link")" = "$dest/zex" ] &&
+    [ "$(ls -A "$home/.local/share/zex")" = "$name" ] && [ "$(ls -A "$home/.local/bin")" = zex ] &&
+    [ -z "$(ls -A "$work/tmp$homes")" ] && diff -r "$work/package/$name" "$dest" > /dev/null
+}
+# stub <folder> <program> <lines of sh>: a program that stands before the real one on PATH.
+stub() { mkdir -p "$work/$1"; printf '#!/bin/sh\n%s\n' "$3" > "$work/$1/$2"; chmod +x "$work/$1/$2"; }
+stubbed() { echo "PATH=$work/$1:/usr/bin:/bin:/usr/sbin:/sbin"; }
+# only <folder> <program>...: a folder that can be the whole PATH, with these programs, where the machine has them.
+only() {
+  local folder=$1 x p
+  shift
+  for x in "$@"; do
+    p=$(command -v "$x") && stub "$folder" "$x" "exec $p \"\$@\""
+  done
+}
+needs="sh uname getconf mktemp sed grep tar gzip mkdir cp mv ln rm rmdir cat readlink xattr sysctl"
+
+mkdir -p "$work/www/v$version" "$work/package"
+cp "$given" "$given.sha256" "$work/www/v$version/"
+tar -xzf "$given" -C "$work/package"
+# The server takes a free port itself and writes it down.
+cat > "$work/serve.py" << 'END'
+import functools, http.server, sys
+handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=sys.argv[1])
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+print(server.server_address[1], flush=True)
+server.serve_forever()
+END
+python3 -I "$work/serve.py" "$work/www" > "$work/port" 2> "$work/requests" &
+server=$!
+for _ in $(seq 100); do [ -s "$work/port" ] && break; sleep 0.1; done
+[ -s "$work/port" ] || { echo "the server did not start" >&2; cat "$work/requests" >&2; exit 1; }
+base=http://127.0.0.1:$(cat "$work/port")
+url=$base
+
+# --- the script itself
+: > "$work/out"
+check "sh -n" sh -n "$script"
+shells="sh bash"
+if [ -x /bin/dash ]; then
+  shells="sh bash dash"
+  check "dash -n" dash -n "$script"
+else
+  echo "skip  dash is not on this machine"
+fi
+if command -v shellcheck > /dev/null; then
+  shellcheck "$script" "$here/dmg.sh" > "$work/out" 2>&1
+  check "shellcheck" [ $? = 0 ]
+else
+  echo "skip  shellcheck is not on this machine"
+fi
+
+# --- installing
+for shell in $shells; do
+  new_home
+  inst --
+  check "$shell: a new install" installed
+done
+shell=sh
+check "it says what to add to PATH" says "export PATH=\"$home/.local/bin:\$PATH\""
+printf 'fc main() {\n    print("hello")\n}\n' > "$home/hello.zex"
+(cd "$home" && HOME=$home "$link" run --interp hello.zex) > "$work/out" 2>&1
+check "the installed zex runs a program" [ "$(cat "$work/out")" = hello ]
+
+new_home
+inst --
+echo old > "$dest/mark"
+inst "PATH=$home/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin" --
+check "a second install replaces the first" installed
+check "with the folder on PATH there is no advice about it" eval '! says "export PATH"'
+inst -- --uninstall
+check "--uninstall leaves nothing" eval '[ "$code" = 0 ] && [ -z "$(find "$home" ! -type d)" ] && [ ! -e "$home/.local/share/zex" ]'
+inst -- --uninstall
+check "--uninstall with nothing installed" eval '[ "$code" = 0 ] && says "is not installed"'
+
+new_home
+other=$home/.local/share/zex/zex-9.9.9-$platform
+inst --
+mkdir -p "$other"
+ln -sfn "$other/zex" "$link"
+inst -- --uninstall
+check "--uninstall keeps another version and its link" eval '[ "$code" = 0 ] && [ -L "$link" ] && [ ! -e "$dest" ] && [ -d "$other" ]'
+
+new_home
+inst -- --dir "$home/a b" --bin-dir "$home/c d"
+check "--dir and --bin-dir, with spaces" eval '[ "$code" = 0 ] && [ "$("$home/c d/zex" --version)" = "zex $version" ] && [ -f "$home/a b/$name/zex" ] && [ ! -e "$home/.local" ]'
+
+new_home
+env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$home" TMPDIR="$work/tmp$homes" ZEX_RELEASES_URL="$url" \
+  sh -s -- --version "$version" < <(cat "$script") > "$work/out" 2>&1
+code=$?
+check "from a pipe, as with curl | sh" installed
+
+new_home
+# shellcheck disable=SC2086 # a list of names
+only nocc $needs curl wget shasum sha256sum perl
+stub nocc xcode-select 'exit 2'
+inst "PATH=$work/nocc" --
+check "it says when there is no C compiler" eval 'installed && says "No C compiler"'
+
+# shellcheck disable=SC2086
+only nocurl $needs shasum sha256sum perl xcode-select
+new_home
+inst "PATH=$work/nocurl" --
+check "neither curl nor wget: refused" eval 'refused && says "curl or wget"'
+if curl=$(command -v curl); then
+  # A wget that takes just the options that install.sh gives it, and calls curl.
+  stub nocurl wget "[ \"\$1 \$2\" = '-q -O' ] && exec $curl -fsS -o \"\$3\" \"\$4\""
+  new_home
+  inst "PATH=$work/nocurl" --
+  check "wget when there is no curl" installed
+fi
+# shellcheck disable=SC2086
+only nosum $needs curl wget
+new_home
+inst "PATH=$work/nosum" --
+check "neither shasum nor sha256sum: refused" eval 'refused && says "neither was found"'
+
+# --- what must be refused, with nothing left in HOME or in the temporary folder
+# bad <name>: from here on the server has another folder, with the archive and the `.sha256` that the test puts there.
+bad() {
+  url=$base/$1
+  bad=$work/www/$1/v$version
+  mkdir -p "$bad"
+}
+bad flipped
+cp "$given.sha256" "$bad/"
+python3 -I - "$given" "$bad/$archive" << 'END'
+import sys
+data = bytearray(open(sys.argv[1], "rb").read())
+data[len(data) // 2] ^= 1
+open(sys.argv[2], "wb").write(data)
+END
+new_home
+inst --
+check "one bit of the archive is wrong: refused" eval 'refused && says "checksum"'
+
+bad nosum
+cp "$given" "$bad/"
+new_home
+inst --
+check "no .sha256: refused" eval 'refused && says "could not download"'
+: > "$bad/$archive.sha256"
+new_home
+inst --
+check "an empty .sha256: refused" eval 'refused && says "is not a checksum of"'
+sed "s/$archive/other.tar.gz/" "$given.sha256" > "$bad/$archive.sha256"
+new_home
+inst --
+check "a .sha256 about another file: refused" eval 'refused && says "is not a checksum of"'
+
+# odd <kind>: an archive with a right checksum and something in it that must not be there.
+odd() {
+  bad "$1"
+  python3 -I - "$bad/$archive" "$name" "$version" "$1" << 'END'
+import io, sys, tarfile
+out, top, version, kind = sys.argv[1:]
+with tarfile.open(out, "w:gz") as t:
+    def add(name, text="", **more):
+        e = tarfile.TarInfo(name)
+        e.size, e.mode = len(text), 0o755
+        for k, v in more.items():
+            setattr(e, k, v)
+        t.addfile(e, io.BytesIO(text.encode()))
+    add(top, type=tarfile.DIRTYPE)
+    if kind == "start":
+        add(top + "/zex", "#!/bin/sh\nexit 1\n")
+    else:
+        add(top + "/zex", "#!/bin/sh\necho zex %s\n" % ("7.7.7" if kind == "version" else version))
+    if kind == "up": add("../evil", "x")
+    if kind == "inner": add(top + "/../../evil", "x")
+    if kind == "absolute": add("/tmp/zex-test-evil", "x")
+    if kind == "beside": add("evil", "x")
+    if kind == "symlink": add(top + "/evil", type=tarfile.SYMTYPE, linkname="/tmp")
+    if kind == "hardlink": add(top + "/evil", type=tarfile.LNKTYPE, linkname=top + "/zex")
+END
+  (cd "$bad" && sha "$archive" > "$archive.sha256")
+}
+for kind in up:"'..'" inner:"'..'" absolute:outside beside:outside symlink:"a link" hardlink:"a link"; do
+  odd "${kind%%:*}"
+  want=${kind#*:}
+  new_home
+  inst --
+  check "an archive with a bad entry (${kind%%:*}): refused" eval 'refused && says "$want" && [ ! -e "$work/evil" ]'
+done
+# The same archive with nothing bad in it is taken: the tests above are refused for the entry alone.
+odd plain
+new_home
+inst --
+check "an archive made like those, with no bad entry: installed" eval '[ "$code" = 0 ] && [ -f "$dest/zex" ]'
+# These two are found after the folders were made: no package and no link may be left.
+none() { [ "$code" = 1 ] && [ -z "$(find "$home" ! -type d)" ] && [ -z "$(ls -A "$home/.local/share/zex")" ]; }
+for kind in version:"not 'zex" start:"does not start"; do
+  odd "${kind%%:*}"
+  want=${kind#*:}
+  new_home
+  inst --
+  check "a zex that is wrong (${kind%%:*}): refused" eval 'none && says "$want"'
+done
+url=$base
+
+for system in "Darwin x86_64" "Linux aarch64" "MINGW64_NT-10.0 x86_64" "MSYS_NT-10.0 x86_64" "CYGWIN_NT-10.0 x86_64" "FreeBSD amd64"; do
+  stub system uname "case \$1 in -s) echo '${system% *}' ;; -m) echo '${system#* }' ;; esac"
+  stub system sysctl 'exit 1'
+  new_home
+  inst "$(stubbed system)" --
+  check "$system: no package" eval 'refused && says "there is no package for"'
+done
+stub glibc uname 'case $1 in -s) echo Linux ;; -m) echo x86_64 ;; esac'
+for libc in "glibc 2.31" "glibc 2.9" "no glibc"; do
+  if [ "$libc" = "no glibc" ]; then stub glibc getconf 'exit 1'; else stub glibc getconf "echo '$libc'"; fi
+  new_home
+  inst "$(stubbed glibc)" --
+  check "Linux with $libc: refused" eval 'refused && says "glibc 2.34 or newer" && ! says Downloading'
+done
+
+new_home
+inst -- --frobnicate
+check "an unknown option: usage, exit 2" eval '[ "$code" = 2 ] && says usage: && untouched'
+inst -- --dir
+check "an option without its value: exit 2" eval '[ "$code" = 2 ] && untouched'
+inst -- --help
+check "--help" eval '[ "$code" = 0 ] && says usage: && untouched'
+inst -- --version ../../evil
+check "a version that is a path: refused" eval 'refused && says "not a version"'
+inst "ZEX_RELEASES_URL=file://$work/www" --
+check "an address that is not http: refused" eval 'refused && says "not an http"'
+
+# --- what is not from this script stays
+new_home
+mkdir -p "$home/.local/bin"
+echo mine > "$link"
+inst --
+check "a file named zex is there already: kept" eval '[ "$code" = 1 ] && [ "$(cat "$link")" = mine ] && [ ! -e "$home/.local/share" ]'
+new_home
+mkdir -p "$home/.local/bin"
+ln -s /somewhere/else/zex "$link"
+inst --
+check "a link to another zex: kept" eval '[ "$code" = 1 ] && [ "$(readlink "$link")" = /somewhere/else/zex ] && [ ! -e "$home/.local/share" ]'
+new_home
+mkdir -p "$dest"
+echo mine > "$dest/file"
+inst --
+check "a folder that is no package: kept" eval '[ "$code" = 1 ] && [ "$(cat "$dest/file")" = mine ]'
+inst -- --uninstall
+check "--uninstall keeps it too" eval '[ "$code" = 1 ] && [ "$(cat "$dest/file")" = mine ]'
+
+# The second `mv` of a replacement fails: the old folder must come back.
+new_home
+inst --
+echo old > "$dest/mark"
+stub mv mv "case \$1 in */.install.*/zex-*) exit 1 ;; esac; exec $(command -v mv) \"\$@\""
+inst "$(stubbed mv)" --
+check "a replacement that fails half way: the old one is back" eval '[ "$code" != 0 ] && [ "$(cat "$dest/mark")" = old ] && [ "$("$link" --version)" = "zex $version" ] && [ "$(ls -A "$home/.local/share/zex")" = "$name" ]'
+
+# --- the script cut off: after each line, and at each byte of the last two lines
+new_home
+size=$(($(wc -c < "$script")))
+last=$(($(tail -n 2 "$script" | wc -c)))
+awk '{ n += length($0) + 1; print n }' "$script" > "$work/cuts"
+seq $((size - last)) $((size - 2)) >> "$work/cuts"
+cuts=0 ran=''
+requests=$(wc -l < "$work/requests")
+while read -r cut; do
+  [ "$cut" -lt $((size - 1)) ] || continue # the whole script, with or without its last newline
+  cuts=$((cuts + 1))
+  env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$home" TMPDIR="$work/tmp$homes" ZEX_VERSION="$version" \
+    ZEX_RELEASES_URL="$url" sh < <(head -c "$cut" "$script") > "$work/out" 2>&1
+  untouched || ran="$ran $cut"
+done < "$work/cuts"
+check "cut off at $cuts places: nothing runs$ran" eval '[ -z "$ran" ] && [ $cuts -gt 100 ] && [ "$(wc -l < "$work/requests")" = "$requests" ]'
+
+# --- the disk image
+if [ "$platform" = macos-arm64 ]; then
+  image=$work/$name.dmg
+  "$here/dmg.sh" "$given" "$image" > "$work/out" 2>&1
+  check "dmg.sh makes an image" [ $? = 0 ]
+  (cd "$work" && sha -c "$name.dmg.sha256") > "$work/out" 2>&1
+  check "the image matches its .sha256" [ $? = 0 ]
+  mkdir "$work/mnt"
+  if hdiutil attach -quiet -nobrowse -noautoopen -readonly -mountpoint "$work/mnt" "$image" > "$work/out" 2>&1; then
+    mounted=$work/mnt
+    echo "      zex in the archive  $(sum "$work/package/$name/zex")"
+    echo "      zex in the image    $(sum "$work/mnt/$name/zex")"
+    echo "      the image           $(sum "$image")"
+    check "zex in the image is the one of the archive" cmp "$work/package/$name/zex" "$work/mnt/$name/zex"
+    check "so is the whole folder" diff -r "$work/package/$name" "$work/mnt/$name"
+    check "the name of the volume" eval 'diskutil info "$work/mnt" | grep -q "Volume Name: *Zex $version\$"'
+    check "what else is in the image" [ "$(ls "$work/mnt")" = "$(printf 'Install Zex.command\nREAD ME.txt\ninstall.sh\n%s' "$name")" ]
+    new_home
+    env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$home" TMPDIR="$work/tmp$homes" ZEX_RELEASES_URL=none: \
+      "$work/mnt/Install Zex.command" > "$work/out" 2>&1 < /dev/null
+    code=$?
+    check "Install Zex.command installs from the image" installed
+    script=$work/mnt/install.sh
+    inst -- --uninstall
+    check "install.sh of the image removes it" eval '[ "$code" = 0 ] && [ -z "$(find "$home" ! -type d)" ]'
+    script=$here/install.sh
+    hdiutil detach -quiet "$work/mnt" && mounted=''
+    check "the image is unmounted" [ -z "$mounted" ]
+  else
+    red "the image can be mounted"
+  fi
+  # The download mark goes from the installed zex alone.
+  new_home
+  mkdir "$work/marked"
+  cp -R "$work/package/$name" "$work/marked/$name"
+  xattr -w com.apple.quarantine "0081;00000000;Test;" "$work/marked/$name/zex"
+  inst -- --from "$work/marked/$name"
+  check "the download mark is gone from the installed zex" eval 'installed && says "Removed the download mark" && ! xattr -p com.apple.quarantine "$dest/zex" 2> /dev/null'
+  check "and still on the one that was given" eval 'xattr -p com.apple.quarantine "$work/marked/$name/zex" > /dev/null'
+
+  "$here/dmg.sh" "$work/www/flipped/v$version/$archive" "$work/no.dmg" > "$work/out" 2>&1
+  code=$?
+  check "dmg.sh refuses a package with a wrong checksum" eval '[ "$code" = 1 ] && [ ! -e "$work/no.dmg" ]'
+else
+  echo "skip  the disk image: only for the package of macOS"
+fi
+
+echo "$passed passed, $failed failed"
+[ $failed = 0 ]

@@ -1,0 +1,89 @@
+// `exit_grace` (§28.2, §32.1) also covers a task computing on the thread of `main`: the
+// program ends 200 ms after `main`, not when the task is done. And a task still left then
+// must not run beside what C libraries do at process exit (`atexit`), since they tear down
+// things it may still use. The program runs itself once per case; `else` means the task
+// began on another worker than that of `main`.
+import std.c.{c_int, c_uint}
+import std.env
+import std.proc
+import std.rt
+import std.sync.{Atomic}
+import std.time
+
+extern "C" {
+    fc atexit(f: extern fc()): c_int
+    fc usleep(us: c_uint): c_int
+    fc zx_steady_ns(): int
+}
+
+fc now_ms(): int {
+    // SAFETY: reads a clock
+    unsafe { zx_steady_ns() / 1_000_000 }
+}
+
+static GONE: Atomic<bool> = Atomic(false)
+
+/// Stands in for a C library's exit handler: what it had is gone from here on.
+extern "C" fc cleans_up() {
+    GONE.store(true)
+    // SAFETY: only waits
+    fix _ = unsafe { usleep(50_000) }
+}
+
+fc computes(elsewhere: bool) {
+    fix began = shared Atomic(false)
+    fix b = began.clone()
+    fix _t = spawn {
+        // Cancelled after `main` ends, so it computes only then: `main` itself would wait
+        // for a task that computes on its thread (§32.1).
+        defer {
+            fix end = now_ms() + 20_000
+            loop now_ms() < end { }
+        }
+        b.store(true)
+        time.sleep(1h)
+    }
+    if elsewhere && rt.workers() > 1 { loop !began.load() { } }
+    time.sleep(10ms)
+}
+
+fc stays(elsewhere: bool) {
+    // SAFETY: `cleans_up` uses a static only
+    fix _ = unsafe { atexit(cleans_up) }
+    fix began = shared Atomic(false)
+    fix b = began.clone()
+    fix _t = spawn {
+        defer {
+            // Clean-up may wait like any other code; this one never ends.
+            loop {
+                if GONE.load() { eprint("a task runs after the end of the C library"); break }
+                time.sleep(1ms)
+            }
+        }
+        b.store(true)
+        time.sleep(1h)
+    }
+    if elsewhere && rt.workers() > 1 { loop !began.load() { } }
+    time.sleep(10ms)
+}
+
+fc main() ! {
+    fix args = env.args()
+    if args.len() == 2 {
+        fix elsewhere = args[1] == "else"
+        if args[0] == "computes" { computes(elsewhere) } else { stays(elsewhere) }
+        print("main ends")
+        return
+    }
+    fix me = try env.exe_path()
+    loop what in ["computes", "stays"] {
+        loop place in ["here", "else"] {
+            fix from = now_ms()
+            fix o = try proc.run(me, [what, place])
+            fix ms = now_ms() - from
+            // Generous for a slow machine, but still well below the computing task.
+            if ms >= 10_000 { eprint("{what} {place}: {ms} ms") }
+            print("{what} {place}: exit {o.code}, {o.stdout_str().trim()}, in time {ms < 10_000}, after the end {o.stderr_str().contains("after the end")}")
+        }
+    }
+}

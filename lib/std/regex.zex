@@ -1,0 +1,1267 @@
+// Regular expressions (spec §37.4).
+//
+// A pattern compiles to a program for a Pike machine: all threads step over the text
+// together, so the time is linear in the length of the text times the size of the
+// program, whatever the pattern and the text. There is no backtracking, hence no
+// backreferences and no lookaround.
+//
+// Syntax: literals; `.` (any character except newline); `[...]`, `[^...]` with ranges;
+// `\d \D \w \W \s \S` (ASCII); `\b \B`; `^ $` (start and end of the text);
+// `\n \t \r \f \v \0`, `\xHH`, `\x{H...}`, `\` before punctuation; groups `(...)` and
+// `(?:...)`; `|`; `* + ? {n} {n,} {n,m}` and their lazy forms with `?`. Positions are byte
+// offsets in the text.
+//
+// One search (`find`, `is_match`) takes at most (work of a position) x (bytes of
+// the text + 1) steps, where a step is one program state visited or one capture
+// slot copied (see `Regex.work`). `find_all`, `replace` and `split` search again
+// after each match, and under leftmost-first matching a thread that outranks the
+// match can run to the end of the text every time (`a.*b|a` on `aaaa...`). That is
+// quadratic, as in every Pike machine (RE2, Rust `regex`). So those three have a
+// step budget (`Limits.steps`) and fail with `RegexError.Steps` once it is spent;
+// they never hang.
+
+/// Most instructions in a compiled pattern.
+const MOST_INSTS: int = 20000
+/// Most instructions times capture slots, which is the memory one search needs.
+const MOST_CELLS: int = 1000000
+/// Deepest nesting of groups and repetitions.
+const MOST_DEPTH: int = 200
+/// Deepest nesting of loops that can match the empty text. A state on the stack of
+/// `add` keeps its level in the low `LEVEL_BITS` bits. MOST_DEPTH already keeps levels
+/// below this, but `compile_dyn` checks it as well, so raising MOST_DEPTH can't
+/// silently make matches wrong.
+const LEVEL_BITS: int = 8
+const MOST_LEVEL: int = 255
+/// Largest `n` and `m` in `{n,m}`.
+const MOST_COUNT: int = 1000
+/// Longest pattern in bytes.
+const MOST_PATTERN: int = 100000
+/// Most nodes visited while unrolling counts, including those that emit no instruction (nested
+/// `(?:)\{1000}` emits none but still takes time).
+const MOST_STEPS: int = 200000
+
+/// Default budget of `find_all`, `replace` and `split`: this many steps, plus `STEPS_PER` x (work
+/// of a position, `Regex.work`) x (bytes of the text + 1). A single search never takes more than a
+/// quarter of the second part.
+const STEPS_BASE: int = 40000000
+const STEPS_PER: int = 4
+
+const NO_END: int = -1
+
+// Instructions.
+const OP_CHAR: int = 0
+const OP_CLASS: int = 1
+const OP_ANY: int = 2
+const OP_MATCH: int = 3
+const OP_JMP: int = 4
+const OP_SPLIT: int = 5
+const OP_SAVE: int = 6
+const OP_ASSERT: int = 7
+/// Ends an iteration of a loop whose body can match the empty text. Continues at `a` (the
+/// loop's split, or the next iteration of `\{n,m}`), or leaves through `b` if the
+/// iteration started at this position, meaning it matched nothing (Perl and Python `re`
+/// end the loop there too).
+const OP_LOOP: int = 8
+/// Starts such an iteration.
+const OP_ENTER: int = 9
+
+// Assertions.
+const AT_START: int = 0
+const AT_END: int = 1
+const AT_WORD: int = 2
+const AT_NOT_WORD: int = 3
+
+const MOST_CHAR: int = 0x10FFFF
+
+/// What is wrong with a pattern.
+pub type RegexError: Error {
+    | Syntax(at: int, what: str)
+    | TooBig(what: str)
+    /// `find_all`, `replace` or `split` took more than `most` steps.
+    | Steps(most: int)
+
+    fc message(self): str {
+        match self {
+            Syntax(at, what) -> "regex: {what} at byte {at} of the pattern"
+            TooBig(what) -> "regex: the pattern is too big: {what}"
+            Steps(most) -> "regex: more than {most} steps for this text (Limits.steps)"
+        }
+    }
+}
+
+/// Limits for one call of `find_all`, `replace` or `split`.
+pub type Limits {
+    /// Most steps. Visiting a program state at a position of the text is
+    /// one step, and so is copying a capture slot. `none` means
+    /// 40,000,000 plus 4 x (the most one position can take) x (bytes of
+    /// the text + 1).
+    pub steps: int? = none
+}
+
+// ------------------------------------------------------------ syntax tree
+
+type Node {
+    | Lit(c: int)
+    | Cls(set: int)
+    | Any
+    | Assert(kind: int)
+    | Group(index: int, inner: int)
+    | Cat(items: [int])
+    | Alt(items: [int])
+    | Rep(inner: int, min: int, max: int, greedy: bool)
+    | Empty
+}
+
+/// Length of the code point `c` in UTF-8, in bytes.
+fc width_of(c: int): int {
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}
+
+/// Sorts and merges ranges of code points, `[lo, hi, lo, hi, ...]`, so that they are disjoint.
+fc normalize(r: [int]): [int] {
+    // Pack each range into one number with `lo` above `hi`, so that sorting the numbers
+    // sorts the ranges.
+    var keys: [int] = []
+    var i = 0
+    loop i + 1 < r.len() {
+        keys.push(r[i] << 21 | r[i + 1])
+        i += 2
+    }
+    keys.sort()
+    var out: [int] = []
+    loop key in keys {
+        fix lo = key >> 21
+        fix hi = key & 0x1FFFFF
+        fix n = out.len()
+        if n > 0 && lo <= out[n - 1] + 1 {
+            if hi > out[n - 1] { out[n - 1] = hi }
+        } else {
+            out.push(lo)
+            out.push(hi)
+        }
+    }
+    out
+}
+
+/// The code points not in `r` (normalized).
+fc complement(r: [int]): [int] {
+    var out: [int] = []
+    var next = 0
+    var i = 0
+    loop i + 1 < r.len() {
+        if r[i] > next {
+            out.push(next)
+            out.push(r[i] - 1)
+        }
+        next = r[i + 1] + 1
+        i += 2
+    }
+    if next <= MOST_CHAR {
+        out.push(next)
+        out.push(MOST_CHAR)
+    }
+    out
+}
+
+fc digits(): [int] { [48, 57] }
+fc words(): [int] { [48, 57, 65, 90, 95, 95, 97, 122] }
+fc spaces(): [int] { [9, 13, 32, 32] }
+
+/// Removes everything from `first` on from `l` and returns it.
+fc taken(mut l: [int], first: int): [int] {
+    var t: [int] = []
+    loop i in first..l.len() { t.push(l[i]) }
+    loop l.len() > first { fix _ = l.pop() }
+    t
+}
+
+/// An open group: its number (-1: none), and how many of the ways and pieces read so far belong to
+/// what surrounds it.
+type Open {
+    index: int
+    ways: int
+    pieces: int
+}
+
+type Parser {
+    /// The code points of the pattern, and the offset of each.
+    cs: [int]
+    at: [int]
+    end: int
+    i: int = 0
+    nodes: [Node] = []
+    classes: [[int]] = []
+    groups: int = 1
+    depth: int = 0
+
+    fc peek(self): int {
+        if self.i < self.cs.len() { self.cs[self.i] } else { -1 }
+    }
+
+    fc pos(self): int {
+        if self.i < self.at.len() { self.at[self.i] } else { self.end }
+    }
+
+    fc bad(self, what: str): RegexError { RegexError.Syntax(at: self.pos(), what: what) }
+
+    fc node(mut self, own n: Node): int {
+        self.nodes.push(own n)
+        self.nodes.len() - 1
+    }
+
+    fc class(mut self, own r: [int]): int {
+        self.classes.push(own r)
+        self.classes.len() - 1
+    }
+
+    fc deeper(mut self) ! RegexError {
+        self.depth += 1
+        if self.depth > MOST_DEPTH { fail RegexError.TooBig(what: "more than {MOST_DEPTH} levels") }
+    }
+
+    /// Parses the whole pattern: ways separated by `|`, each a sequence of pieces.
+    /// Whatever has been read of the open groups waits in a list, not on the
+    /// stack, since task stacks don't grow. Stops at the end, or at a `)` that
+    /// closes nothing.
+    fc pattern(mut self): int ! RegexError {
+        try self.deeper()
+        var open: [Open] = []
+        var ways: [int] = []
+        var pieces: [int] = []
+        // Where the ways and pieces of the innermost open group start.
+        var first_way = 0
+        var first = 0
+        loop {
+            fix c = self.peek()
+            if c == 40 {
+                fix index = try self.group()
+                try self.deeper()
+                open.push(Open(index: index, ways: first_way, pieces: first))
+                first_way = ways.len()
+                first = pieces.len()
+            } else if c == 124 {
+                self.i += 1
+                ways.push(self.joined(mut pieces, first))
+            } else if c < 0 || c == 41 {
+                ways.push(self.joined(mut pieces, first))
+                self.depth -= 1
+                fix inner = if ways.len() == first_way + 1 {
+                    ways.pop() else 0
+                } else {
+                    self.node(Node.Alt(items: taken(mut ways, first_way)))
+                }
+                fix around = open.pop() else return inner
+                if c != 41 { fail self.bad("an unclosed `(`") }
+                self.i += 1
+                first_way = around.ways
+                first = around.pieces
+                fix whole = self.node(Node.Group(index: around.index, inner: inner))
+                pieces.push(try self.repeated(whole))
+            } else {
+                pieces.push(try self.repeated(try self.atom()))
+            }
+        }
+    }
+
+    /// Takes one way, the pieces from `first` on, off the list and returns it as a node.
+    fc joined(mut self, mut pieces: [int], first: int): int {
+        if pieces.len() == first { return self.node(Node.Empty) }
+        if pieces.len() == first + 1 { return pieces.pop() else 0 }
+        self.node(Node.Cat(items: taken(mut pieces, first)))
+    }
+
+    /// After the `(` of a group: returns its number, or -1 for `(?:`.
+    fc group(mut self): int ! RegexError {
+        self.i += 1
+        if self.peek() != 63 {
+            self.groups += 1
+            return self.groups - 1
+        }
+        if self.i + 1 < self.cs.len() && self.cs[self.i + 1] == 58 {
+            self.i += 2
+            return -1
+        }
+        fail self.bad("`(?` other than `(?:`")
+    }
+
+    /// Parses what follows an atom: `*`, `+`, `?`, a count, or nothing.
+    fc repeated(mut self, atom: int): int ! RegexError {
+        fix c = self.peek()
+        var min = 0
+        var max = NO_END
+        if c == 42 {
+            self.i += 1
+        } else if c == 43 {
+            self.i += 1
+            min = 1
+        } else if c == 63 {
+            self.i += 1
+            max = 1
+        } else if c == 123 {
+            fix (a, b) = try self.counts()
+            min = a
+            max = b
+        } else {
+            return atom
+        }
+        var greedy = true
+        if self.peek() == 63 {
+            self.i += 1
+            greedy = false
+        }
+        fix n = self.peek()
+        if n == 42 || n == 43 || n == 63 || n == 123 {
+            fail self.bad("a repetition of a repetition")
+        }
+        self.node(Node.Rep(inner: atom, min: min, max: max, greedy: greedy))
+    }
+
+    /// `{n}`, `{n,}`, `{n,m}`.
+    fc counts(mut self): (int, int) ! RegexError {
+        self.i += 1
+        fix a = try self.number()
+        var b = a
+        if self.peek() == 44 {
+            self.i += 1
+            b = if self.peek() == 125 { NO_END } else { try self.number() }
+        }
+        if self.peek() != 125 { fail self.bad("an unclosed `\{`") }
+        self.i += 1
+        if b != NO_END && b < a { fail self.bad("`\{n,m}` with m below n") }
+        (a, b)
+    }
+
+    fc number(mut self): int ! RegexError {
+        var n = 0
+        var any = false
+        loop self.peek() >= 48 && self.peek() <= 57 {
+            n = n * 10 + self.peek() - 48
+            if n > MOST_COUNT { fail RegexError.TooBig(what: "a count above {MOST_COUNT}") }
+            self.i += 1
+            any = true
+        }
+        if !any { fail self.bad("a number expected") }
+        n
+    }
+
+    /// A character, a class or an assertion: anything but a group.
+    fc atom(mut self): int ! RegexError {
+        fix c = self.peek()
+        if c == 41 { fail self.bad("a `)` without its `(`") }
+        if c == 42 || c == 43 || c == 63 || c == 123 { fail self.bad("a repetition of nothing") }
+        if c == 125 { fail self.bad("a `}` by itself") }
+        if c == 93 { fail self.bad("a `]` by itself") }
+        self.i += 1
+        if c == 46 { return self.node(Node.Any) }
+        if c == 94 { return self.node(Node.Assert(kind: AT_START)) }
+        if c == 36 { return self.node(Node.Assert(kind: AT_END)) }
+        if c == 91 { return self.node(Node.Cls(set: try self.set())) }
+        if c == 92 { return try self.escape() }
+        self.node(Node.Lit(c: c))
+    }
+
+    /// After `\` outside a class.
+    fc escape(mut self): int ! RegexError {
+        fix c = self.peek()
+        if c == 98 {
+            self.i += 1
+            return self.node(Node.Assert(kind: AT_WORD))
+        }
+        if c == 66 {
+            self.i += 1
+            return self.node(Node.Assert(kind: AT_NOT_WORD))
+        }
+        fix r = self.perl_class()
+        if r != none {
+            fix set = self.class(r.clone())
+            return self.node(Node.Cls(set: set))
+        }
+        self.node(Node.Lit(c: try self.escaped()))
+    }
+
+    /// The ranges for `\d \D \w \W \s \S`; `none` for any other letter.
+    fc perl_class(mut self): [int]? {
+        fix c = self.peek()
+        fix r = match c {
+            100 -> digits()
+            68 -> complement(digits())
+            119 -> words()
+            87 -> complement(words())
+            115 -> spaces()
+            83 -> complement(spaces())
+            _ -> return none
+        }
+        self.i += 1
+        r
+    }
+
+    /// The code point of an escape that stands for a single one.
+    fc escaped(mut self): int ! RegexError {
+        fix c = self.peek()
+        if c < 0 { fail self.bad("a `\\` at the end") }
+        self.i += 1
+        match c {
+            110 -> 10
+            116 -> 9
+            114 -> 13
+            102 -> 12
+            118 -> 11
+            48 -> 0
+            120 -> try self.hex()
+            _ -> {
+                if is_punct(c) { return c }
+                self.i -= 1
+                fail self.bad("an unknown escape")
+            }
+        }
+    }
+
+    /// `\xHH` or `\x{H...}`.
+    fc hex(mut self): int ! RegexError {
+        var n = 0
+        if self.peek() == 123 {
+            self.i += 1
+            var k = 0
+            loop self.peek() != 125 {
+                fix d = hex_digit(self.peek()) else fail self.bad("a hexadecimal digit expected")
+                n = n * 16 + d
+                k += 1
+                if n > MOST_CHAR { fail self.bad("not a code point") }
+                self.i += 1
+            }
+            if k == 0 { fail self.bad("a hexadecimal digit expected") }
+            self.i += 1
+        } else {
+            loop _ in 0..2 {
+                fix d = hex_digit(self.peek()) else fail self.bad("a hexadecimal digit expected")
+                n = n * 16 + d
+                self.i += 1
+            }
+        }
+        if n >= 0xD800 && n <= 0xDFFF { fail self.bad("not a code point") }
+        n
+    }
+
+    /// After `[`.
+    fc set(mut self): int ! RegexError {
+        try self.deeper()
+        var neg = false
+        if self.peek() == 94 {
+            self.i += 1
+            neg = true
+        }
+        var r: [int] = []
+        var first = true
+        loop {
+            fix c = self.peek()
+            if c < 0 { fail self.bad("an unclosed `[`") }
+            if c == 93 && !first {
+                self.i += 1
+                break
+            }
+            first = false
+            if c == 91 { fail self.bad("a `[` inside a class") }
+            var lo = c
+            if c == 92 {
+                self.i += 1
+                fix p = self.perl_class()
+                if p != none {
+                    loop x in p { r.push(x) }
+                    continue
+                }
+                lo = try self.escaped()
+            } else {
+                self.i += 1
+            }
+            var hi = lo
+            if self.peek() == 45 && self.i + 1 < self.cs.len() && self.cs[self.i + 1] != 93 {
+                self.i += 1
+                fix d = self.peek()
+                if d == 91 { fail self.bad("a `[` inside a class") }
+                if d == 92 {
+                    self.i += 1
+                    hi = try self.escaped()
+                } else {
+                    self.i += 1
+                    hi = d
+                }
+                if hi < lo { fail self.bad("a range that goes down") }
+            }
+            r.push(lo)
+            r.push(hi)
+        }
+        self.depth -= 1
+        var set = normalize(r)
+        if neg { set = complement(set) }
+        self.class(own set)
+    }
+}
+
+/// ASCII punctuation, which `\` makes literal.
+fc is_punct(c: int): bool {
+    (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) ||
+        (c >= 123 && c <= 126) || c == 32
+}
+
+fc hex_digit(c: int): int? {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    none
+}
+
+// ------------------------------------------------------------ program
+
+type Code {
+    ops: [int] = []
+    a: [int] = []
+    b: [int] = []
+    /// Nodes emitted so far, counted again each time one is repeated.
+    steps: int = 0
+    /// For each instruction, how many loops with a body that can match the empty text enclose it;
+    /// `level` is the current value while emitting.
+    lv: [int] = []
+    level: int = 0
+
+    fc len(self): int { self.ops.len() }
+
+    fc emit(mut self, op: int, a: int, b: int): int ! RegexError {
+        if self.ops.len() >= MOST_INSTS {
+            fail RegexError.TooBig(what: "more than {MOST_INSTS} instructions")
+        }
+        self.ops.push(op)
+        self.a.push(a)
+        self.b.push(b)
+        self.lv.push(self.level)
+        self.ops.len() - 1
+    }
+}
+
+/// For each node, whether it can match the empty text (assertions can). A node comes after the
+/// nodes it contains.
+fc nullables(p: Parser): [bool] {
+    var out: [bool] = []
+    loop n in p.nodes {
+        fix e = match n {
+            Lit(_) -> false
+            Cls(_) -> false
+            Any -> false
+            Assert(_) -> true
+            Empty -> true
+            Group(_, inner) -> out[inner]
+            Cat(items) -> {
+                var all = true
+                loop x in items { if !out[x] { all = false } }
+                all
+            }
+            Alt(items) -> {
+                var any = false
+                loop x in items { if out[x] { any = true } }
+                any
+            }
+            Rep(inner, min, _, _) -> min == 0 || out[inner]
+        }
+        out.push(e)
+    }
+    out
+}
+
+/// Work left while emitting a program. Nested nodes wait in a list, not on
+/// the stack, since task stacks don't grow. Instructions still to be patched
+/// form a linked list through their own `a`, each naming the previous one,
+/// with -1 at the end.
+type Todo {
+    /// Emit node `n`.
+    | Node(n: int)
+    /// Finish the `Group` numbered `index`.
+    | Close(index: int)
+    /// The pieces of the `Cat` `n` from piece `k` on.
+    | Pieces(n: int, k: int)
+    /// The ways of the `Alt` `n` from way `k` on. The previous way starts after `split`, and
+    /// `jumps` lists the ends of the ways so far.
+    | Ways(n: int, k: int, split: int, jumps: int)
+    /// The `Rep` `n` after `k` of its mandatory iterations; `last` is the end of a
+    /// guarded one, or -1.
+    | Must(n: int, k: int, last: int)
+    /// The unbounded `Rep` `n` after its body, which starts after `split`.
+    | Again(n: int, split: int, last: int)
+    /// The `Rep` `n` after `k` iterations, mandatory ones included. `splits` and `backs` list where
+    /// the optional ones start, and where they end if guarded.
+    | May(n: int, k: int, last: int, splits: int, backs: int)
+}
+
+/// Opens one iteration of a loop that can match the empty text: `OP_ENTER`, then the body, then
+/// `OP_LOOP` (targets set later), all one level deeper.
+fc enter(mut c: Code) ! RegexError {
+    c.level += 1
+    fix _ = try c.emit(OP_ENTER, 0, 0)
+}
+
+/// Closes that iteration; returns where its `OP_LOOP` is.
+fc leave(mut c: Code, a: int): int ! RegexError {
+    fix back = try c.emit(OP_LOOP, a, 0)
+    c.level -= 1
+    back
+}
+
+/// Piece `k` of a `Cat`, or way `k` of an `Alt`; -1 past the last one.
+fc part(n: Node, k: int): int {
+    match n {
+        Cat(items) -> if k < items.len() { items[k] } else { -1 }
+        Alt(items) -> if k < items.len() { items[k] } else { -1 }
+        _ -> -1
+    }
+}
+
+/// The fields of a `Rep`: inner, min, max, greedy.
+fc repetition(n: Node): (int, int, int, bool) {
+    match n {
+        Rep(inner, min, max, greedy) -> (inner, min, max, greedy)
+        _ -> panic("regex: not a repetition")
+    }
+}
+
+/// Emits the program for the node `root`.
+fc compile_nodes(p: Parser, null: [bool], root: int, mut c: Code) ! RegexError {
+    var todo: [Todo] = [Todo.Node(n: root)]
+    loop {
+        fix t = todo.pop() else { break }
+        match t {
+            Node(n) -> {
+                c.steps += 1
+                if c.steps > MOST_STEPS {
+                    fail RegexError.TooBig(
+                        what: "more than {MOST_STEPS} steps to unroll its counts",
+                    )
+                }
+                match p.nodes[n] {
+                    Lit(ch) -> { fix _ = try c.emit(OP_CHAR, ch, 0) }
+                    Cls(set) -> { fix _ = try c.emit(OP_CLASS, set, 0) }
+                    Any -> { fix _ = try c.emit(OP_ANY, 0, 0) }
+                    Assert(kind) -> { fix _ = try c.emit(OP_ASSERT, kind, 0) }
+                    Empty -> {}
+                    Group(index, inner) -> {
+                        if index >= 0 {
+                            fix _ = try c.emit(OP_SAVE, 2 * index, 0)
+                            todo.push(Todo.Close(index: index))
+                        }
+                        todo.push(Todo.Node(n: inner))
+                    }
+                    Cat(_) -> todo.push(Todo.Pieces(n: n, k: 0))
+                    Alt(_) -> todo.push(Todo.Ways(n: n, k: 0, split: -1, jumps: -1))
+                    Rep(_, _, _, _) -> todo.push(Todo.Must(n: n, k: 0, last: -1))
+                }
+            }
+            Close(index) -> { fix _ = try c.emit(OP_SAVE, 2 * index + 1, 0) }
+            Pieces(n, k) -> {
+                fix piece = part(p.nodes[n], k)
+                if piece >= 0 {
+                    todo.push(Todo.Pieces(n: n, k: k + 1))
+                    todo.push(Todo.Node(n: piece))
+                }
+            }
+            Ways(n, k, split, jumps) -> {
+                fix way = part(p.nodes[n], k)
+                if way < 0 {
+                    fix out = c.len()
+                    var j = jumps
+                    loop j >= 0 {
+                        fix before = c.a[j]
+                        c.a[j] = out
+                        j = before
+                    }
+                    continue
+                }
+                var ends = jumps
+                if k > 0 {
+                    ends = try c.emit(OP_JMP, jumps, 0)
+                    c.b[split] = c.len()
+                }
+                var next = -1
+                if part(p.nodes[n], k + 1) >= 0 {
+                    next = try c.emit(OP_SPLIT, 0, 0)
+                    c.a[next] = c.len()
+                }
+                todo.push(Todo.Ways(n: n, k: k + 1, split: next, jumps: ends))
+                todo.push(Todo.Node(n: way))
+            }
+            // A body that can match the empty text is guarded: an iteration that
+            // matches nothing ends the repetition. As in Perl, this includes the
+            // last of the `min` mandatory iterations: if that one matched
+            // nothing, no more are tried (Python `re` only looks at the
+            // iterations after `min`).
+            Must(n, k, before) -> {
+                fix (inner, min, max, _) = repetition(p.nodes[n])
+                fix guard = null[inner]
+                fix last_guarded = guard && (max == NO_END || max > min)
+                if k < min {
+                    if last_guarded && k == min - 1 { try enter(mut c) }
+                    todo.push(Todo.Must(n: n, k: k + 1, last: -1))
+                    todo.push(Todo.Node(n: inner))
+                    continue
+                }
+                var last = before
+                if last_guarded && min > 0 {
+                    last = try leave(mut c, 0)
+                    c.a[last] = last + 1
+                }
+                if max != NO_END {
+                    todo.push(Todo.May(n: n, k: min, last: last, splits: -1, backs: -1))
+                    continue
+                }
+                // L: split body, out; body; jmp L
+                fix split = try c.emit(OP_SPLIT, 0, 0)
+                if guard { try enter(mut c) }
+                todo.push(Todo.Again(n: n, split: split, last: last))
+                todo.push(Todo.Node(n: inner))
+            }
+            Again(n, split, last) -> {
+                fix (inner, _, _, greedy) = repetition(p.nodes[n])
+                fix back = if null[inner] { try leave(mut c, 0) } else { try c.emit(OP_JMP, 0, 0) }
+                fix out = c.len()
+                c.a[back] = split
+                c.b[back] = out
+                if last >= 0 { c.b[last] = out }
+                set_split(mut c, split, split + 1, out, greedy)
+            }
+            May(n, k, last, splits, backs) -> {
+                fix (inner, min, max, greedy) = repetition(p.nodes[n])
+                fix guard = null[inner]
+                var ends = backs
+                if guard && k > min { ends = try leave(mut c, backs) }
+                if k < max {
+                    fix split = try c.emit(OP_SPLIT, splits, 0)
+                    if guard { try enter(mut c) }
+                    todo.push(Todo.May(n: n, k: k + 1, last: last, splits: split, backs: ends))
+                    todo.push(Todo.Node(n: inner))
+                    continue
+                }
+                fix out = c.len()
+                if last >= 0 { c.b[last] = out }
+                var at = splits
+                loop at >= 0 {
+                    fix before = c.a[at]
+                    set_split(mut c, at, at + 1, out, greedy)
+                    at = before
+                }
+                at = ends
+                loop at >= 0 {
+                    fix before = c.a[at]
+                    c.a[at] = at + 1
+                    c.b[at] = out
+                    at = before
+                }
+            }
+        }
+    }
+}
+
+fc set_split(mut c: Code, at: int, body: int, out: int, greedy: bool) {
+    if greedy {
+        c.a[at] = body
+        c.b[at] = out
+    } else {
+        c.a[at] = out
+        c.b[at] = body
+    }
+}
+
+/// A compiled pattern.
+pub type Regex {
+    ops: [int]
+    a: [int]
+    b: [int]
+    classes: [[int]]
+    /// Number of groups, counting the whole match.
+    groups: int
+    /// Levels (see `Code.lv`), and where each instruction's states start in `Threads.seen`: one
+    /// state for an instruction that reads a character or matches, one per level plus one for the
+    /// others. `states` is the total.
+    lv: [int]
+    base: [int]
+    states: int
+    /// The most steps one position of the text can take: each state visited once, plus the
+    /// capture slots (`2 x groups`) copied for each thread kept (at most one per instruction
+    /// that reads a character or matches), for each thread that moves on, once to clear them,
+    /// and once for a match.
+    work: int
+    /// `first`: for each ASCII character, whether a thread starting at a
+    /// position may read it there. `empty`: whether a match may be empty. Both
+    /// are supersets, since assertions and loop ends are assumed to pass. They
+    /// save work without changing any result: if no thread from the start can
+    /// read the character at a position, a pattern that can't match the empty
+    /// text starts no thread there (one step to look at the character instead of
+    /// the states and slots of a start), and after an empty match no non-empty
+    /// match can start there.
+    first: [bool]
+    empty: bool
+
+    /// Reports whether `s` has a match.
+    pub fc is_match(self, s: str): bool {
+        var t = self.threads()
+        self.run(s, 0, false, mut t, true) != none
+    }
+
+    /// The leftmost match.
+    pub fc find(self, s: str): Match? {
+        var t = self.threads()
+        self.find_at(s, 0, false, mut t)
+    }
+
+    /// Whether a thread starting at `c` (-1: the end) may read it.
+    fc can_start(self, c: int): bool {
+        if c < 0 { return false }
+        if c >= 128 { return true }
+        self.first[c]
+    }
+
+    fc threads(self): Threads { Threads.new(self.ops.len(), self.states, 2 * self.groups) }
+
+    /// The first match starting at `from` or later; with `adv`, an empty one at
+    /// `from` doesn't count.
+    fc find_at(self, s: str, from: int, adv: bool, mut t: Threads): Match? {
+        fix slots = self.run(s, from, adv, mut t, false) else return none
+        Match(
+            text: s.slice(slots[0], slots[1]),
+            start: slots[0],
+            end: slots[1],
+            hay: s,
+            slots: own slots,
+        )
+    }
+
+    /// How many steps `find_all` may take on `s`.
+    fc budget(self, s: str, limits: Limits): int {
+        fix n = limits.steps else return STEPS_BASE + STEPS_PER * self.work * (s.len() + 1)
+        if n < 0 { 0 } else { n }
+    }
+
+    /// All non-overlapping matches from left to right, with the same results as Python `re` (3.7
+    /// and later): the next search starts where a match ends, and right after an empty match only a
+    /// non-empty one is accepted at that position. Taking more steps than `limits` allows yields an
+    /// error and ends the sequence.
+    pub fc find_all(self, s: str, limits: Limits = Limits()): Seq<own Match ! RegexError> {
+        var t = self.threads()
+        t.most = self.budget(s, limits)
+        var at = 0
+        var adv = false
+        loop at <= s.len() {
+            fix found = self.find_at(s, at, adv, mut t)
+            if t.over {
+                yield no_match(RegexError.Steps(most: t.most))
+                return
+            }
+            fix m = own found else return
+            adv = m.end == m.start
+            at = m.end
+            if adv {
+                // A non-empty match starting here needs a thread from the
+                // start that reads the character here. If there is none,
+                // the next match is the one found by searching from the
+                // next character.
+                fix (c, w) = char_at(s.to_bytes(), at)
+                if c < 0 {
+                    yield own m
+                    return
+                }
+                if !self.can_start(c) {
+                    at += w
+                    adv = false
+                }
+            }
+            yield own m
+        }
+    }
+
+    /// Replaces every match in `s` with `by`, which is taken literally.
+    pub fc replace(self, s: str, by: str, limits: Limits = Limits()): str ! RegexError {
+        var parts: [str] = []
+        var last = 0
+        loop r in self.find_all(s, limits) {
+            fix m = try r
+            parts.push(s.slice(last, m.start))
+            parts.push(by)
+            last = m.end
+        }
+        parts.push(s.slice(last, s.len()))
+        parts.join("")
+    }
+
+    /// The parts of `s` between the matches. Taking too many steps (see `find_all`) yields an error
+    /// and ends the sequence.
+    pub fc split(self, s: str, limits: Limits = Limits()): Seq<own str ! RegexError> {
+        var last = 0
+        loop r in self.find_all(s, limits) {
+            fix m = r else {
+                yield no_part(own err)
+                return
+            }
+            yield s.slice(last, m.start)
+            last = m.end
+        }
+        yield s.slice(last, s.len())
+    }
+
+    /// The slots of the leftmost-first match starting at `from` or later. With `adv`, an
+    /// empty match at `from` doesn't count (lower-priority threads go on, as when a
+    /// backtracking engine rejects it). With `any`, returns the first match found, which ends
+    /// the search sooner.
+    fc run(self, s: str, from: int, adv: bool, mut t: Threads, any: bool): [int]? {
+        fix text = s.to_bytes()
+        fix n = t.n
+        fix nslots = t.nslots
+        var found: [int]? = none
+        var slots: [int] = []
+        loop _ in 0..nslots { slots.push(-1) }
+        t.count[0] = 0
+        t.count[1] = 0
+        t.gen += 1
+        var cur = 0
+        var pos = from
+        var prev = if from > 0 { char_before(text, from) } else { -1 }
+        fix (first, firstw) = char_at(text, pos)
+        var c = first
+        var w = firstw
+        loop {
+            if found == none {
+                if self.empty || self.can_start(c) {
+                    loop k in 0..nslots { slots[k] = -1 }
+                    t.steps += nslots
+                    self.add(mut t, cur, 0, mut slots, pos, prev, c)
+                } else {
+                    // No thread from the start can read `c`: one step to find that out.
+                    t.steps += 1
+                }
+            }
+            if t.most >= 0 && t.steps > t.most {
+                t.over = true
+                return none
+            }
+            if t.count[cur] == 0 && (found != none || c < 0) { break }
+            fix (c2, w2) = if c >= 0 { char_at(text, pos + w) } else { (-1, 0) }
+            fix nx = 1 - cur
+            t.gen += 1
+            t.count[nx] = 0
+            var i = 0
+            loop i < t.count[cur] {
+                fix pc = t.pcs[cur * n + i]
+                fix op = self.ops[pc]
+                fix base = (cur * n + pc) * nslots
+                var ok = false
+                if op == OP_CHAR {
+                    ok = c == self.a[pc]
+                } else if op == OP_ANY {
+                    ok = c >= 0 && c != 10
+                } else if op == OP_CLASS {
+                    ok = c >= 0 && in_class(self.classes[self.a[pc]], c)
+                } else if op == OP_MATCH && !(adv && pos == from) {
+                    var m: [int] = []
+                    loop k in 0..nslots { m.push(t.caps[base + k]) }
+                    t.steps += nslots
+                    if any { return m }
+                    found = own m
+                    break
+                }
+                if ok {
+                    loop k in 0..nslots { slots[k] = t.caps[base + k] }
+                    t.steps += nslots
+                    self.add(mut t, nx, pc + 1, mut slots, pos + w, c, c2)
+                }
+                i += 1
+            }
+            if c < 0 { break }
+            cur = nx
+            pos += w
+            prev = c
+            c = c2
+            w = w2
+        }
+        found
+    }
+
+    /// Adds the thread at `pc`, and all threads its jumps lead to, to half `h` of `t` at position
+    /// `pos` between the characters `prev` and `c` (-1: none).
+    ///
+    /// A state is a pc plus `z`: 0, or the level of the outermost guarded loop whose iteration
+    /// started at this position (the ones inside it started here too). Two threads in the same
+    /// state behave the same from here on, so only the first to arrive, which has the higher
+    /// priority, is kept.
+    fc add(self, mut t: Threads, h: int, pc: int, mut slots: [int], pos: int, prev: int, c: int) {
+        fix nslots = slots.len()
+        fix off = h * t.n
+        fix soff = h * t.ns
+        fix gen = t.gen
+        // Stack of states `pc << LEVEL_BITS | z` to visit. `-1 - k` restores slot `k` to its old
+        // value, which is the next entry.
+        var stack: [int] = [pc << LEVEL_BITS]
+        loop {
+            fix e = stack.pop() else break
+            if e < 0 {
+                fix v = stack.pop() else break
+                slots[-1 - e] = v
+                continue
+            }
+            fix x = e >> LEVEL_BITS
+            var z = e & MOST_LEVEL
+            fix op = self.ops[x]
+            fix key = if op <= OP_MATCH { soff + self.base[x] } else { soff + self.base[x] + z }
+            if t.seen[key] == gen { continue }
+            t.seen[key] = gen
+            t.steps += 1
+            if op == OP_JMP {
+                stack.push(self.a[x] << LEVEL_BITS | z)
+            } else if op == OP_ENTER {
+                if z == 0 { z = self.lv[x] }
+                stack.push((x + 1) << LEVEL_BITS | z)
+            } else if op == OP_LOOP {
+                // An iteration that started here matched nothing: it ends the loop, as in a
+                // backtracking engine, and its groups stay set.
+                if z == 0 {
+                    stack.push(self.a[x] << LEVEL_BITS)
+                } else {
+                    if z == self.lv[x] { z = 0 }
+                    stack.push(self.b[x] << LEVEL_BITS | z)
+                }
+            } else if op == OP_SPLIT {
+                stack.push(self.b[x] << LEVEL_BITS | z)
+                stack.push(self.a[x] << LEVEL_BITS | z)
+            } else if op == OP_SAVE {
+                fix k = self.a[x]
+                if k < nslots {
+                    stack.push(slots[k])
+                    stack.push(-1 - k)
+                    slots[k] = pos
+                }
+                stack.push((x + 1) << LEVEL_BITS | z)
+            } else if op == OP_ASSERT {
+                fix kind = self.a[x]
+                fix ok = if kind == AT_START {
+                    prev < 0
+                } else if kind == AT_END {
+                    c < 0
+                } else {
+                    fix edge = is_word(prev) != is_word(c)
+                    if kind == AT_WORD { edge } else { !edge }
+                }
+                if ok { stack.push((x + 1) << LEVEL_BITS | z) }
+            } else {
+                t.pcs[off + t.count[h]] = x
+                t.count[h] += 1
+                fix base = (off + x) * nslots
+                loop k in 0..nslots { t.caps[base + k] = slots[k] }
+                t.steps += nslots
+            }
+        }
+    }
+}
+
+/// The threads of two steps, the current one and the next, as two halves.
+type Threads {
+    n: int
+    /// States (`Regex.states`) in one half of `seen`.
+    ns: int
+    nslots: int
+    pcs: [int]
+    seen: [int]
+    caps: [int]
+    count: [int]
+    /// Marks the entries of `seen` that belong to the step being built.
+    gen: int = 0
+    /// Steps so far, the maximum (-1: no limit), and whether it was exceeded.
+    steps: int = 0
+    most: int = -1
+    over: bool = false
+
+    fc new(n: int, ns: int, nslots: int): Threads {
+        var pcs: [int] = []
+        loop _ in 0..2 * n { pcs.push(0) }
+        var seen: [int] = []
+        loop _ in 0..2 * ns { seen.push(0) }
+        var caps: [int] = []
+        loop _ in 0..2 * n * nslots { caps.push(-1) }
+        Threads(
+            n: n,
+            ns: ns,
+            nslots: nslots,
+            pcs: own pcs,
+            seen: own seen,
+            caps: own caps,
+            count: [0, 0],
+        )
+    }
+}
+
+fc is_word(c: int): bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || c == 95 || (c >= 97 && c <= 122)
+}
+
+/// Whether `c` is in the ranges `r`.
+fc in_class(r: [int], c: int): bool {
+    var lo = 0
+    var hi = r.len() / 2
+    loop lo < hi {
+        fix mid = (lo + hi) / 2
+        if c < r[2 * mid] {
+            hi = mid
+        } else if c > r[2 * mid + 1] {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// The code point at byte `i` of valid UTF-8 and its width; `(-1, 0)` at the end.
+fc char_at(t: bytes, i: int): (int, int) {
+    fix x = (t.get(i) else return (-1, 0)).to_int()
+    if x < 0x80 { return (x, 1) }
+    if x < 0xE0 { return ((x & 0x1F) << 6 | more(t, i + 1), 2) }
+    if x < 0xF0 { return ((x & 0x0F) << 12 | more(t, i + 1) << 6 | more(t, i + 2), 3) }
+    ((x & 0x07) << 18 | more(t, i + 1) << 12 | more(t, i + 2) << 6 | more(t, i + 3), 4)
+}
+
+fc more(t: bytes, i: int): int { (t.get(i) else 0).to_int() & 0x3F }
+
+/// The code point that ends right before byte `i`.
+fc char_before(t: bytes, i: int): int {
+    var j = i - 1
+    loop j > 0 && ((t.get(j) else 0).to_int() & 0xC0) == 0x80 { j -= 1 }
+    fix (c, _) = char_at(t, j)
+    c
+}
+
+fc no_match(own e: RegexError): Match ! RegexError { fail e }
+
+fc no_part(own e: RegexError): str ! RegexError { fail e }
+
+/// One match of a pattern.
+pub type Match {
+    pub text: str
+    pub start: int
+    pub end: int
+    hay: str
+    slots: [int]
+
+    /// Group `i` (0: the whole match); `none` if it didn't take part.
+    pub fc group(self, i: int): str? {
+        if i < 0 || 2 * i + 1 >= self.slots.len() { return none }
+        fix a = self.slots[2 * i]
+        fix b = self.slots[2 * i + 1]
+        if a < 0 || b < 0 { return none }
+        self.hay.slice(a, b)
+    }
+
+    /// Start and end of group `i` (0: the whole match), as byte offsets in the text; `none` if
+    /// it didn't take part.
+    pub fc group_span(self, i: int): (int, int)? {
+        if i < 0 || 2 * i + 1 >= self.slots.len() { return none }
+        fix a = self.slots[2 * i]
+        fix b = self.slots[2 * i + 1]
+        if a < 0 || b < 0 { return none }
+        (a, b)
+    }
+}
+
+/// What a thread starting at a position can do there, assuming every assertion passes and both
+/// ways out of a loop are open: for each ASCII character whether it may read it, and whether it
+/// may reach the match.
+fc starts(c: Code, classes: [[int]]): ([bool], bool) {
+    var first: [bool] = []
+    loop _ in 0..128 { first.push(false) }
+    var empty = false
+    var seen: [bool] = []
+    loop _ in 0..c.ops.len() { seen.push(false) }
+    var stack: [int] = [0]
+    loop {
+        fix x = stack.pop() else break
+        if seen[x] { continue }
+        seen[x] = true
+        fix op = c.ops[x]
+        if op == OP_JMP {
+            stack.push(c.a[x])
+        } else if op == OP_SPLIT || op == OP_LOOP {
+            stack.push(c.a[x])
+            stack.push(c.b[x])
+        } else if op == OP_SAVE || op == OP_ASSERT || op == OP_ENTER {
+            stack.push(x + 1)
+        } else if op == OP_MATCH {
+            empty = true
+        } else if op == OP_CHAR {
+            if c.a[x] < 128 { first[c.a[x]] = true }
+        } else if op == OP_ANY {
+            loop ch in 0..128 {
+                if ch != 10 { first[ch] = true }
+            }
+        } else if op == OP_CLASS {
+            loop ch in 0..128 {
+                if in_class(classes[c.a[x]], ch) { first[ch] = true }
+            }
+        } else {
+            // Not an instruction this code knows: assume anything can happen.
+            loop ch in 0..128 { first[ch] = true }
+            empty = true
+        }
+    }
+    (own first, empty)
+}
+
+/// Compiles a pattern that is only known at run time.
+pub fc compile_dyn(pattern: str): Regex ! RegexError {
+    if pattern.len() > MOST_PATTERN {
+        fail RegexError.TooBig(what: "more than {MOST_PATTERN} bytes")
+    }
+    var cs: [int] = []
+    var at: [int] = []
+    var off = 0
+    loop ch in pattern.chars() {
+        fix c = ch.to_int()
+        cs.push(c)
+        at.push(off)
+        off += width_of(c)
+    }
+    var p = Parser(cs: own cs, at: own at, end: pattern.len())
+    fix root = try p.pattern()
+    if p.i < p.cs.len() { fail p.bad("a `)` without its `(`") }
+    var c = Code()
+    fix null = nullables(p)
+    fix _ = try c.emit(OP_SAVE, 0, 0)
+    try compile_nodes(p, null, root, mut c)
+    fix _ = try c.emit(OP_SAVE, 1, 0)
+    fix _ = try c.emit(OP_MATCH, 0, 0)
+    if c.len() * 2 * p.groups > MOST_CELLS {
+        fail RegexError.TooBig(what: "too many groups for its size")
+    }
+    var base: [int] = []
+    var states = 0
+    var reads = 0
+    loop (x, op) in c.ops.enumerate() {
+        base.push(states)
+        states += if op <= OP_MATCH { 1 } else { c.lv[x] + 1 }
+        if op <= OP_MATCH { reads += 1 }
+        if c.lv[x] > MOST_LEVEL {
+            fail RegexError.TooBig(what: "more than {MOST_LEVEL} loops that can match the empty text inside one another")
+        }
+    }
+    // A search visits each state at most once per position, so the size of the
+    // program is its number of states, not of instructions: a loop that can match the
+    // empty text adds one state per level. The limit on states is the same as the one
+    // on instructions.
+    if states > MOST_INSTS {
+        fail RegexError.TooBig(what: "more than {MOST_INSTS} states (an instruction inside loops that can match the empty text counts once more for each)")
+    }
+    fix (first, empty) = starts(c, p.classes)
+    Regex(
+        ops: c.ops.clone(),
+        a: c.a.clone(),
+        b: c.b.clone(),
+        classes: p.classes.clone(),
+        groups: p.groups,
+        lv: c.lv.clone(),
+        base: own base,
+        states: states,
+        work: states + 2 * p.groups * (2 * reads + 2),
+        first: own first,
+        empty: empty,
+    )
+}

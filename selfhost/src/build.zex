@@ -1,0 +1,262 @@
+// The `build` module (spec §25.3): constants of the build target, evaluated while parsing
+// `@if(...)` and `const if`.
+
+import std.text.{StrBuilder}
+
+import app.ast.{BinOp, Expr, UnOp, UseMode}
+import app.num.{U128}
+import app.span.{Span}
+
+/// How much of the library a package may use (spec §27.1).
+pub type Tier {
+    | Core
+    | Alloc
+    | Std
+
+    pub fc name(self): str {
+        match self {
+            Core -> "core"
+            Alloc -> "alloc"
+            Std -> "std"
+        }
+    }
+}
+
+/// What the parser needs to know about the build.
+pub type BuildCfg: Copy {
+    /// `build.test`: true under `zex test` (spec §36).
+    pub test_mode: bool = false
+    /// `build.mode` is `"release"`.
+    pub release: bool = false
+    /// `build.os` and `build.arch` if they differ from the host's.
+    pub os: str? = none
+    pub arch: str? = none
+    pub tier: Tier = Tier.Std
+    /// The package's features, and whether each is on. A standalone file has none, and may ask
+    /// about any.
+    pub features: (shared [(str, bool)])? = none
+    /// Parsing a module of the standard library: `@lang` is allowed.
+    pub lib: bool = false
+    /// The package sets `unsafe = "deny"` (spec §22.1).
+    pub deny_unsafe: bool = false
+    /// `zex check --strict`.
+    pub strict: bool = false
+    /// The program is for the interpreter, which has no raw memory.
+    pub interp: bool = false
+}
+
+type BVal: Copy {
+    | Str(s: str)
+    /// Below 2^127, since nothing in a condition can make it negative.
+    | Int(n: U128)
+    | Bool(b: bool)
+
+    fc kind(self): str {
+        match self {
+            Str(_) -> "`str`"
+            Int(_) -> "an integer"
+            Bool(_) -> "`bool`"
+        }
+    }
+}
+
+/// The contents of an E0437 diagnostic.
+pub type BadCond: Error {
+    pub span: Span
+    pub what: str
+    pub help: str = HELP
+
+    pub fc message(self): str { self.what }
+}
+
+const HELP: str = "a condition uses the constants of `build` (`build.os`, `build.arch`, `build.target`, `build.mode`, `build.tier`, `build.endian`, `build.pointer_bits`, `build.test`, `build.feature(\"name\")`), literals, `== != < <= > >=`, `&&`, `||` and `!`"
+
+/// The host operating system, as named by `build.os`.
+pub fc host_os(): str {
+    const if build.os == "macos" {
+        "macos"
+    } else if build.os == "linux" {
+        "linux"
+    } else if build.os == "windows" {
+        "windows"
+    } else if build.os == "freebsd" {
+        "freebsd"
+    } else {
+        "none"
+    }
+}
+
+/// The host architecture, as named by `build.arch`.
+pub fc host_arch(): str {
+    const if build.arch == "aarch64" {
+        "aarch64"
+    } else if build.arch == "x86_64" {
+        "x86_64"
+    } else if build.arch == "riscv64" {
+        "riscv64"
+    } else {
+        "unknown"
+    }
+}
+
+/// The host target triple (`build.target`).
+pub fc host_target(): str { target_triple(host_os(), host_arch()) }
+
+fc target_triple(os: str, arch: str): str {
+    match os {
+        "macos" -> "{arch}-apple-darwin"
+        "linux" -> "{arch}-unknown-linux-gnu"
+        "windows" -> "{arch}-pc-windows-msvc"
+        "freebsd" -> "{arch}-unknown-freebsd"
+        _ -> "{arch}-unknown-none"
+    }
+}
+
+fc constant(name: str, cfg: BuildCfg): BVal? {
+    match name {
+        "os" -> BVal.Str(s: cfg.os else host_os())
+        "arch" -> BVal.Str(s: cfg.arch else host_arch())
+        "target" -> BVal.Str(s: target_triple(cfg.os else host_os(), cfg.arch else host_arch()))
+        "mode" -> BVal.Str(s: if cfg.release { "release" } else { "debug" })
+        "tier" -> BVal.Str(s: cfg.tier.name())
+        "endian" -> BVal.Str(s: const if build.endian == "little" { "little" } else { "big" })
+        "pointer_bits" -> BVal.Int(n: U128.of(const if build.pointer_bits == 32 { 32 } else { 64 }))
+        "test" -> BVal.Bool(b: cfg.test_mode)
+        _ -> none
+    }
+}
+
+/// Evaluates a condition of `@if` or `const if`. The error has the span and message for an E0437
+/// diagnostic.
+pub fc eval_cond(e: shared Expr, cfg: BuildCfg): bool ! BadCond {
+    fix v = try value(e, cfg)
+    match v {
+        Bool(b) -> b
+        _ -> fail BadCond(
+            span: e.span,
+            what: "a build condition must be a `bool`, found {v.kind()}",
+        )
+    }
+}
+
+fc is_build(e: shared Expr): bool {
+    match e.kind {
+        Name(id) -> id.name == "build"
+        _ -> false
+    }
+}
+
+fc bad(e: shared Expr): BadCond {
+    BadCond(span: e.span, what: "this is not a constant expression on the `build` module")
+}
+
+fc value(e: shared Expr, cfg: BuildCfg): BVal ! BadCond {
+    match e.kind {
+        Bool(b) -> BVal.Bool(b: b)
+        Int(v) -> {
+            // It is an `i128` in the Rust compiler.
+            if v.hi >= 0x8000_0000_0000_0000 { fail bad(e) }
+            BVal.Int(n: v)
+        }
+        Str(parts) -> {
+            var s = StrBuilder()
+            loop p in parts {
+                match p {
+                    Text(t) -> s.add(t)
+                    Interp(..) -> fail bad(e)
+                }
+            }
+            BVal.Str(s: s.to_str())
+        }
+        Unary(op, expr) -> {
+            if op != UnOp.Not { fail bad(e) }
+            fix v = try value(expr, cfg)
+            match v {
+                Bool(b) -> BVal.Bool(b: !b)
+                _ -> fail BadCond(span: expr.span, what: "`!` needs a `bool`, found {v.kind()}")
+            }
+        }
+        Binary(op, lhs, rhs) -> {
+            fix a = try value(lhs, cfg)
+            fix b = try value(rhs, cfg)
+            try binary(e, op, a, b)
+        }
+        Field(base, name) -> {
+            if !is_build(base) { fail bad(e) }
+            constant(name.name, cfg) else {
+                fail BadCond(
+                    span: name.span,
+                    what: "the `build` module has no constant `{name.name}`",
+                )
+            }
+        }
+        Call(callee, args) -> {
+            fix is_feature = match callee.kind {
+                Field(base, name) -> is_build(base) && name.name == "feature"
+                _ -> false
+            }
+            if !is_feature { fail bad(e) }
+            if args.len() != 1 || args[0].name != none || args[0].value.mode != UseMode.Plain {
+                fail BadCond(
+                    span: e.span,
+                    what: "`build.feature` takes one feature name: `build.feature(\"name\")`",
+                )
+            }
+            fix v = try value(args[0].value.expr, cfg)
+            match v {
+                Str(s) -> BVal.Bool(b: try feature(s, args[0].span, cfg))
+                _ -> fail BadCond(
+                    span: args[0].span,
+                    what: "`build.feature` takes a feature name, found {v.kind()}",
+                )
+            }
+        }
+        _ -> fail bad(e)
+    }
+}
+
+fc binary(e: shared Expr, op: BinOp, a: BVal, b: BVal): BVal ! BadCond {
+    match op {
+        And | Or -> match (a, b) {
+            (Bool(x), Bool(y)) -> BVal.Bool(b: if op == BinOp.And { x && y } else { x || y })
+            _ -> fail BadCond(
+                span: e.span,
+                what: "`{op.as_str()}` needs two `bool` values, found {a.kind()} and {b.kind()}",
+            )
+        }
+        Eq | Ne -> {
+            fix same = match (a, b) {
+                (Str(x), Str(y)) -> x == y
+                (Int(x), Int(y)) -> x == y
+                (Bool(x), Bool(y)) -> x == y
+                _ -> fail BadCond(span: e.span, what: "cannot compare {a.kind()} with {b.kind()}")
+            }
+            BVal.Bool(b: same == (op == BinOp.Eq))
+        }
+        Lt | Le | Gt | Ge -> match (a, b) {
+            (Int(x), Int(y)) -> BVal.Bool(b: match op {
+                Lt -> x.less(y)
+                Le -> !y.less(x)
+                Gt -> y.less(x)
+                _ -> !x.less(y)
+            })
+            _ -> fail BadCond(
+                span: e.span,
+                what: "`{op.as_str()}` compares integers, found {a.kind()} and {b.kind()}",
+            )
+        }
+        _ -> fail bad(e)
+    }
+}
+
+fc feature(name: str, at: Span, cfg: BuildCfg): bool ! BadCond {
+    fix fs = cfg.features else return false
+    loop i in 0..fs.len() {
+        if fs[i].0 == name { return fs[i].1 }
+    }
+    fail BadCond(
+        span: at,
+        what: "the package has no feature `{name}`",
+        help: "features are declared under `[features]` in `zex.toml`",
+    )
+}

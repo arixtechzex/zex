@@ -1,0 +1,342 @@
+// Object files shared by all of a user's projects, so that the runtime and the library are
+// compiled once per C compiler and flags instead of once per `target/`; and the headers an
+// object was built from. Port of `Shared` in zex_build's `shared.rs`, and of `Headers` in its
+// `lib.rs`.
+//
+// They are in `$ZEX_HOME/build`, each in a directory named by a hash of its inputs: the text,
+// the flags, the C compiler and the environment variables it looks at. The system headers are
+// only known after the compiler ran, so a hash of each is stored with the object, which is only
+// used while they are unchanged. File times never decide anything here.
+//
+// Nothing here can make a build fail: if something goes wrong, the file is compiled as if there
+// were no such directory.
+
+import std.text.{StrBuilder}
+
+import app.kept
+import app.kept.{Seen}
+import app.paths
+import app.sha256
+import app.stamps
+import app.sys
+import app.target.{Cc}
+import app.trust
+
+/// A header that a C compiler read.
+pub type Header: Copy {
+    pub path: str
+    pub seen: Seen
+}
+
+/// The headers read during compilation, each hashed only once per build. An object in
+/// `gen.o/` is reused only while the headers that the C compiler reported are
+/// unchanged (like ccache's direct mode), and the project's build cache checks them
+/// too.
+pub type Headers {
+    known: {str: Seen} = {}
+    /// Headers that cannot be read.
+    gone: {str: bool} = {}
+
+    /// The hash of a header and its `kept.stat_of`, taken before reading it.
+    pub fc hash(mut self, p: str): Seen? {
+        fix seen = self.known.get(p)
+        if seen != none { return seen }
+        if self.gone.get(p) != none { return none }
+        fix now = kept.read_hash(p) else {
+            self.gone[p] = true
+            return none
+        }
+        self.known[p] = now
+        now
+    }
+
+    /// Returns the header with its current metadata if its contents are
+    /// unchanged. It isn't read again if the metadata is the same as
+    /// `then`.
+    pub fc same(mut self, p: str, then: Seen): Header? {
+        if then.stat != kept.NOT_KNOWN && kept.stat_of(p) == then.stat {
+            return Header(path: p, seen: then)
+        }
+        fix now = self.hash(p) else { return none }
+        if now.hash == then.hash { Header(path: p, seen: now) } else { none }
+    }
+}
+
+pub fc new_headers(): Headers { Headers() }
+
+/// The files listed after the colon in a `make` rule.
+pub fc prerequisites(rule: str): [str] {
+    fix colon = rule.find(": ") else { return [] }
+    var out: [str] = []
+    var last = StrBuilder()
+    fix cs = rule.slice(colon + 2, rule.len()).chars().to_list()
+    var i = 0
+    loop i < cs.len() {
+        fix c = cs[i]
+        fix next = if i + 1 < cs.len() { cs[i + 1] } else { '\0' }
+        i += 1
+        if c == '\\' && next == '\n' {
+            i += 1
+            done(mut out, mut last)
+        } else if (c == '\\' && (next == ' ' || next == '#')) || (c == '$' && next == '$') {
+            i += 1
+            last.add_char(next)
+        } else if c == '\n' {
+            break
+        } else if c == ' ' {
+            done(mut out, mut last)
+        } else {
+            last.add_char(c)
+        }
+    }
+    done(mut out, mut last)
+    out
+}
+
+fc done(mut out: [str], mut last: StrBuilder) {
+    fix s = last.to_str()
+    if s != "" { out.push(s) }
+    last = StrBuilder()
+}
+
+/// The maximum total size, beyond which the least recently used are removed.
+const MOST: int = 256 << 20
+
+const FIRST: str = "zex object 1"
+
+/// A file to compile, or one that it includes: name and text.
+pub type Source: Copy {
+    pub name: str
+    pub text: str
+}
+
+pub type Shared {
+    dir: str
+    /// Common to all files of this build.
+    base: str
+
+    /// The directory for the object built from `files`, the first of which is compiled.
+    pub fc place(self, files: [Source; 2]): str {
+        var h = sha256.sha256()
+        add(mut h, self.base)
+        loop f in files {
+            add(mut h, f.name)
+            add(mut h, f.text)
+        }
+        paths.join(self.dir, sha256.to_hex(h.finish()))
+    }
+
+    /// The object, if it exists, is complete, and its headers are unchanged; along with those
+    /// headers.
+    pub fc get(self, place: str, mut headers: Headers): (bytes, [Header])? {
+        if trust.trusted_dir(place) != none { return none }
+        fix path = paths.join(place, "object")
+        fix all = trust.read_trusted(path) else { return none }
+        fix end = after_blank_line(all) else { return none }
+        fix head = all.slice(0, end).to_str() else { return none }
+        fix object = all.slice(end, all.len())
+        var heard: [Header] = []
+        var n = 0
+        loop l in head.lines() {
+            n += 1
+            if n == 1 {
+                if l != FIRST { return none }
+            } else if n == 2 {
+                if l != kept.hash(object) { return none }
+            } else if l != "" {
+                fix at = l.find(" ") else { return none }
+                fix file = l.slice(at + 1, l.len())
+                fix now = headers.hash(file) else { return none }
+                if now.hash != l.slice(0, at) { return none }
+                heard.push(Header(path: file, seen: now))
+            }
+        }
+        if n < 2 { return none }
+        used(path)
+        (object, own heard)
+    }
+
+    /// Writes the sources to where they are compiled. Debuggers find them there later, and the
+    /// object does not mention any project. Returns the first one if that worked.
+    pub fc sources(self, place: str, files: [Source; 2]): str? {
+        // A directory only its owner can access; `none` if others can write to it.
+        trust.make_dirs(place, trust.DIR_MODE) else { return none }
+        if trust.trusted_dir(place) != none { return none }
+        loop f in files {
+            fix p = paths.join(place, f.name)
+            if !has(p, f.text.to_bytes()) { trust.put(p, f.text.to_bytes()) else { return none } }
+        }
+        paths.join(place, files[0].name)
+    }
+
+    /// Stores the object. `deps` is the C compiler's list of the files it read, as a `make` rule.
+    /// Returns the headers with their hashes.
+    pub fc keep(self, place: str, object: bytes, deps: str, mut headers: Headers): [Header]? {
+        var all = StrBuilder()
+        all.add("{FIRST}\n{kept.hash(object)}\n")
+        var heard: [Header] = []
+        loop f in prerequisites(deps) {
+            if in_place(f, place) { continue }
+            // Don't store it if the path depends on the current directory or contains a newline.
+            if !paths.is_absolute(f) || f.contains("\n") { return none }
+            fix now = headers.hash(f) else { return none }
+            all.add("{now.hash} {f}\n")
+            heard.push(Header(path: f, seen: now))
+        }
+        all.add("\n")
+        fix whole = sys.joined([all.to_str().to_bytes(), object])
+        trust.put(paths.join(place, "object"), whole) else { return none }
+        // Only occasionally pay for going through all of them.
+        if place.ends_with("0") {
+            trim(self.dir, MOST)
+            fix targets = kept.kept_dir(paths.parent(self.dir) else "", "targets")
+            if targets != none { stamps.trim_targets(targets) }
+        }
+        heard
+    }
+}
+
+fc add(mut h: sha256.Sha256, s: str) {
+    // The length comes first, as 8 little-endian bytes.
+    fix n = s.len()
+    var len: [u8] = []
+    loop i in 0..8 { len.push(((n >> (8 * i)) & 0xFF).to_u8()) }
+    h.update(sys.of_list(own len))
+    h.update(s.to_bytes())
+}
+
+/// `none` if the objects would depend on where they are built, or if others may write
+/// there.
+pub fc open(home: str, cc: shared Cc, flags: [str]): Shared? {
+    if !paths.is_absolute(home) { return none }
+    loop a in cc.args { if !plain(a) { return none } }
+    loop a in flags { if !plain(a) { return none } }
+    fix dir = kept.kept_dir(home, "build") else { return none }
+    fix id = cc.id() else { return none }
+    var base = StrBuilder()
+    base.add("{FIRST}\n{cc.shown()}\n{cc.about}\n{id}\n")
+    loop f in flags { base.add("{f}\n") }
+    base.add(kept.env_text())
+    Shared(dir: dir, base: base.to_str())
+}
+
+/// Whether a file in `ZEX_HOME` has these bytes.
+fc has(p: str, b: bytes): bool {
+    fix now = trust.read_trusted(p) else { return false }
+    now == b
+}
+
+/// Whether the file `f` is directly in the directory `dir`.
+pub fc in_place(f: str, dir: str): bool {
+    fix up = paths.parent(f) else { return false }
+    paths.same(up, dir)
+}
+
+fc after_blank_line(b: bytes): int? {
+    loop i in 1..b.len() { if b[i] == 10 && b[i - 1] == 10 { return i + 1 } }
+    none
+}
+
+/// Whether a C compiler argument means the same in every directory and on every machine, and names
+/// no file. Covers what `zex` itself passes, and what tests and users often add; any other argument
+/// disables sharing.
+fc plain(a: str): bool {
+    match a {
+        "-Werror=unguarded-availability-new" | "-arch" | "-fexceptions" | "-fobjc-arc" |
+                "-fstack-check" | "-fstack-clash-protection" | "-global-isel=0" |
+                "-ffp-contract=off" | "-fno-omit-frame-pointer" | "-fno-strict-aliasing" | "-g" |
+                "-mllvm" | "-mmacosx-version-min=11.0" | "-std=c11" | "-target" |
+                "-unroll-threshold=400" | "-inline-threshold=400" -> { return true }
+        _ -> {}
+    }
+    if word(a) { return true }
+    loop start in ["-D", "-O"] {
+        if a.starts_with(start) && word(a.slice(2, a.len())) { return true }
+    }
+    fix sanitize = "-fsanitize="
+    if !a.starts_with(sanitize) { return false }
+    loop l in a.slice(sanitize.len(), a.len()).split(",") { if !word(l) { return false } }
+    true
+}
+
+/// Letters, digits and `-_.=`, not starting with `-`.
+fc word(a: str): bool {
+    if a.starts_with("-") { return false }
+    fix b = a.to_bytes()
+    loop i in 0..b.len() {
+        match b[i].to_int() {
+            // Digits; letters; `-`, `_`, `.`, `=`
+            48..=57 | 65..=90 | 97..=122 | 45 | 95 | 46 | 61 -> {}
+            _ -> { return false }
+        }
+    }
+    true
+}
+
+/// Records that the object was used, at most once a day. Used to find the oldest ones.
+fc used(p: str) {
+    fix m = sys.metadata(p) else { return }
+    if sys.now() / 1_000_000_000 - m.sec <= 86400 { return }
+    fix f = trust.open_nofollow(p, sys.WRITE | sys.APPEND) else { return }
+    f.used_now() else {}
+}
+
+/// A directory considered by `trim`: when it was last used, and its size.
+type Old: Copy {
+    last: int
+    size: int
+    path: str
+}
+
+/// Removes the least recently used objects until the rest take up at most three quarters of
+/// `most`.
+fc trim(dir: str, most: int) {
+    fix names = sys.list(dir) else { return }
+    var all: [Old] = []
+    var sum = 0
+    loop d in names {
+        fix path = paths.join(dir, d)
+        fix files = sys.list(path) else []
+        var (size, last) = (0, 0)
+        loop f in files {
+            fix m = sys.link_metadata(paths.join(path, f)) else { continue }
+            size += m.size
+            last = last.max(m.sec * 1_000_000_000 + m.nsec)
+        }
+        sum += size
+        all.push(Old(last: last, size: size, path: path))
+    }
+    if sum <= most { return }
+    all.sort_by(fc(a, b) {
+        if a.last != b.last {
+            a.last - b.last
+        } else if a.size != b.size {
+            a.size - b.size
+        } else {
+            a.path.compare(b.path)
+        }
+    })
+    loop o in all {
+        if sum <= most / 4 * 3 { return }
+        // Only remove our own, whatever else is there.
+        if stamps.is_hash(paths.file_name(o.path) else "") {
+            sys.remove_all(o.path) else {}
+            sum -= o.size
+        }
+    }
+}
+
+test "the files of a rule for make" {
+    fix rule = "o: /a/b.h /c\\ d.h \\\n  /e$$f.h x\\#y\n/not: /this\n"
+    assert_eq(prerequisites(rule).join("|"), "/a/b.h|/c d.h|/e$f.h|x#y")
+    assert(prerequisites("").is_empty() && prerequisites("o:").is_empty())
+}
+
+test "arguments that name no file" {
+    loop a in ["-DZX_RELEASE", "-O3", "-g", "arm64", "-fsanitize=address,undefined", "-D"] {
+        assert(plain(a), a)
+    }
+    loop a in ["-I/x", "/x", "-Dx=/y", "-march=native", "-fsanitize=-x", "@x"] {
+        assert(!plain(a), a)
+    }
+}

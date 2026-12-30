@@ -1,0 +1,75 @@
+// A runtime thread never starts out with the rounding mode of the task that needed it. On
+// Linux a new thread inherits its creator's mode, so workers, threads of `std.thread` and
+// those of `rt.blocking` set the default one themselves.
+import std.c.{c_int}
+import std.rt
+import std.sync.{Atomic}
+import std.thread
+
+extern "C" {
+    fc fesetround(mode: c_int): c_int
+    fc fegetround(): c_int
+}
+
+/// FE_UPWARD of arm64 and of x86-64; each refuses the other's. FE_TONEAREST is 0 on both.
+const UPWARD_ARM: c_int = 0x400000
+const UPWARD_X86: c_int = 0x800
+
+static OVER: Atomic<int> = Atomic(1)
+static UNDER: Atomic<int> = Atomic(3)
+
+/// Whether a third is rounded to nearest, and C says the same. The atomics keep the C
+/// compiler from doing the division at another time.
+fc is_nearest(kept: shared Atomic<int>): bool {
+    fix third = OVER.load().to_f64() / UNDER.load().to_f64()
+    kept.store(if third == 0.3333333333333333 { 1 } else { 0 })
+    // SAFETY: reads the mode of this thread
+    kept.load() == 1 && unsafe { fegetround() } == 0
+}
+
+fc nearest(): bool { is_nearest(shared Atomic(0)) }
+
+fc round_up() {
+    // SAFETY: sets the mode of this thread, or nothing
+    if unsafe { fesetround(UPWARD_ARM) != 0 && fesetround(UPWARD_X86) != 0 } { print("refused") }
+}
+
+fc round_to_nearest() {
+    // SAFETY: as above
+    if unsafe { fesetround(0) } != 0 { print("refused") }
+}
+
+/// Busy without yielding, so that others need another worker.
+fc busy(): bool {
+    fix good = nearest()
+    thread.sleep(1ms)
+    good && nearest()
+}
+
+fc main() ! {
+    // The loop of the first worker begins here, in the default mode.
+    print(try (spawn nearest()).wait())
+
+    // `main` rounds upward, with enough busy tasks to start every worker there may be.
+    round_up()
+    var ts: [Task<bool>] = []
+    loop _ in 0..64 { ts.push(spawn busy()) }
+    var good = 0
+    loop t in own ts { if try t.wait() { good += 1 } }
+    print("tasks: {good}")
+
+    fix th = thread.spawn(own fc(): bool { nearest() })
+    print("a thread: {try th.join()}")
+    fix still = !nearest()
+    print("main has it still: {still}")
+
+    // The first thread for `rt.blocking` is made for a task that rounds upward.
+    fix b = spawn {
+        round_up()
+        fix inside = rt.blocking(fc() { nearest() })
+        "rt.blocking: {inside}, the task after it: {nearest()}"
+    }
+    print(try b.wait())
+    round_to_nearest()
+    print(nearest())
+}

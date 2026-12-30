@@ -1,0 +1,76 @@
+// One task reads a connection and another writes to it, each on its own worker. The reader
+// gets something and then computes for long, or always has something to do. The writer must
+// go on as soon as the other end reads, though only the reader's worker gets events for the
+// connection (§32.1, §37.5).
+import core.ptr
+import std.io
+import std.net
+import std.net.{Conn}
+import std.rt
+import std.sync.{Atomic}
+import std.thread
+import std.time
+
+extern "C" { fc zx_steady_ns(): int }
+
+fc now_ms(): int {
+    // SAFETY: reads a clock
+    unsafe { zx_steady_ns() / 1_000_000 }
+}
+
+/// More than the system takes before the other end reads.
+const MUCH: int = 16 << 20
+
+fc drain(mut c: Conn) ! {
+    var room: [u8; 65536] = [0; 65536]
+    var left = MUCH
+    loop left > 0 {
+        fix k = try c.read(mut room[..])
+        if k == 0 { break }
+        left -= k
+    }
+}
+
+/// `yields`: the reader lets others go first all the time.
+fc together(yields: bool) ! {
+    fix l = try net.listen("127.0.0.1:0")
+    var mine = try net.connect(l.addr())
+    var far = try l.accept()
+    fix peer = thread.spawn(own fc() ! {
+        thread.sleep(60ms)
+        fix hello: [u8; 1] = [1]
+        try far.write_all(hello[..])
+        thread.sleep(20ms)
+        try drain(mut far)
+    })
+    fix (began, done) = (shared Atomic(false), shared Atomic(false))
+    fix (begins, ends) = (began.clone(), done.clone())
+    fix at = ptr.of(mut mine).addr()
+    fix w = spawn {
+        begins.store(true)
+        time.sleep(20ms)
+        // SAFETY: `main` keeps the connection until this task is done, and only this
+        // task writes to it
+        fix c = unsafe { ptr.from_addr<Conn>(at) }
+        fix data: [u8; 65536] = [0; 65536]
+        var left = MUCH
+        loop left > 0 { left -= try unsafe { c.deref().write(data[..]) } }
+        ends.store(true)
+    }
+    // Until another worker took it. With one worker both belong there.
+    fix several = rt.workers() > 1
+    loop several && !began.load() { }
+    var one: [u8; 1] = [0; 1]
+    print(try mine.read(mut one[..]))
+    // Goes on until the writer is done, for 5 s at most.
+    fix end = now_ms() + 5000
+    loop several && !done.load() && now_ms() < end { if yields { rt.yield_now() } }
+    print(!several || done.load())
+    try w.wait()
+    try peer.join()
+}
+
+fc main() ! {
+    try together(false)
+    try together(true)
+}

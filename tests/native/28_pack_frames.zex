@@ -1,0 +1,183 @@
+// What lives in a task's frames while its stack is packed without its zeros: floats, `none`
+// and optional values, small records, closures, a deep call chain with zeros between the
+// nonzero parts, and a `defer` in each round of a loop.
+// Each reports what it has before and after the wait; the first text is on the heap.
+import std.env
+import std.fs
+import std.net
+import std.proc
+import std.sync.{Atomic}
+import std.time
+
+const EACH: int = 8
+
+type Spot { x: f64; y: f32; on: bool; tag: u8; far: int?; name: str }
+type Shape {
+    | Dot
+    | Line(from: f64, to: f64)
+    | Many(n: int, room: [int; 12])
+}
+
+fc tell_shape(s: Shape): str {
+    match s {
+        Dot -> "dot"
+        Line(from, to) -> "line {from} {to}"
+        Many(n, room) -> { var t = 0; loop x in room { t = t * 3 + x }; "many {n} {t}" }
+    }
+}
+
+fc tell_spot(s: Spot): str {
+    fix k = s.far
+    fix far = if k != none { "{k}" } else { "none" }
+    "{s.x} {s.y} {s.on} {s.tag} {far} {s.name}"
+}
+
+fc rest(mut c: net.Conn, there: shared Atomic<int>): int! {
+    var b: [u8; 1] = [0]
+    there.add(1)
+    try c.read_exact(mut b[..])
+    b[0].to_int()
+}
+
+/// Values of many kinds, with a stretch of zeros between them.
+fc values(own conn: net.Conn, i: int, rounds: int, there: shared Atomic<int>): int! {
+    var c = own conn
+    var good = 0
+    var big = 1.5 + i.to_f64()
+    var small: f32 = 0.25
+    var before: [u8; 200] = [0; 200]
+    var maybe: int? = none
+    var spot = Spot(x: 0.0, y: 0.0, on: false, tag: 0, far: none, name: "")
+    var after: [int; 40] = [0; 40]
+    var shape = Shape.Dot
+    var spots: [Spot?; 6] = [none, none, none, none, none, none]
+    loop r in 0..rounds {
+        fix step = fc(k: int): int { k * 3 + i + r + after[7] }
+        fix say = fc(): str {
+            var t = "{big} {small} {tell_spot(spot)} {tell_shape(shape)} {step(r)}"
+            fix m = maybe
+            if m != none { t += " maybe {m}" }
+            loop s in spots { t += if s != none { "|{tell_spot(s)}" } else { "|-" } }
+            loop x in before { t += "{x}" }
+            loop x in after { t += "{x}" }
+            t
+        }
+        fix was = say()
+        // Held in registers over the wait in an optimized build.
+        fix (p, q) = (big * 0.5, big / 3.0)
+        if try rest(mut c, there) != r + 1 { break }
+        if say() == was && p == big * 0.5 && q == big / 3.0 { good += 1 } else { print("values {i}, round {r}:\n  {was}\n  {say()}") }
+        // A different mix of zeros and nonzeros for the next wait.
+        big = if r % 3 == 0 { 0.0 } else { big * 1.25 + 7.0 }
+        small = if r % 2 == 0 { 0.0 } else { 3.5 }
+        maybe = if r % 2 == 0 { i * r } else { none }
+        spot = Spot(x: r.to_f64() / 4.0, y: small, on: r % 2 == 1, tag: (r * 9).to_u8(), far: maybe, name: "spot {r}")
+        spots[(i + r) % 6] = if r % 4 == 3 { none } else { Spot(x: 0.0, y: 0.5, on: true, tag: 1, far: r, name: "{i}") }
+        shape = match r % 3 {
+            0 -> Shape.Line(from: 0.0, to: r.to_f64())
+            1 -> Shape.Many(n: r, room: [0, 0, 0, 0, 0, 0, 0, 0, 0, i, 0, 0])
+            _ -> Shape.Dot
+        }
+        before[(i * 25 + r * 64) % 200] = r.to_u8()
+        after[(i * 5 + r * 9) % 40] = r * 1000
+    }
+    good
+}
+
+/// `n` more calls, each with zeros around its values; the last one waits. Each then checks
+/// its own, so every frame has to be back. Returns how many had what they should.
+fc down(n: int, mut c: net.Conn, there: shared Atomic<int>): int! {
+    var low: [int; 24] = [0; 24]
+    fix half = n.to_f64() / 2.0
+    var mid: [u8; 150] = [0; 150]
+    mid[n * 7 % 150] = 9
+    fix up: int? = if n % 2 == 0 { none } else { n }
+    var high: [int; 9] = [0; 9]
+    fix add = fc(k: int): int { k + n + low[3] }
+    var good = 0
+    if n == 0 {
+        // Twice from the same depth; the frames of `rest` come and go.
+        loop k in 0..2 { good += try rest(mut c, there) - k - 1 }
+    } else {
+        good = try down(n - 1, mut c, there)
+    }
+    var t = 0
+    loop x in low { t += x.abs() }
+    loop x in high { t += x.abs() }
+    fix is_up = if up != none { up == n } else { n % 2 == 0 }
+    loop k in 0..150 { t += if k == n * 7 % 150 { (mid[k].to_int() - 9).abs() } else { mid[k].to_int() } }
+    if t == 0 && is_up && half * 2.0 == n.to_f64() && add(1) == n + 1 { good + 1 } else {
+        print("call {n}: {t} {is_up} {half} {add(1)}")
+        good
+    }
+}
+
+fc chain(own conn: net.Conn, i: int, rounds: int, there: shared Atomic<int>): int! {
+    var c = own conn
+    var good = 0
+    // A different depth each time, so old frames lie below the new end of the stack.
+    loop r in 0..rounds / 2 {
+        fix depth = 1 + (i * 3 + r * 5) % 16
+        if try down(depth, mut c, there) == depth + 1 { good += 2 }
+        // The numbers of `rest` start at 1 again.
+    }
+    good
+}
+
+/// A wait in a loop with a `defer` in each round.
+fc defers(own conn: net.Conn, i: int, rounds: int, there: shared Atomic<int>): int! {
+    var c = own conn
+    var good = 0
+    var kept: [int; 64] = [0; 64]
+    loop r in 0..rounds {
+        var room: [int; 32] = [0; 32]
+        room[(i + r * 11) % 32] = r + 1
+        fix word = "round {r} of {i}"
+        defer {
+            var t = 0
+            loop k in 0..32 { t += room[k] * (k + 1) }
+            if t == (r + 1) * ((i + r * 11) % 32 + 1) && word == "round {r} of {i}" { good += 1 }
+            kept[(r * 13) % 64] += r + 1
+        }
+        if try rest(mut c, there) != r + 1 { print("defers {i}: not {r + 1}") }
+        if r % 3 == 1 { continue }
+        room[(i + r * 11) % 32] = r + 1
+    }
+    var sum = 0
+    loop x in kept { sum += x }
+    if sum == rounds * (rounds + 1) / 2 { good } else { -1 }
+}
+
+fc main() ! {
+    // When shuffling, every stack is packed at once. Otherwise it takes up to two seconds,
+    // so there are few rounds.
+    fix shuffled = (env.get("ZEX_RT_CHAOS") else { "0" }) != "0"
+    fix (rounds, pause) = if shuffled { (12, 1ms) } else { (2, 2500ms) }
+    fix l = try net.listen("unix:{fs.temp_dir()}/zex-pack-{proc.id()}.sock")
+    fix there = shared Atomic(0)
+    var fars: [net.Conn] = []
+    var ts: [Task<int>] = []
+    loop i in 0..3 * EACH {
+        fix c = try net.connect(l.addr(), timeout: 5s)
+        fars.push(try l.accept())
+        ts.push(match i % 3 {
+            0 -> spawn values(own c, i / 3, rounds, there)
+            1 -> spawn chain(own c, i / 3, rounds, there)
+            _ -> spawn defers(own c, i / 3, rounds, there)
+        })
+    }
+    loop r in 0..rounds {
+        loop { if there.load() == 3 * EACH * (r + 1) { break }; time.sleep(100us) }
+        time.sleep(pause)
+        var i = 0
+        loop f in mut fars {
+            fix b: [u8; 1] = [if i % 3 == 1 { (r % 2 + 1).to_u8() } else { (r + 1).to_u8() }]
+            try f.write_all(b[..])
+            i += 1
+        }
+    }
+    var good: [int; 3] = [0; 3]
+    var i = 0
+    loop t in own ts { if try t.wait() == rounds { good[i % 3] += 1 }; i += 1 }
+    print("values {good[0]}, chain {good[1]}, defers {good[2]}")
+}

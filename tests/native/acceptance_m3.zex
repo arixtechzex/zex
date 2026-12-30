@@ -1,0 +1,239 @@
+// Every construct of Part IV of the spec in one program whose output is always
+// the same.
+import std.mem
+import std.rt
+import std.sync.{Atomic, Mutex}
+import std.thread
+import std.time
+
+type Loud: Drop {
+    name: str
+    fc drop(mut self) { print("drop {self.name}") }
+}
+
+fc half(n: int): int! {
+    if n % 2 != 0 { fail error("{n} is odd") }
+    n / 2
+}
+
+/// What ended the task: a panic is told apart from a cancel and from its own error.
+fc why(e: Error): str {
+    fix t = e as rt.TaskError
+    if t == none { return "error: {e.message()}" }
+    "task: {t.message()}"
+}
+
+fc tasks() ! {
+    print("# tasks")
+    fix f = spawn half(8)
+    print(try f.wait())
+    fix words = ["one", "two"]
+    fix b = spawn { words.len() + 1 }
+    print(try b.wait())
+    fix bad = spawn half(7)
+    print(bad.wait() else { print(why(err)); -1 })
+    fix boom = spawn {
+        fix _l = Loud(name: "of the panic")
+        fix xs = [1, 2, 3]
+        fix i = xs.len() + 2
+        xs[i]
+    }
+    print(boom.wait() else { print(why(err)); -1 })
+
+    fix up = shared Atomic(0)
+    fix long = spawn {
+        fix _l = Loud(name: "of the cancel")
+        up.store(1)
+        time.sleep(10000s)
+        1
+    }
+    loop up.load() == 0 { time.sleep(1ms) }
+    long.cancel()
+    print(long.wait() else { print(why(err)); -1 })
+}
+
+fc channels() ! {
+    print("# channels")
+    // Unbuffered: each value is handed over.
+    fix hand = Channel<int>()
+    fix _ = spawn {
+        loop i in 0..4 { try hand.send(i * i) }
+        hand.close()
+    }
+    loop v in hand { print(v) }
+
+    // Buffered: what is in it stays there after the close.
+    fix room = Channel<str>(capacity: 3)
+    try room.send("a")
+    try room.send("b")
+    room.close()
+    loop v in room { print(v) }
+    print(room.recv() == none)
+
+    // Four producers, one sum.
+    fix many = Channel<int>(capacity: 8)
+    fix makers = spawn {
+        group {
+            loop p in 0..4 { spawn { loop i in 0..1000 { many.send(p * i) else { } } } }
+        }
+        many.close()
+    }
+    var sum = 0
+    loop v in many { sum += v }
+    try makers.wait()
+    print(sum)
+}
+
+fc selects() ! {
+    print("# select")
+    fix a = Channel<int>(capacity: 1)
+    fix full = Channel<int>(capacity: 1)
+    try full.send(0)
+    // Nothing is ready.
+    select {
+        a.recv() -> print("?")
+        full.send(1) -> print("?")
+        else -> print("else")
+    }
+    select {
+        a.recv() -> print("?")
+        after 2ms -> print("after")
+    }
+    select {
+        ok = a.send(5) -> print("sent {ok}")
+        full.send(1) -> print("?")
+    }
+    select {
+        v = a.recv() -> print("received {v else -1}")
+        full.send(1) -> print("?")
+    }
+}
+
+fc fill(mut xs: [int], n: int) { loop i in 0..n { xs.push(i * 10) } }
+
+fc first_even(xs: [int], up: shared Atomic<int>): int {
+    group {
+        spawn {
+            fix _l = Loud(name: "in the group")
+            up.store(1)
+            time.sleep(10000s)
+        }
+        loop up.load() == 0 { time.sleep(1ms) }
+        loop x in xs { if x % 2 == 0 { return x } }
+    }
+    -1
+}
+
+fc halves(xs: [int]): int! {
+    group {
+        var all: [rt.Task<int>] = []
+        loop x in xs { all.push(spawn half(x)) }
+        var sum = 0
+        loop t in own all { sum += try t.wait() }
+        sum
+    }
+}
+
+fc groups() ! {
+    print("# group")
+    fix names = ["x", "yy", "zzz"]
+    var made: [int] = []
+    var letters = 0
+    group {
+        spawn fill(mut made, 4)
+        spawn { loop n in names { letters += n.len() } }
+    }
+    print("{made} {letters}")
+    print(first_even([3, 5, 6, 7], shared Atomic(0)))
+    print(try halves([2, 4, 6]))
+    print(halves([2, 3, 6]) else { print(why(err)); -1 })
+}
+
+fc limits() ! {
+    print("# time.timeout")
+    print(try time.timeout(10000s, fc(): int! { try half(4) }))
+    fix r = time.timeout(2ms, fc(): int! {
+        fix _l = Loud(name: "that was slow")
+        time.sleep(10000s)
+        1
+    }) else {
+        print("timed out: {err as time.TimedOut != none}")
+        -1
+    }
+    print(r)
+}
+
+fc shares() ! {
+    print("# Mutex and Atomic")
+    fix seen = shared Mutex(Map<str, int>())
+    fix count = shared Atomic(0)
+    group {
+        loop t in 0..8 {
+            spawn {
+                loop i in 0..500 {
+                    count.add(1)
+                    with m = seen.lock() {
+                        fix k = "k{(t + i) % 5}"
+                        m[k] = (m.get(k) else 0) + 1
+                    }
+                }
+            }
+        }
+    }
+    print(count.load())
+    with m = seen.lock() { loop i in 0..5 { print("k{i}: {m.get("k{i}") else 0}") } }
+}
+
+fc threads() ! {
+    print("# threads")
+    fix base = 40
+    fix t = thread.spawn(own fc(): int { base + 2 })
+    print(try t.join())
+    fix xs = [1, 2, 3, 4]
+    var left = 0
+    var right = 0
+    fix all = thread.scope(fc(): int! {
+        thread.spawn(fc() { left = xs[0] + xs[1] })
+        thread.spawn(fc() { right = xs[2] + xs[3] })
+        fix n = thread.spawn(fc(): int { xs.len() })
+        try n.join()
+    })
+    print("{left} {right} {try all}")
+    fix here = rt.task_id()
+    print(rt.blocking(fc() { base + 3 }))
+    print(rt.task_id() == here)
+}
+
+/// A request: everything it allocates is in an arena, which ends with it.
+fc request(id: int): int! {
+    fix region = mem.Arena(mem.heap())
+    var size = 0
+    with allocator(region) {
+        var lines: [str] = []
+        loop i in 0..100 { lines.push("request {id}, line {i}") }
+        time.sleep(1ms)
+        if id == 13 { fail error("request {id} went wrong") }
+        size = lines.join(";").len()
+    }
+    size
+}
+
+fc requests() ! {
+    print("# requests in an arena")
+    var all: [rt.Task<int>] = []
+    loop id in 10..20 { all.push(spawn request(id)) }
+    var sum = 0
+    loop t in own all { sum += t.wait() else { print(why(err)); 0 } }
+    print(sum)
+}
+
+fc main() ! {
+    try tasks()
+    try channels()
+    try selects()
+    try groups()
+    try limits()
+    try shares()
+    try threads()
+    try requests()
+}

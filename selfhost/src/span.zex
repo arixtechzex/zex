@@ -1,0 +1,170 @@
+// Source files and byte spans.
+
+/// Index of a file in a `SourceMap`.
+pub type FileId: Copy { pub n: int }
+
+/// A byte range `lo..hi` in one source file.
+pub type Span: Copy {
+    pub file: FileId
+    pub lo: int
+    pub hi: int
+
+    /// The smallest span covering both `self` and `other` (same file assumed).
+    pub fc to(self, other: Span): Span {
+        Span(file: self.file, lo: self.lo.min(other.lo), hi: self.hi.max(other.hi))
+    }
+
+    pub fc empty_at_end(self): Span { Span(file: self.file, lo: self.hi, hi: self.hi) }
+}
+
+const STEP: int = 256
+
+/// One loaded source file.
+pub type SourceFile {
+    /// Path as displayed in diagnostics.
+    pub name: str
+    pub text: str
+    /// Whether it is a library module from the table built into the compiler. Only set by the
+    /// loader; the file name says nothing about it.
+    pub lib: bool
+    line_starts: [int]
+    /// The number of characters before every `STEP`-th byte.
+    chars: [int]
+
+    /// The number of characters that start before byte `pos`.
+    fc chars_before(self, pos: int): int {
+        fix b = self.text.to_bytes()
+        var n = self.chars[pos / STEP]
+        loop i in pos / STEP * STEP..pos {
+            if starts_char(b[i]) { n += 1 }
+        }
+        n
+    }
+
+    /// 1-based line and 1-based column (counted in Unicode characters).
+    pub fc line_col(self, at: int): (int, int) {
+        fix pos = at.min(self.text.len())
+        // The last line that starts at or before `pos`.
+        var (a, b) = (0, self.line_starts.len())
+        loop b - a > 1 {
+            fix mid = (a + b) / 2
+            if self.line_starts[mid] <= pos { a = mid } else { b = mid }
+        }
+        fix start = self.line_starts[a]
+        fix t = self.text.to_bytes()
+        var p = pos
+        loop p > start && p < t.len() && !starts_char(t[p]) { p -= 1 }
+        (a + 1, self.chars_before(p) - self.chars_before(start) + 1)
+    }
+
+    /// The offset where a 1-based line starts.
+    pub fc line_start(self, line: int): int { self.line_starts[line - 1] }
+
+    /// The number of characters of a 1-based line.
+    pub fc line_chars(self, line: int): int {
+        fix start = self.line_start(line)
+        self.chars_before(start + self.line_text(line).len()) - self.chars_before(start)
+    }
+
+    /// Text of a 1-based line, without the trailing newline.
+    pub fc line_text(self, line: int): str {
+        fix start = self.line_starts[line - 1]
+        var end = if line < self.line_starts.len() {
+            self.line_starts[line]
+        } else {
+            self.text.len()
+        }
+        fix b = self.text.to_bytes()
+        loop end > start && (b[end - 1] == 10 || b[end - 1] == 13) { end -= 1 }
+        self.text.slice(start, end)
+    }
+
+    pub fc line_count(self): int { self.line_starts.len() }
+}
+
+/// Whether this byte starts a character, i.e. is not a continuation byte.
+fc starts_char(b: u8): bool { b & 0xC0 != 0x80 }
+
+pub fc source_file(name: str, text: str, lib: bool): SourceFile {
+    var line_starts = [0]
+    var chars: [int] = []
+    var n = 0
+    fix b = text.to_bytes()
+    loop i in 0..b.len() {
+        if i % STEP == 0 { chars.push(n) }
+        if starts_char(b[i]) { n += 1 }
+        if b[i] == 10 { line_starts.push(i + 1) }
+    }
+    if b.len() % STEP == 0 { chars.push(n) }
+    SourceFile(name: name, text: text, lib: lib, line_starts: own line_starts, chars: own chars)
+}
+
+pub fc source_map(): SourceMap { SourceMap() }
+
+/// All files of one compilation. A file never changes once it is here, so callers get a
+/// handle.
+pub type SourceMap {
+    files: [shared SourceFile] = []
+    /// How much each file's tokens count towards the budgets (`lexer.code_bytes`); 0 until the
+    /// loader has parsed it as a module of the program.
+    codes: [int] = []
+
+    pub fc add(mut self, name: str, text: str): FileId { self.put(name, text, false) }
+
+    /// Adds a library module; only called by the loader.
+    pub fc add_lib(mut self, name: str, text: str): FileId { self.put(name, text, true) }
+
+    fc put(mut self, name: str, text: str, lib: bool): FileId {
+        self.files.push(shared source_file(name, text, lib))
+        self.codes.push(0)
+        FileId(n: self.files.len() - 1)
+    }
+
+    pub fc file(self, id: FileId): shared SourceFile { self.files[id.n] }
+
+    /// Whether the file is a library module.
+    pub fc is_lib(self, id: FileId): bool { self.files[id.n].lib }
+
+    /// How much the program's own modules, without the library, count towards the budgets of the
+    /// phases: the bytes of their tokens.
+    pub fc code(self): int {
+        var n = 0
+        loop i in 0..self.files.len() {
+            if !self.files[i].lib { n += self.codes[i] }
+        }
+        n
+    }
+
+    /// Sets how much a file's tokens count.
+    pub fc set_code(mut self, id: FileId, code: int) { self.codes[id.n] = code }
+
+    pub fc snippet(self, span: Span): str {
+        fix t = self.files[span.file.n].text
+        fix b = t.to_bytes()
+        fix lo = span.lo.min(t.len())
+        fix hi = span.hi.min(t.len()).max(lo)
+        if (lo < b.len() && !starts_char(b[lo])) || (hi < b.len() && !starts_char(b[hi])) {
+            return ""
+        }
+        t.slice(lo, hi)
+    }
+
+    /// `file:line:col` for the start of a span.
+    pub fc location(self, span: Span): str {
+        fix f = self.file(span.file)
+        fix (l, c) = f.line_col(span.lo)
+        "{f.name}:{l}:{c}"
+    }
+}
+
+test "lines and columns" {
+    fix f = source_file("a", "ab\nxảy\r\n\nz", false)
+    assert_eq(f.line_col(0), (1, 1))
+    assert_eq(f.line_col(3), (2, 1))
+    // `ả` has three bytes.
+    assert_eq(f.line_col(7), (2, 3))
+    assert_eq(f.line_text(2), "xảy")
+    assert_eq(f.line_chars(2), 3)
+    assert_eq(f.line_count(), 4)
+    assert_eq(f.line_col(99), (4, 2))
+}

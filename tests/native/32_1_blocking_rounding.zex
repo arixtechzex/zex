@@ -1,0 +1,59 @@
+// `rt.blocking` threads are reused: a rounding mode set by C code in one call is gone in
+// the next one, even when the first one panicked.
+import std.c.{c_int}
+import std.rt
+import std.sync.{Atomic}
+
+extern "C" {
+    fc fesetround(mode: c_int): c_int
+    fc fegetround(): c_int
+}
+
+/// FE_UPWARD of arm64 and of x86-64; each refuses the other's. FE_TONEAREST is 0 on both.
+const UPWARD_ARM: c_int = 0x400000
+const UPWARD_X86: c_int = 0x800
+
+static OVER: Atomic<int> = Atomic(1)
+static UNDER: Atomic<int> = Atomic(3)
+
+/// Whether a third is rounded to nearest, and C says the same. The atomics keep the C
+/// compiler from doing the division at another time.
+fc nearest(): bool {
+    fix kept = shared Atomic(0)
+    fix third = OVER.load().to_f64() / UNDER.load().to_f64()
+    kept.store(if third == 0.3333333333333333 { 1 } else { 0 })
+    // SAFETY: reads the mode of this thread
+    kept.load() == 1 && unsafe { fegetround() } == 0
+}
+
+fc round_up(): bool {
+    // SAFETY: sets the mode of this thread, or nothing
+    if unsafe { fesetround(UPWARD_ARM) != 0 && fesetround(UPWARD_X86) != 0 } { print("refused") }
+    !nearest()
+}
+
+fc main() ! {
+    // One call at a time, so one thread does them all.
+    var (set, after, own_mode) = (0, 0, 0)
+    loop _ in 0..10 {
+        fix t = spawn {
+            fix up = rt.blocking(fc() { round_up() })
+            (up, nearest())
+        }
+        fix (up, near) = try t.wait()
+        if up { set += 1 }
+        if near { own_mode += 1 }
+        if try (spawn { rt.blocking(fc() { nearest() }) }).wait() { after += 1 }
+    }
+    print("set {set}, the next call {after}, the task {own_mode}")
+
+    fix p = spawn {
+        rt.blocking(fc() {
+            if round_up() { panic("upward") }
+            1
+        })
+    }
+    p.wait() else { print(err.message())
+        0 }
+    print(try (spawn { rt.blocking(fc() { nearest() }) }).wait())
+}

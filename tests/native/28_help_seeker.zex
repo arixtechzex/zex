@@ -1,0 +1,70 @@
+// A worker looking for tasks gets one of its own at that moment, and it computes for long. A
+// task spawned meanwhile on another computing worker was counting on that seeker, so somebody
+// else has to look now. In each round `main` wakes the partner at a slightly later moment
+// after it went to rest, then needs a new task to run without ever resting itself.
+import std.rt
+import std.sync.{Atomic}
+
+extern "C" {
+    fc zx_steady_ns(): int
+}
+
+fc now(): int {
+    // SAFETY: reads a clock
+    unsafe { zx_steady_ns() }
+}
+
+const ROUNDS: int = 3000
+const LIMIT: int = 5_000_000_000
+
+type Seen {
+    /// How many times the partner has been about to rest.
+    rests: Atomic<int>
+    /// Short tasks that have run.
+    ran: Atomic<int>
+    /// The partner may go back to rest.
+    over: Atomic<int>
+}
+
+fc partner(from: Channel<int>, seen: shared Seen) {
+    loop {
+        seen.rests.add(1)
+        fix r = from.recv() else { break }
+        // Computes until `main` lets it go.
+        loop { if seen.over.load() > r { break } }
+    }
+}
+
+fc short(seen: shared Seen) { seen.ran.add(1) }
+
+fc wait(ns: int) {
+    fix end = now() + ns
+    loop { if now() >= end { break } }
+}
+
+fc main() {
+    // `main`, the partner and one that sleeps.
+    if rt.workers() < 3 { print("ok"); return }
+    fix seen = shared Seen(rests: Atomic(0), ran: Atomic(0), over: Atomic(0))
+    fix ch: Channel<int> = Channel.new(capacity: 1)
+    fix p = spawn partner(ch, seen)
+    var stuck = 0
+    loop r in 0..ROUNDS {
+        // `main` doesn't rest even the first time, so the partner is not on its worker.
+        loop { if seen.rests.load() == r + 1 { break } }
+        wait(r % 60 * 500)
+        ch.send(r) else { print(err.message()) }
+        fix t = spawn short(seen)
+        fix end = now() + LIMIT
+        loop {
+            if seen.ran.load() == r + 1 { break }
+            if now() > end { stuck += 1; break }
+        }
+        seen.over.store(r + 1)
+        t.wait() else { print(err.message()) }
+        if stuck > 0 { print("nobody ran the task of round {r}"); break }
+    }
+    ch.close()
+    p.wait() else { print(err.message()) }
+    print("ok")
+}

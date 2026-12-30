@@ -1,0 +1,164 @@
+// A value that leaves `with allocator(...)` by a path the compiler can see moves to
+// the surrounding allocator (spec §21.3 rule 2); no block stays behind.
+import std.mem
+
+type Node { name: str; kids: [Node]; tag: str? }
+type Shape { | Dot | Pair(a: Shape, b: Shape) | Named(n: str) }
+type Age = int where 0..=150
+type Bad: Error {
+    what: str
+    fc message(self): str { self.what }
+}
+
+interface Show { fc show(self): str }
+type Word: Show {
+    w: [str]
+    fc show(self): str { self.w.join(" ") }
+}
+
+fc tree(n: int): Node {
+    var kids: [Node] = []
+    loop i in 0..n { kids.push(tree(i)) }
+    Node(name: "node {n}", kids: own kids, tag: "t{n}")
+}
+
+fc by_return(a: mem.Arena, n: int): {str: [str]} {
+    with allocator(a) {
+        var m: {str: [str]} = {}
+        loop i in 0..n { m["k{i}"] = ["a{i}", "b{i}"] }
+        if n > 0 {
+            // Leaves both blocks, so the outermost one counts.
+            fix b = mem.Arena(a)
+            with allocator(b) { return m }
+        }
+        m["none"] = []
+        m
+    }
+}
+
+fc by_fail(a: mem.Arena): int ! Bad {
+    with allocator(a) {
+        if a.blocks() >= 0 { fail Bad(what: "bad {a.blocks() >= 0}") }
+    }
+    1
+}
+
+fc by_try(a: mem.Arena): str ! Bad {
+    with allocator(a) {
+        fix n = try by_fail(a)
+        "n{n}"
+    }
+}
+
+fc by_loop(a: mem.Arena): str {
+    var best = ""
+    loop i in 0..4 {
+        fix s = with allocator(a) {
+            if i == 1 { continue }
+            if i == 3 { break }
+            "best{i}"
+        }
+        best = s
+    }
+    best
+}
+
+fc all(a: mem.Arena) {
+    fix t = with allocator(a) { tree(4) }
+    print("{a.blocks()} {t.name} {t.kids.len()} {t.kids[3].tag else "?"}")
+    fix m = by_return(a, 10)
+    print("{a.blocks()} {m.len()} {m["k7"]} {by_return(a, 0)}")
+    fix r = by_fail(a) else { print("{a.blocks()} {err.message()}"); 0 }
+    fix q = by_try(a) else err.message()
+    print("{a.blocks()} {r} {q} {by_loop(a)}")
+    fix s = with allocator(a) {
+        fix x = Shape.Named(n: "x{1}")
+        Shape.Pair(a: own x, b: Shape.Pair(a: Shape.Dot, b: Shape.Named(n: "y{2}")))
+    }
+    print("{a.blocks()} {s}")
+    fix d: Show = with allocator(a) {
+        fix w: Show = Word(w: ["a{1}", "b{2}"])
+        w
+    }
+    print("{a.blocks()} {d.show()}")
+    fix f: fc(int): str = with allocator(a) {
+        fix z = "z{4}"
+        fix g: fc(): str = own fc(): str { "{z}" }
+        own fc(n: int): str { "{g()}{n}" }
+    }
+    print("{a.blocks()} {f(5)}")
+    fix o = with allocator(a) { ("q{1}", 3, ["r{2}"], Age(7)) }
+    print("{a.blocks()} {o}")
+}
+
+fc shares(a: mem.Arena) {
+    // Neither a `shared` value nor anything it owns stays in a region.
+    fix t = with allocator(a) {
+        fix x = shared tree(2)
+        fix y = x
+        (x, y, shared "plain {1}")
+    }
+    print("{a.blocks()} {t.0.name} {t.1.kids.len()} {t.2}")
+    fix b = mem.Tracking(mem.heap())
+    with allocator(b) {
+        with allocator(a) {
+            fix x = shared tree(1)
+            print("{x.name} {b.blocks() > 0}")
+        }
+    }
+    print(b.blocks())
+}
+
+fc copies(a: mem.Arena) {
+    // `clone()` and `mem.rehome` allocate in the current allocator.
+    fix names = with allocator(a) { ["n{1}", "n{2}"] }
+    var kept: [[str]] = []
+    with allocator(a) {
+        fix more = ["m{1}", "m{2}"]
+        with allocator(mem.heap()) {
+            kept.push(more.clone())
+            kept.push(mem.rehome(own more))
+            kept.push(names.clone())
+        }
+    }
+    print("{a.blocks()} {kept}")
+    // Already in the right place: nothing is copied.
+    fix t = mem.Tracking(mem.heap())
+    with allocator(t) {
+        fix xs = ["a{1}", "b{2}"]
+        fix before = t.total()
+        fix ys = mem.rehome(own xs)
+        fix after = t.total()
+        print("{ys} {after - before}")
+    }
+}
+
+fc cut(a: mem.Arena) {
+    // Only the used part of a text is copied.
+    fix s = with allocator(a) {
+        fix long = "0123456789".repeat(1000)
+        long.slice(5, 12)
+    }
+    var xs = with allocator(a) {
+        var v = List<int>.try_with_capacity(1000) else panic("no")
+        v.push(1)
+        v
+    }
+    xs.push(2)
+    fix e = with allocator(a) {
+        var v: [str] = []
+        v.push("gone")
+        v.clear()
+        v
+    }
+    print("{a.blocks()} {s} {xs} {e}")
+}
+
+fc main() {
+    fix a = mem.Arena(mem.heap(), chunk: 1kb)
+    all(a)
+    shares(a)
+    copies(a)
+    cut(a)
+    print(a.blocks())
+}

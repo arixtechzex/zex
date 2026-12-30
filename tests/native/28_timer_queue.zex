@@ -1,0 +1,73 @@
+// Many deadlines close together: sleepers wake in deadline order, whatever the order in which
+// they began, and the cancelled ones leave the rest in order.
+// Nothing here depends on machine speed: the only worker is kept busy until all are due.
+// With several workers, or with ZEX_RT_CHAOS, the order is open and only the number is tested.
+import std.env
+import std.rt
+import std.sync.{Atomic, Mutex}
+import std.time
+
+extern "C" { fc zx_steady_ns(): int }
+
+// Milliseconds of the clock that sleeping goes by. `time.now_ms` is the time of day, which
+// the system may set back or forward while the program runs.
+fc now_ms(): int {
+    // SAFETY: reads a clock
+    unsafe { zx_steady_ns() / 1_000_000 }
+}
+
+const N = 60
+
+fc round(seed: int, gap: int, strict: bool): bool {
+    fix order: shared Mutex<[int]> = shared Mutex(List())
+    fix begun = shared Atomic(0)
+    var ts: [rt.Task<void>] = []
+    fix from = now_ms()
+    loop k in 0..N {
+        // Each of 0..N once, in a different order for each seed.
+        fix i = (k * 7 + seed) * 13 % N
+        ts.push(spawn {
+            fix _ = begun.add(1)
+            time.sleep(20ms + 1ms * gap * i)
+            with o = order.lock() { o.push(i) }
+        })
+    }
+    // On a single worker nobody runs between `add` and the sleep: at N all of them sleep.
+    loop { if begun.load() == N { break }; rt.yield_now() }
+    fix calm = now_ms() - from < gap - 1
+    // Cancel some from the middle of the queue.
+    var left: [int] = []
+    loop k in 0..N {
+        fix i = (k * 7 + seed) * 13 % N
+        if i % 5 == 3 { ts[k].cancel() } else { left.push(i) }
+    }
+    loop { if now_ms() - from > gap * N + 40 { break } }
+    loop t in own ts { t.wait() else {} }
+    left.sort()
+    with o = order.lock() {
+        if !strict {
+            o.sort()
+            // Each once; on a slow machine also some that woke before they were cancelled.
+            loop i in left { if !o.contains(i) { print("{i} is missing: {o}") } }
+            loop i in 1..o.len() { if o[i] == o[i - 1] { print("{o[i]} twice: {o}") } }
+            return true
+        }
+        // All began within less than `gap`, with deadlines `gap` apart: one order is right.
+        if calm && o != left { print("seed {seed}: {o}") }
+        return calm
+    }
+}
+
+fc main() {
+    fix strict = (env.get("ZEX_WORKERS") else "") == "1" && (env.get("ZEX_RT_CHAOS") else "0") == "0"
+    var rounds = 0
+    var tries = 0
+    var gap = 3
+    loop {
+        if rounds == (if strict { 10 } else { 1 }) || tries == 100 { break }
+        // A slow machine needs more room between the deadlines.
+        if round(tries, gap, strict) { rounds += 1 } else if gap < 50 { gap += 2 }
+        tries += 1
+    }
+    print(tries < 100)
+}

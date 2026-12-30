@@ -1,0 +1,247 @@
+// The options of a build, where it puts things, and what can go wrong. Port of `Options`, `Moved`,
+// `CCode` and `Error` in zex_build's `lib.rs`; the file names are in `names.rs` there.
+
+import app.kept
+import app.objects.{Source}
+import app.paths
+pub import app.stamps.{STAMP}
+import app.sys
+import app.sys.{IoError}
+import app.target.{Lib, Runs}
+import app.trust
+import app.trust.{Distrust}
+
+// ---------------------------------------------------- names in the directory
+
+/// Held shared by every zex that builds in the output directory.
+pub const STAMP_LOCK: str = ".zex-stamp.lock"
+/// In a directory of `ZEX_HOME/cache`: records the location of the `target/` it stands in
+/// for.
+pub const PROJECT: str = ".zex-project"
+/// In a temporary cache (`TEMP_PREFIX`): present while the cache is to be removed once no zex holds
+/// its lock. `zex build` deletes it from a directory it keeps.
+pub const TEMP_MARK: str = ".zex-temp"
+/// The name of a temporary cache in `TMPDIR`: this prefix plus 32 random hex digits
+/// (`trust.fresh_dir_named`).
+pub const TEMP_PREFIX: str = "zex-build-"
+/// Written by zex, but only removed if it has zex's text.
+pub const TAG_FILE: str = "CACHEDIR.TAG"
+pub const PROFILES: [str; 2] = ["debug", "release"]
+pub const GEN_C: str = "gen.c"
+pub const GEN_O: str = "gen.o"
+pub const PGO: str = "pgo"
+
+/// Files in a program's directory whose names are the same for every program.
+pub const RT_H: str = "zex_rt.h"
+pub const RT_C: str = "zex_rt.c"
+pub const OS_C: str = "zex_os.c"
+pub const LOCK: str = "lock"
+pub const LINK: str = "link.txt"
+pub const FRONT: str = "front.txt"
+
+/// The names of a tool's output in its directory, and of the list of what the C compiler read
+/// (`-MF`). Tools may put temporary files next to it, named `out-…` or `out.…`.
+pub const TOOL_OUT: str = "out"
+pub const TOOL_DEPS: str = "out.d"
+
+// ------------------------------------------------------------- what to build
+
+pub type Options {
+    pub release: bool
+    /// The machine to build for; `none` for this one.
+    pub target: str?
+    /// Where the user finds `debug/`, `release/` and the directories of other targets: the
+    /// project's `target/`, or `ZEX_TARGET_DIR`.
+    pub target_dir: str
+    /// Where zex builds and keeps what it reuses and runs: the same as `target_dir` if the path to
+    /// that is safe, else a directory in `ZEX_HOME/cache` or a new temporary one. Set by
+    /// `outdir.place`.
+    pub cache_dir: str = ""
+    /// Set by `outdir.place` if `cache_dir` is not `target_dir`.
+    pub moved: Moved? = none
+    /// Where zex keeps what all projects share; library objects go to its `build/`.
+    pub home: str
+    /// The name of the executable.
+    pub name: str
+    /// Identifies the program, since others can have the same name and `target_dir`.
+    pub which: str
+    /// Additional C compiler flags, for compiling and linking.
+    pub cflags: [str]
+    /// The libraries to link, as files (`target.find_libs`).
+    pub libs: [Lib]
+    /// The C code of each package.
+    pub c_code: [CCode]
+    /// The pages of `[ui]` in `zex.toml`, served by programs that use `std.ui.webview`.
+    pub ui: Pages = Pages.No
+    /// Runs the commands.
+    pub runs: Runs
+
+    /// Whether the cache is a new temporary directory (`Moved.temp`).
+    pub fc is_temp(self): bool {
+        fix m = self.moved
+        m != none && m.temp
+    }
+
+    /// The profile's directory inside `dir`.
+    fc profile_in(self, dir: str): str {
+        fix t = self.target
+        fix d = if t == none { dir } else { paths.join(dir, t) }
+        paths.join(d, if self.release { "release" } else { "debug" })
+    }
+
+    /// Where the executable goes in the cache.
+    pub fc top(self): str { self.profile_in(self.cache_dir) }
+
+    /// The user-facing location of the executable in `target/`, whether or not it is put there.
+    pub fc in_target(self): str { paths.join(self.profile_in(self.target_dir), self.name) }
+
+    /// Where the user finds the executable in `target/` if the cache is elsewhere and copying it
+    /// there is allowed (`Moved.copy`).
+    pub fc out(self): str? {
+        fix m = self.moved
+        if m != none && m.copy { return self.in_target() }
+        none
+    }
+
+    /// Where the program's generated files go.
+    pub fc gen_dir(self): str {
+        fix which = kept.fnv(self.which.to_bytes())
+        paths.join(paths.join(self.top(), GEN_C), "{self.name}.{which:016x}")
+    }
+
+    pub fc objects(self): str { paths.join(self.top(), GEN_O) }
+
+    /// Held while a program is moved to its user-facing location and started. Only tests have a dot
+    /// in their program name.
+    pub fc lock(self): str { paths.join(paths.join(self.top(), GEN_C), "{self.name}.lock") }
+
+    /// Holds everything of a `--pgo` build while it runs.
+    pub fc pgo_dir(self): str { paths.join(self.top(), PGO) }
+
+    /// What the project's build cache stores about the program.
+    pub fc front(self): str { paths.join(self.gen_dir(), FRONT) }
+
+    /// Where the executable is placed and run from, in the cache's profile directory (in `target/`
+    /// if that is safe).
+    pub fc exe(self): str { paths.join(self.top(), self.name) }
+
+    /// Where the executable is created.
+    pub fc made(self): str { paths.join(self.gen_dir(), self.name) }
+
+    /// The directories from the output directory down to those that zex creates for this build.
+    pub fc levels(self): [str] {
+        var all = [self.cache_dir]
+        fix t = self.target
+        if t != none { all.push(paths.join(self.cache_dir, t)) }
+        fix top = self.top()
+        loop d in [top, paths.join(top, GEN_C), self.gen_dir(), self.objects(), self.pgo_dir()] {
+            all.push(d)
+        }
+        all
+    }
+}
+
+/// Why the cache is not `target/`, and what that changes (`outdir.place`).
+pub type Moved {
+    /// The first level that makes the path to `target/` unsafe.
+    pub at: str
+    /// The reason, as a sentence naming it (`Distrust.of`).
+    pub why: str
+    /// Every level that makes it unsafe.
+    pub levels: [str]
+    /// Whether the executable is copied into `target/`: only if every level that makes it unsafe is
+    /// the user's own and open only to their group (`umask 002`), never if others can write to one
+    /// or another user owns one.
+    pub copy: bool
+    /// A new temporary directory, because `ZEX_HOME` cannot be used. Nothing is reused, and it is
+    /// removed once the program is no longer needed.
+    pub temp: bool
+}
+
+/// The C files of a package and their include directories. No file sees the directories of another
+/// package.
+pub type CCode {
+    pub sources: [str] = []
+    pub include: [str] = []
+
+    /// The C compiler arguments specific to this package.
+    pub fc args(self): [str] {
+        var out: [str] = []
+        loop i in self.include {
+            out.push("-I")
+            out.push(trust.path_arg(i))
+        }
+        out
+    }
+}
+
+/// Problems with the pages are only an error for a program that serves them; other programs are
+/// built as if there were no `[ui]`.
+pub type Pages: Copy {
+    /// There is no `[ui]`.
+    | No
+    /// The C file generated from them (`c_file` in ui.rs).
+    | Text(c: str)
+    | Bad(code: str, message: str)
+}
+
+/// The C generator's output for a program (`zex_cgen::generate`), and the bodiless C functions that
+/// the library declares and the program uses.
+pub type Program {
+    pub files: [Source]
+    pub lib_functions: [str]
+}
+
+/// `Error` in zex_build, except for what the C generator rejects.
+pub type Trouble: Error {
+    /// The program uses something the native backend does not support yet.
+    | Unsupported(what: str)
+    /// The environment: no C compiler, a directory that cannot be written to.
+    | Env(what: str)
+    /// The C compiler cannot make every large stack frame touch its pages in order (E1101).
+    /// Without that, a frame could jump over the guard below the stack and write to other
+    /// memory.
+    | NoProbes(why: str)
+    /// With this user flag the C compiler fails the stack probe check, and without it passes
+    /// (E0805).
+    | Flag(flag: str, why: str)
+    /// The C compiler rejected generated code, which is a bug in zex.
+    | Internal(file: str, output: str)
+    /// The C compiler rejected a package's C file.
+    | UserC(file: str, output: str)
+    /// The program names a C function or library that doesn't exist.
+    | Link(output: str)
+    /// `[ui]` in `zex.toml`, or something it names, cannot be used.
+    | Ui(code: str, what: str)
+    /// Something zex refuses to do, with the error code and a help text.
+    | Refused(code: str, what: str, help: str)
+
+    pub fc message(self): str {
+        match self {
+            Unsupported(s) | Env(s) | NoProbes(s) | Link(s) -> s
+            Flag(f, why) -> "`ZEX_CFLAGS` has `{f}`: {why}"
+            Internal(f, s) | UserC(f, s) -> "the C compiler refused {f}: {s}"
+            Ui(_, s) | Refused(_, s, _) -> s
+        }
+    }
+}
+
+pub fc io_err(what: str, p: str, e: IoError): Trouble {
+    Trouble.Env(what: "cannot {what} `{sys.shown(p)}`: {e.message()}")
+}
+
+/// The error for a directory in the output directory that another user owns or others can write to
+/// (E1125). zex never changes the permissions.
+pub fc open_to_others(at: str, why: Distrust): Trouble {
+    fix help = match why {
+        Owner(
+            _,
+        ) -> "remove `{sys.shown(at)}`, or set `ZEX_TARGET_DIR` to an empty directory of your own"
+        _ -> "{trust.chmod(trust.Chmod.Others, [at])} makes it usable; what others could have put there is then removed and built again"
+    }
+    Trouble.Refused(
+        code: "E1125",
+        what: "zex neither builds nor removes anything in `{sys.shown(at)}`: {why.message()}",
+        help: help,
+    )
+}

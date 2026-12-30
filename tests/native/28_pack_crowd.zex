@@ -1,0 +1,194 @@
+// A crowd of tasks waits to read, all their stacks packed at the same time by the runtime's
+// rounds, without shuffling too. Then each is woken by a message, checks what it left on its
+// stack, and answers.
+//
+// ZEX_CROWD=<n>: the number of tasks, 100 if unset. Each needs two open files and, on Linux,
+// two mappings. At most 4096 when shuffling: no more stacks than that go back to the system.
+// With ZEX_RT_NOPACK nothing is packed; the test then waits for it only if ZEX_CROWD is set,
+// and reports 0.
+// ZEX_TEST_FAKE_STACK=<ms>: for ASan with use-after-return detection. Variables are not on the
+// stack then and the system can't be asked, so it waits that long and asks nothing.
+import core.ptr
+import std.c.{c_int}
+import std.env
+import std.fs
+import std.net
+import std.proc
+import std.sync.{Atomic}
+import std.time
+
+extern "C" {
+    fc mincore(at: *u8, len: usize, pages: *u8): c_int
+    fc getpagesize(): c_int
+}
+
+/// Tasks started, and woken, at a time: only these have their whole stacks in memory.
+const STEP: int = 4096
+
+/// What the system says about the page at `at`.
+fc page(at: int): u8 {
+    var seen: [u8; 4] = [0; 4]
+    unsafe {
+        fix size = getpagesize().to_int()
+        fix p = ptr.from_addr<u8>((at / size * size).to_usize())
+        if mincore(p, 1, ptr.of(mut seen[0])) != 0 { panic("mincore") }
+    }
+    seen[0]
+}
+
+/// The bits of `page` that mean the memory was not given back. Linux: resident (1). macOS:
+/// modified (4) or, after some seconds without use, compressed (0x20); there, memory that was
+/// given back also stays resident for a while.
+fc kept_bits(): u8 {
+    var own_page = 7
+    if page(ptr.of(mut own_page).addr().to_int()) & 4 != 0 { 0x24 } else { 1 }
+}
+
+/// The value of task `i` at place `k`: never zero, and unique to that place.
+fc value(i: int, k: int): int { (1 << 52) + (i * 1024 + k) * 48_271_003 }
+
+type Seen {
+    there: Atomic<int>
+    wrong: Atomic<int>
+    /// Where each task has its variables.
+    at: [Atomic<int>]
+}
+
+/// Reads the message `depth` calls further down; each call has its own values and must find
+/// them again.
+fc below(mut c: net.Conn, i: int, depth: int, seen: shared Seen): int! {
+    var mine: [int; 40] = [0; 40]
+    loop k in 0..40 { mine[k] = value(i, 300 + depth * 40 + k) }
+    var got = 0
+    if depth > 0 {
+        got = try below(mut c, i, depth - 1, seen)
+    } else {
+        // Zeros around what is read: a packed copy leaves those out.
+        var b: [u8; 1024] = [0; 1024]
+        seen.at[i].store(ptr.of(mut b[0]).addr().to_int())
+        seen.there.add(1)
+        try c.read_exact(mut b[504..512])
+        loop k in 0..8 { got = got * 256 + b[504 + k].to_int(); b[504 + k] = 0 }
+        loop x in b { if x != 0 { got = -1 } }
+    }
+    loop k in 0..40 { if mine[k] != value(i, 300 + depth * 40 + k) { got = -1 } }
+    got
+}
+
+fc bytes_of(n: int): [u8; 8] {
+    var b: [u8; 8] = [0; 8]
+    loop k in 0..8 { b[k] = ((n >> (56 - 8 * k)) & 255).to_u8() }
+    b
+}
+
+fc one(own conn: net.Conn, i: int, seen: shared Seen): int! {
+    var c = own conn
+    var table: [int; 256] = [0; 256]
+    loop k in 0..256 { table[k] = value(i, k) }
+    fix word = "task {i}"
+    fix got = try below(mut c, i, i % 4, seen)
+    var good = got == value(i, 1000) && word == "task {i}"
+    loop k in 0..256 { if table[k] != value(i, k) { good = false } }
+    if !good { seen.wrong.add(1) }
+    fix answer = if good { got ^ table[i % 256] } else { 0 }
+    try c.write_all(bytes_of(answer)[..])
+    answer
+}
+
+/// How many of the tasks `from` to `to` no longer have their stack memory.
+fc away(seen: shared Seen, from: int, to: int, kept: u8): int {
+    var k = 0
+    loop i in from..to { if page(seen.at[i].load()) & kept == 0 { k += 1 } }
+    k
+}
+
+fc main() ! {
+    // The runtime starts with the first task; 28_pack_early has a connection from before.
+    try (spawn { }).wait()
+    fix big = env.get("ZEX_CROWD")
+    fix n = if big != none { try int.parse(big) } else { 100 }
+    fix begin = time.now_ms()
+    fix tell = fc(what: str) {
+        if big == none { return }
+        var memory = ""
+        fix all = fs.read_str("/proc/self/status") else ""
+        loop l in all.split("\n") {
+            if l.starts_with("VmRSS") || l.starts_with("VmHWM") || l.starts_with("VmPTE") { memory += " {l.replace("\t", " ")}" }
+        }
+        eprint("{what}: {time.now_ms() - begin} ms{memory}")
+    }
+    fix kept = kept_bits()
+    fix blind = try int.parse(env.get("ZEX_TEST_FAKE_STACK") else "0")
+    fix looks = blind == 0 && (big != none || env.get("ZEX_RT_NOPACK") == none)
+
+    fix l = try net.listen("unix:{fs.temp_dir()}/zex-crowd-{proc.id()}.sock")
+    var places: [Atomic<int>] = []
+    loop _ in 0..n { places.push(Atomic(0)) }
+    fix seen = shared Seen(there: Atomic(0), wrong: Atomic(0), at: own places)
+    var fars: [net.Conn] = []
+    var ts: [Task<int>] = []
+    var gone = 0
+    loop {
+        if ts.len() == n { break }
+        fix first = ts.len()
+        loop _ in 0..STEP {
+            if ts.len() == n { break }
+            fix c = try net.connect(l.addr(), timeout: 5s)
+            fars.push(try l.accept())
+            ts.push(spawn one(own c, ts.len(), seen))
+        }
+        // One or two rounds of a second each; a minute allows for a busy machine.
+        fix until = time.now_ms() + 60_000
+        loop {
+            if seen.there.load() == ts.len() { break }
+            if time.now_ms() > until { fail error("{seen.there.load()} of {ts.len()} tasks wait") }
+            time.sleep(1ms)
+        }
+        time.sleep(1ms * blind)
+        loop {
+            gone = if looks { away(seen, first, ts.len(), kept) } else { ts.len() - first }
+            if gone == ts.len() - first || time.now_ms() > until { break }
+            time.sleep(20ms)
+        }
+        if ts.len() % (STEP * 4) == 0 { tell("{ts.len()} wait, of the last {ts.len() - first} are put away {gone}") }
+        if gone < ts.len() - first { break }
+    }
+    // Count all of them now: those packed first must still be packed.
+    gone = if looks { away(seen, 0, ts.len(), kept) } else { ts.len() }
+    tell("all {ts.len()} wait, {gone} put away")
+
+    // Not in order of arrival: 7919 is a prime, and `n` is no multiple of it.
+    var answers = 0
+    var limit = 30s
+    var right = 0
+    var from = 0
+    loop {
+        if from == ts.len() { break }
+        fix to = (from + STEP).min(ts.len())
+        loop k in from..to {
+            fix i = k * 7919 % ts.len()
+            try fars[i].write_all(bytes_of(value(i, 1000))[..])
+        }
+        loop k in from..to {
+            fix i = k * 7919 % ts.len()
+            var b: [u8; 8] = [0; 8]
+            fars[i].set_read_timeout(limit)
+            fars[i].read_exact(mut b[..]) else {
+                eprint("task {i} gave no answer: {err.message()}")
+                limit = 10ms
+                continue
+            }
+            answers += 1
+            if b == bytes_of(value(i, 1000) ^ value(i, i % 256)) { right += 1 }
+        }
+        from = to
+    }
+    tell("woken")
+    print("tasks {ts.len()}, put away at the same time {gone}, answers {answers}, right {right}, wrong {seen.wrong.load()}")
+    if answers < ts.len() { return }
+    var same = 0
+    var i = 0
+    loop t in own ts { if (t.wait() else 0) == value(i, 1000) ^ value(i, i % 256) { same += 1 }; i += 1 }
+    print("ended {same}")
+    tell("ended")
+}

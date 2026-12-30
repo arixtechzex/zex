@@ -1,0 +1,880 @@
+// A client's cookie jar (RFC 6265 §5.3 and §5.4, with the RFC 6265bis rules for
+// prefixes and for Secure), without I/O. `set` takes a `Set-Cookie` header of a
+// response, `header` builds the `Cookie` header for a request, `save` and `load` turn a
+// jar into text and back.
+//
+// The headers are untrusted: an attacker may own one host of a site and want to read
+// or set the cookies of another. A cookie only goes to the host that set it or, with
+// Domain, to the hosts under a domain which that host is itself under. Refused: a
+// Domain the host isn't under, one without an inner dot (`com`), one that is a
+// public suffix for that host, or an IP address (a host may name itself, but the
+// cookie is then for it alone); a Secure cookie over `http:`, and a cookie over
+// `http:` that would shadow a Secure one; `__Host-` and `__Secure-` cookies that
+// break the rule of their prefix.
+//
+// The number of cookies is capped, in total and per site. For this purpose, and never for
+// deciding where a cookie goes, a site is a host's public suffix plus one label
+// (`a.b.test` and `b.test` are the same site). An IPv4 address is a site of its own, and
+// IPv6 addresses with the same first 64 bits share one. When room is needed, expired
+// cookies go first. A site with more than `per_site` cookies gives up one of its own.
+// When the jar is full:
+//
+// a. If the setting site, counting the new cookie, has more cookies than every other site that
+//    has a non-Secure one, it gives up one of its own. But if that would be a Secure one and the
+//    site has at most 10 cookies (`FEW`), (b) applies.
+// b. Otherwise the largest other site that has a non-Secure cookie gives up one of those.
+// c. If no other site has a non-Secure cookie: for a cookie set over `https:` the largest other
+//    site gives up a Secure one, or the setting site one of its own if it has more than that site.
+//    For a cookie set over `http:` no Secure one is evicted: the site gives up one of its own
+//    non-Secure cookies, which is the new one itself if it has no other.
+//
+// Within a site, and between sites of equal size, non-Secure cookies go first, then the least
+// recently used, and among cookies sent together the one set first. So one site can't empty the
+// jar, and no Secure cookie of another site is evicted while some other site has a non-Secure one.
+// A new cookie set over `https:` in a full jar costs its own site nothing as long as some other
+// site has at least as many cookies as its site has with the new one; while other sites have
+// non-Secure cookies, only those sites count. Otherwise its own site gives up one: non-Secure
+// first, then least recently used, then first set. So a single-cookie login survives on a site that
+// had none, and a login of up to 10 cookies, all Secure, survives as long as other sites have
+// non-Secure cookies.
+//
+// A host's public suffix is the longest suffix passed to `add_suffix` that the host equals or is
+// under, or else its last label. A Domain equal to that suffix, or above it, is refused: with
+// `s3.hub.test` added, `a.s3.hub.test` can name neither that nor `hub.test`, while
+// `www.hub.test` can name `hub.test`. SameSite is stored and saved, but means nothing to a
+// client that doesn't display pages.
+//
+// Two limitations to know about:
+// 1. The library ships NO public suffix list. Without `add_suffix` only the last label of a
+//    host counts as a suffix: `Domain=co.uk` is then accepted from `a.co.uk`, so a site there can
+//    set cookies for its neighbours (`b.co.uk`), and all of `co.uk` shares the room of one site.
+//    The program has to supply the list, through `add_suffix` for each name and the `suffixes`
+//    argument of `load`.
+// 2. Someone with a great many domains or networks can push older cookies out of a full jar,
+//    and a host can do so to the other hosts of its site. Cooperating domains can evict every
+//    non-Secure cookie once there are enough of them to fill the jar: about
+//    `cookies / per_site`, which is 60. (A single one gets room for up to 10, `FEW`, which is
+//    fixed, or for as many as the largest other site with a non-Secure cookie has.) When a jar
+//    is full of Secure cookies from a great many sites, a new login keeps at most as many
+//    cookies as the largest of them has, and one domain can take over Secure slots from the site
+//    that has the most (10 of 20, 25 of 50). The limits are `cookies` (3000 in total) and
+//    `per_site` (50). Remedies are a larger `cookies`, or a separate jar for each server that
+//    matters, which no other server can then fill. When raising `cookies` or `bytes`, raise
+//    `text_bytes` too, the most `load` accepts; `cookies * (2 * bytes + 1024)` is always enough
+//    for a full jar:
+//    `jar.new(jar.Limits(cookies: 20000, text_bytes: 20000 * (2 * 4096 + 1024)))`.
+//
+// Times are seconds since 1970, supplied by the caller.
+//
+// Invariants between calls:
+// - `sites[s].count` is the number of cookies whose site is `s`. `ids` has the name of every site
+//   with cookies, `free` the slots of all the others.
+// - There are at most `cookies` cookies, and at most `per_site` per site. No two share name,
+//   domain, path and `host_only`.
+// - A cookie only goes to the host that set it, or to the hosts under a domain which that host is
+//   under and which is neither an address nor a public suffix.
+// - A Secure cookie arrived over `https:` and only goes there. A cookie set over `http:` never
+//   replaces or shadows a Secure one, nor evicts it from the jar.
+// - No name, value, path or domain contains a tab, a line end or a control byte, and no name or
+//   value a `;`. So each line of `save` is one cookie, and `load` checks each as `set` does.
+
+import alloc.text
+import std.cookie
+import std.url
+
+/// The limits of a jar.
+pub type Limits {
+    /// Most cookies per site, all its hosts together (RFC 6265 §6.1 asks for at
+    /// least 50 per domain).
+    pub per_site: int = 50
+    /// Most cookies in total. Every `set` and `header` goes through all of them.
+    pub cookies: int = 3000
+    /// Longest `Set-Cookie` header in bytes.
+    pub bytes: int = 4096
+    /// Limits on the generated `Cookie` header, in bytes and in cookies. Cookies are taken
+    /// in header order, long paths first. One that no longer fits is left out, while a
+    /// later, shorter one may still get in. So a host can crowd out the cookies of other
+    /// hosts under the same domain by setting long ones for a longer path (a weakness
+    /// described in RFC 6265 §8.6).
+    pub header_bytes: int = 8192
+    pub header_cookies: int = 150
+    /// Longest text to load, in bytes; the default fits a full jar with these limits. A line has at
+    /// most 2 * `bytes` + 562 bytes: `bytes` for the path, `bytes` - 1 for name and value, 2 * 253
+    /// for the hosts, 2 for the flags, 6 for SameSite, 20 for the expiry, 19 for the position, 9
+    /// tabs and the line end. So with other limits, a full jar fits in
+    /// `cookies * (2 * bytes + 1024)`.
+    pub text_bytes: int = 32 * 1024 * 1024
+}
+
+/// Why a cookie was not stored, or a text not loaded.
+pub type JarError: Error {
+    /// The header isn't a cookie; `what` is the reason given by `std.cookie`.
+    | Syntax(what: str)
+    /// The cookie breaks a rule and is dropped, as a browser would do.
+    | Refused(what: str)
+    /// A line that `save` could not have written; lines count from 1.
+    | Line(line: int, what: str)
+    | TooBig(what: str)
+
+    fc message(self): str {
+        match self {
+            Syntax(what) -> "jar: {what}"
+            Refused(what) -> "jar: refused: {what}"
+            Line(line, what) -> "jar: line {line}: {what}"
+            TooBig(what) -> "jar: too big: {what}"
+        }
+    }
+
+    /// The message for a line of a saved jar.
+    fc what(self): str {
+        match self {
+            Syntax(what) -> what
+            Refused(what) -> "refused: {what}"
+            Line(_, what) -> what
+            TooBig(what) -> "too big: {what}"
+        }
+    }
+}
+
+/// A cookie in the jar.
+pub type Kept {
+    pub name: str
+    /// As received, including its DQUOTEs if it had them.
+    pub value: str
+    /// Lower case: the domain the cookie goes to, or the host that set it.
+    pub domain: str
+    /// Goes to that host only, not to the hosts under it.
+    pub host_only: bool
+    pub path: str
+    pub secure: bool
+    pub http_only: bool
+    pub same_site: cookie.SameSite? = none
+    /// The second at which it expires; `none`: when the client ends.
+    pub expires: int? = none
+    /// The host that set it, unless `host_only`: a suffix added later may refuse this Domain to
+    /// that host and not to others.
+    by: str = ""
+    /// Sequence numbers: when it was first set, and when it was last set or sent.
+    made: int = 0
+    used: int = 0
+    /// Slot in `Jar.sites` for the `site_of` its domain.
+    site: int = 0
+}
+
+/// A site with cookies in the jar.
+type Site {
+    name: str
+    count: int
+}
+
+/// What `set_all` did with the headers of a response.
+pub type Taken: Copy {
+    /// Cookies from the response that are in the jar at the end. Doesn't count those it deleted or
+    /// set twice, or those evicted again to make room for later ones.
+    pub kept: int
+    /// Headers that aren't cookies or break a rule; `set` reports the reason for a single one.
+    pub refused: int
+}
+
+/// A jar read from text.
+pub type Loaded {
+    pub jar: Jar
+    /// Unexpired cookies in the text that were not loaded: their Domain is now refused because
+    /// of a suffix, they are too large for the limits, or they were used less recently than
+    /// the ones that fit.
+    pub left_out: int
+}
+
+/// Cookies of any number of sites.
+pub type Jar {
+    lim: Limits
+    kept: [Kept] = []
+    suffixes: Set<str>
+    /// Most labels in any suffix.
+    labels: int = 1
+    /// Counts sets and sends.
+    clock: int = 0
+    /// The sites that have cookies and how many each has, updated on every change so that a `set`
+    /// into a full jar doesn't have to recount. `ids` maps a site's name to its slot; the slots in
+    /// `free` are unused.
+    sites: [Site] = []
+    ids: {str: int} = {}
+    free: [int] = []
+
+    /// Takes the value of one `Set-Cookie` header from the response to a request for `from`.
+    /// Returns whether the jar now has the cookie: it doesn't if the header was meant to
+    /// delete one (already expired), or if the new cookie was the first to go for lack of
+    /// room. A cookie replaces another with the same name, domain and path if both or neither
+    /// are host-only (as in RFC 6265bis): `sid=1` and `sid=2; Domain=a.test` from `a.test` are
+    /// two cookies. The value is stored and sent back as received
+    /// (`cookie.parse_set_cookie_raw`). It may contain DQUOTEs, commas, spaces and non-ASCII
+    /// characters, but no control byte and no `;`.
+    pub fc set(mut self, from: url.Url, header: str, now: int): bool ! JarError {
+        fix c = cookie.parse_set_cookie_raw(header, cookie.Limits(bytes: self.lim.bytes)) else fail of_cookie(err)
+        self.keep(from, c, now)
+    }
+
+    /// Applies the rules of §5.3 to a parsed cookie.
+    fc keep(mut self, from: url.Url, c: cookie.Cookie, now: int): bool ! JarError {
+        fix safe = from.scheme == "https" || from.scheme == "wss"
+        var one = try self.checked(from, c, now)
+        if one.path.len() > self.lim.bytes { fail JarError.TooBig(what: "a path of more than {self.lim.bytes} bytes") }
+        self.drop_expired(now)
+        if !one.secure && !safe {
+            loop k in self.kept {
+                if k.secure && k.name == one.name && (under(k.domain, one.domain) || under(one.domain, k.domain)) && path_in(one.path, k.path) { fail JarError.Refused(what: "a cookie that would hide a Secure one") }
+            }
+        }
+        self.clock += 1
+        one.made = self.clock
+        loop i in 0..self.kept.len() {
+            fix k = self.kept[i]
+            if k.name == one.name && k.domain == one.domain && k.host_only == one.host_only && k.path == one.path {
+                one.made = k.made
+                self.take_out(i)
+                break
+            }
+        }
+        if ended(one, now) { return false }
+        self.put(own one, safe)
+    }
+
+    /// The cookie as it would be stored. Applies every rule except those that depend on the other
+    /// cookies in the jar and the limit on the path length.
+    fc checked(self, from: url.Url, c: cookie.Cookie, now: int): Kept ! JarError {
+        fix host = from.host
+        if host == "" { fail JarError.Refused(what: "a cookie from a URL without a host") }
+        if host.len() > HOST_BYTES { fail JarError.Refused(what: "a host of more than {HOST_BYTES} bytes") }
+        fix safe = from.scheme == "https" || from.scheme == "wss"
+        if c.secure && !safe { fail JarError.Refused(what: "a Secure cookie from a connection that is not") }
+        // §5.3 steps 4 to 6.
+        var domain = host
+        var host_only = true
+        fix wanted = c.domain
+        if wanted != none && wanted != host {
+            if is_ip(host) || is_ip(wanted) { fail JarError.Refused(what: "a Domain for an IP address") }
+            if !wanted.contains(".") || self.suffixes.contains(wanted) || self.refuses(host, wanted) { fail JarError.Refused(what: "a Domain that is a public suffix") }
+            if !under(host, wanted) { fail JarError.Refused(what: "a Domain that the host is not under") }
+            domain = wanted
+            host_only = false
+        } else if wanted != none {
+            // A suffix or address naming itself: for that host only.
+            host_only = is_ip(host) || !host.contains(".") || self.suffixes.contains(host)
+        }
+        fix given = c.path
+        var path = default_path(from.path)
+        if given != none { path = given }
+        if !plain(path) { fail JarError.Refused(what: "a Path with a control character or one outside ASCII") }
+        // Max-Age wins over Expires (§4.1.2.2).
+        var expires = c.expires
+        fix age = c.max_age
+        if age != none { expires = now.saturating_add(age.to_s()) }
+        fix end = expires
+        fix most = now.saturating_add(MOST_AGE)
+        if end != none && end > most { expires = most }
+        Kept(name: c.name, value: c.value, domain: domain, host_only: host_only, path: path, secure: c.secure, http_only: c.http_only, same_site: c.same_site, expires: expires, by: if host_only { "" } else { host })
+    }
+
+    /// Adds a cookie that isn't in the jar yet, as the most recently used, and makes room. Returns
+    /// whether it is still there. `safe` means it didn't arrive over `http:`.
+    fc put(mut self, own one: Kept, safe: bool): bool {
+        var new = own one
+        // These are slices of the header, itself a slice of the whole head, or of the text passed
+        // to `load`. Copy them, so a cookie only keeps its own bytes alive.
+        new.name = text.apart(new.name)
+        new.value = text.apart(new.value)
+        new.domain = text.apart(new.domain)
+        new.path = text.apart(new.path)
+        new.by = text.apart(new.by)
+        fix site = self.enter(self.site_of(new.domain))
+        new.used = self.clock
+        new.site = site
+        self.kept.push(own new)
+        self.make_room(site, safe)
+    }
+
+    /// Whether `host` may not name `domain`, which it equals or is under: `domain` is the public
+    /// suffix of the host, or above it.
+    fc refuses(self, host: str, domain: str): bool { under(self.suffix(host), domain) }
+
+    /// The public suffix of a host that isn't an IP address: the longest added suffix that it
+    /// equals or is under, else its last label. A trailing dot is ignored.
+    fc suffix(self, host: str): str {
+        fix h = bare(host)
+        fix b = h.to_bytes()
+        var best = h
+        // Start of the last label examined.
+        var from = b.len() + 1
+        loop n in 0..self.labels {
+            if from == 0 { break }
+            from -= 1
+            loop from > 0 && b[from - 1].to_int() != 46 { from -= 1 }
+            fix tail = h.slice(from, b.len())
+            if n == 0 || self.suffixes.contains(tail) { best = tail }
+        }
+        best
+    }
+
+    /// The site of a host, used only for room in the jar: its public suffix plus one label, an IPv4
+    /// address, or the first 64 bits of an IPv6 address.
+    fc site_of(self, host: str): str {
+        if host.contains(":") { return site_of_ipv6(host) }
+        if is_ip(host) { return host }
+        fix h = bare(host)
+        var from = h.len() - self.suffix(h).len()
+        if from == 0 { return h }
+        fix b = h.to_bytes()
+        from -= 1
+        loop from > 0 && b[from - 1].to_int() != 46 { from -= 1 }
+        h.slice(from, h.len())
+    }
+
+    /// Takes every `Set-Cookie` header of a response
+    /// (`headers.get_all("set-cookie")`). Like a browser it skips those that `set`
+    /// refuses, but it reports how many there were.
+    pub fc set_all(mut self, from: url.Url, headers: [str], now: int): Taken {
+        fix before = self.clock
+        var refused = 0
+        loop h in headers {
+            fix _ = self.set(from, h, now) else {
+                refused += 1
+                false
+            }
+        }
+        var kept = 0
+        loop k in self.kept {
+            if k.used > before { kept += 1 }
+        }
+        Taken(kept: kept, refused: refused)
+    }
+
+    /// The value of the `Cookie` header for a request to `to`, or `none` if no cookie
+    /// goes there. Longer paths come first, then cookies set earlier (§5.4). The path of
+    /// `to` is used as is: `/admin/../x`, whose dots `url.join` would resolve, gets the
+    /// cookies of `/admin`.
+    pub fc header(mut self, to: url.Url, now: int): str? {
+        self.drop_expired(now)
+        fix safe = to.scheme == "https" || to.scheme == "wss"
+        fix path = if to.path == "" { "/" } else { to.path }
+        // (path length, sequence number, index)
+        var found: [(int, int, int)] = []
+        loop (i, k) in self.kept.enumerate() {
+            if to.host != "" && (k.domain == to.host || (!k.host_only && under(to.host, k.domain))) && path_in(path, k.path) && (safe || !k.secure) { found.push((k.path.len(), k.made, i)) }
+        }
+        if found.is_empty() { return none }
+        found.sort_by(fc(a: (int, int, int), b: (int, int, int)): int { if a.0 != b.0 { b.0 - a.0 } else { a.1 - b.1 } })
+        self.clock += 1
+        var out: [str] = []
+        var size = 0
+        loop (_, _, i) in found {
+            fix k = self.kept[i]
+            fix n = k.name.len() + 1 + k.value.len() + (if out.is_empty() { 0 } else { 2 })
+            if out.len() >= self.lim.header_cookies || size + n > self.lim.header_bytes { continue }
+            size += n
+            out.push("{k.name}={k.value}")
+            self.kept[i].used = self.clock
+        }
+        if out.is_empty() { return none }
+        out.join("; ")
+    }
+
+    /// All cookies, the ones set first at the front. May still include some
+    /// that have expired.
+    pub fc cookies(self): [Kept] { self.in_order() }
+
+    pub fc len(self): int { self.kept.len() }
+
+    /// Removes the cookies with this domain, path and name; returns whether there were any. There
+    /// can be two: a host-only one, and one for everything under the host.
+    pub fc remove(mut self, domain: str, path: str, name: str): bool {
+        fix before = self.kept.len()
+        var i = 0
+        loop i < self.kept.len() {
+            fix k = self.kept[i]
+            if k.domain == domain && k.path == path && k.name == name { self.take_out(i) } else { i += 1 }
+        }
+        self.kept.len() < before
+    }
+
+    pub fc clear(mut self) {
+        self.kept.clear()
+        self.sites.clear()
+        self.ids.clear()
+        self.free.clear()
+    }
+
+    /// Declares `domain` (`co.uk`; any case, one dot at either end is dropped) a public
+    /// suffix. From now on, hosts under it can use neither it nor anything above it as
+    /// their Domain. Cookies in the jar that they set with such a Domain are removed;
+    /// returns how many. Fails on anything but a host name, which includes list rules
+    /// that are more than a name: `*.ck`, `!www.ck`. Write non-ASCII names in their
+    /// `xn--` form. Adding a long list is cheap: cookies are only examined for a suffix
+    /// in a site that has some.
+    pub fc add_suffix(mut self, domain: str): int ! JarError {
+        fix s = try suffix_of(domain)
+        if self.suffixes.contains(s) { return 0 }
+        // Only hosts that equal `s` or are under it, and had a shorter suffix, get a new suffix
+        // now. They all belong to the site that `s` belonged to until now.
+        fix old = self.ids.get(self.site_of(s)) else -1
+        self.suffixes.add(s)
+        self.labels = self.labels.max(s.split(".").to_list().len())
+        if old < 0 { return 0 }
+        fix before = self.kept.len()
+        var i = 0
+        loop i < self.kept.len() {
+            if self.kept[i].site == old {
+                if !self.kept[i].host_only && self.refuses(self.kept[i].by, self.kept[i].domain) {
+                    self.take_out(i)
+                    continue
+                }
+                // Enter before leaving, so that slot `old` isn't reused here.
+                fix site = self.enter(self.site_of(self.kept[i].domain))
+                self.leave(old)
+                self.kept[i].site = site
+            }
+            i += 1
+        }
+        before - self.kept.len()
+    }
+
+    /// The jar as lines of text, for a file only its user can read: whoever has it has the
+    /// sessions. Cookies without an expiry are left out unless `session` is set, since they
+    /// are meant to disappear when the client ends. The first line is `zex-cookies 2`. The
+    /// others have ten tab-separated fields: domain, `1` for host-only or else the host that
+    /// set it, path, `1` for Secure, `1` for HttpOnly, SameSite or `-`, the second it
+    /// expires or `-`, name, value, and its position in the order in which the cookies were
+    /// first set, from 0. Lines are sorted by last use, least recent first. That tells
+    /// `load` which ones to drop when there is no room, and lets `header` send them in the
+    /// same order as before.
+    pub fc save(self, session: bool = false): str {
+        var out: [str] = [FIRST_LINE, "\n"]
+        var all: [Kept] = []
+        loop k in self.in_order() {
+            if k.expires == none && !session { continue }
+            var one = k.clone()
+            one.made = all.len()
+            all.push(own one)
+        }
+        all.sort_by(fc(a: Kept, b: Kept): int { if a.used != b.used { a.used - b.used } else { a.made - b.made } })
+        loop k in all {
+            fix e = k.expires
+            var end = "-"
+            if e != none { end = "{e}" }
+            fix s = k.same_site
+            var site = "-"
+            if s != none { site = s.name() }
+            out.push("{k.domain}\t{if k.host_only { "1" } else { k.by }}\t{k.path}\t{bit(k.secure)}\t{bit(k.http_only)}\t{site}\t{end}\t{k.name}\t{k.value}\t{k.made}\n")
+        }
+        out.join("")
+    }
+
+    fc in_order(self): [Kept] {
+        var all = self.kept.clone()
+        all.sort_by(fc(a: Kept, b: Kept): int { a.made - b.made })
+        all
+    }
+
+    fc drop_expired(mut self, now: int) {
+        var over = false
+        loop i in 0..self.kept.len() {
+            if ended(self.kept[i], now) {
+                over = true
+                self.leave(self.kept[i].site)
+            }
+        }
+        if over { self.kept = self.kept.filter(fc(k: Kept): bool { !ended(k, now) }) }
+    }
+
+    /// Counts one more cookie for the site `name` and returns its slot.
+    fc enter(mut self, name: str): int {
+        fix known = self.ids.get(name) else -1
+        if known >= 0 {
+            self.sites[known].count += 1
+            return known
+        }
+        fix one = Site(name: name, count: 1)
+        var at = self.free.pop() else -1
+        if at < 0 {
+            at = self.sites.len()
+            self.sites.push(own one)
+        } else {
+            self.sites[at] = own one
+        }
+        self.ids[name] = at
+        at
+    }
+
+    /// Counts one cookie less for the site in slot `site`; forgets the site at zero.
+    fc leave(mut self, site: int) {
+        self.sites[site].count -= 1
+        if self.sites[site].count > 0 { return }
+        fix name = self.sites[site].name
+        fix _ = self.ids.remove(name)
+        self.free.push(site)
+    }
+
+    /// Removes the cookie at `i`.
+    fc take_out(mut self, i: int) {
+        self.leave(self.kept[i].site)
+        self.kept.remove(i)
+    }
+
+    /// The cookies of `all` that would fit in an empty jar, picked from the end: at most `per_site`
+    /// per site and `cookies` in total.
+    fc newest(self, all: [Kept]): [Kept] {
+        var counts: {str: int} = {}
+        var stay: [int] = []
+        var i = all.len()
+        loop i > 0 && stay.len() < self.lim.cookies {
+            i -= 1
+            fix name = self.site_of(all[i].domain)
+            fix n = counts.get(name) else 0
+            if n >= self.lim.per_site { continue }
+            counts[name] = n + 1
+            stay.push(i)
+        }
+        var out: [Kept] = []
+        loop k in 0..stay.len() { out.push(all[stay[stay.len() - 1 - k]].clone()) }
+        out
+    }
+
+    /// Evicts one cookie if there is one too many, after a cookie of `site` was appended. `safe`
+    /// means that one didn't arrive over `http:`. Returns whether it survived.
+    fc make_room(mut self, site: int, safe: bool): bool {
+        fix n = self.sites[site].count
+        fix full = self.kept.len() > self.lim.cookies
+        if n <= self.lim.per_site && !full { return true }
+        // This site's candidate for eviction: the new cookie itself if all the others are
+        // Secure and it isn't.
+        fix last = self.kept.len() - 1
+        var at = last
+        loop i in 0..last {
+            if self.kept[i].site == site && self.sooner(i, at) { at = i }
+        }
+        if n <= self.lim.per_site {
+            fix plain = self.of_largest(site, true)
+            if plain >= 0 {
+                fix few = self.kept[at].secure && n <= FEW
+                if few || n <= self.sites[self.kept[plain].site].count { at = plain }
+            } else if safe {
+                fix other = self.of_largest(site, false)
+                if other >= 0 && n <= self.sites[self.kept[other].site].count { at = other }
+            }
+        }
+        self.take_out(at)
+        at != last
+    }
+
+    /// The candidate for eviction among the sites other than `site`: taken from the largest, or
+    /// with `plain` a non-Secure one from the largest site that has one. -1 if there is none.
+    fc of_largest(self, site: int, plain: bool): int {
+        var best = -1
+        var most = 0
+        loop i in 0..self.kept.len() {
+            fix at = self.kept[i].site
+            if at == site || (plain && self.kept[i].secure) { continue }
+            fix size = self.sites[at].count
+            if size > most || (size == most && self.sooner(i, best)) {
+                best = i
+                most = size
+            }
+        }
+        best
+    }
+
+    /// Whether the cookie at `i` is evicted before the one at `j`: non-Secure first, then least
+    /// recently used, then first set.
+    fc sooner(self, i: int, j: int): bool {
+        fix s = self.kept[i].secure
+        if s != self.kept[j].secure { return !s }
+        fix u = self.kept[i].used
+        fix v = self.kept[j].used
+        u < v || (u == v && self.kept[i].made < self.kept[j].made)
+    }
+}
+
+/// An empty jar. It knows no public suffix with a dot in it: pass the ones you have to
+/// `add_suffix`, or a host under `co.uk` can set cookies for all of it.
+pub fc new(limits: Limits = Limits()): Jar { Jar(lim: limits.clone(), suffixes: Set<str>()) }
+
+/// Reads the output of `save`. The text is not trusted: each line goes through the
+/// same checks as `set`, as if from an `https:` URL of the host that set the cookie,
+/// and a line that fails them is an error. So is a cookie (name, domain, path and
+/// host-only flag) that occurs twice. After that, expired cookies are skipped. Also
+/// skipped, but counted, are cookies whose Domain a suffix now refuses, those that
+/// `set` would refuse for size because their path or the shortest header for them has
+/// more than `bytes`, and those there is no room for: going back from the end of the
+/// text, where the most recently used are, each one is kept unless its site already
+/// has `per_site`, until there are `cookies`. So a newer suffix list or a lower limit
+/// costs no other cookies, and the time is proportional to the text. The last field of
+/// a line, the position in the order of first setting, is a number below the count of
+/// cookies in the text and occurs only once, skipped cookies included. Anything set
+/// later is newer than all of them. A version 1 text has nine fields per line, and its
+/// line order is that order too. The suffixes given to `add_suffix` are not in the
+/// text; pass them in `suffixes`.
+pub fc load(text: str, now: int, limits: Limits = Limits(), suffixes: [str] = []): Loaded ! JarError {
+    if text.len() > limits.text_bytes { fail JarError.TooBig(what: "a text of more than {limits.text_bytes} bytes") }
+    var jar = new(limits)
+    loop s in suffixes { fix _ = try jar.add_suffix(s) }
+    var count = -1
+    loop line in text.split("\n") { if line != "" { count += 1 } }
+    var n = 0
+    var good = 0
+    var all: [Kept] = []
+    var ends = false
+    var first = false
+    var seen = Set<str>()
+    var places = Set<int>()
+    loop line in text.split("\n") {
+        n += 1
+        if ends { fail JarError.Line(line: n - 1, what: "an empty line") }
+        if n == 1 {
+            first = line == VERSION_1
+            if !first && line != FIRST_LINE { fail JarError.Line(line: 1, what: "not a jar of version 1 or 2") }
+            continue
+        }
+        // The text ends with a line end, so the last piece is empty.
+        if line == "" {
+            ends = true
+            continue
+        }
+        fix f = line.split("\t").to_list()
+        if f.len() != (if first { 9 } else { 10 }) { fail JarError.Line(line: n, what: if first { "not nine fields" } else { "not ten fields" }) }
+        var place = n - 2
+        if !first {
+            place = f[9].to_int() else fail JarError.Line(line: n, what: "a place that is not a number")
+            if "{place}" != f[9] || place < 0 { fail JarError.Line(line: n, what: "a place that is not a number") }
+            if place >= count { fail JarError.Line(line: n, what: "a place that is not below the count of cookies") }
+            if places.contains(place) { fail JarError.Line(line: n, what: "a place twice") }
+            places.add(place)
+        }
+        match try read_line(jar, mut seen, f, n, now) {
+            Over -> {}
+            Left -> { good += 1 }
+            Good(one) -> {
+                good += 1
+                var kept = one.clone()
+                kept.made = place + 1
+                all.push(own kept)
+            }
+        }
+        // A cookie with no room now has none after further lines either. This way at most about
+        // twice the cookies of a full jar are held.
+        if all.len() / 2 - 100 > limits.cookies { all = jar.newest(all) }
+    }
+    if !ends { fail JarError.Line(line: n, what: "no line end after the last line") }
+    loop k in jar.newest(all) {
+        jar.clock += 1
+        fix _ = jar.put(k.clone(), true)
+    }
+    // Later cookies must be newer than all of these, in either order.
+    jar.clock = jar.clock.max(count)
+    fix left = good - jar.len()
+    Loaded(jar: own jar, left_out: left)
+}
+
+// ------------------------------------------------------------ inside
+
+const FIRST_LINE: str = "zex-cookies 2"
+const VERSION_1: str = "zex-cookies 1"
+
+/// In a full jar, a site with up to this many cookies keeps its Secure ones as long as another site
+/// has a non-Secure one. Enough for a login.
+const FEW: int = 10
+
+/// 400 days, the longest a cookie may live (RFC 6265bis §5.5).
+const MOST_AGE: int = 34560000
+
+/// Longest host name in bytes (RFC 1035 §2.3.4).
+const HOST_BYTES: int = 253
+
+fc of_cookie(e: cookie.CookieError): JarError {
+    match e {
+        Syntax(at, what) -> JarError.Syntax(what: "{what} at byte {at}")
+        TooBig(what) -> JarError.TooBig(what: what)
+        Refused(what) -> JarError.Refused(what: what)
+    }
+}
+
+fc bit(b: bool): str { if b { "1" } else { "0" } }
+
+fc ended(k: Kept, now: int): bool {
+    fix e = k.expires
+    e != none && e <= now
+}
+
+/// How a line of a saved jar was read.
+type Read {
+    /// Expired.
+    | Over
+    /// Refused because of a suffix, or too large.
+    | Left
+    | Good(one: Kept)
+}
+
+/// Reads the first nine fields of line `n` of a saved jar. `seen` has the cookies of
+/// the previous lines.
+fc read_line(jar: Jar, mut seen: Set<str>, f: [str], n: int, now: int): Read ! JarError {
+    fix domain = f[0]
+    loop k in [3, 4] {
+        if f[k] != "0" && f[k] != "1" { fail JarError.Line(line: n, what: "a flag that is not 0 or 1") }
+    }
+    fix only = f[1] == "1"
+    if !is_host(domain) { fail JarError.Line(line: n, what: "a domain that is not a host") }
+    fix by = if only { domain } else { f[1] }
+    if !only && (!is_host(by) || is_ip(by) || !under(by, domain)) { fail JarError.Line(line: n, what: "neither 1 nor a host under the domain") }
+    fix u = url.parse("https://{if by.contains(":") { "[{by}]" } else { by }}/") else fail JarError.Line(line: n, what: "a domain that is not a host")
+    // A path taken from a URL may contain `;`, so it isn't put in the header.
+    if !f[2].starts_with("/") { fail JarError.Line(line: n, what: "a path that does not start with /") }
+    if f[7].contains(";") || f[8].contains(";") { fail JarError.Line(line: n, what: "a ;") }
+    // The shortest header that produces this cookie, not counting a `;Path=` that
+    // some paths need.
+    var parts = ["{f[7]}={f[8]}"]
+    if f[2] == "/" && f[7].to_lower().starts_with("__host-") { parts.push(";Path=/") }
+    if !only { parts.push(";Domain={domain}") }
+    if f[3] == "1" { parts.push(";Secure") }
+    if f[4] == "1" { parts.push(";HttpOnly") }
+    if f[5] != "-" {
+        if f[5] !in ["Strict", "Lax", "None"] { fail JarError.Line(line: n, what: "a SameSite that is not known") }
+        parts.push(";SameSite={f[5]}")
+    }
+    // The expiry itself comes from the line; this is only for the size.
+    if f[6] != "-" { parts.push(";Max-Age=1") }
+    fix header = parts.join("")
+    var c = cookie.parse_set_cookie_raw(header, cookie.Limits(bytes: header.len())) else fail JarError.Line(line: n, what: of_cookie(err).what())
+    c.path = f[2]
+    c.max_age = none
+    if f[6] != "-" {
+        fix end = f[6].to_int() else fail JarError.Line(line: n, what: "an end that is not a number")
+        if "{end}" != f[6] { fail JarError.Line(line: n, what: "an end that is not a number") }
+        c.expires = end
+    }
+    fix key = "{domain}\t{bit(only)}\t{f[2]}\t{f[7]}"
+    if seen.contains(key) { fail JarError.Line(line: n, what: "a cookie twice") }
+    seen.add(key)
+    // It was stored before the suffix was known. Check the rest of it all the same.
+    fix refused = !only && domain.contains(".") && (c.domain else "") == domain && jar.refuses(by, domain)
+    if refused { c.domain = none }
+    fix one = jar.checked(u, c, now) else fail JarError.Line(line: n, what: err.what())
+    if one.name != f[7] || one.value != f[8] || (!refused && (one.domain != domain || one.host_only != only)) { fail JarError.Line(line: n, what: "a cookie that reads as another one") }
+    if ended(one, now) { return Read.Over }
+    if refused || header.len() > jar.lim.bytes || f[2].len() > jar.lim.bytes { return Read.Left }
+    Read.Good(one: own one)
+}
+
+/// Whether `s` is a host exactly as `std.url` returns it.
+fc is_host(s: str): bool {
+    fix u = url.parse("https://{if s.contains(":") { "[{s}]" } else { s }}/") else return false
+    u.host == s && u.path == "/" && u.port == none && u.userinfo == none
+}
+
+/// Whether `host` is an IP address: `std.url` only accepts a host whose last label is a
+/// number if it is one.
+fc is_ip(host: str): bool {
+    if host.contains(":") { return true }
+    fix b = host.to_bytes()
+    if b.len() == 0 { return false }
+    fix c = b[b.len() - 1].to_int()
+    var i = b.len()
+    loop i > 0 && b[i - 1].to_int() >= 48 && b[i - 1].to_int() <= 57 { i -= 1 }
+    c >= 48 && c <= 57 && (i == 0 || b[i - 1].to_int() == 46)
+}
+
+/// Whether `host` equals `domain` or is under it (RFC 6265 §5.1.3).
+fc under(host: str, domain: str): bool {
+    if host == domain { return true }
+    // Compare the ends first: this runs for every cookie in the jar and is rarely true.
+    host.ends_with(domain) && host.to_bytes()[host.len() - domain.len() - 1].to_int() == 46 && !is_ip(host)
+}
+
+/// Whether a request for `path` gets cookies with the path `at` (§5.1.4).
+fc path_in(path: str, at: str): bool {
+    if path == at { return true }
+    path.starts_with(at) && (at.ends_with("/") || path.to_bytes()[at.len()].to_int() == 47)
+}
+
+/// The path of a cookie that has no Path (§5.1.4): the request path up
+/// to its last `/`.
+fc default_path(path: str): str {
+    fix b = path.to_bytes()
+    if b.len() == 0 || b[0].to_int() != 47 { return "/" }
+    var i = b.len() - 1
+    loop i > 0 && b[i].to_int() != 47 { i -= 1 }
+    if i == 0 { "/" } else { path.slice(0, i) }
+}
+
+/// Whether `s` is all ASCII without control characters or tabs.
+fc plain(s: str): bool {
+    fix b = s.to_bytes()
+    loop i in 0..b.len() {
+        fix c = b[i].to_int()
+        if c < 32 || c >= 127 { return false }
+    }
+    true
+}
+
+/// A host without its trailing dot.
+fc bare(host: str): str { if host.ends_with(".") { host.slice(0, host.len() - 1) } else { host } }
+
+/// The first 64 bits of an IPv6 address. The rest identifies machines within one network (RFC 4291 §2.5.1), so
+/// whoever has one address usually has them all. But if the last 32 bits are an IPv4 address (`::ffff:0:0/96`,
+/// RFC 4291 §2.5.5.2, and `64:ff9b::/96`, RFC 6052 §2.1), that address is the site, since those 64 bits are the
+/// same for all of IPv4.
+fc site_of_ipv6(host: str): str {
+    var g: [int] = []
+    fix ends = host.split("::").to_list()
+    loop (i, part) in ends.enumerate() {
+        fix more = groups_of(part)
+        if i == 1 {
+            loop g.len() + more.len() < 8 { g.push(0) }
+        }
+        loop x in more { g.push(x) }
+    }
+    if g.len() != 8 { return host }
+    fix mapped = g[0] == 0 && g[5] == 0xFFFF
+    fix translated = g[0] == 0x64 && g[1] == 0xFF9B && g[5] == 0
+    if (mapped && g[1] == 0 || translated) && g[2] == 0 && g[3] == 0 && g[4] == 0 { return "{g[6] / 256}.{g[6] % 256}.{g[7] / 256}.{g[7] % 256}" }
+    "{g[0]:x}:{g[1]:x}:{g[2]:x}:{g[3]:x}::/64"
+}
+
+/// The 16-bit groups in part of an IPv6 address that `std.url` accepted.
+fc groups_of(part: str): [int] {
+    var out: [int] = []
+    if part == "" { return out }
+    loop s in part.split(":") {
+        if s.contains(".") {
+            var all = 0
+            loop d in s.split(".") { all = all * 256 + (d.to_int() else 0) }
+            out.push(all / 65536)
+            out.push(all % 65536)
+            continue
+        }
+        fix b = s.to_bytes()
+        var x = 0
+        loop i in 0..b.len() {
+            fix c = b[i].to_int()
+            x = x * 16 + (if c < 58 { c - 48 } else { c - 87 })
+        }
+        out.push(x)
+    }
+    out
+}
+
+/// Normalizes a public suffix: lower case, no dot at either end, a valid host name.
+fc suffix_of(s: str): str ! JarError {
+    // Not for non-ASCII input: `to_lower` turns a few other characters into ASCII letters.
+    var h = if plain(s) { s.to_lower() } else { s }
+    if h.starts_with(".") { h = h.slice(1, h.len()) }
+    h = bare(h)
+    fix wrong = JarError.Refused(what: "a suffix that is not a host name: {text.shown(s)}")
+    if h.len() > HOST_BYTES || is_ip(h) { fail wrong }
+    loop label in h.split(".") {
+        fix b = label.to_bytes()
+        if b.len() == 0 || b.len() > 63 { fail wrong }
+        loop i in 0..b.len() {
+            fix c = b[i].to_int()
+            if !(c >= 97 && c <= 122) && !(c >= 48 && c <= 57) && c != 45 && c != 95 { fail wrong }
+        }
+    }
+    h
+}

@@ -1,0 +1,116 @@
+// `rt.blocking`: the function runs on another thread, with everything that belongs to the
+// task: its allocator, its end, its panics.
+import std.fs
+import std.mem
+import std.rt
+import std.thread
+import std.time
+
+type Note: Drop {
+    name: str
+    fc drop(mut self) { print("  {self.name} is cleaned up") }
+}
+
+fc fib(n: int): int { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
+
+/// Deeper than a task's stack goes.
+fc deep(n: int): int {
+    var a: [int; 64] = [n; 64]
+    a[n % 64] += 1
+    if n == 0 { 0 } else { deep(n - 1) + a[n % 64] - n }
+}
+
+fc main() ! {
+    // Before there is any task.
+    print(rt.blocking(fc() { fib(10) }))
+
+    // More at the same time than there are threads for it.
+    var ts: [Task<int>] = []
+    loop i in 0..200 {
+        ts.push(spawn {
+            fix here = rt.task_id()
+            rt.blocking(fc() {
+                thread.sleep(2ms)
+                if rt.task_id() == here { i } else { -1000 }
+            })
+        })
+    }
+    var sum = 0
+    loop t in own ts { sum += try t.wait() }
+    print(sum)
+
+    fix t = spawn { rt.blocking(fc() { deep(1000) }) }
+    print(try t.wait())
+
+    print("a panic")
+    fix p = spawn {
+        fix _n = Note(name: "task")
+        rt.blocking(fc() {
+            fix _n = Note(name: "call")
+            if fib(3) == 2 { panic("in there") }
+            1
+        })
+    }
+    p.wait() else { print("  {err.message()}")
+        0 }
+
+    print("the end of the task")
+    fix c = spawn {
+        fix _n = Note(name: "task")
+        rt.blocking(fc() {
+            fix _n = Note(name: "call")
+            loop !rt.cancelled() { thread.sleep(1ms) }
+            time.sleep(1h)
+        })
+    }
+    time.sleep(10ms)
+    c.cancel()
+    c.wait() else { print("  {err.message()}") }
+
+    print("a limit around it")
+    fix l = spawn {
+        time.timeout(10ms, fc() ! {
+            fix _n = Note(name: "call")
+            rt.blocking(fc() { time.sleep(1h) })
+        })
+    }
+    l.wait() else { print("  {err.message()}") }
+
+    // What it waits for may need the workers: they are free.
+    fix ch = Channel<int>(capacity: 0)
+    fix tx = ch.clone()
+    fix w = spawn { rt.blocking(fc() { ch.recv() else -1 }) }
+    fix s = spawn { tx.send(7) }
+    print(try w.wait())
+    s.wait() else { }
+
+    // Nested, and with a task spawned in there.
+    fix n = spawn {
+        rt.blocking(fc() {
+            rt.blocking(fc() {
+                fix inner = spawn { rt.blocking(fc() { fib(12) }) }
+                inner.wait() else 0
+            })
+        })
+    }
+    print(try n.wait())
+
+    // Its memory comes from the task's allocator.
+    fix m = spawn {
+        var arena = mem.Arena(mem.heap())
+        var k = 0
+        with allocator(arena) {
+            var xs: [str] = []
+            rt.blocking(fc() { loop i in 0..1000 { xs.push("number {i}") } })
+            xs.push("one more")
+            k = xs.len()
+        }
+        k
+    }
+    print(try m.wait())
+
+    try group {
+        loop i in 0..4 { spawn { if !rt.blocking(fc() { fs.exists("/") }) { fail error("no {i}") } } }
+    }
+    print("done")
+}

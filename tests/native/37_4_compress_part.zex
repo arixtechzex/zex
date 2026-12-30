@@ -1,0 +1,120 @@
+// `deflate_part` and `inflate_part`: a stream in pieces, and how much of the data was read.
+import std.compress
+import std.mem
+
+fc hex(d: Slice<u8>): str {
+    fix digits = "0123456789abcdef"
+    var l: [str] = []
+    loop b in d {
+        fix v = b.to_int()
+        l.push(digits.slice(v / 16, v / 16 + 1))
+        l.push(digits.slice(v % 16, v % 16 + 1))
+    }
+    l.join("")
+}
+
+fc add(mut l: [u8], d: Slice<u8>) { loop b in d { l.push(b) } }
+
+fc says(d: Slice<u8>, most: int = compress.MOST): str {
+    fix p = compress.inflate_part(d, most) else return err.message()
+    "{p.data.len()} bytes, used {p.used} of {d.len()}, ended {p.ended}"
+}
+
+fc text(d: Slice<u8>): str {
+    fix p = compress.inflate_part(d) else return err.message()
+    p.data.to_str() else "no text"
+}
+
+/// A whole message: parts one after another, with one cap for all of them.
+fc whole(d: Slice<u8>, most: int): [u8] ! compress.CompressError {
+    var out: [u8] = []
+    var at = 0
+    loop at < d.len() {
+        fix p = try compress.inflate_part(d.slice(at, d.len()), most - out.len())
+        add(mut out, p.data.view())
+        at += p.used
+    }
+    out
+}
+
+fc fits(d: Slice<u8>, most: int): str {
+    fix x = whole(d, most) else return err.message()
+    "{x.len()} bytes"
+}
+
+fc main() {
+    // The examples of RFC 7692 §7.2.3, with the four bytes that the receiver adds.
+    fix hello: [[u8]] = [
+        [0xF2, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00, 0x00, 0x00, 0xFF, 0xFF],
+        [0x00, 0x05, 0x00, 0xFA, 0xFF, 0x48, 0x65, 0x6C, 0x6C, 0x6F, 0x00, 0x00, 0x00, 0xFF, 0xFF],
+        [0xF3, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF],
+        [
+            0xF2, 0x48, 0x05, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xCA, 0xC9, 0xC9, 0x07, 0x00, 0x00,
+            0x00, 0xFF, 0xFF,
+        ],
+    ]
+    loop h in hello { print("{text(h[..])}: {says(h[..])}") }
+    // The second message of §7.2.3.2 points back into the first one: that needs its window.
+    fix second: [u8] = [0xF2, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF]
+    print("Hello from the window before: {says(second[..])}")
+
+    fix one = compress.deflate_part("Hello".to_bytes().view())
+    print("{hex(one.view())}: {says(one.view())}")
+    fix empty = compress.deflate_part("".to_bytes().view())
+    print("{hex(empty.view())}: {says(empty.view())}")
+    fix nothing: [u8] = []
+    print("nothing: {says(nothing[..])}")
+
+    // Pieces one after another are one stream; the final block may be in the middle.
+    var l: [u8] = []
+    add(mut l, one.view())
+    add(mut l, compress.deflate_part(", ".to_bytes().view()).view())
+    add(mut l, compress.deflate_part("wor".to_bytes().view()).view())
+    print("{text(l[..])}: {says(l[..])}")
+    add(mut l, compress.deflate("ld".to_bytes().view()).view())
+    print("{text(l[..])}: {says(l[..])}")
+    fix end = l.len()
+    add(mut l, compress.deflate_part(" and more".to_bytes().view()).view())
+    print("{text(l[..])}: {says(l[..])}, the final block ends at {end}")
+    fix all = whole(l[..], 21) else panic("not whole")
+    print("whole: {all.len()} bytes")
+    print("whole, with a cap of 20: {fits(l[..], 20)}")
+
+    // Cut anywhere: it is an error everywhere except between two blocks.
+    var good: [int] = []
+    loop n in 0..l.len() + 1 {
+        fix p = compress.inflate_part(l[0..n]) else continue
+        good.push(n)
+        if p.used > n || (!p.ended && p.used != n) { print("cut at {n}: used {p.used}") }
+    }
+    print("may be cut at {good}, of {l.len()}")
+
+    // One to four empty blocks of type 1, ten bits each: 6, 4, 2 and 0 bits are left of the
+    // last byte. All of them end between two blocks, only the four on a byte boundary.
+    fix blocks: [u8] = [0x02, 0x08, 0x20, 0x80, 0x00]
+    loop n in 1..5 {
+        var few: [u8] = []
+        add(mut few, blocks[0..n])
+        few.push(0x00)
+        print("ten bits times {n}, {hex(few[..])}: {says(few[..])}")
+    }
+
+    // Memory: the output and nothing else, at any size, and nothing for refused data.
+    loop size in [1 << 10, (1 << 10) + 1, 1 << 20, (1 << 20) + 1, 16 << 20] {
+        fix raw = "The quick brown fox {size} ".repeat(size / 20 + 1).to_bytes().slice(0, size)
+        fix p = compress.deflate_part(raw.view())
+        print("{size}: {held(p.view(), size, size + 64)}, over: {held(p.view(), size - 1, 0)}, cut: {held(p.view().slice(0, p.len() - 1), size, 0)}")
+    }
+}
+
+fc size_of(d: Slice<u8>, most: int): int {
+    fix p = compress.inflate_part(d, most) else return -1
+    p.data.len()
+}
+
+/// Whether unpacking `d` stays at or below `room` bytes of the allocator at its peak.
+fc held(d: Slice<u8>, most: int, room: int): str {
+    var t = mem.Tracking(mem.heap())
+    with allocator(t) { size_of(d, most) }
+    if t.peak() <= room { "ok" } else { "a peak of {t.peak()} for {room}" }
+}

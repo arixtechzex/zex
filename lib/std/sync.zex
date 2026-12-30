@@ -1,0 +1,510 @@
+// Locks (spec §31.2), for tasks and threads alike: waiters sit in a queue of the
+// runtime (runtime/zex_wait.c), and the lock can't tell which of the two they are.
+// Without contention the runtime isn't called at all.
+//
+// Locks aren't handed over. Whoever is woken tries again and may find that someone
+// else was faster, who will then wake the next one when done. So a wake must never
+// get lost: a waiter that was woken but leaves without trying, because it was
+// cancelled, passes the wake on (`Line.rest`).
+//
+// A cancelled task leaves before it takes a lock, even a free one (§31.2): every way
+// to take one starts with `job.point`, while there is nothing to give back yet. The
+// `try_` variants don't wait and don't have it.
+
+pub import core.atomic.{Atomic}
+pub import std.sync_map.{SyncMap}
+import core.value
+import std.rt.job
+import std.time.{TimedOut}
+
+extern "C" {
+    fc zx_wait_lock(q: *u8)
+    fc zx_wait_unlock(q: *u8)
+    fc zx_wait_sleep(q: *u8, ns: int): bool
+    fc zx_wait_wake(q: *u8, n: int)
+    fc zx_wait_tell(q: *u8)
+    fc zx_wait_leaves(): bool
+    fc zx_steady_ns(): int
+}
+
+/// A deadline that never comes, on the clock of `zx_steady_ns`.
+const NEVER: int = 9_223_372_036_854_775_807
+
+fc until(d: Duration): int {
+    // SAFETY: reads a clock
+    fix now = unsafe { zx_steady_ns() }
+    if d <= 0ns { now } else { now.saturating_add(d.to_ns()) }
+}
+
+/// The error of `try_lock` and the like when someone else holds the lock.
+pub type Busy: Error {
+    pub fc message(self): str { "somebody else has it" }
+}
+
+/// The waiters for one thing.
+type Line: unsafe Send {
+    // A `zx_waitq`, which starts out all zeros.
+    queue: Cell<[usize; 3]>
+
+    // SAFETY (all of these): only an address, for the runtime; what is there is touched
+    // only by the runtime, which locks it
+    fc at(self): *u8 { unsafe { value.at(self.queue).cast<u8>() } }
+    fc lock(self) { unsafe { zx_wait_lock(self.at()) } }
+    fc unlock(self) { unsafe { zx_wait_unlock(self.at()) } }
+
+    fc wake(self) {
+        unsafe {
+            zx_wait_lock(self.at())
+            zx_wait_wake(self.at(), 1)
+            zx_wait_unlock(self.at())
+        }
+    }
+
+    /// `wake` while holding another line: doesn't let another task run in between.
+    fc tell(self) { unsafe { zx_wait_tell(self.at()) } }
+
+    fc wake_all(self) {
+        unsafe {
+            zx_wait_lock(self.at())
+            zx_wait_wake(self.at(), NEVER)
+            zx_wait_unlock(self.at())
+        }
+    }
+
+    /// Waits for a wake, but not beyond `end`. The line is locked on entry and unlocked
+    /// on return. Returns whether a wake came. A caller that gets `false` tries once more
+    /// anyway, so a wake that comes too late finds nobody still waiting.
+    fc rest(self, end: int): bool {
+        fix ns = if end == NEVER { -1 } else { (end - unsafe { zx_steady_ns() }).max(0) }
+        fix woken = unsafe { zx_wait_sleep(self.at(), ns) }
+        // In a `defer` nobody leaves, so the wake stays with this waiter.
+        if unsafe { zx_wait_leaves() } {
+            self.wake()
+            job.point()
+        }
+        woken
+    }
+}
+
+/// A value that only one task or thread at a time can touch. It lives inside the
+/// lock, and `lock()` is the only way to reach it. A panic while holding the lock
+/// releases it, like any other way out.
+pub type Mutex<T>: unsafe Send {
+    // 0: free; 1: held; 2: held, and someone may be waiting.
+    state: Atomic<i32>
+    line: Line
+    inside: Cell<T>
+
+    @lang("init.const")
+    pub fc new(own value: T): Mutex<T> {
+        Mutex(state: Atomic(0), line: Line(queue: Cell([0; 3])), inside: Cell(own value))
+    }
+
+    /// Waits for the lock and lends the value inside, until the end of the
+    /// statement or of the `with`.
+    pub fc lock(self): Lend<mut T> {
+        job.point()
+        if !self.state.compare_swap(0, 1) { fix _has = self.wait(NEVER) }
+        defer { self.unlock() }
+        // SAFETY: everyone else waits until `unlock`
+        fix p = unsafe { value.at(self.inside).cast<T>() }
+        unsafe { yield mut p.deref() }
+    }
+
+    /// Like `lock`, but fails with `Busy` right away if someone else holds it.
+    pub fc try_lock(self): Lend<mut T>! {
+        if !self.state.compare_swap(0, 1) { fail Busy() }
+        defer { self.unlock() }
+        // SAFETY: as in `lock`
+        fix p = unsafe { value.at(self.inside).cast<T>() }
+        unsafe { yield mut p.deref() }
+    }
+
+    /// Like `lock`, but fails with `time.TimedOut` if it takes longer than `d`.
+    pub fc lock_timeout(self, d: Duration): Lend<mut T>! {
+        if !self.take(until(d)) { fail TimedOut() }
+        defer { self.unlock() }
+        // SAFETY: as in `lock`
+        fix p = unsafe { value.at(self.inside).cast<T>() }
+        unsafe { yield mut p.deref() }
+    }
+
+    fc take(self, end: int): bool {
+        job.point()
+        self.state.compare_swap(0, 1) || self.wait(end)
+    }
+
+    /// True once it holds the lock; false if `end` comes first.
+    fc wait(self, end: int): bool {
+        var more = true
+        loop {
+            // Whoever sets 2 does it with the line locked and is queued before the line is
+            // unlocked, so `unlock` finds it.
+            self.line.lock()
+            if self.state.swap(2) == 0 { break }
+            if !more {
+                self.line.unlock()
+                return false
+            }
+            more = self.line.rest(end)
+        }
+        self.line.unlock()
+        true
+    }
+
+    fc unlock(self) {
+        if self.state.swap(0) == 2 { self.line.wake() }
+    }
+}
+
+/// A value that many can read at once, or one can change. A waiting writer goes before
+/// readers that arrive later, so it can't starve. For the same reason nobody may call
+/// `read()` again while still holding a `read()`.
+pub type RwLock<T>: unsafe Send {
+    // Two for each reader, plus one while someone writes or waits for the last reader
+    // to go: nobody else gets in then.
+    state: Atomic<int>
+    // How many are waiting to get in.
+    waits: Atomic<int>
+    door: Line
+    // The writer that is next waits here for the readers to go.
+    last: Line
+    inside: Cell<T>
+
+    @lang("init.const")
+    pub fc new(own value: T): RwLock<T> {
+        RwLock(
+            state: Atomic(0),
+            waits: Atomic(0),
+            door: Line(queue: Cell([0; 3])),
+            last: Line(queue: Cell([0; 3])),
+            inside: Cell(own value),
+        )
+    }
+
+    /// Waits until nobody is changing the value, then lends it.
+    pub fc read(self): Lend<T> {
+        job.point()
+        if !self.enter(2) { fix _in = self.wait(2, NEVER) }
+        defer { self.leave() }
+        // SAFETY: nobody changes it while `state` counts this reader
+        fix p = unsafe { value.at(self.inside).cast<T>() }
+        unsafe { yield p.deref() }
+    }
+
+    /// Like `read`, but fails with `Busy` right away if someone is changing it or waiting to.
+    pub fc try_read(self): Lend<T>! {
+        if !self.enter(2) { fail Busy() }
+        defer { self.leave() }
+        // SAFETY: as in `read`
+        fix p = unsafe { value.at(self.inside).cast<T>() }
+        unsafe { yield p.deref() }
+    }
+
+    /// Like `read`, but fails with `time.TimedOut` if it takes longer than `d`.
+    pub fc read_timeout(self, d: Duration): Lend<T>! {
+        job.point()
+        if !self.enter(2) && !self.wait(2, until(d)) { fail TimedOut() }
+        defer { self.leave() }
+        // SAFETY: as in `read`
+        fix p = unsafe { value.at(self.inside).cast<T>() }
+        unsafe { yield p.deref() }
+    }
+
+    /// Waits until nobody else has the value, then lends it for changing.
+    pub fc write(self): Lend<mut T> {
+        job.point()
+        if !self.enter(1) { fix _in = self.wait(1, NEVER) }
+        defer { self.open() }
+        if self.state.load() != 1 { fix _alone = self.alone(NEVER) }
+        // SAFETY: nobody gets in while `state` is odd, and nobody was left inside
+        fix p = unsafe { value.at(self.inside).cast<T>() }
+        unsafe { yield mut p.deref() }
+    }
+
+    /// Like `write`, but fails with `Busy` right away if someone else has the value.
+    pub fc try_write(self): Lend<mut T>! {
+        if !self.state.compare_swap(0, 1) { fail Busy() }
+        defer { self.open() }
+        // SAFETY: as in `write`
+        fix p = unsafe { value.at(self.inside).cast<T>() }
+        unsafe { yield mut p.deref() }
+    }
+
+    /// Like `write`, but fails with `time.TimedOut` if it takes longer than `d`.
+    pub fc write_timeout(self, d: Duration): Lend<mut T>! {
+        fix end = until(d)
+        job.point()
+        if !self.enter(1) && !self.wait(1, end) { fail TimedOut() }
+        // Also if the readers don't leave in time: others may then get in again.
+        defer { self.open() }
+        if self.state.load() != 1 && !self.alone(end) { fail TimedOut() }
+        // SAFETY: as in `write`
+        fix p = unsafe { value.at(self.inside).cast<T>() }
+        unsafe { yield mut p.deref() }
+    }
+
+    /// A reader leaves.
+    fc leave(self) { if self.state.sub(2) == 3 { self.last.wake() } }
+
+    /// A writer leaves, or someone who wanted to write.
+    fc open(self) {
+        self.state.sub(1)
+        if self.waits.load() != 0 { self.door.wake() }
+    }
+
+    fc enter(self, n: int): bool {
+        loop {
+            fix s = self.state.load()
+            if s % 2 != 0 { return false }
+            if self.state.compare_swap(s, s + n) { return true }
+        }
+    }
+
+    fc wait(self, n: int, end: int): bool {
+        // Either whoever releases the lock after this sees the count, or we see the lock free.
+        self.waits.add(1)
+        defer self.waits.sub(1)
+        var more = true
+        loop {
+            self.door.lock()
+            if self.enter(n) { break }
+            if !more {
+                self.door.unlock()
+                return false
+            }
+            more = self.door.rest(end)
+        }
+        self.door.unlock()
+        // The next in line may be a reader too.
+        if n == 2 && self.waits.load() > 1 { self.door.wake() }
+        true
+    }
+
+    fc alone(self, end: int): bool {
+        var more = true
+        loop {
+            job.point()
+            self.last.lock()
+            if self.state.load() == 1 { break }
+            if !more {
+                self.last.unlock()
+                return false
+            }
+            more = self.last.rest(end)
+        }
+        self.last.unlock()
+        true
+    }
+}
+
+/// Lets at most `permits` tasks or threads do something at a time:
+/// `with slots.acquire() { ... }`.
+pub type Semaphore: unsafe Send {
+    left: Atomic<int>
+    // How many are waiting.
+    waits: Atomic<int>
+    line: Line
+
+    @lang("init.const")
+    pub fc new(permits: int): Semaphore {
+        if permits < 1 { panic("a `Semaphore` needs a permit at least") }
+        Semaphore(left: Atomic(permits), waits: Atomic(0), line: Line(queue: Cell([0; 3])))
+    }
+
+    /// Waits for a permit and holds it until the end of the block.
+    pub fc acquire(self): Lend<void> {
+        job.point()
+        if !self.take() { fix _has = self.wait(NEVER) }
+        defer { self.give() }
+        yield
+    }
+
+    /// Like `acquire`, but fails with `Busy` right away if there is no permit.
+    pub fc try_acquire(self): Lend<void>! {
+        if !self.take() { fail Busy() }
+        defer { self.give() }
+        yield
+    }
+
+    /// Like `acquire`, but fails with `time.TimedOut` if it takes longer than `d`.
+    pub fc acquire_timeout(self, d: Duration): Lend<void>! {
+        job.point()
+        if !self.take() && !self.wait(until(d)) { fail TimedOut() }
+        defer { self.give() }
+        yield
+    }
+
+    fc give(self) {
+        self.left.add(1)
+        if self.waits.load() != 0 { self.line.wake() }
+    }
+
+    fc take(self): bool {
+        loop {
+            fix n = self.left.load()
+            if n == 0 { return false }
+            if self.left.compare_swap(n, n - 1) { return true }
+        }
+    }
+
+    fc wait(self, end: int): bool {
+        // Either whoever returns a permit after this sees the count, or we see the permit.
+        self.waits.add(1)
+        defer self.waits.sub(1)
+        var more = true
+        loop {
+            self.line.lock()
+            if self.take() { break }
+            if !more {
+                self.line.unlock()
+                return false
+            }
+            more = self.line.rest(end)
+        }
+        self.line.unlock()
+        true
+    }
+}
+
+/// A value created by the first one who asks for it, while the others wait. If
+/// `init` panics, the next one creates it.
+pub type Once<T>: unsafe Send {
+    done: Atomic<bool>
+    // Empty until the value exists.
+    made: Mutex<[T]>
+
+    @lang("init.const")
+    pub fc new(): Once<T> {
+        fix line = Line(queue: Cell([0; 3]))
+        Once(done: Atomic(false), made: Mutex(state: Atomic(0), line: own line, inside: Cell([])))
+    }
+
+    /// Lends the value, calling `init` to create it if necessary. `init`
+    /// must not ask for the same value.
+    pub fc get(self, init: fc(): T): Lend<T> {
+        if !self.done.load() {
+            with m = self.made.lock() {
+                if !self.done.load() {
+                    m.push(init())
+                    self.done.store(true)
+                }
+            }
+        }
+        // SAFETY: nobody changes it once `done` is set
+        fix p = unsafe { value.at(self.made.inside).cast<[T]>() }
+        unsafe { yield p.deref()[0] }
+    }
+}
+
+/// Waits until the value in a `Mutex` is in the right state. Whoever changes it notifies the
+/// condition; a waiter gets the value lent, with the lock held, once its own test passes:
+///
+///     with q = filled.wait(queue, fc(q) { !q.is_empty() }) { q.remove(0) }
+///
+/// The lock is released while waiting, so nothing is on loan then.
+pub type Condition: unsafe Send {
+    line: Line
+
+    @lang("init.const")
+    pub fc new(): Condition { Condition(line: Line(queue: Cell([0; 3]))) }
+
+    /// Waits until `test` passes for the value of `m`, and lends it. `test` runs with the
+    /// lock held, right away and after each wake.
+    pub fc wait<T>(self, m: Mutex<T>, test: fc(T): bool): Lend<mut T> {
+        fix _has = self.hold(m, test, NEVER)
+        defer { m.unlock() }
+        // SAFETY: as in `Mutex.lock`
+        fix p = unsafe { value.at(m.inside).cast<T>() }
+        unsafe { yield mut p.deref() }
+    }
+
+    /// Like `wait`, but fails with `time.TimedOut` if it takes longer than `d`.
+    pub fc wait_timeout<T>(self, m: Mutex<T>, d: Duration, test: fc(T): bool): Lend<mut T>! {
+        if !self.hold(m, test, until(d)) { fail TimedOut() }
+        defer { m.unlock() }
+        // SAFETY: as in `Mutex.lock`
+        fix p = unsafe { value.at(m.inside).cast<T>() }
+        unsafe { yield mut p.deref() }
+    }
+
+    /// Makes one waiter test again. Good enough when they all wait for the same thing and
+    /// the change is enough for one; `notify_all` is always correct.
+    pub fc notify_one(self) { self.line.wake() }
+    /// Makes all waiters test again. Call it after the change, with or without the lock.
+    pub fc notify_all(self) { self.line.wake_all() }
+
+    /// True with the lock held once `test` passes; false if `end` comes first.
+    fc hold<T>(self, m: Mutex<T>, test: fc(T): bool, end: int): bool {
+        var more = true
+        // A wake that was not acted on yet goes to the next waiter.
+        var told = false
+        defer { if told { self.line.wake() } }
+        loop {
+            if !m.take(end) { return false }
+            fix right = holds(m, test)
+            told = false
+            if right { return true }
+            if !more {
+                m.unlock()
+                return false
+            }
+            // Whoever changes the value after `unlock` finds us in the line.
+            self.line.lock()
+            if m.state.swap(0) == 2 { m.line.tell() }
+            more = self.line.rest(end)
+            told = more
+        }
+    }
+}
+
+/// Runs `test` on the value, with the lock held. A panic in it releases the lock.
+fc holds<T>(m: Mutex<T>, test: fc(T): bool): bool {
+    var ended = false
+    defer { if !ended { m.unlock() } }
+    // SAFETY: the caller holds the lock
+    fix r = unsafe { test(value.at(m.inside).cast<T>().deref()) }
+    ended = true
+    r
+}
+
+/// A meeting point: `n` tasks or threads wait for each other, then all continue.
+/// It can be used again after that.
+pub type Barrier: unsafe Send {
+    n: int
+    // How many are here, and how many rounds are complete.
+    here: Mutex<(int, int)>
+    all: Condition
+
+    @lang("init.const")
+    pub fc new(n: int): Barrier {
+        if n < 1 { panic("a `Barrier` is for one at least") }
+        fix line = Line(queue: Cell([0; 3]))
+        Barrier(
+            n: n,
+            here: Mutex(state: Atomic(0), line: own line, inside: Cell((0, 0))),
+            all: Condition(line: Line(queue: Cell([0; 3]))),
+        )
+    }
+
+    /// Waits until `n` are here. Returns `true` for one of them, the last to arrive. One
+    /// that is cancelled while waiting no longer counts.
+    pub fc wait(self): bool {
+        var round = 0
+        with h = self.here.lock() {
+            h.0 += 1
+            round = h.1
+            if h.0 == self.n {
+                h.0 = 0
+                h.1 += 1
+                self.all.notify_all()
+                return true
+            }
+        }
+        defer {
+            with h = self.here.lock() { if h.1 == round { h.0 -= 1 } }
+        }
+        with _h = self.all.wait(self.here, fc(h) { h.1 != round }) { }
+        false
+    }
+}

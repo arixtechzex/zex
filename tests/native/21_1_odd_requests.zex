@@ -1,0 +1,133 @@
+// `alloc` is a safe method on every allocator, so it has to take any two numbers
+// and return null for a block that can't exist (spec §21.1). Wrapping sums used to
+// break that: `malloc` got 15 bytes for a request of 2^64 - 1, and the free part
+// of an arena began at address 16.
+import std.mem
+
+const TOP: usize = 0xFFFF_FFFF_FFFF_FFFF
+const HALF: usize = 0x8000_0000_0000_0000
+const MOST: int = 0x7FFF_FFFF_FFFF_FFFF
+
+/// Forwards every request unchanged, as a user-defined allocator may.
+type Through<A: mem.Allocator>: unsafe mem.Allocator {
+    to: A
+
+    fc alloc(self, size: usize, align: usize): *u8 { self.to.alloc(size, align) }
+    unsafe fc resize(self, p: *u8, old: usize, new: usize, align: usize): bool {
+        self.to.resize(p, old, new, align)
+    }
+    unsafe fc free(self, p: *u8, size: usize, align: usize) { self.to.free(p, size, align) }
+}
+
+/// False for null. Otherwise the block must be usable: it is written and freed.
+fc gives<A: mem.Allocator>(a: A, size: usize, align: usize): bool {
+    fix p = a.alloc(size, align)
+    if p.is_null() { return false }
+    assert(align.is_power_of_two() && p.addr() % align == 0, "{size} bytes at a multiple of {align}")
+    assert(size <= 16, "a block of {size} bytes")
+    // SAFETY: the block has `size` bytes, and is freed with the size and alignment it came with
+    unsafe {
+        mem.set(p, 0xAA, size)
+        a.free(p, size, align)
+    }
+    true
+}
+
+/// How many of these odd requests got a block.
+fc requests(a: mem.Allocator): int {
+    fix sizes: [usize] = [
+        0, 1, 16, HALF / 2, HALF - 4096, HALF - 1, HALF, HALF + 1, TOP - 4096, TOP - 2097151,
+        TOP - 1048575, TOP - 24, TOP - 15, TOP - 8, TOP - 7, TOP - 1, TOP,
+    ]
+    fix aligns: [usize] = [
+        0, 1, 2, 3, 7, 8, 12, 16, 24, 64, 100, HALF / 2, HALF - 1, HALF, HALF + 1,
+        TOP - 1048574, TOP - 7, TOP - 6, TOP - 1, TOP,
+    ]
+    var n = 0
+    loop size in sizes {
+        loop align in aligns { if gives(a, size, align) { n += 1 } }
+    }
+    n
+}
+
+/// The current allocator still works, and reports out of memory when it
+/// has to.
+fc works(round: int) {
+    var xs: [int] = []
+    loop i in 0..20 { xs.push(i * round) }
+    var full = 0
+    xs.try_reserve(MOST) else { full += 1 }
+    xs.try_reserve(MOST / 8 - 20) else { full += 1 }
+    var m: {int: int} = {1: 2}
+    m.try_reserve(MOST) else { full += 1 }
+    loop n in [MOST, MOST - 7, MOST - 8, MOST - 64] {
+        if no_room(n) { full += 1 }
+    }
+    assert(full == 7 && xs.len() == 20 && xs[19] == 19 * round && m[1] == 2, "{full} {xs} {m}")
+}
+
+fc no_room(n: int): bool {
+    fix _xs = List<u8>.try_with_capacity(n) else { return true }
+    false
+}
+
+/// Lists on the process heap, with a gap among them.
+fc neighbours(): [[u8]] {
+    var all: [[u8]] = []
+    loop i in 0..64 {
+        fix b = i.to_u8()
+        all.push([b, b, b, b, b, b, b, b])
+    }
+    all[31] = []
+    all
+}
+
+fc untouched(all: [[u8]]) {
+    loop i in 0..64 {
+        loop b in all[i] { assert(b == i.to_u8(), "list {i} is now {all[i]}") }
+    }
+}
+
+fc odd<A: mem.Allocator>(what: str, a: A) {
+    fix all = neighbours()
+    var got: [int] = []
+    loop round in 0..3 {
+        got.push(requests(a))
+        with allocator(a) { works(round) }
+    }
+    untouched(all)
+    print("{what}: {got}")
+}
+
+fc fixed() {
+    fix all = neighbours()
+    var buf: [u8; 4096] = [0; 4096]
+    fix f = mem.FixedBuffer(mut buf)
+    var got: [int] = []
+    loop round in 0..3 {
+        got.push(requests(f))
+        with allocator(f) { works(round) }
+    }
+    untouched(all)
+    print("buffer: {got}")
+}
+
+fc main() {
+    fix heap = mem.heap()
+    odd("heap", heap)
+    odd("arena", mem.Arena(heap, chunk: 4kb))
+    odd("small arena", mem.Arena(heap, chunk: 1b))
+    odd("arena in an arena", mem.Arena(mem.Arena(heap, chunk: 8kb), chunk: 4kb))
+    odd("pool", mem.Pool<int>(heap))
+    odd("pool in an arena", mem.Pool<int>(mem.Arena(heap, chunk: 4kb)))
+    fix t = mem.Tracking(heap)
+    odd("tracking", t)
+    odd("arena on tracking", mem.Arena(t, chunk: 4kb))
+    odd("tracking on a pool on tracking", mem.Tracking(mem.Pool<int>(t)))
+    print("{t.blocks()} {t.bytes()}")
+    fixed()
+    odd("heap of a program", Through<mem.Heap>(to: mem.heap()))
+    odd("arena of a program", Through<mem.Arena>(to: mem.Arena(heap, chunk: 4kb)))
+    odd("pool of a program", Through<mem.Pool<int>>(to: mem.Pool<int>(heap)))
+    odd("tracking of a program", Through<mem.Tracking>(to: mem.Tracking(heap)))
+}

@@ -1,0 +1,373 @@
+// The commands: options, usage, exit codes, and running the phases in order. Port of zex_cli's
+// `main.rs` and `deps.rs`.
+//
+// Not supported in this version: packages from a repository, the interpreter, `--pgo`, `[ui]`, and
+// the commands in `LATER`. Each of these says so plainly and ends with exit code 70, which is used
+// for nothing else.
+
+import std.env
+import std.proc
+
+import base.lists
+import base.say
+
+import app.backend
+import app.backend.{Want}
+import app.build.{BuildCfg}
+import app.front.{Options, Target, compile, open}
+import app.loader.{LoadMode}
+import app.native
+import app.said
+import app.said.{Ended, not_here}
+import app.target
+import app.trust
+import app.words
+
+const VERSION: str = "0.1.0"
+
+/// What `--version` adds: the commands that show the compiler's internals are built in, as in a
+/// `zex` built for the tests, which is never shipped.
+const SWITCHES: str = " (internal-switches)"
+
+/// The only description of how to use the commands.
+const USAGE: str = r"""
+usage:
+  zex run   [--bin <name>] [file.zex | package dir] [-- args]
+                                                 build a program and run it
+  zex check [--strict] [file.zex | package dir]  check without running
+  zex check --format json ...                    what is wrong, for programs
+  zex test  [filter | file.zex]                  run test blocks
+  zex run|test --interp ...                      the same without a C compiler,
+                                                 for programs without `unsafe`; some `drop`s
+                                                 run later than in a native program
+  zex build [--release] [--target <name>] [--bin <name>] [path]
+                                                 build executables in target/
+  zex build --release --pgo "<command>" [--bin <name>] [path]
+                                                 build for what the command does with
+                                                 the program
+  zex build --emit zir [--tests] [--lib] [path]  print the program's ZIR
+  zex bundle [--target macos-arm64] [--bin <name>] [--no-dmg] [path]
+                                                 an app of macOS, signed ad hoc, and a .dmg
+  zex fmt   [--check] [file | dir]...            format source files
+  zex fmt   --stdin                              format what comes in
+  zex add   <address> [--tag <t> | --rev <r>] [--dev] [--features <a,b>] [--hash <h>]
+            [--allow <name>]                     use a package from a repository
+  zex add   --path <dir>                         use another package
+  zex remove <name> [--allow <name>]             no longer use it
+  zex update [name] [--allow <name>]             go to the newest tags
+  zex vendor [--verify]                          copy every package to vendor/
+  zex bindgen [--link <lib>] <file.h>            declarations for a C library
+  zex lsp                                        the language server
+  zex run|check|test|build --locked              only what zex.lock has, all of it used
+  zex run|check|test|build --offline             without the network
+  zex run|check|test|build --max-size <500mb>    how large a package may be (200mb)
+  zex clean [package dir]                        remove target/
+  zex doctor                                     show what this machine can build for
+  zex new   <name> [--lib]                       create a minimal package
+  zex fmt --migrate [--check] [--edits <file>] [path...]
+                                                 move .zex, .zexs and .md files to
+                                                 the decided spelling
+  zex explain <code>                             explain an error code
+  zex explain --markdown                         print docs/ERRORS.md from the code table
+  zex --version
+"""
+
+/// Commands of `zex` that this compiler doesn't have.
+const LATER: [str; 13] = [
+    "test", "clean", "doctor", "fmt", "add", "remove", "update", "vendor", "bindgen", "bundle",
+    "lsp", "new", "explain",
+]
+
+/// The arguments as strings. One that is not UTF-8 (a path with such bytes) is reported as
+/// an error instead of a panic. Such a project can be built by running zex in its
+/// directory.
+pub fc text_args(): [str] ! Ended {
+    var out: [str] = []
+    loop (i, a) in env.args_raw().enumerate() {
+        fix s = a.to_str() else {
+            fix shown = trust.name(say.lossy(a))
+            eprint("error: argument {i + 1} (`{shown}`) is not UTF-8, and zex takes only text arguments; for a path with such bytes, run zex in that directory")
+            fail Ended(code: 2)
+        }
+        out.push(s)
+    }
+    out
+}
+
+/// Rejects an invalid `ZEX_MEM_MB` here too, although nothing tracks memory yet.
+pub fc ceiling_from_env() ! Ended {
+    fix v = env.get("ZEX_MEM_MB") else { return }
+    fix n = u64.parse(v.trim()) else 0
+    if n > 0 { return }
+    eprint("error: ZEX_MEM_MB must be a number of megabytes above 0, not `{v}`")
+    fail Ended(code: 2)
+}
+
+fc usage_error(msg: str): int {
+    eprint("error: {msg}")
+    eprint(USAGE)
+    2
+}
+
+/// Runs the command and returns its exit code.
+pub fc run_cli(args: [str]): int {
+    if args.is_empty() {
+        eprint(USAGE)
+        return 2
+    }
+    fix cmd = args[0]
+    var rest = args.slice(1, args.len())
+    var pkgs = Options()
+    match cmd {
+        "check" | "run" | "test" | "build" | "bundle" -> {
+            fix wrong = take_flags(mut rest, mut pkgs)
+            if wrong != none { return usage_error(wrong) }
+        }
+        _ -> {}
+    }
+    if cmd == "check" {
+        fix wrong = said.take_format(mut rest)
+        if wrong != none { return usage_error(wrong) }
+    }
+    match cmd {
+        "--version" | "-V" | "version" -> {
+            said.put("zex {VERSION}{SWITCHES}\n")
+            0
+        }
+        "--help" | "-h" | "help" -> {
+            said.put("{USAGE}\n")
+            0
+        }
+        "check" -> check_command(rest, pkgs)
+        "run" -> run_command(rest, pkgs)
+        "build" -> build_command(rest, pkgs)
+        _ if LATER.contains(cmd) -> not_here("the command `{cmd}` is").code
+        _ -> usage_error("unknown command `{cmd}`")
+    }
+}
+
+/// The file or package named on the command line (default: the current directory).
+fc target_path(names: [str]): str { names.get(0) else "." }
+
+/// `zex check [--strict] [file.zex | package dir]`
+fc check_command(rest: [str], pkgs: Options): int {
+    var opts: [str] = []
+    var names: [str] = []
+    loop a in rest { if a.starts_with("-") { opts.push(a) } else { names.push(a) } }
+    loop o in opts {
+        if o != "--strict" { return usage_error("unknown option `{o}` of `zex check`") }
+    }
+    if names.len() > 1 { return usage_error("`zex check` takes at most one path") }
+    fix target = target_path(names)
+    fix cfg = BuildCfg(strict: !opts.is_empty())
+    fix t = open(target, LoadMode.Check, pkgs) else { return err.code }
+    // `--strict` also lists the packages that use `unsafe`; builds have no others here.
+    compile(t, target, LoadMode.Check, cfg) else { return err.code }
+    0
+}
+
+/// `zex run [--bin <name>] [--interp] [file.zex | package dir] [-- args]`
+fc run_command(rest: [str], pkgs: Options): int {
+    var (names, args) = split_args(rest)
+    fix bin = take_bin(mut names) else { return err.code }
+    fix interp = take_interp("run", mut names) else { return err.code }
+    if names.len() > 1 { return usage_error("`zex run` takes at most one path") }
+    fix cfg = BuildCfg(interp: interp)
+    fix t = open(target_path(names), LoadMode.Run, pkgs) else { return err.code }
+    fix (name, main) = t.one(bin) else { return err.code }
+    if !interp { return native.run(t, name, main, cfg, args) }
+    compile(t, main, LoadMode.Run, cfg) else { return err.code }
+    not_here("the interpreter is").code
+}
+
+/// `zex build [--release] [path]` builds an executable. `--emit zir [--tests]` prints the verified
+/// ZIR of the program instead (with `--tests`, as built for `zex test`; with `--lib`, including the
+/// bodies of the library functions it uses).
+fc build_command(given: [str], pkgs: Options): int {
+    var emit_said: str? = none
+    var (release, lib, pgo) = (false, false, false)
+    var machine_said: str? = none
+    var mode = LoadMode.Run
+    var names: [str] = []
+    var rest = given.clone()
+    fix bin = take_bin(mut rest) else { return err.code }
+    var i = 0
+    loop i < rest.len() {
+        fix a = rest[i]
+        match a {
+            "--emit" -> {
+                i += 1
+                emit_said = rest.get(i) else { return usage_error("`--emit` takes a kind: zir") }
+            }
+            "--release" -> { release = true }
+            "--target" -> {
+                i += 1
+                machine_said = rest.get(i) else {
+                    return usage_error("`--target` takes a name; see `zex doctor`")
+                }
+            }
+            "--pgo" -> {
+                i += 1
+                fix text = rest.get(i) else {
+                    return usage_error("`--pgo` takes a command that uses the program")
+                }
+                words.of(text) else {
+                    said.fault(none, err.text, words.HELP)
+                    return 2
+                }
+                pgo = true
+            }
+            "--tests" -> { mode = LoadMode.Test }
+            "--lib" -> { lib = true }
+            _ if a.starts_with("-") -> return usage_error("unknown option `{a}` of `zex build`")
+            _ -> names.push(a)
+        }
+        i += 1
+    }
+    fix (emit, machine) = (emit_said, machine_said)
+    if names.len() > 1 { return usage_error("`zex build` takes at most one path") }
+    if emit != none && emit != "zir" { return usage_error("unknown `--emit` kind `{emit}`") }
+    if mode == LoadMode.Test && emit == none {
+        return usage_error("`--tests` goes with `--emit zir`")
+    }
+    if lib && emit == none { return usage_error("`--lib` goes with `--emit zir`") }
+    if pgo && (!release || emit != none) {
+        return usage_error("`--pgo` goes with `--release`, which builds a program")
+    }
+    if pgo && machine != none && machine != target.host() {
+        return usage_error("`--pgo` runs the program, so it has to be one for this machine")
+    }
+    if pgo { return not_here("`--pgo` is").code }
+    fix t = open(target_path(names), mode, pkgs) else { return err.code }
+    var cfg = BuildCfg(release: release)
+    if machine != none {
+        fix for_other = target.os_arch(machine)
+        if for_other != none {
+            cfg.os = for_other.0
+            cfg.arch = for_other.1
+        }
+    }
+    if emit == none {
+        build_all(t, bin, cfg, machine) else { return err.code }
+        return 0
+    }
+    var main = t.path
+    if mode != LoadMode.Test { main = (t.one(bin) else { return err.code }).1 }
+    fix c = compile(t, main, mode, cfg) else { return err.code }
+    fix z = backend.whole(c.program, c.facts, Want.Zir) else { return err.code }
+    said.put(backend.text(z, lib))
+    0
+}
+
+/// Builds the target's programs, or just the one named `bin`. A library has none and is only
+/// checked.
+fc build_all(t: Target, bin: str?, cfg: BuildCfg, machine: str?) ! Ended {
+    fix all = if bin == none { t.programs() } else { [try t.one(bin)] }
+    if all.is_empty() {
+        try compile(t, t.path, LoadMode.Check, cfg)
+        eprint("checked the library; it has no program to build")
+    }
+    loop (name, main) in all {
+        var b = try native.build(t, name, main, LoadMode.Run, cfg, machine)
+        fix place = b.exe.place() else {
+            said.fault(none, err.message(), none)
+            fail Ended(code: 2)
+        }
+        said.put("{place}\n")
+    }
+}
+
+// ------------------------------------------------------------------- options
+
+/// Splits `[path] [-- args]`.
+fc split_args(rest: [str]): ([str], [str]) {
+    fix i = lists.position(rest, fc(a) { a == "--" }) else { return (rest.clone(), []) }
+    (rest.slice(0, i), rest.slice(i + 1, rest.len()))
+}
+
+/// Removes `--interp` from the arguments; there is no other option.
+fc take_interp(cmd: str, mut args: [str]): bool ! Ended {
+    fix n = args.len()
+    lists.keep(mut args, fc(a) { a != "--interp" })
+    loop a in args {
+        if a.starts_with("-") {
+            fail Ended(code: usage_error("unknown option `{a}` of `zex {cmd}`"))
+        }
+    }
+    args.len() < n
+}
+
+/// Removes `--bin <name>` from the arguments.
+fc take_bin(mut args: [str]): str? ! Ended {
+    fix i = lists.position(args, fc(a) { a == "--bin" }) else { return none }
+    args.remove(i)
+    if i == args.len() { fail Ended(code: usage_error("`--bin` takes the name of a program")) }
+    fix name: str? = args.remove(i)
+    name
+}
+
+/// Removes `--locked`, `--offline` and `--max-size` from the arguments of a command that builds,
+/// but not after `--`. Returns an error message, if any.
+fc take_flags(mut args: [str], mut o: Options): str? {
+    fix end = lists.position(args, fc(a) { a == "--" }) else args.len()
+    fix after = lists.split_off(mut args, end)
+    fix i = lists.position(args, fc(a) { a == "--max-size" }) else -1
+    if i >= 0 {
+        fix wrong = "`--max-size` takes a size such as `500mb`"
+        o.max_bytes = size(args.get(i + 1) else { return wrong }) else { return wrong }
+        args.remove(i)
+        args.remove(i)
+    }
+    if args.contains("--locked") { o.locked = true }
+    if args.contains("--offline") { o.offline = true }
+    lists.keep(mut args, fc(a) { a != "--locked" && a != "--offline" })
+    lists.extend(mut args, after)
+    none
+}
+
+/// The number of bytes in a size like `500mb`.
+fc size(s: str): u64? {
+    fix b = s.to_bytes()
+    var n = b.len()
+    loop n > 0 && is_letter(b[n - 1]) { n -= 1 }
+    fix shift = match s.slice(n, s.len()) {
+        "" | "b" -> 0
+        "kb" -> 10
+        "mb" -> 20
+        "gb" -> 30
+        _ -> return none
+    }
+    fix v = u64.parse(s.slice(0, n)) else { return none }
+    v.checked_mul((1 << shift).to_u64())
+}
+
+fc is_letter(b: u8): bool { (b >= 97 && b <= 122) || (b >= 65 && b <= 90) }
+
+test "sizes" {
+    assert_eq(size("500mb") else 0, 500 << 20)
+    assert_eq(size("7") else 0, 7)
+    assert_eq(size("7b") else 0, 7)
+    assert_eq(size("+2kb") else 0, 2048)
+    assert(size("mb") == none)
+    assert(size("5MB") == none)
+    assert(size("-5mb") == none)
+    assert(size("99999999999gb") == none)
+}
+
+test "flags before `--`" {
+    var o = Options()
+    var args = ["--max-size", "1kb", "a", "--locked", "--", "--offline"]
+    assert(take_flags(mut args, mut o) == none)
+    assert_eq(args, ["a", "--", "--offline"])
+    assert(o.locked && !o.offline)
+    assert(o.max_bytes == 1024)
+    args = ["--max-size"]
+    assert(take_flags(mut args, mut o) != none)
+}
+
+test "the program and its arguments" {
+    var (names, args) = split_args(["--bin", "b", "p", "--", "--bin", "x"])
+    assert_eq(args, ["--bin", "x"])
+    assert_eq(take_bin(mut names) else none, "b")
+    assert_eq(names, ["p"])
+}

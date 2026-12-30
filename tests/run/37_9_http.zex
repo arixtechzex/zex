@@ -1,0 +1,117 @@
+// Spec §37.4 std.http: heads and bodies from the examples of RFC 9112 and RFC
+// 9110, read whole: the fields, the body framing and how much is consumed.
+import std.http
+
+fc req(what: str, s: str) {
+    fix b = s.to_bytes()
+    fix r = http.parse_request(b) else {
+        print("{what}: {err.status()} {err.message()}")
+        return
+    }
+    match r {
+        Done(q, used) -> {
+            print("{what}: {q.method} {q.target} HTTP/1.{q.minor}, body {q.body.name()}, used {used} of {b.len()}, keep-alive {q.keep_alive()}")
+            loop h in q.headers.list { print("  [{h.name}] [{h.value}]") }
+        }
+        More -> print("{what}: more")
+    }
+}
+
+fc resp(what: str, s: str, method: str) {
+    fix b = s.to_bytes()
+    fix r = http.parse_response(b, method: method) else {
+        print("{what}: {err.status()} {err.message()}")
+        return
+    }
+    match r {
+        Done(p, used) -> {
+            print("{what}: HTTP/1.{p.minor} {p.status} [{p.reason}], body {p.body.name()}, used {used} of {b.len()}, keep-alive {p.keep_alive()}")
+            loop h in p.headers.list { print("  [{h.name}] [{h.value}]") }
+        }
+        More -> print("{what}: more")
+    }
+}
+
+fc main() {
+    // RFC 9110 §6.1 / RFC 9112 §2.1: the example exchange.
+    req("9112 2.1", "GET /hello.txt HTTP/1.1\r\nUser-Agent: curl/7.64.1\r\nHost: www.example.com\r\nAccept-Language: en, mi\r\n\r\n")
+    fix answer = "HTTP/1.1 200 OK\r\nDate: Mon, 27 Jul 2009 12:28:53 GMT\r\nServer: Apache\r\nLast-Modified: Wed, 22 Jul 2009 19:15:56 GMT\r\nETag: \"34aa387-d-1568eb00\"\r\nAccept-Ranges: bytes\r\nContent-Length: 51\r\nVary: Accept-Encoding\r\nContent-Type: text/plain\r\n\r\nHello World! My content includes a trailing CRLF.\r\n"
+    resp("9112 2.1 answer", answer, "GET")
+    fix ab = answer.to_bytes()
+    fix r = http.parse_response(ab) else {
+        print("answer: {err.message()}")
+        return
+    }
+    match r {
+        Done(p, used) -> {
+            fix rest = ab.slice(used, ab.len())
+            fix g = http.read_content(rest, p.body) else {
+                print("answer body: {err.message()}")
+                return
+            }
+            match g {
+                Done(data, bused, trailers) -> {
+                    fix t = data.to_str() else { "?" }
+                    print("answer body: {data.len()} bytes, used {bused}, {trailers.len()} trailers, ends in CRLF {t.ends_with("\r\n")}")
+                }
+                More(need) -> print("answer body: more {need}")
+            }
+            // Case is ignored in names, and only there.
+            fix ct = p.headers.get("CONTENT-TYPE") else { "none" }
+            fix et = p.headers.get("etag") else { "none" }
+            fix no = p.headers.get("Content-Typ") else { "none" }
+            print("get: [{ct}] [{et}] [{no}] count vary {p.headers.count("VARY")}")
+        }
+        More -> print("answer: more")
+    }
+    // RFC 9112 §3.2: the four forms of request-target.
+    req("origin-form", "GET /where?q=now HTTP/1.1\r\nHost: www.example.org\r\n\r\n")
+    req("absolute-form", "GET http://www.example.org/pub/WWW/TheProject.html HTTP/1.1\r\nHost: www.example.org\r\n\r\n")
+    req("authority-form", "CONNECT www.example.com:80 HTTP/1.1\r\nHost: www.example.com:80\r\n\r\n")
+    req("asterisk-form", "OPTIONS * HTTP/1.1\r\nHost: www.example.org:8001\r\n\r\n")
+    req("ipv6 host", "GET / HTTP/1.1\r\nHost: [2001:db8::1]:8080\r\n\r\n")
+    req("empty host", "GET / HTTP/1.1\r\nHost:\r\n\r\n")
+    // OWS around a value is not part of it; inside, it is kept.
+    req("ows", "GET / HTTP/1.1\r\nHost:   a.example \t\r\nX-A:\tone  two\t\r\nX-Empty:  \r\n\r\n")
+    // HTTP/1.0 needs no Host and closes by default.
+    req("1.0", "GET / HTTP/1.0\r\n\r\n")
+    req("1.0 keep", "GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n")
+    req("1.1 close", "GET / HTTP/1.1\r\nHost: a\r\nConnection: foo, CLOSE\r\n\r\n")
+    // Empty lines before the request line are skipped (§2.2).
+    req("leading CRLF", "\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    // Bodies: Content-Length, equal duplicates taken as one (§6.3 rule 5).
+    req("length", "POST /f HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello")
+    req("length list", "POST /f HTTP/1.1\r\nHost: a\r\nContent-Length: 5, 5\r\n\r\nhello")
+    req("length twice", "POST /f HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\ncontent-length: 005\r\n\r\nhello")
+    req("length 0", "POST /f HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n")
+    req("chunked", "POST /f HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+    req("chunked case", "POST /f HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: CHUNKED\r\n\r\n")
+    // Two requests in a row: the first reports how much it used.
+    req("pipelined", "GET /1 HTTP/1.1\r\nHost: a\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\n\r\n")
+    // Methods are tokens and keep their case.
+    req("method", "X-Custom_1~ /a HTTP/1.1\r\nHost: a\r\n\r\n")
+    // `*` is for OPTIONS only (§3.2.4).
+    req("M-SEARCH *", "M-SEARCH * HTTP/1.1\r\nHost: a\r\n\r\n")
+    req("lower get", "get / HTTP/1.1\r\nHost: a\r\n\r\n")
+    // Responses: which have a body (§6.3).
+    resp("no length", "HTTP/1.1 200 OK\r\n\r\nabc", "GET")
+    resp("head", "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n", "HEAD")
+    resp("head of a big one", "HTTP/1.1 200 OK\r\nContent-Length: 99999999999\r\n\r\n", "HEAD")
+    resp("the same with GET", "HTTP/1.1 200 OK\r\nContent-Length: 99999999999\r\n\r\n", "GET")
+    resp("204", "HTTP/1.1 204 No Content\r\nContent-Length: 10\r\n\r\n", "GET")
+    resp("304", "HTTP/1.1 304 Not Modified\r\n\r\n", "GET")
+    resp("100", "HTTP/1.1 100 Continue\r\n\r\n", "POST")
+    resp("connect 200", "HTTP/1.1 200 Connection established\r\n\r\n", "CONNECT")
+    resp("connect 407", "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 2\r\n\r\nno", "CONNECT")
+    resp("chunked", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", "GET")
+    resp("1.0", "HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n", "GET")
+    resp("empty reason", "HTTP/1.1 200 \r\n\r\n", "HEAD")
+    resp("no reason", "HTTP/1.1 599\r\n\r\n", "HEAD")
+    resp("utf-8 reason", "HTTP/1.1 200 Được\r\n\r\n", "HEAD")
+    resp("tab reason", "HTTP/1.1 500 a\tb\r\n\r\n", "HEAD")
+    // A UTF-8 value is kept.
+    req("utf-8 value", "GET / HTTP/1.1\r\nHost: a\r\nX-Name: Nguyễn\r\n\r\n")
+    // has_token: comma lists, case and OWS ignored.
+    fix hs = http.Headers(list: [http.Header(name: "Connection", value: "keep-alive ,  Upgrade"), http.Header(name: "connection", value: "x")])
+    print("tokens: {hs.has_token("CONNECTION", "upgrade")} {hs.has_token("connection", "x")} {hs.has_token("connection", "keep")}")
+}

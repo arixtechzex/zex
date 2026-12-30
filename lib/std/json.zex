@@ -1,0 +1,582 @@
+// JSON (spec §37.6, RFC 8259): the tree type `Value` for data of unknown shape, a parser and
+// a writer. Decoding straight into a user type (`json.decode<T>`, `interface Json`) has to
+// wait for `core.meta`.
+//
+// Input is untrusted. The parser accepts exactly what RFC 8259 calls JSON and reports what is
+// wrong with anything else. It never panics, runs in linear time, and `Limits` bounds depth,
+// length and element count.
+//
+// Invariants while parsing (`Reader`):
+// - `i` stays between 0 and the length of the text and never goes back. Every step of every loop
+//   consumes a byte or ends, so the time depends on the length alone.
+// - `depth` is the number of open arrays and objects, at most `Limits.depth` and `MOST_DEPTH`.
+// - `items` counts each element and member BEFORE it is read, and never exceeds `Limits.items`.
+// - Pieces are cut only at an ASCII byte or at an end of the text, never inside a character.
+// Output is always JSON, and `parse` reads it back as the same value if its limits allow, except
+// for non-finite numbers, which are written as `null`.
+// A `Text` without escapes shares the memory of the whole text it was parsed from.
+
+import alloc.list
+import alloc.text
+import std.mem
+
+/// A JSON value.
+pub type Value {
+    | Null
+    | Bool(value: bool)
+    /// A number written without fraction or exponent, kept exactly: `5`, but not `5.0`
+    /// or `5e0`. All of `int` round-trips here; a JavaScript reader only preserves
+    /// values within 2^53.
+    | Int(value: int)
+    /// A number with a fraction or an exponent.
+    | Number(value: f64)
+    | Text(value: str)
+    | Array(items: [Value])
+    | Object(fields: {str: Value})
+}
+
+/// What the parser accepts at most.
+pub type Limits: Copy {
+    /// Nesting of arrays and objects, capped at `MOST_DEPTH` whatever larger number is
+    /// given. Parsing, writing and dropping a value recurse once per level, and the
+    /// stack is finite.
+    pub depth: int = MOST_DEPTH
+    /// Length of the text in bytes.
+    pub size: Size = 16mb
+    /// Array elements and object members, all counted together. This bounds memory more than
+    /// `size` does: an element can take about 500 bytes if it is an object with one member.
+    /// Measured on a 64-bit Mac, the worst text for the default of 100,000 (0.5 MB, objects
+    /// 127 deep, with 128 levels allowed) took the program to 55 MB, and ten times as many
+    /// elements to 517 MB.
+    pub items: int = 100_000
+    /// Whether an integer beyond `int` becomes the nearest `Number`. By default it is an error,
+    /// since digits would be lost.
+    pub big_int_as_float: bool = false
+}
+
+/// Upper bound for `Limits.depth`. Task stacks don't grow: they have 256 KiB
+/// in a release build and 1 MiB in a debug build, and half of that stays
+/// free when the worst of four shapes of this depth is parsed, copied,
+/// written and dropped. Bytes used on Linux x86-64: gcc 13.3 release 117,679
+/// (fits 2.2 times, the tightest) and debug 216,943; clang 18 release 68,031
+/// and debug 372,759 (2.8).
+pub const MOST_DEPTH: int = 96
+
+/// What is wrong with a text. `at` is the byte offset from its start.
+pub type JsonError: Error {
+    | Syntax(at: int, detail: str)
+    /// Arrays and objects nested deeper than `Limits.depth`.
+    | TooDeep(at: int)
+    /// A text longer than `Limits.size`.
+    | TooLarge(size: int)
+    /// More elements and members than `Limits.items`.
+    | TooMany(at: int)
+    /// `parse_bytes` was given bytes that aren't UTF-8.
+    | NotUtf8
+    /// `\uD800` to `\uDFFF` without its other half, which stands for no character.
+    | LoneSurrogate(at: int)
+    /// A number beyond the largest `f64`.
+    | OutOfRange(at: int)
+    /// An integer beyond `int`, with `Limits.big_int_as_float` off.
+    | IntOutOfRange(at: int)
+    /// An object with the same key twice: parsers disagree on what that means.
+    | DuplicateKey(at: int, key: str)
+
+    pub fc message(self): str {
+        match self {
+            Syntax(at, detail) -> "JSON: {detail} at byte {at}"
+            TooDeep(at) -> "JSON: arrays and objects too deep at byte {at}"
+            TooLarge(size) -> "JSON: a text of {size} bytes is too long"
+            TooMany(at) -> "JSON: too many elements at byte {at}"
+            NotUtf8 -> "JSON: the bytes are not UTF-8"
+            LoneSurrogate(at) -> "JSON: half of a surrogate pair at byte {at}"
+            OutOfRange(at) -> "JSON: a number too large for f64 at byte {at}"
+            IntOutOfRange(at) -> "JSON: an integer that 64 bits do not hold at byte {at}"
+            DuplicateKey(at, key) -> "JSON: the key {text.shown(key)} again at byte {at}"
+        }
+    }
+}
+
+/// Parses `s` with the default limits.
+pub fc parse(s: str): Value ! JsonError { parse_with(s, Limits()) }
+
+/// Parses `s`.
+pub fc parse_with(s: str, limits: Limits): Value ! JsonError {
+    if s.len() > limits.size.to_bytes() { fail JsonError.TooLarge(size: s.len()) }
+    var r = Reader(s: s, b: s.to_bytes(), limits: limits)
+    fix v = try r.value()
+    r.space()
+    if r.i < r.b.len() { fail r.syntax(r.i, "more after the value") }
+    v
+}
+
+/// Parses `data`, which must be UTF-8.
+pub fc parse_bytes(data: bytes): Value ! JsonError { parse_bytes_with(data, Limits()) }
+
+/// Parses `data`, which must be UTF-8.
+pub fc parse_bytes_with(data: bytes, limits: Limits): Value ! JsonError {
+    if data.len() > limits.size.to_bytes() { fail JsonError.TooLarge(size: data.len()) }
+    fix s = data.to_str() else { fail JsonError.NotUtf8 }
+    parse_with(s, limits)
+}
+
+type Reader {
+    s: str
+    b: bytes
+    limits: Limits
+    i: int = 0
+    depth: int = 0
+    items: int = 0
+
+    fc syntax(self, at: int, detail: str): JsonError { JsonError.Syntax(at: at, detail: detail) }
+
+    /// The byte at `i`, or -1 at the end.
+    fc at(self, i: int): int { if i < self.b.len() { self.b[i].to_int() } else { -1 } }
+
+    fc space(mut self) {
+        loop {
+            fix c = self.at(self.i)
+            if c != 32 && c != 10 && c != 13 && c != 9 { return }
+            self.i += 1
+        }
+    }
+
+    fc value(mut self): Value ! JsonError {
+        self.space()
+        fix c = self.at(self.i)
+        if c == 123 { return self.object() }
+        if c == 91 { return self.array() }
+        if c == 34 { return Value.Text(value: try self.string()) }
+        if c == 45 || is_digit(c) { return self.number() }
+        if c == 116 {
+            try self.word("true")
+            return Value.Bool(value: true)
+        }
+        if c == 102 {
+            try self.word("false")
+            return Value.Bool(value: false)
+        }
+        if c == 110 {
+            try self.word("null")
+            return Value.Null
+        }
+        if c < 0 { fail self.syntax(self.i, "the text ends where a value should be") }
+        fail self.syntax(self.i, "no value begins with this")
+    }
+
+    fc word(mut self, w: str) ! JsonError {
+        fix n = w.len()
+        if self.i + n > self.b.len() || self.b.slice(self.i, self.i + n) != w.to_bytes() {
+            fail self.syntax(self.i, "`{w}` was expected")
+        }
+        self.i += n
+    }
+
+    /// Enters the `[` or `{` at `i`, one level deeper.
+    fc enter(mut self) ! JsonError {
+        if self.depth >= self.limits.depth || self.depth >= MOST_DEPTH { fail JsonError.TooDeep(at: self.i) }
+        self.depth += 1
+        self.i += 1
+    }
+
+    /// Counts one more element or member.
+    fc count(mut self) ! JsonError {
+        if self.items >= self.limits.items { fail JsonError.TooMany(at: self.i) }
+        self.items += 1
+    }
+
+    fc array(mut self): Value ! JsonError {
+        try self.enter()
+        var items: [Value] = []
+        self.space()
+        if self.at(self.i) == 93 {
+            self.i += 1
+            self.depth -= 1
+            return Value.Array(items: own items)
+        }
+        loop {
+            try self.count()
+            items.push(try self.value())
+            self.space()
+            fix c = self.at(self.i)
+            if c != 44 && c != 93 { fail self.syntax(self.i, "`,` or `]` was expected") }
+            self.i += 1
+            if c == 93 { break }
+        }
+        self.depth -= 1
+        Value.Array(items: own items)
+    }
+
+    fc object(mut self): Value ! JsonError {
+        try self.enter()
+        var fields: {str: Value} = {}
+        self.space()
+        if self.at(self.i) == 125 {
+            self.i += 1
+            self.depth -= 1
+            return Value.Object(fields: own fields)
+        }
+        loop {
+            try self.count()
+            self.space()
+            fix at = self.i
+            if self.at(at) != 34 { fail self.syntax(at, "a key in quotes was expected") }
+            fix key = try self.string()
+            if fields.contains(key) { fail JsonError.DuplicateKey(at: at, key: key) }
+            self.space()
+            if self.at(self.i) != 58 { fail self.syntax(self.i, "`:` was expected") }
+            self.i += 1
+            fix v = try self.value()
+            fields[key] = own v
+            self.space()
+            fix c = self.at(self.i)
+            if c != 44 && c != 125 { fail self.syntax(self.i, "`,` or `}` was expected") }
+            self.i += 1
+            if c == 125 { break }
+        }
+        self.depth -= 1
+        Value.Object(fields: own fields)
+    }
+
+    /// Parses the string whose `"` is at `i`.
+    fc string(mut self): str ! JsonError {
+        fix start = self.i + 1
+        fix n = self.b.len()
+        // Fast path: most strings have no escapes and are a slice of the text.
+        var i = start
+        loop i < n {
+            fix c = self.b[i]
+            if c == 34 {
+                self.i = i + 1
+                return self.s.slice(start, i)
+            }
+            if c == 92 || c < 32 { break }
+            i += 1
+        }
+        var t = Out()
+        t.add(self.s.slice(start, i))
+        loop {
+            if i >= n { fail self.syntax(i, "the text ends inside a string") }
+            fix c = self.b[i]
+            if c == 34 {
+                self.i = i + 1
+                return t.take()
+            }
+            if c < 32 { fail self.syntax(i, "a control character in a string") }
+            if c != 92 {
+                // Copy up to the next quote, backslash or control byte. Those are ASCII, so the
+                // piece is whole characters.
+                fix from = i
+                loop i < n {
+                    fix d = self.b[i]
+                    if d == 34 || d == 92 || d < 32 { break }
+                    i += 1
+                }
+                t.add(self.s.slice(from, i))
+                continue
+            }
+            fix e = self.at(i + 1)
+            if e == 117 {
+                i = try self.unicode(i, mut t)
+                continue
+            }
+            fix b = escaped(e)
+            if b == "" { fail self.syntax(i, "no such escape") }
+            t.add(b)
+            i += 2
+        }
+    }
+
+    /// Adds the character of the `\u` at `i` and returns the offset after it.
+    fc unicode(self, i: int, mut t: Out): int ! JsonError {
+        var u = self.hex4(i + 2)
+        if u < 0 { fail self.syntax(i, "`\\u` needs four hexadecimal digits") }
+        var next = i + 6
+        if u >= 0xDC00 && u <= 0xDFFF { fail JsonError.LoneSurrogate(at: i) }
+        if u >= 0xD800 && u <= 0xDBFF {
+            fix low = if self.at(next) == 92 && self.at(next + 1) == 117 { self.hex4(next + 2) } else { -1 }
+            if low < 0xDC00 || low > 0xDFFF { fail JsonError.LoneSurrogate(at: i) }
+            u = 0x10000 + (u - 0xD800) * 0x400 + (low - 0xDC00)
+            next += 6
+        }
+        // Anything that isn't half of a pair is a character at this point.
+        fix c = u.to_char() else { fail JsonError.LoneSurrogate(at: i) }
+        t.add_char(c)
+        next
+    }
+
+    /// The four hexadecimal digits at `i` as a number, or -1.
+    fc hex4(self, i: int): int {
+        var u = 0
+        loop k in i..i + 4 {
+            fix d = hex_digit(self.at(k))
+            if d < 0 { return -1 }
+            u = u * 16 + d
+        }
+        u
+    }
+
+    fc number(mut self): Value ! JsonError {
+        fix start = self.i
+        var i = start
+        if self.at(i) == 45 { i += 1 }
+        if !is_digit(self.at(i)) { fail self.syntax(i, "a digit was expected") }
+        if self.at(i) == 48 {
+            i += 1
+            if is_digit(self.at(i)) { fail self.syntax(i, "a number that begins with 0 has no more digits before `.`") }
+        } else {
+            loop is_digit(self.at(i)) { i += 1 }
+        }
+        var whole = true
+        if self.at(i) == 46 {
+            whole = false
+            i += 1
+            if !is_digit(self.at(i)) { fail self.syntax(i, "a digit was expected after `.`") }
+            loop is_digit(self.at(i)) { i += 1 }
+        }
+        fix e = self.at(i)
+        if e == 101 || e == 69 {
+            whole = false
+            i += 1
+            fix sign = self.at(i)
+            if sign == 43 || sign == 45 { i += 1 }
+            if !is_digit(self.at(i)) { fail self.syntax(i, "a digit was expected in the exponent") }
+            loop is_digit(self.at(i)) { i += 1 }
+        }
+        self.i = i
+        fix digits = self.s.slice(start, i)
+        if !whole { return self.float(digits, start) }
+        // Only digits and a `-` here, so a failure means it is beyond `int`.
+        fix n = digits.to_int() else {
+            if !self.limits.big_int_as_float { fail JsonError.IntOutOfRange(at: start) }
+            return self.float(digits, start)
+        }
+        Value.Int(value: n)
+    }
+
+    /// Converts `digits`, found at `start`, to a `Number`.
+    fc float(self, digits: str, start: int): Value ! JsonError {
+        fix x = digits.to_f64() else { fail self.syntax(start, "not a number") }
+        if x.abs() > 1.7976931348623157e308 { fail JsonError.OutOfRange(at: start) }
+        Value.Number(value: x)
+    }
+}
+
+/// Builds a string as bytes and converts it once at the end. Only whole
+/// characters are ever added.
+type Out {
+    b: [u8] = []
+
+    fc add(mut self, s: str) { list.append_str(mut self.b, s) }
+    fc add_byte(mut self, c: u8) { self.b.push(c) }
+
+    /// Appends `c` as UTF-8.
+    fc add_char(mut self, c: char) {
+        fix u = c.to_int()
+        if u < 0x80 {
+            self.b.push(u.to_u8())
+        } else if u < 0x800 {
+            self.b.push((0xC0 | (u >> 6)).to_u8())
+            self.b.push((0x80 | (u & 63)).to_u8())
+        } else if u < 0x10000 {
+            self.b.push((0xE0 | (u >> 12)).to_u8())
+            self.b.push((0x80 | ((u >> 6) & 63)).to_u8())
+            self.b.push((0x80 | (u & 63)).to_u8())
+        } else {
+            self.b.push((0xF0 | (u >> 18)).to_u8())
+            self.b.push((0x80 | ((u >> 12) & 63)).to_u8())
+            self.b.push((0x80 | ((u >> 6) & 63)).to_u8())
+            self.b.push((0x80 | (u & 63)).to_u8())
+        }
+    }
+
+    /// Returns the text and leaves the buffer empty.
+    fc take(mut self): str {
+        fix b = list.bytes_of(own mem.replace(mut self.b, []))
+        b.to_str() else panic("json: the text written is not UTF-8")
+    }
+}
+
+fc is_digit(c: int): bool { c >= 48 && c <= 57 }
+
+fc hex_digit(c: int): int {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    -1
+}
+
+/// The character that `\` followed by `e` stands for, or `""`.
+fc escaped(e: int): str {
+    match e {
+        34 -> "\""
+        92 -> "\\"
+        47 -> "/"
+        98 -> "\u{8}"
+        102 -> "\u{C}"
+        110 -> "\n"
+        114 -> "\r"
+        116 -> "\t"
+        _ -> ""
+    }
+}
+
+// ---------------------------------------------------------------- writing
+
+/// Writes `value` as compact JSON, without spaces.
+///
+/// JSON has no form for a non-finite number, so it is written as `null`, like JavaScript does.
+/// With `html`, the characters `<`, `>`, `&`, `'`, U+2028 and U+2029 become `\u` escapes too,
+/// which makes the text safe inside `<script>` and in an HTML attribute with SINGLE quotes. The
+/// `"` around strings remain, so for an attribute in double quotes the text must first go
+/// through an HTML escaper.
+pub fc encode(value: Value, html: bool = false): str {
+    var w = Writer(t: Out(), html: html, pretty: false)
+    w.value(value, 0)
+    w.t.take()
+}
+
+/// Writes `value` as JSON with every element and member on its own line, indented two
+/// spaces per level up to 16 levels; anything deeper isn't indented further. With at
+/// most 32 spaces per line, untrusted data grows to at most 34 times the output of
+/// `encode`: a level that holds nothing but one more level takes two lines for its
+/// two bytes. A long flat list grows 18 times. (Without the cap, 128 levels would
+/// make it 130 times.)
+pub fc encode_pretty(value: Value, html: bool = false): str {
+    var w = Writer(t: Out(), html: html, pretty: true)
+    w.value(value, 0)
+    w.t.take()
+}
+
+/// The deepest level that `encode_pretty` still indents.
+const MOST_INDENT: int = 16
+
+type Writer {
+    t: Out
+    html: bool
+    pretty: bool
+
+    fc line(mut self, depth: int) {
+        if !self.pretty { return }
+        self.t.add("\n")
+        loop _ in 0..(if depth < MOST_INDENT { depth } else { MOST_INDENT }) { self.t.add("  ") }
+    }
+
+    fc value(mut self, v: Value, depth: int) {
+        match v {
+            Null -> self.t.add("null")
+            Bool(value) -> self.t.add(if value { "true" } else { "false" })
+            Int(value) -> self.t.add("{value}")
+            Number(value) -> self.number(value)
+            Text(value) -> self.string(value)
+            Array(items) -> {
+                self.t.add("[")
+                if items.is_empty() {
+                    self.t.add("]")
+                    return
+                }
+                var first = true
+                loop x in items {
+                    if !first { self.t.add(",") }
+                    first = false
+                    self.line(depth + 1)
+                    self.value(x, depth + 1)
+                }
+                self.line(depth)
+                self.t.add("]")
+            }
+            Object(fields) -> {
+                self.t.add("\{")
+                if fields.is_empty() {
+                    self.t.add("}")
+                    return
+                }
+                var first = true
+                loop (k, x) in fields {
+                    if !first { self.t.add(",") }
+                    first = false
+                    self.line(depth + 1)
+                    self.string(k)
+                    self.t.add(if self.pretty { ": " } else { ":" })
+                    self.value(x, depth + 1)
+                }
+                self.line(depth)
+                self.t.add("}")
+            }
+        }
+    }
+
+    fc number(mut self, x: f64) {
+        // NaN isn't equal to itself, and the infinities are beyond the largest f64.
+        if x != x || x.abs() > 1.7976931348623157e308 {
+            self.t.add("null")
+            return
+        }
+        fix s = "{x}"
+        self.t.add(s)
+        // `5.0`, not `5`, so that it is read back as a `Number`.
+        if !s.contains(".") && !s.contains("e") { self.t.add(".0") }
+    }
+
+    fc string(mut self, s: str) {
+        fix b = s.to_bytes()
+        fix n = b.len()
+        self.t.add("\"")
+        var from = 0
+        var i = 0
+        loop i < n {
+            fix c = b[i].to_int()
+            fix k = self.escape_len(b, i)
+            if k == 0 {
+                i += 1
+                continue
+            }
+            // What comes before is whole characters: `i` is at an ASCII byte or at the first byte
+            // of U+2028 or U+2029.
+            if from < i { self.t.add(s.slice(from, i)) }
+            if k == 3 {
+                self.t.add(if b[i + 2] == 0xA8 { "\\u2028" } else { "\\u2029" })
+            } else {
+                self.escape(c)
+            }
+            i += k
+            from = i
+        }
+        self.t.add(s.slice(from, n))
+        self.t.add("\"")
+    }
+
+    /// How many bytes at `i` need escaping: 1, 3 for U+2028 and U+2029 in
+    /// HTML mode, or 0.
+    fc escape_len(self, b: bytes, i: int): int {
+        fix c = b[i].to_int()
+        if c == 34 || c == 92 || c < 32 { return 1 }
+        if !self.html { return 0 }
+        if c == 60 || c == 62 || c == 38 || c == 39 { return 1 }
+        if c == 0xE2 && i + 2 < b.len() && b[i + 1] == 0x80 && (b[i + 2] == 0xA8 || b[i + 2] == 0xA9) { return 3 }
+        0
+    }
+
+    fc escape(mut self, c: int) {
+        fix short = match c {
+            34 -> "\\\""
+            92 -> "\\\\"
+            10 -> "\\n"
+            13 -> "\\r"
+            9 -> "\\t"
+            8 -> "\\b"
+            12 -> "\\f"
+            _ -> ""
+        }
+        if short != "" {
+            self.t.add(short)
+            return
+        }
+        self.t.add("\\u00")
+        fix h = HEX.to_bytes()
+        self.t.add_byte(h[c / 16])
+        self.t.add_byte(h[c % 16])
+    }
+}
+
+const HEX: str = "0123456789abcdef"

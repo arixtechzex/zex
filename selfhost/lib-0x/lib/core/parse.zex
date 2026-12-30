@@ -1,0 +1,162 @@
+// Reading values from text (LANGUAGE.md §37.4): `int.parse("12")`.
+
+import alloc.text
+
+extern "C" fc zx_parse_float(p: *u8, n: usize): f64
+extern "C" fc zx_parse_float32(p: *u8, n: usize): f32
+
+/// A type whose values can be read from text. `to_str` gives what `parse` reads.
+pub interface Parse {
+    fc parse(s: str): Self!
+}
+
+pub fc bad_int(s: str): Error { error("invalid integer: {text.quoted(s)}") }
+pub fc bad_float(s: str): Error { error("invalid number: {text.quoted(s)}") }
+
+fc at(s: str, i: int): int {
+    // AN TOÀN VÌ: callers ask for a place inside the text
+    unsafe { s.ptr().offset(i.to_isize()).read() }.to_int()
+}
+
+/// The digits from `from` as a number that is not above `most`.
+@no_overflow
+fc digits(s: str, from: int, to: int, most: u64): u64? {
+    if from >= to { return none }
+    var n: u64 = 0
+    loop i in from..to {
+        fix d = at(s, i) - 48
+        if d < 0 || d > 9 { return none }
+        fix m = n.checked_mul(10) else { return none }
+        n = m.checked_add(d.to_u64()) else { return none }
+        if n > most { return none }
+    }
+    n
+}
+
+pub fc uint_of(s: str, most: u64): u64? {
+    digits(s, if s.len() > 0 && at(s, 0) == 43 { 1 } else { 0 }, s.len(), most)
+}
+
+/// A number from `-most - 1` to `most`, which is the largest one of a type with
+/// a sign.
+@no_overflow
+pub fc int_of(s: str, most: u64): int? {
+    fix sign = if s.len() > 0 { at(s, 0) } else { 0 }
+    if sign != 45 {
+        fix n = uint_of(s, most) else { return none }
+        return n.to_int()
+    }
+    fix n = digits(s, 1, s.len(), most + 1) else { return none }
+    // Below zero there is one number more.
+    if n == 0 { 0 } else { -(n - 1).to_int() - 1 }
+}
+
+/// Whether `s` is a number: `-1`, `.5`, `2.`, `1e-9`.
+@no_overflow
+pub fc is_number(s: str): bool {
+    fix n = s.len()
+    var i = if n > 0 && at(s, 0) == 45 { 1 } else { 0 }
+    var digits = 0
+    loop i < n && is_digit(at(s, i)) {
+        digits += 1
+        i += 1
+    }
+    if i < n && at(s, i) == 46 {
+        i += 1
+        loop i < n && is_digit(at(s, i)) {
+            digits += 1
+            i += 1
+        }
+    }
+    if digits == 0 { return false }
+    if i < n && (at(s, i) == 101 || at(s, i) == 69) {
+        i += 1
+        if i < n && (at(s, i) == 45 || at(s, i) == 43) { i += 1 }
+        fix from = i
+        loop i < n && is_digit(at(s, i)) { i += 1 }
+        if i == from { return false }
+    }
+    i == n
+}
+
+fc is_digit(b: int): bool { b >= 48 && b <= 57 }
+
+/// How many digits begin a text like `-12ms`, with the sign; its unit is after
+/// them.
+@no_overflow
+fc before_unit(s: str): int {
+    var i = if s.len() > 0 && at(s, 0) == 45 { 1 } else { 0 }
+    loop i < s.len() && is_digit(at(s, i)) { i += 1 }
+    i
+}
+
+@lang("f64")
+type f64: Parse {
+    pub fc parse(s: str): f64! {
+        if !is_number(s) { fail bad_float(s) }
+        // AN TOÀN VÌ: a text has `len` bytes
+        unsafe { zx_parse_float(s.ptr(), s.len().to_usize()) }
+    }
+}
+
+@lang("f32")
+type f32: Parse {
+    pub fc parse(s: str): f32! {
+        if !is_number(s) { fail bad_float(s) }
+        // AN TOÀN VÌ: a text has `len` bytes
+        unsafe { zx_parse_float32(s.ptr(), s.len().to_usize()) }
+    }
+}
+
+@lang("bool")
+type bool: Parse {
+    pub fc parse(s: str): bool! {
+        if s == "true" { return true }
+        if s != "false" { fail error("neither `true` nor `false`: {text.quoted(s)}") }
+        false
+    }
+}
+
+@lang("Duration")
+type Duration: Parse {
+    /// `s` is a whole number and its unit, as in a program: `250ms`.
+    pub fc parse(s: str): Duration! {
+        fix i = before_unit(s)
+        fix unit = s.slice(i, s.len())
+        fix ns = match unit {
+            "ns" -> 1,
+            "us" -> 1000,
+            "ms" -> 1_000_000,
+            "s" -> 1_000_000_000,
+            "m" -> 60_000_000_000,
+            "h" -> 3_600_000_000_000,
+            "d" -> 86_400_000_000_000,
+            _ -> 0,
+        }
+        fix n = int_of(s.slice(0, i), 0x7FFF_FFFF_FFFF_FFFF)
+        fix all: int? = if ns == 0 { none } else { n?.checked_mul(ns) }
+        fix x = all else { fail error("invalid duration: {text.quoted(s)}") }
+        1ns * x
+    }
+}
+
+@lang("Size")
+type Size: Parse {
+    /// `s` is a whole number and its unit, as in a program: `64kb`.
+    pub fc parse(s: str): Size! {
+        fix i = before_unit(s)
+        fix unit = s.slice(i, s.len())
+        fix b = match unit {
+            "b" -> 1,
+            "kb" -> 1024,
+            "mb" -> 1_048_576,
+            "gb" -> 1_073_741_824,
+            "tb" -> 1_099_511_627_776,
+            _ -> 0,
+        }
+        fix n = int_of(s.slice(0, i), 0x7FFF_FFFF_FFFF_FFFF)
+        fix all: int? = if b == 0 { none } else { n?.checked_mul(b) }
+        fix x = all else { fail error("invalid size: {text.quoted(s)}") }
+        1b * x
+    }
+}

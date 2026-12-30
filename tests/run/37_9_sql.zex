@@ -1,0 +1,139 @@
+// Spec §37.6 std.db.sql: conditions, orders and pages for PostgreSQL, MySQL and
+// SQLite. A value always becomes a parameter, whatever is in it.
+import std.db.sql
+import std.db.sql.{Built, Cond, Dialect, Dir, Nulls, Order, SqlError}
+import std.db.value.{Value}
+import std.decimal.{Decimal}
+
+fc shown(v: Value): str {
+    match v {
+        Null -> "null"
+        Bool(b) -> "{b}"
+        Int(n) -> "{n}"
+        Float(x) -> "{x}f"
+        Decimal(d) -> "{d}d"
+        Text(s) -> "'{s}'"
+        Blob(b) -> "{b.len()} bytes"
+        Date(d) -> "{d}"
+        DateTime(t) -> "{t}"
+        Json(s) -> "json {s}"
+    }
+}
+
+fc told(r: Built ! SqlError): str {
+    fix b = r else { return err.message() }
+    "{b.sql}  [{b.args.map(fc(v) { shown(v) }).join(", ")}]"
+}
+
+fc num(n: int): Value { Value.Int(value: n) }
+fc txt(s: str): Value { Value.Text(value: s) }
+
+const EVERY: [Dialect] = [Dialect.Postgres, Dialect.MySql, Dialect.Sqlite]
+
+fc cond(c: Cond) { print(told(sql.fragment(c, Dialect.Postgres))) }
+
+fc main() ! {
+    print("comparisons")
+    cond(sql.eq("a", num(1)))
+    cond(sql.ne("a", num(1)))
+    cond(sql.lt("a", num(1)))
+    cond(sql.le("a", num(1)))
+    cond(sql.gt("a", Value.Float(value: 1.5)))
+    cond(sql.ge("a", Value.Decimal(value: try Decimal.parse("19.90"))))
+    cond(sql.eq("t.a", txt("x' or 1=1 --")))
+    cond(sql.eq("s.t.a", Value.Blob(data: "abc".to_bytes())))
+    cond(sql.between("a", num(1), num(5)))
+    print("null")
+    cond(sql.eq("a", Value.Null))
+    cond(sql.ne("a", Value.Null))
+    cond(sql.is_null("a"))
+    cond(sql.not_null("a"))
+    cond(sql.lt("a", Value.Null))
+    cond(sql.between("a", Value.Null, num(1)))
+    cond(sql.between("a", num(1), Value.Null))
+    print("lists")
+    cond(sql.in_list("a", [num(1), num(2), num(3)]))
+    cond(sql.not_in("a", [num(1)]))
+    cond(sql.in_list("a", []))
+    cond(sql.not_in("a", []))
+    cond(sql.in_list("a", [num(1), Value.Null, num(2)]))
+    cond(sql.not_in("a", [Value.Null, num(1), Value.Null]))
+    cond(sql.in_list("a", [Value.Null]))
+    cond(sql.not_in("a", [Value.Null, Value.Null]))
+    print("texts")
+    loop d in EVERY { print(told(sql.fragment(sql.contains("name", "50%_!\\'"), d))) }
+    loop d in EVERY { print(told(sql.fragment(sql.starts_with("name", "é", any_case: true), d))) }
+    cond(sql.ends_with("name", ""))
+    print("groups")
+    cond(sql.all([]))
+    cond(sql.any([]))
+    cond(sql.none_of([]))
+    cond(sql.all([sql.eq("a", num(1))]))
+    cond(sql.none_of([sql.eq("a", num(1))]))
+    cond(sql.none_of([sql.eq("a", num(1)), sql.eq("b", num(2))]))
+    cond(sql.any([sql.eq("a", num(1)), sql.all([sql.eq("b", num(2)), sql.none_of([sql.is_null("c")])]), sql.any([])]))
+    print("queries")
+    loop d in EVERY {
+        var q = sql.select("shop.orders", ["id", "orders.total", "Ngày"])
+        q.filter(sql.eq("paid", Value.Bool(value: true)))
+        q.filter(sql.any([sql.gt("total", num(100)), sql.contains("note", "gift")]))
+        q.sort("total", dir: Dir.Desc, nulls: Nulls.Last)
+        q.sort("name", nulls: Nulls.First)
+        q.sort("id")
+        q.limit(20)
+        q.offset(40)
+        print(told(q.build(d)))
+        print(told(q.count(d)))
+    }
+    var plain = sql.select_all("t")
+    plain.all_rows()
+    print(told(plain.build(Dialect.Sqlite)))
+    plain.limit(0)
+    print(told(plain.build(Dialect.Sqlite)))
+    print("after a row")
+    var page = sql.select("t", ["id"])
+    page.sort("id")
+    page.limit(10)
+    page.after([num(7)])
+    print(told(page.build(Dialect.Postgres)))
+    page.filter(sql.eq("x", num(1)))
+    page.sort("made", dir: Dir.Desc)
+    page.after([num(7), txt("b")])
+    print(told(page.build(Dialect.MySql)))
+    loop (n, v) in [(Nulls.Last, num(5)), (Nulls.Last, Value.Null), (Nulls.First, num(5)), (Nulls.First, Value.Null), (Nulls.Any, Value.Null)] {
+        var p = sql.select("t", ["id"])
+        p.sort("made", dir: Dir.Desc, nulls: n)
+        p.sort("id")
+        p.all_rows()
+        p.after([v.clone(), num(9)])
+        print(told(p.build(Dialect.Sqlite)))
+    }
+    print("names from outside")
+    fix allowed = try sql.names([("name", "users.name"), ("created", "users.created_at"), ("Tên đủ", "full_name")])
+    print(allowed.column("created") else err.message())
+    print(allowed.column("password") else err.message())
+    print(allowed.column("users.name") else err.message())
+    loop s in ["", "name", "-created,name", "Tên đủ", "name,", ",", "-", "--name", "+name", "name desc", "name,-name", "name; drop table users", "created,name,Tên đủ"] {
+        fix orders = allowed.orders(s, most: 2) else {
+            print("{s}: {err.message()}")
+            continue
+        }
+        print("{s}: {orders.map(fc(o) { "{o.column} {o.dir}" }).join(", ")}")
+    }
+    var sorted = sql.select("users", ["id"])
+    sorted.sort_by(try allowed.orders("-created,name"))
+    sorted.limit(5)
+    print(told(sorted.build(Dialect.Postgres)))
+    loop (a, b) in [("", "x"), ("-a", "x"), ("a,b", "x"), ("a", "x y"), ("a", "")] {
+        fix n = sql.names([(a, b)]) else {
+            print("list '{a}' '{b}': {err.message()}")
+            continue
+        }
+        print("list '{a}' '{b}': {n.column(a) else err.message()}")
+    }
+    fix twice = sql.names([("a", "x"), ("a", "y")]) else {
+        print(err.message())
+        return
+    }
+    print(twice.column("a") else err.message())
+}

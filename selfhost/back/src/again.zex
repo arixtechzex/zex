@@ -1,0 +1,628 @@
+// Checks each index once. Port of `again.rs`.
+//
+// `bodies[i].x - bodies[j].x` and the lines after it read `bodies[i]` over and over, and lowering
+// emits a bounds check every time. If nothing in between can change the list or the index, the
+// first check covers them all: the others are removed and every access goes through a single
+// pointer. The C compiler cannot do this, because as far as it knows, a store into an element might
+// change the length.
+
+import app.elab
+import app.flow
+import app.inline.{unused}
+import app.ir.{
+    BinOp,
+    BlockId,
+    Callee,
+    Func,
+    IntK,
+    LocalDecl,
+    LocalId,
+    LocalKind,
+    Module,
+    Operand,
+    Place,
+    Proj,
+    Projs,
+    Root,
+    Rvalue,
+    Stmt,
+    Terminator,
+    Ty,
+    TyId,
+}
+import app.limits.{pay}
+import app.places.{map_rvalue, map_term, stmt_places, term_places}
+import app.print
+
+pub fc again(mut m: Module) {
+    loop i in 0..m.funcs.len() {
+        if m.funcs[i].blocks.len() < 3 { continue }
+        m.at(i)
+        pay(2 * m.funcs[i].weight())
+        var f = m.funcs[i].clone()
+        var changed = false
+        // `grid[y][x]`: first the row, then what is in it.
+        loop _time in 0..4 {
+            if !round(mut m, mut f) { break }
+            changed = true
+            elab.simplify(mut f)
+            unused(mut f)
+        }
+        if changed { m.funcs[i] = own f }
+    }
+}
+
+/// A bounds check at the end of a block.
+type Site: Copy {
+    block: int
+    /// The list or array.
+    of: Place
+    /// What the index was copied from.
+    at: Operand
+    /// The local with the index that was checked.
+    ix: LocalId
+    /// The successor if the index is in range.
+    ok: int
+}
+
+/// One bit per check: whether it still holds.
+type Bits = [u64]
+
+/// Limit on checks x blocks in one function.
+const MOST_BITS: int = 4194304
+
+fc bit(i: int): u64 {
+    fix one: u64 = 1
+    one << (i % 64).to_u64()
+}
+
+fc has(b: Bits, i: int): bool { (b[i / 64] & bit(i)) != 0 }
+
+fc is_zero(b: Bits): bool { b.each().all(fc(w) { w == 0 }) }
+
+fc clear(mut b: Bits) { loop i in 0..b.len() { b[i] = 0 } }
+
+/// The function being processed, its checks, and whether it names a `static var`, which its callees
+/// may modify as well.
+view type Cx {
+    m: Module
+    f: Func
+    sites: [Site]
+    statics: bool
+}
+
+/// The steps of `p` after step `k`, starting from pointer `l`.
+fc through(l: LocalId, p: Place, k: int): Place {
+    var out = [Proj.Deref]
+    var i = 0
+    loop x in p.proj.each() {
+        if i > k { out.push(x) }
+        i += 1
+    }
+    Place(root: Root.Local(l: l), proj: Projs.of(own out))
+}
+
+fc round(mut m: Module, mut f: Func): bool {
+    fix sites = find_sites(m, f)
+    if sites.len() < 2 { return false }
+    // The state is one bit per check and block, so a straight-line function of thousands of
+    // statements would cost quadratic time. Beyond this limit all checks stay. The code is just as
+    // correct, only slower, and only in functions like that.
+    if sites.len().saturating_mul(f.blocks.len()) > MOST_BITS { return false }
+    pay(3 * f.weight() + sites.len() * (1 + sites.len() / 8))
+    fix first = first_ones(m, f, sites)
+    // The checks that others rely on.
+    var lead = sites.map(fc(_s) { false })
+    loop (t, s) in first.enumerate() {
+        if s < 0 { return false }
+        if s != t { lead[s] = true }
+    }
+    if !lead.contains(true) { return false }
+    var leads: [int] = []
+    // Per check, the local that will point to the element, -1 if none.
+    var ptr: [int] = []
+    fix base = f.locals.len()
+    loop (s, l) in lead.enumerate() {
+        ptr.push(if l { base + leads.len() } else { -1 })
+        if l { leads.push(s) }
+    }
+    // Where an element is accessed while its check still holds. Indexed by the local of the index:
+    // the first equivalent check.
+    var by_ix = f.locals.map(fc(_l) { -1 })
+    loop (t, s) in sites.enumerate() { if lead[first[t]] { by_ix[s.ix.n] = first[t] } }
+    var writes = sites.map(fc(_s) { false })
+    var new: [([Stmt], Terminator)] = []
+    {
+        fix old = f
+        fix cx = Cx(m: m, f: old, sites: sites, statics: names_static(m, old))
+        fix state = available(cx)
+        loop b in 0..old.blocks.len() {
+            if state[b].is_empty() {
+                new.push((old.blocks[b].stmts.clone(), old.blocks[b].term))
+                continue
+            }
+            pay(1 + state[b].len() / 8)
+            var st = state[b].clone()
+            fix swap = fc(p: Place, st: Bits, write: bool): Place {
+                var k = 0
+                var to = p
+                loop x in p.proj.each() {
+                    fix s = match x {
+                        Index(l) -> by_ix.get(l.n) else -1
+                        _ -> -1
+                    }
+                    if s >= 0 && has(st, s) && p.root == sites[s].of.root &&
+                            p.proj.first(k) == sites[s].of.proj {
+                        if write { writes[s] = true }
+                        to = through(LocalId(n: ptr[s]), p, k)
+                        break
+                    }
+                    k += 1
+                }
+                to
+            }
+            var stmts: [Stmt] = []
+            loop s in old.blocks[b].stmts {
+                stmts.push(match s {
+                    Assign(dest, r) -> {
+                        fix write = match r {
+                            Ref(_, true) -> true
+                            _ -> false
+                        }
+                        fix to = swap(dest, st, true)
+                        fix x = r.map_operands(fc(o) {
+                            match o {
+                                Move(p) -> Operand.Move(p: swap(p, st, true))
+                                _ -> o
+                            }
+                        })
+                        fix y = map_rvalue(x, fc(p) { swap(p, st, write) })
+                        Stmt.Assign(p: swap(to, st, write), r: y)
+                    }
+                    _ -> s
+                })
+                effect(cx, s, mut st)
+            }
+            fix term: Terminator = match old.blocks[b].term {
+                Drop(d) -> {
+                    var x = d
+                    x.place = swap(d.place, st, true)
+                    Terminator.Drop(d: x)
+                }
+                Call(c) -> {
+                    var x = c
+                    x.args = shared c.args.map(fc(o) {
+                        match o {
+                            Move(p) -> Operand.Move(p: swap(p, st, true))
+                            Copy(p) -> Operand.Copy(p: swap(p, st, false))
+                            Const(..) -> o
+                        }
+                    })
+                    // The call happens before its result is stored.
+                    var after = st.clone()
+                    term_effect(cx, b, mut after)
+                    x.dest = swap(c.dest, after, true)
+                    Terminator.Call(c: x)
+                }
+                _ -> map_term(old.blocks[b].term, fc(p) { swap(p, st, false) })
+            }
+            new.push((own stmts, term))
+        }
+    }
+    var b = 0
+    loop x in own new {
+        fix (stmts, term) = own x
+        f.blocks[b].stmts = own stmts
+        f.blocks[b].term = term
+        b += 1
+    }
+    loop (t, s) in sites.enumerate() {
+        if first[t] != t { f.blocks[s.block].term = Terminator.Goto(b: BlockId(n: s.ok)) }
+    }
+    loop s in leads {
+        fix elem = sites[s].of.plus(Proj.Index(l: sites[s].ix))
+        fix t = m.place_ty(f, elem) else TyId(n: 0)
+        fix ty = m.intern(Ty.Ptr(t: t, m: writes[s]))
+        f.locals.push(LocalDecl(ty: ty, kind: LocalKind.Plain, name: none))
+        fix take = Stmt.Assign(
+            p: Place.local(LocalId(n: ptr[s])),
+            r: Rvalue.Ref(p: elem, m: writes[s]),
+        )
+        f.blocks[sites[s].ok].stmts.insert(0, take)
+    }
+    true
+}
+
+/// For each check, the first equivalent one: itself if there is none before it, -1 if they form a
+/// cycle.
+fc first_ones(m: Module, f: Func, sites: [Site]): [int] {
+    fix cx = Cx(m: m, f: f, sites: sites, statics: names_static(m, f))
+    fix state = available(cx)
+    var first: [int] = []
+    loop (t, x) in sites.enumerate() {
+        var found = t
+        if !state[x.block].is_empty() {
+            var st = state[x.block].clone()
+            block_effect(cx, x.block, mut st)
+            loop (s, y) in sites.enumerate() {
+                if s != t && y.of == x.of && y.at == x.at && has(st, s) {
+                    found = s
+                    break
+                }
+            }
+        }
+        first.push(found)
+    }
+    // The very first one has none before it.
+    loop t in 0..first.len() {
+        var s = t
+        loop _step in 0..first.len() {
+            if first[s] == s { break }
+            s = first[s]
+        }
+        if first[s] != s { return [-1] }
+        first[t] = s
+    }
+    first
+}
+
+/// The bounds checks that another one could repeat.
+fc find_sites(m: Module, f: Func): [Site] {
+    var preds = f.blocks.map(fc(_b) { 0 })
+    // Whether its address may be taken, and how often it is assigned.
+    var taken = f.locals.map(fc(_l) { false })
+    var defs = f.locals.map(fc(_l) { 0 })
+    loop b in f.blocks {
+        loop s in b.term.successors() { preds[s.n] += 1 }
+        loop s in b.stmts {
+            match s {
+                Assign(p, r) -> {
+                    fix l = p.as_local()
+                    if l != none { defs[l.n] += 1 }
+                    match r {
+                        Ref(q, true) -> {
+                            fix l = q.root_local()
+                            if l != none && !has_deref(q.proj) { taken[l.n] = true }
+                        }
+                        _ -> {}
+                    }
+                }
+                Init(l) -> { taken[l.n] = true }
+                _ -> {}
+            }
+        }
+        match b.term {
+            Call(c) -> {
+                fix l = c.dest.as_local()
+                if l != none { defs[l.n] += 1 }
+            }
+            _ -> {}
+        }
+    }
+    var all: [Site] = []
+    loop b in 0..f.blocks.len() {
+        match f.blocks[b].term {
+            Branch(c, _, ok) if !f.blocks[b].cleanup && preds[ok.n] == 1 -> {
+                fix s = site(m, f, b, c, ok.n, taken, defs)
+                if s != none { all.push(s) }
+            }
+            _ -> {}
+        }
+    }
+    fix key = fc(s: Site): str { "{print.place(s.of)} {print.operand(m, s.at)}" }
+    var times: {str: int} = {}
+    loop s in all { times[key(s)] = (times.get(key(s)) else 0) + 1 }
+    all.filter(fc(s) { times[key(s)] > 1 })
+}
+
+fc has_deref(p: Projs): bool { p.each().any(fc(x) { x == Proj.Deref }) }
+
+/// The assignment, in block `b`, to a local that is assigned only once.
+fc def(f: Func, b: int, l: LocalId?, defs: [int]): Rvalue? {
+    if l == none || defs[l.n] != 1 { return none }
+    var i = f.blocks[b].stmts.len() - 1
+    loop i >= 0 {
+        match f.blocks[b].stmts[i] {
+            Assign(p, r) -> {
+                fix x = p.as_local()
+                if x != none && x == l { return r }
+            }
+            _ -> {}
+        }
+        i -= 1
+    }
+    none
+}
+
+/// The local that `o` is after conversion to `u64`.
+fc number(m: Module, f: Func, b: int, o: Operand, defs: [int]): LocalId? {
+    fix r = def(f, b, copied(o), defs) else { return none }
+    match r {
+        Cast(x, t) if m.ty(t) == Ty.Int(k: IntK.U64) -> copied(x)
+        _ -> none
+    }
+}
+
+/// The check `ix as u64 >= len(of) as u64` that block `b` ends with, where `c` is its result.
+fc site(m: Module, f: Func, b: int, c: Operand, ok: int, taken: [bool], defs: [int]): Site? {
+    fix r = def(f, b, copied(c), defs) else { return none }
+    fix (x, n) = match r {
+        BinOp(op, x, n) if op == BinOp.Ge -> (x, n)
+        _ -> return none
+    }
+    fix ix = number(m, f, b, x, defs) else { return none }
+    fix len = number(m, f, b, n, defs) else { return none }
+    fix from = def(f, b, ix, defs) else { return none }
+    fix size = def(f, b, len, defs) else { return none }
+    fix at: Operand = match from {
+        Use(o) -> o
+        _ -> return none
+    }
+    fix of: Place = match size {
+        Len(p) -> p
+        _ -> return none
+    }
+    fix named = match at {
+        Copy(p) -> {
+            fix l = p.as_local()
+            if l != none { !taken[l.n] } else { false }
+        }
+        Move(_) -> false
+        Const(..) -> true
+    }
+    if !named { return none }
+    fix t = m.place_ty(f, of) else { return none }
+    fix list = match m.ty(t) {
+        List(_) | Array(..) -> true
+        _ -> false
+    }
+    fix fixed = of.proj.each().all(fc(p) {
+        match p {
+            Index(l) -> !taken[l.n] && defs[l.n] == 1
+            _ -> true
+        }
+    })
+    if !list || !fixed || m.misaligned(f.locals, of.plus(Proj.Index(l: ix))) { return none }
+    Site(block: b, of: of, at: at, ix: ix, ok: ok)
+}
+
+fc copied(o: Operand): LocalId? {
+    match o {
+        Copy(p) -> p.as_local()
+        _ -> none
+    }
+}
+
+/// The checks that hold on entry to each block along every path. An empty list if the block is
+/// unreachable.
+fc available(cx: Cx): [Bits] {
+    fix words = (cx.sites.len() + 63) / 64
+    var state = cx.f.blocks.map(fc(_b): Bits { [] })
+    loop _i in 0..words { state[0].push(0) }
+    var work = [0]
+    loop {
+        fix b = work.pop() else { break }
+        pay(1 + cx.f.blocks[b].stmts.len() / 4)
+        var st = state[b].clone()
+        block_effect(cx, b, mut st)
+        term_effect(cx, b, mut st)
+        loop s in cx.f.blocks[b].term.successors() {
+            var out = st.clone()
+            pay(1 + cx.sites.len() / 8)
+            loop (i, x) in cx.sites.enumerate() {
+                if x.block == b && x.ok == s.n { out[i / 64] = out[i / 64] | bit(i) }
+            }
+            if !state[s.n].is_empty() { loop i in 0..words { out[i] = out[i] & state[s.n][i] } }
+            if state[s.n] != out {
+                state[s.n] = own out
+                work.push(s.n)
+            }
+        }
+    }
+    state
+}
+
+fc block_effect(cx: Cx, b: int, mut st: Bits) {
+    loop s in cx.f.blocks[b].stmts { effect(cx, s, mut st) }
+}
+
+/// Removes the checks that a statement may invalidate.
+fc effect(cx: Cx, s: Stmt, mut st: Bits) {
+    if is_zero(st) { return }
+    match s {
+        Assign(dest, r) -> {
+            loop o in flow.rvalue_operands(r) {
+                match o {
+                    Move(p) -> change(cx, p, mut st)
+                    _ -> {}
+                }
+            }
+            change(cx, dest, mut st)
+        }
+        Forget(_) | Init(_) -> clear(mut st)
+        Line(..) -> {}
+    }
+}
+
+fc term_effect(cx: Cx, b: int, mut st: Bits) {
+    if is_zero(st) { return }
+    match cx.f.blocks[b].term {
+        Call(c) -> {
+            fix shares = cx.statics && match c.callee {
+                Func(_) -> true
+                _ -> false
+            }
+            if shares || !harmless(cx.m, cx.f, c.callee, c.args) {
+                clear(mut st)
+            } else {
+                change(cx, c.dest, mut st)
+            }
+        }
+        Drop(_) -> clear(mut st)
+        _ -> {}
+    }
+}
+
+/// Purely computational operations.
+const NUMBERS: [str; 10] = [
+    "bits.",
+    "char.",
+    "count.",
+    "duration.",
+    "float.",
+    "hash.",
+    "int.",
+    "math.",
+    "range.",
+    "size.",
+]
+
+/// Whether a call cannot affect a list or an index of the caller.
+fc harmless(m: Module, f: Func, callee: Callee, args: shared [Operand]): bool {
+    match callee {
+        Intrinsic(n, _) -> {
+            loop g in NUMBERS { if n.starts_with(g) { return true } }
+            match n {
+                "str.len" | "str.eq" | "str.ptr" | "str.block" | "bytes.len" | "bytes.ptr" |
+                        "array.len" | "ptr.offset" | "ptr.within" | "ptr.read" -> true
+                _ -> false
+            }
+        }
+        Func(_) -> {
+            loop a in args.each() {
+                match a {
+                    Const(..) -> {}
+                    Move(_) -> return false
+                    Copy(p) -> {
+                        fix t = m.place_ty(f, p) else { return false }
+                        fix good = match m.ty(t) {
+                            Ptr(x, false) -> is_flat(m, x, true)
+                            _ -> is_flat(m, t, false)
+                        }
+                        if !good { return false }
+                    }
+                }
+            }
+            true
+        }
+        _ -> false
+    }
+}
+
+/// Whether the function names a `static var`, which others can modify too.
+fc names_static(m: Module, f: Func): bool {
+    fix is = fc(p: Place): bool {
+        match p.root {
+            Global(g) -> m.globals[g.n].mutable
+            Local(_) -> false
+        }
+    }
+    loop b in f.blocks {
+        loop s in b.stmts { loop p in stmt_places(s) { if is(p) { return true } } }
+        loop p in term_places(b.term) { if is(p) { return true } }
+    }
+    false
+}
+
+fc is_flat(m: Module, t: TyId, lists: bool): bool {
+    var seen: Set<TyId> = Set()
+    flat(m, t, lists, mut seen)
+}
+
+fc all_flat(m: Module, ts: [TyId], lists: bool, mut seen: Set<TyId>): bool {
+    loop t in ts { if !flat(m, t, lists, mut seen) { return false } }
+    true
+}
+
+/// Whether a value contains no pointer to anything mutable: numbers, strings, and what is built
+/// from them. With `lists`, lists of those as well.
+fc flat(m: Module, t: TyId, lists: bool, mut seen: Set<TyId>): bool {
+    if seen.contains(t) { return true }
+    seen.add(t)
+    match m.ty(t) {
+        Void | Never | Bool | Char | Int(_) | F32 | F64 | Str | Bytes | Duration | Size -> true
+        Tuple(ts) -> all_flat(m, ts.map(fc(t) { t }), lists, mut seen)
+        Opt(a) | Range(a) | Array(a, _) -> flat(m, a, lists, mut seen)
+        Res(a, b) -> all_flat(m, [a, b], lists, mut seen)
+        List(a) | Set(a) -> lists && flat(m, a, lists, mut seen)
+        Map(a, b) -> lists && all_flat(m, [a, b], lists, mut seen)
+        Adt(a) -> all_flat(m, m.adts[a.n].kind.parts(), lists, mut seen)
+        // Pointers, or types that may have one inside: not flat.
+        Shared(_) | Weak(_) | Cell(_) | Ptr(..) | Raw(_) | Box(_) | Fn(..) | FnPtr(..) | CFn(..) |
+                Dyn(_) | Seq(..) -> false
+    }
+}
+
+/// `p` is assigned or loses its value.
+fc change(cx: Cx, p: Place, mut st: Bits) {
+    fix within = is_inside(cx.m, cx.f, p)
+    var calm = false
+    if !within {
+        fix t = cx.m.place_ty(cx.f, p) else TyId(n: -1)
+        calm = t.n >= 0 && is_flat(cx.m, t, false)
+    }
+    fix whole = p.as_local()
+    fix far = has_deref(p.proj)
+    pay(1 + cx.sites.len() / 8)
+    loop (i, s) in cx.sites.enumerate() {
+        if !has(st, i) { continue }
+        var named = false
+        if whole != none {
+            fix at = copied(s.at)
+            named = s.of.root == Root.Local(l: whole) || (at != none && at == whole) ||
+                s.of.proj.each().any(fc(x) { x == Proj.Index(l: whole) })
+        }
+        fix gone = if p.root == s.of.root && !within {
+            overlap(p.proj, s.of.proj) && !reaches_in(p, s)
+        } else {
+            // A local whose address is never taken cannot be reached through another pointer.
+            !calm && (far || has_deref(s.of.proj))
+        }
+        if named || gone { st[i / 64] = st[i / 64] & ~bit(i) }
+    }
+}
+
+/// Whether `p` is an element of the list of `s`, or inside one.
+fc reaches_in(p: Place, s: Site): bool {
+    fix x = p.proj.get(s.of.proj.len()) else { return false }
+    match x {
+        Index(_) | ConstIndex(_) -> true
+        _ -> false
+    }
+}
+
+/// Whether one of two paths from the same root may be a prefix of the other.
+fc overlap(a: Projs, b: Projs): bool {
+    var i = 0
+    loop x in a.each() {
+        fix y = b.get(i) else { break }
+        i += 1
+        match (x, y) {
+            (Field(i), Field(j)) if i != j -> return false
+            _ -> {}
+        }
+    }
+    true
+}
+
+/// Whether `p` is reached through a raw pointer, or is part of the record that implements a
+/// collection in `lib/`.
+fc is_inside(m: Module, f: Func, p: Place): bool {
+    var k = 0
+    loop x in p.proj.each() {
+        fix t = m.place_ty(f, Place(root: p.root, proj: p.proj.first(k))) else TyId(n: -1)
+        k += 1
+        if t.n < 0 { continue }
+        match m.ty(t) {
+            Raw(_) -> return true
+            List(_) | Map(..) | Set(_) -> {
+                match x {
+                    Field(_) -> return true
+                    _ -> {}
+                }
+            }
+            _ -> {}
+        }
+    }
+    false
+}

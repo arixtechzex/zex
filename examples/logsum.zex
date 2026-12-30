@@ -1,0 +1,145 @@
+// Summarizes a web server log (the "common" and "combined" formats):
+//
+//   zex run logsum.zex -- hour < access.log
+//   zex run logsum.zex -- status < access.log
+//
+// It counts requests by hour, status or path, the most frequent first; hours are in
+// order. Lines that are not log entries are counted and reported.
+// The exit code is 1 if there was no entry at all.
+import std.env
+import std.io
+import std.proc
+
+/// 203.0.113.7 - - [22/Dec/2026:19:36:01 +0700] "GET /a.html HTTP/1.1" 200 5120
+type Entry {
+    hour: str
+    path: str
+    status: int where 100..=599
+    size: int where it >= 0
+}
+
+/// The text in `s` between `from` and the next `to`, and the text after that.
+fc between(s: str, from: str, to: str): (str, str)? {
+    fix a = (try s.find(from)) + from.len()
+    fix rest = s.slice(a, s.len())
+    fix b = try rest.find(to)
+    (rest.slice(0, b), rest.slice(b + to.len(), rest.len()))
+}
+
+fc entry(line: str): Entry? {
+    fix (when, after) = try between(line, "[", "] ")
+    fix (asked, tail) = try between(after, "\"", "\" ")
+    fix hour = when.split(":").skip(1).first() else return none
+    fix path = asked.split(" ").skip(1).first() else return none
+    fix numbers = tail.split(" ").take(2).to_list()
+    if numbers.len() < 2 { return none }
+    fix status = numbers[0].to_int() else return none
+    // The size is `-` if the response had no body.
+    fix size = (if numbers[1] == "-" { "0" } else { numbers[1] }).to_int() else return none
+    Entry.check(hour: hour, path: path, status: status, size: size) else return none
+}
+
+type Total {
+    key: str
+    count: int = 0
+    bytes: int = 0
+}
+
+type Key = fc(Entry): str
+
+fc key_of(what: str): Key? {
+    match what {
+        "hour" -> own fc(e: Entry): str { "{e.hour}h" }
+        "status" -> own fc(e: Entry): str { e.status.to_str() }
+        "path" -> own fc(e: Entry): str { e.path.split("?").first() else "" }
+        _ -> none
+    }
+}
+
+/// Adds up the entries that have the same key.
+type Totals {
+    key: Key
+    by_key: {str: Total} = {}
+    others: int = 0
+
+    fc add(mut self, line: str) {
+        fix e = entry(line) else {
+            self.others += 1
+            return
+        }
+        fix key_of_entry = self.key
+        fix key = key_of_entry(e)
+        if key !in self.by_key { self.by_key[key] = Total(key: key) }
+        fix t = mut self.by_key[key]
+        t.count += 1
+        t.bytes = t.bytes.saturating_add(e.size)
+    }
+
+    fc sorted(self, by_name: bool): [Total] {
+        var all = self.by_key.values().to_list()
+        all.sort_by(fc(a, b) {
+            if by_name || a.count == b.count { a.key.compare(b.key) } else { b.count - a.count }
+        })
+        all
+    }
+}
+
+/// `s` with control characters replaced, so that it cannot send commands to the terminal.
+fc plain(s: str): str {
+    s.chars().map(fc(c) { if c < ' ' || c == '\u{7f}' { "?" } else { c.to_str() } }).join("")
+}
+
+fc main() {
+    fix args = env.args()
+    fix what = args.first() else "hour"
+    fix key = key_of(what)
+    if key == none || args.len() > 1 {
+        eprint("usage: logsum [hour | status | path] < access.log")
+        proc.exit(2)
+    }
+    var totals = Totals(key: own key)
+    loop {
+        fix line = io.read_line() else { break }
+        if !line.is_empty() { totals.add(line) }
+    }
+    if totals.others > 0 { eprint("logsum: {totals.others} lines are no entries") }
+    fix all = totals.sorted(what == "hour")
+    fix most = all.each().map(fc(t) { t.count }).max() else {
+        eprint("logsum: there is nothing to sum up")
+        proc.exit(1)
+    }
+    loop t in all.each().take(24) {
+        print("{t.count:>8} {t.bytes / 1024:>9} KiB  {plain(t.key):<16} {"#".repeat(t.count * 30 / most)}")
+    }
+    if all.len() > 24 { print("and {all.len() - 24} more") }
+}
+
+const LINE = r"""
+    10.0.0.7 - - [22/Dec/2026:19:36:01 +0700] "GET /a.html?x=1 HTTP/1.1" 200 5120 "-" "curl/8"
+    """
+
+test "the parts of an entry" {
+    fix e = entry(LINE) else panic("this is an entry")
+    assert_eq(e, Entry(hour: "19", path: "/a.html?x=1", status: 200, size: 5120))
+}
+
+test "lines that are no entries" {
+    loop line in ["", "[", "a [b] \"c\" d", LINE.replace("200", "20"), LINE.replace("5120", "x")] {
+        assert(entry(line) == none, line)
+    }
+}
+
+test "sums, the most frequent first" {
+    fix key = key_of("path") else panic("there is such a key")
+    var t = Totals(key: own key)
+    t.add(LINE.replace("/a.html?x=1", "/b"))
+    t.add(LINE)
+    t.add(LINE.replace("x=1", "y"))
+    t.add("nothing")
+    fix all = t.sorted(false)
+    assert_eq(
+        all,
+        [Total(key: "/a.html", count: 2, bytes: 10_240), Total(key: "/b", count: 1, bytes: 5120)],
+    )
+    assert_eq(t.others, 1)
+}

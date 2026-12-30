@@ -1,0 +1,1213 @@
+// The output directory: where it is, who owns it, and who may use it right now. Ports `stamp_lock`
+// to `good_target`, `claim`, and `own_target` to `clean_once` of zex_build's `lib.rs`, and
+// `no_links` of zex_cli's `native.rs`.
+//
+// Nothing in it is read, linked or run unless zex wrote it there for this user. The rules are
+// documented at `prepare`, `own_target` and `place`; `trust.zex` has those for a single path.
+
+import std.env
+import std.mem
+
+import app.exe
+import app.kept
+import app.names
+import app.names.{Dir}
+import app.options
+import app.options.{Moved, Options, Trouble}
+import app.paths
+import app.sha256
+import app.stamps
+import app.sys
+import app.sys.{File, IoError}
+import app.target
+import app.trust
+import app.trust.{Chmod, Distrust, Unsafe}
+
+/// Marks a directory as made by zex, and tells backup tools that everything in it can be
+/// regenerated (bford.info/cachedir).
+const TAG: str = "Signature: 8a477f597d28d172789f06886806bc55\n# This directory was made by zex and holds only what it builds.\n"
+
+/// How often zex re-examines an output directory that other zex processes keep changing.
+const TRIES: int = 5
+
+/// The error when other zex processes changed an output directory at every attempt.
+fc again(t: str): Trouble {
+    Trouble.Env(what: "other zex removed or locked `{sys.shown(t)}` each of the {TRIES} times zex looked at it; run zex again when they are done")
+}
+
+/// The name of the stamp's copy, or of anything else that exists once per path.
+fc name_of(real: str): str { sha256.hex(sys.raw(real)) }
+
+fc is_link(p: str): bool {
+    fix m = sys.link_metadata(p) else { return false }
+    m.is_link()
+}
+
+/// The first one that is a link, or empty.
+fc first_link(all: [str]): str {
+    loop p in all { if is_link(p) { return p } }
+    ""
+}
+
+// ----------------------------------------------------------------- the lock
+
+/// The lock of the output directory (`options.STAMP_LOCK`), open, or why there is none.
+type LockFile {
+    file: File?
+    /// The directory is gone, or was when the file was to be opened. If this is false and there is
+    /// no file, files cannot be opened for locking here.
+    gone: bool = false
+}
+
+/// If it is a link or not a file, zex stops (E1126) instead of building without it: a link there
+/// would let zex remove what another zex is building. Where files cannot be opened for locking
+/// there is no lock.
+fc stamp_lock(real: str): LockFile ! Trouble {
+    fix p = paths.join(real, options.STAMP_LOCK)
+    try not_odd(p)
+    fix f = trust.lock_file(p) else {
+        try not_odd(p)
+        // The open would have created the file, so not found means the directory did not exist
+        // then, whatever is there now.
+        return LockFile(file: none, gone: err.not_found() || !names.is_there(real))
+    }
+    LockFile(file: own f)
+}
+
+fc not_odd(p: str) ! Trouble {
+    fix m = sys.link_metadata(p) else { return }
+    if m.is_file() { return }
+    fix is = if m.is_link() { "a link" } else { "not a file" }
+    fail Trouble.Refused(
+        code: "E1126",
+        what: "`{sys.shown(p)}` is {is}, and zex does not build there without its lock",
+        help: "remove `{sys.shown(p)}`; zex makes the file again",
+    )
+}
+
+/// Whether the open file `f` is still the lock of `real`, i.e. the same device and inode.
+/// `zex clean` removes it, and a zex that waited on the old file would hold a lock nobody else
+/// sees.
+fc is_lock_of(f: File, real: str): bool {
+    fix a = f.metadata() else { return false }
+    fix b = sys.link_metadata(paths.join(real, options.STAMP_LOCK)) else { return false }
+    a.dev == b.dev && a.ino == b.ino
+}
+
+/// How long a zex that has to remove zex's files in an output directory waits for the others that
+/// build there.
+const WAIT_FOR_BUILDS: int = 60_000_000_000
+/// Between two attempts.
+const PAUSE: int = 50_000_000
+
+/// A zex waiting for the lock of an output directory. If the lock is still taken at the second
+/// attempt, 50 ms after the first, a line says so and why that can happen. Other zex processes hold
+/// it briefly to check the stamp (`good_target`), and that isn't worth a line. After
+/// `WAIT_FOR_BUILDS` it is an error with the same text.
+type Waiting {
+    real: str
+    /// As measured by `sys.clock`.
+    end: int
+    times: int = 0
+
+    /// Restarts the minute, because this zex did some work itself in the meantime.
+    fc anew(mut self) { self.end = sys.clock() + WAIT_FOR_BUILDS }
+
+    fc wait(mut self) ! Trouble {
+        fix lock = sys.shown(paths.join(self.real, options.STAMP_LOCK))
+        fix why = "another zex on this `target/` (a build, a test or `zex clean`), or a test that runs zex on it with another `ZEX_HOME`"
+        if sys.clock() >= self.end {
+            fail Trouble.Env(what: "another zex has held `{lock}` for a minute: {why}; give each its own `ZEX_TARGET_DIR`")
+        }
+        self.times += 1
+        if self.times == 2 { eprint("zex waits: another zex holds `{lock}`: {why}") }
+        sys.sleep(PAUSE)
+    }
+}
+
+fc waiting(real: str): Waiting { Waiting(real: real, end: sys.clock() + WAIT_FOR_BUILDS) }
+
+/// The result of asking for a lock without waiting.
+type Asked: Copy, Eq {
+    | Held
+    /// Another zex holds it.
+    | Busy
+    /// No file locks here.
+    | NoLocks
+}
+
+fc ask(f: File, for_all: bool): Asked {
+    fix got = f.try_lock(for_all) else { return Asked.NoLocks }
+    if got { Asked.Held } else { Asked.Busy }
+}
+
+/// The result of taking the lock of an output directory.
+type Taken {
+    /// Held as long as this exists; `none` where files have no locks.
+    file: File?
+    /// Whether this zex had to wait for it.
+    waited: bool = false
+    /// The locked file is no longer the directory's lock, or the directory is gone (`zex clean`
+    /// removed it in the meantime), so everything checked before has to be checked again.
+    again: bool = false
+    /// Another zex holds it, and we were not supposed to wait.
+    busy: bool = false
+}
+
+/// Takes the lock of the output directory `real`, shared (`for_all`) or exclusive, and checks that
+/// the locked file is still that lock. Every zex holds it shared while it builds (`own_target`), so
+/// nothing in use is removed, even with two `ZEX_HOME`s on one `target/`. Without `wait`, returns
+/// at once if another zex holds it.
+fc take(real: str, for_all: bool, wait: bool): Taken ! Trouble {
+    fix (file, gone) = split(try stamp_lock(real))
+    if gone { return Taken(file: none, again: true) }
+    fix f = own file else { return Taken(file: none) }
+    var w = waiting(real)
+    loop {
+        match ask(f, for_all) {
+            Held -> {
+                if !is_lock_of(f, real) { return Taken(file: none, again: true) }
+                return Taken(file: own f, waited: w.times > 0)
+            }
+            NoLocks -> { return Taken(file: none) }
+            Busy -> {
+                if !wait { return Taken(file: none, busy: true) }
+                try w.wait()
+            }
+        }
+    }
+}
+
+fc split(own l: LockFile): (File?, bool) {
+    var it = own l
+    fix f = mem.take(mut it.file)
+    (own f, it.gone)
+}
+
+/// The result of `good_target`.
+type Good {
+    /// The directory's contents stay as they are while this is held; `none` where files have no
+    /// locks.
+    held: File?
+    /// Whether what is there may be reused. False if zex cleaned the directory and wrote a stamp
+    /// that still isn't good, for example on a file system that reports other modes than zex
+    /// sets.
+    reuse: bool = false
+    /// The directory or the path to it has changed: everything has to be checked again.
+    again: bool = false
+}
+
+/// Holds the lock of the output directory shared, with a matching stamp (`Way.same`). If the stamp
+/// doesn't match, `Way.clean` removes what is there and writes a new one, under the exclusive lock.
+/// The decision is always based on the stamp as read **under a lock** (where files have locks). A
+/// zex waiting to clean may never get the exclusive lock while others build, since they hold it
+/// shared one after another; this way it notices when one of them has cleaned, and builds along
+/// with them. The shared lock is released before asking for the exclusive one, otherwise two zex
+/// processes holding it shared would wait for each other.
+///
+/// `Way.look` says whether the path to the directory is unchanged, or why nothing may be done
+/// there. It is asked under the lock after a wait.
+fc good_target(way: Way): Good ! Trouble {
+    var w = waiting(way.real)
+    var cleaned = 0
+    // After a clean, the stamp isn't good even under the same lock.
+    var unkept = false
+    loop {
+        fix (file, gone) = split(try stamp_lock(way.real))
+        if gone { return Good(held: none, again: true) }
+        fix f = own file else { return try without_lock(way, w.times > 0) }
+        fix first = ask(f, true)
+        // Another zex is cleaning; check what it leaves then.
+        if first == Asked.Busy {
+            try w.wait()
+            continue
+        }
+        // Exclusive locks may still work.
+        fix shares = first == Asked.Held
+        if shares {
+            if !(try right(way, f, w.times > 0)) { return Good(held: none, again: true) }
+            if way.same() { return Good(held: own f, reuse: true) }
+            if unkept { return Good(held: own f) }
+            f.unlock() else { return Good(held: none, again: true) }
+        }
+        fix second = ask(f, false)
+        if second == Asked.NoLocks { return try without_lock(way, w.times > 0) }
+        if second == Asked.Busy {
+            try w.wait()
+            continue
+        }
+        if !(try right(way, f, w.times > 0)) { return Good(held: none, again: true) }
+        // Another zex may have cleaned since the check above.
+        if !way.same() {
+            // Zex processes with different `ZEX_HOME`s that take turns cleaning.
+            if cleaned == TRIES { fail again(way.real) }
+            cleaned += 1
+            try way.clean()
+            unkept = !way.same()
+            w.anew()
+        }
+        if !shares { return Good(held: none, reuse: !unkept) }
+        // Released here and then held shared, checking the stamp once more.
+    }
+}
+
+/// Whether the lock that `f` now holds, and the path to it, are the right ones.
+fc right(way: Way, f: File, waited: bool): bool ! Trouble {
+    if !is_lock_of(f, way.real) { return false }
+    if waited { try way.look() } else { true }
+}
+
+/// No locks here: go on without one.
+fc without_lock(way: Way, waited: bool): Good ! Trouble {
+    if waited && !(try way.look()) { return Good(held: none, again: true) }
+    if way.same() { return Good(held: none, reuse: true) }
+    try way.clean()
+    Good(held: none, reuse: way.same())
+}
+
+// ------------------------------------------------------ the way to the directory
+
+/// The output directory of a build that keeps a copy of its stamp in `ZEX_HOME/targets`, as it was
+/// when first checked.
+type Way {
+    t: str
+    /// Its real path.
+    real: str
+    home: str
+    /// The directories zex creates there (`Options.levels`).
+    levels: [str]
+    /// The first link on the path to them, or empty.
+    link: str
+    /// The copy of its stamp.
+    copy: str
+
+    /// Whether zex wrote this stamp for this user and this very directory.
+    fc same(self): bool {
+        fix here = trust.read_trusted(paths.join(self.real, options.STAMP)) else { return false }
+        fix b = trust.read_trusted(self.copy) else { return false }
+        fix c = stamps.read_copy(b) else { return false }
+        fix id = stamps.dir_id(self.real) else { return false }
+        here == c.stamp && c.at == sys.raw(self.real) && c.id == id
+    }
+
+    /// Whether the path is unchanged.
+    fc look(self): bool ! Trouble {
+        try closed_above(self.t, self.home)
+        try only_mine(self.levels, self.copy)
+        if link_to(self.t, self.levels) != self.link { return false }
+        fix now = sys.canonicalize(self.t) else { return false }
+        now == self.real
+    }
+
+    /// Removes zex's files there, by name (`forget`), and writes a stamp and its copy.
+    fc clean(self) ! Trouble {
+        if self.link != "" { fail linked(self.link, self.t) }
+        try forget(self.real)
+        fix new = fresh_stamp()
+        fix stamp = paths.join(self.real, options.STAMP)
+        trust.put(stamp, new) else { fail options.io_err("write", stamp, err) }
+        fix id = stamps.dir_id(self.real) else { return }
+        trust.put(self.copy, stamps.stamp_copy(new, id, self.real)) else {
+            fail options.io_err("write", self.copy, err)
+        }
+        // Only a fraction of the new ones pays for going through all of them.
+        if self.copy.ends_with("0") { stamps.trim_targets(paths.parent(self.copy) else "") }
+    }
+}
+
+/// 32 random bytes.
+fc fresh_stamp(): bytes {
+    fix r = trust.random()
+    var out: [u8] = []
+    loop b in r { out.push(b) }
+    sys.of_list(own out)
+}
+
+/// The first link on the path to zex's files in `t`: a directory named on the path to `t`, then `t`
+/// itself, then one of those inside it. Empty if there is none.
+fc link_to(t: str, levels: [str]): str {
+    fix up = first_link(above(t))
+    if up != "" { up } else { first_link(levels) }
+}
+
+/// The directories the user named on the path to the output directory `t`, outermost first: each
+/// part of a path relative to the current directory, or of one below it. A package can ship
+/// `sub -> ../other`, and `zex build sub` would then write to where that leads. The parts of
+/// `ZEX_TARGET_DIR` are the user's own choice, and directories above the current one are not
+/// checked (on macOS `/tmp` is a link).
+fc above(t: str): [str] {
+    if kept.set("ZEX_TARGET_DIR") != none { return [] }
+    fix whole = paths.is_absolute(t)
+    fix here = if whole { env.cwd() else { return [] } } else { "" }
+    var all: [str] = []
+    fix up = paths.ancestors(t)
+    loop i in 1..up.len() {
+        fix a = up[i]
+        if a == "" { continue }
+        if whole && (paths.same(a, here) || !paths.starts_with(a, here)) { continue }
+        all.push(a)
+    }
+    all.reverse()
+    all
+}
+
+/// The error for a link at `at`, on the path from the output directory `t` to zex's files, if the
+/// stamp doesn't match (E1123).
+fc linked(at: str, t: str): Trouble {
+    // Never name the link's target, since zex didn't create that.
+    fix help = if paths.starts_with(t, at) {
+        "remove the link `{sys.shown(at)}`, or set `ZEX_TARGET_DIR` to an empty directory of your own"
+    } else {
+        "remove the link `{sys.shown(at)}`; zex makes the directory again"
+    }
+    Trouble.Refused(
+        code: "E1123",
+        what: "`{sys.shown(at)}` is a link to `{sys.shown(leads_to(at))}`, and zex of this user did not make what is there",
+        help: help,
+    )
+}
+
+fc leads_to(link: str): str { sys.canonicalize(link) else { sys.read_link(link) else "" } }
+
+/// The first level above the output directory `t` that makes the path to it unsafe
+/// (`trust.chain`: by `lstat`, from `/` down, checking owners of links and of entries in sticky
+/// directories). Whoever can write there could swap `target/` for another directory, even between
+/// zex's check and its use. `t` itself and the directories zex uses in it are checked with the
+/// levels of the build (`only_mine`). Known limit: zex works with paths, not with a directory it
+/// holds open.
+fc open_above(t: str): Unsafe? {
+    fix real = sys.canonicalize(t) else ""
+    loop u in trust.chain(t) { if real == "" || !paths.same(u.at, real) { return u } }
+    none
+}
+
+/// Fails if there is one (`open_above`). Whoever can swap `target/` may already have done so, so
+/// the stamp is forgotten too.
+fc closed_above(t: str, home: str) ! Trouble {
+    fix u = open_above(t) else { return }
+    forget_copy(home, t)
+    fail open_above_error(t, u.at, u.why)
+}
+
+/// The error for a directory above the output directory `t` that others can write to or that
+/// another user owns (E1125).
+fc open_above_error(t: str, up: str, why: Distrust): Trouble {
+    fix shown = sys.shown(up)
+    fix help = match why {
+        // Its owner can point it elsewhere at any time, even in `/tmp` and even while zex writes
+        // there.
+        Owner(_) -> if is_link(up) {
+            "use a path without the link `{shown}` (in `ZEX_TARGET_DIR` too): its owner can make it lead elsewhere at any time"
+        } else {
+            // What it is, followed by the most common case as an
+            // example.
+            "a directory above target/ belongs to another user (for example root in a container building a project of another user): build as the user who owns `{shown}`, or set `ZEX_TARGET_DIR` to a directory of your own"
+        }
+        _ -> {
+            fix (shut, sticky) = (trust.chmod(Chmod.Others, [up]), trust.chmod(Chmod.Sticky, [up]))
+            "{shut} makes it usable, or {sticky} so that others cannot rename what is yours there, or set `ZEX_TARGET_DIR` to a directory in a place that only you can write"
+        }
+    }
+    Trouble.Refused(
+        code: "E1125",
+        what: "zex neither builds nor removes anything in `{sys.shown(t)}`: `{shown}` above it: {why.message()}",
+        help: help,
+    )
+}
+
+/// Fails for the first of the directories zex creates for a build that another user owns or
+/// others can write to (E1125). A link there belongs to the user, so its target is checked.
+/// Others could have put anything there, including earlier while the modes were wrong, so the
+/// copy of the stamp is removed: once the modes are right, the contents are deleted and
+/// rebuilt.
+fc only_mine(levels: [str], copy: str) ! Trouble {
+    loop p in levels {
+        fix m = sys.metadata(p) else { continue }
+        fix why = trust.judge(m, true, trust.is_me)
+        if why == none || !why.is_security() { continue }
+        if copy != "" { sys.remove(copy) else {} }
+        fail options.open_to_others(p, why)
+    }
+}
+
+/// Removes the copy of the stamp of directory `t` in `ZEX_HOME/targets`.
+fc forget_copy(home: str, t: str) {
+    fix real = sys.canonicalize(t) else { return }
+    fix d = kept.kept_dir(home, "targets") else { return }
+    sys.remove(paths.join(d, name_of(real))) else {}
+}
+
+// ------------------------------------------------------- the output directory
+
+/// Whether the output directory was created or already exists.
+type Claimed: Copy, Eq {
+    | There
+    /// A level that was created is gone: a `zex clean` removed `target/` in the meantime. Check
+    /// again.
+    | Gone
+}
+
+/// Creates the output directory `dir`, which did not exist. First creates what is missing above it,
+/// then checks every directory above it (`closed_above`) now that they all exist: one may have
+/// existed already and be reached by `..` (`a/new/../open/target`), or another user may just have
+/// created it in a sticky directory. Then creates `dir` itself. `CACHEDIR.TAG` is written last, and
+/// only into a directory that zex just created and checked (`lstat`: a directory of this user, not
+/// a link), below directories nobody else can change, so a link put in its place cannot redirect
+/// it.
+///
+/// Only a level that existed and is now gone counts as removed by another zex. Any other cause is
+/// reported as it is.
+fc claim(dir: str, home: str): Claimed ! Trouble {
+    fix up = paths.parent(dir) else ""
+    if up != "" {
+        trust.make_levels(up, trust.DIR_MODE) else {
+            if err.not_found() { return Claimed.Gone }
+            fail options.io_err("create", up, err)
+        }
+    }
+    try closed_above(dir, home)
+    var made = true
+    trust.make_dir(dir, trust.DIR_MODE) else {
+        if err.not_found() { return Claimed.Gone }
+        if !err.exists() { fail options.io_err("create", dir, err) }
+        // Another zex created it in the meantime; it gets checked like any existing one.
+        made = false
+    }
+    fix m = sys.link_metadata(dir) else {
+        if err.not_found() { return Claimed.Gone }
+        fail options.io_err("find", dir, err)
+    }
+    if made && trust.judge(m, true, trust.is_me) == none {
+        // A hint for backup tools, written without the lock. A concurrent `zex clean`
+        // that removes `target/` may take it away, and nothing zex reads depends on
+        // it.
+        trust.put(paths.join(dir, options.TAG_FILE), TAG.to_bytes()) else {}
+    }
+    Claimed.There
+}
+
+/// An output directory this process holds the lock of, and whether its contents may be
+/// reused.
+type Done: Copy {
+    real: str
+    reuse: bool
+}
+
+@thread_local static var DONE: [Done] = []
+/// Locks held until this zex ends. Another one with a different stamp waits before removing what
+/// this one builds (`good_target`).
+@thread_local static var HELD: [File] = []
+
+fc hold(own f: File) {
+    // SAFETY: only this function touches the list
+    unsafe { HELD.push(own f) }
+}
+
+fc done(real: str, reuse: bool): Reuse {
+    // SAFETY: only this function and `known` touch the list
+    unsafe { DONE.push(Done(real: real, reuse: reuse)) }
+    if reuse { Reuse.Yes } else { Reuse.No }
+}
+
+fc known(real: str): Reuse {
+    // SAFETY: only this function and `done` touch the list
+    unsafe { known_in(DONE, real) }
+}
+
+fc known_in(all: [Done], real: str): Reuse {
+    loop d in all { if d.real == real { return if d.reuse { Reuse.Yes } else { Reuse.No } } }
+    Reuse.Again
+}
+
+/// Whether the contents of the output directory may be reused, or everything has to be checked
+/// again.
+type Reuse: Copy, Eq {
+    | Yes
+    | No
+    | Again
+}
+
+/// Makes sure nothing in the output directory is read unless zex wrote it there for this
+/// user. A project can come with its own `target/` (in a tarball, or in a repository that
+/// contains one), and its objects would be linked if their names matched; the names are the
+/// same on every machine. So the directory has a stamp of 32 random bytes, and
+/// `ZEX_HOME/targets` has a copy, named by a hash of the directory's real path. If one is
+/// missing or they differ, zex's files in the directories it reads from are removed, by name
+/// and nothing else (`forget`), and a new stamp is written. Whoever ships a `target/`
+/// doesn't know the stamp of the machine that builds it.
+///
+/// zex never removes anything through a link, and never because of what a directory contains
+/// (a `CACHEDIR.TAG` can be shipped as well). If `target`, a directory on the path to zex's
+/// files, or one the user named on the path to `target` (`above`) is a link and the stamp
+/// doesn't match, that is an error, and nothing is removed or written. A link the user made
+/// to a directory with their stamp is fine.
+///
+/// If another user owns one of the directories on the path, or others can write to it, that
+/// is an error (E1125) and the copy of the stamp is removed: not only this user could write
+/// there, so the contents are deleted and rebuilt once the modes are right. zex never
+/// changes the modes. The sticky bit doesn't help here, since others could still add new
+/// files.
+///
+/// Returns whether the contents of the output directory may be reused. They may not if
+/// `ZEX_HOME` cannot hold the copy of the stamp.
+pub fc own_target(o: Options): bool ! Trouble {
+    // If another zex held the exclusive lock, or `zex clean` removed the directory in the meantime,
+    // everything is checked again.
+    loop _ in 0..TRIES {
+        match try own_target_once(o) {
+            Yes -> { return true }
+            No -> { return false }
+            Again -> {}
+        }
+    }
+    fail again(o.cache_dir)
+}
+
+fc own_target_once(o: Options): Reuse ! Trouble {
+    fix t = o.cache_dir
+    fix levels = o.levels()
+    try closed_above(t, o.home)
+    fix up = first_link(above(t))
+    // Only a directory that does not exist is created. Nothing is written into an existing one
+    // before its owner is known, nor through a link on the path to it.
+    if !names.is_there(t) {
+        if up != "" { fail linked(up, t) }
+        // Checked again once the missing levels above exist. If a concurrent `zex clean` saw
+        // the new directory and removed it (seen with two cleans and two runs), it is created
+        // again.
+        if try claim(t, o.home) == Claimed.Gone { return Reuse.Again }
+    }
+    fix link = if up != "" { up } else { first_link(levels) }
+    fix real = sys.canonicalize(t) else {
+        if link != "" { fail linked(link, t) }
+        // Removed in the meantime by `zex clean`: create it again.
+        if err.not_found() { return Reuse.Again }
+        fail options.io_err("find", t, err)
+    }
+    // A temporary cache is new and never reused, so it has no copy of its stamp. That way its
+    // exclusive lock is never requested against the one this zex already holds on it (`hold_temp`),
+    // which would make it wait on itself for a minute.
+    fix targets = if o.is_temp() { "" } else { kept.kept_dir(o.home, "targets") else "" }
+    fix copy = if targets == "" { "" } else { paths.join(targets, name_of(real)) }
+    try only_mine(levels, copy)
+    fix before = known(real)
+    if before != Reuse.Again { return before }
+    if copy == "" {
+        if link != "" { fail linked(link, t) }
+        var got = try take(real, true, true)
+        // After a wait, check what the other zex did.
+        if got.again || got.waited { return Reuse.Again }
+        fix f = mem.take(mut got.file)
+        if f != none { hold(own f) }
+        return done(real, false)
+    }
+    fix way = Way(t: t, real: real, home: o.home, levels: own levels, link: link, copy: copy)
+    // Read without the lock, because not even the lock is created where a link leads. If another
+    // zex is cleaning there through the real path, this is an error that the next run won't have.
+    if link != "" && !way.same() { fail linked(link, t) }
+    var good = try good_target(way)
+    if good.again { return Reuse.Again }
+    fix f = mem.take(mut good.held)
+    if f != none { hold(own f) }
+    done(real, good.reuse)
+}
+
+// ------------------------------------------------------------ where zex builds
+
+/// Everything done before a build reads or writes in its output directory: chooses it (`place`),
+/// validates its contents if it exists (`own_target`), and looks for links that came with a project
+/// (`no_links`). Returns whether its contents may be reused.
+///
+/// If this fails, a temporary cache it created is removed again. Afterwards the caller has to
+/// remove it if the build produces no program (`exe.drop_temp`).
+pub fc prepare(mut o: Options): bool ! Trouble {
+    try place(mut o)
+    looked_at(o) else {
+        exe.drop_temp(o)
+        fail err
+    }
+}
+
+fc looked_at(o: Options): bool ! Trouble {
+    // If it doesn't exist yet, it is only created once there is something to build.
+    fix reuse = if names.is_there(o.cache_dir) { try own_target(o) } else { true }
+    try no_links(o)
+    reuse
+}
+
+/// Chooses where zex builds and keeps reusable files for `o` (`Options.cache_dir`), before anything
+/// is read:
+///
+///  - `target/` (`target_dir`), if the path to it is safe (`trust.chain`) and so is each existing
+///    directory that zex uses in it;
+///  - else `ZEX_HOME/cache/<key>`, keyed by the real path of `target/` and the device and inode of
+///    its parent directory; it records that path (`options.PROJECT`), and a note mentions it once,
+///    when it is created;
+///  - else, if `ZEX_HOME` cannot be used either, a new temporary directory only the user can
+///    access, with nothing reused, removed once the program is no longer needed (`Exe.done`);
+///  - E1125 only if not even that can be created.
+///
+/// In all but the first case nothing is read or run from `target/`, since whoever can write there
+/// could have put anything in it. The copy of its stamp is removed, so once it is safe again its
+/// contents are deleted and rebuilt. The executable is only copied there if every level that makes
+/// it unsafe is the user's own and open only to their group (`Moved.copy`). That is what
+/// `umask 002` produces, so in that case the note is short and says how to get rid of it, and it is
+/// the only note even if `ZEX_HOME` is unusable for the same reason.
+pub fc place(mut o: Options) ! Trouble {
+    o.cache_dir = o.target_dir
+    o.moved = none
+    // Nothing is created before this check. It walks missing levels by name, so it
+    // also sees a level that the path only reaches once it exists
+    // (`new/../shared/t`), and what is missing is only created where that is safe
+    // (`claim`).
+    fix bad = unsafe_levels(o)
+    if bad.is_empty() { return }
+    fix first = bad[0]
+    fix copy = !bad.each().any(fc(u) { !u.group_only_mine() })
+    fix home_bad: [Unsafe] = if copy && paths.is_absolute(o.home) {
+        trust.chain(o.home)
+    } else {
+        []
+    }
+    fix both = !home_bad.is_empty() && !home_bad.each().any(fc(u) { !u.group_only_mine() })
+    // The note below covers it.
+    if both { kept.do_not_warn() }
+    forget_copy(o.home, o.target_dir)
+    fix levels = bad.map(fc(u) { u.at })
+    fix why = first.why.of(first.at)
+    fix target = trust.name(o.target_dir)
+    var racing = false
+    fix found = home_cache(o.home, o.target_dir) else {
+        racing = err == NoCache.Racing
+        Cache(dir: "", new: false)
+    }
+    if found.dir != "" {
+        fix at = trust.name(found.dir)
+        if found.new && copy {
+            fix ends = trust.chmod(Chmod.Group, levels)
+            eprint("note: zex builds in `{at}`, not in `{target}`: {why}, which is usual with umask 002; `zex build` still puts the program in `{target}` (said once for this project)\n  = help: {ends} ends this; if somebody else is in that group, run programs with `zex run`")
+        } else if found.new {
+            eprint("note: zex builds in `{at}`, not in `{target}`: {why}; programs stay there: set `ZEX_TARGET_DIR` to a directory of your own to have them elsewhere (said once for this project)")
+        }
+        o.cache_dir = found.dir
+        o.moved = Moved(at: first.at, why: why, levels: own levels, copy: copy, temp: false)
+        return
+    }
+    fix temp = new_temp() else { fail options.open_to_others(first.at, first.why) }
+    sweep_temps(paths.parent(temp) else "", temp)
+    fix at = trust.name(temp)
+    if both {
+        var all = levels.clone()
+        loop u in home_bad { all.push(u.at) }
+        fix ends = trust.chmod(Chmod.Group, in_order(own all))
+        eprint("note: zex keeps nothing between builds: {why}, which is usual with umask 002; `zex build` still puts the program in `{target}`\n  = help: {ends} ends this; if somebody else is in that group, run programs with `zex run`")
+    } else if racing {
+        eprint("note: zex builds in a new temporary directory `{at}`: `{target}` cannot be used ({why}), and another zex is making this project's cache in `ZEX_HOME` just now; nothing of this build is kept")
+    } else {
+        eprint("note: zex builds in a new temporary directory `{at}`: neither `{target}` ({why}) nor `ZEX_HOME` can be used, so nothing is kept between builds")
+    }
+    o.cache_dir = temp
+    o.moved = Moved(at: first.at, why: why, levels: own levels, copy: copy, temp: true)
+}
+
+/// Paths ordered component by component, like Rust sorts them, without duplicates.
+fc in_order(own all: [str]): [str] {
+    var them = own all
+    // `/` sorts before every other byte a name can contain.
+    them.sort_by(fc(a, b) { a.replace("/", "\0").compare(b.replace("/", "\0")) })
+    var out: [str] = []
+    loop p in them { if out.is_empty() || out[out.len() - 1] != p { out.push(p) } }
+    out
+}
+
+/// What makes `target/` of `o` unsafe (`place`): the levels of its path (`trust.chain`), and each
+/// existing directory in it that zex uses or removes from (`Options.levels`, and those of every
+/// machine and profile as in `judge_levels`) that is another user's or open to others. Links there
+/// are handled by `own_target`.
+fc unsafe_levels(o: Options): [Unsafe] {
+    fix t = o.cache_dir
+    var bad = trust.chain(t)
+    var all = o.levels()
+    loop n in target.NAMES { all.push(paths.join(t, n)) }
+    loop p in profiles(t) { all.push(p) }
+    loop p in in_order(own all) {
+        if p == t { continue }
+        fix m = sys.link_metadata(p) else { continue }
+        if m.is_link() { continue }
+        fix why = trust.judge(m, true, trust.is_me)
+        if why != none && why.is_security() { bad.push(Unsafe(at: p, why: why, owner: m.uid)) }
+    }
+    bad
+}
+
+/// A project from someone else can come with a `target/` whose links lead to files of whoever
+/// builds it, and those would be overwritten. A link at `target` itself is how people put it on
+/// another disk, and `own_target` accepts it if the stamp in it is theirs. The error has no
+/// code.
+pub fc no_links(o: Options) ! Trouble {
+    if kept.set("ZEX_TARGET_DIR") != none { return }
+    fix t = o.cache_dir
+    fix gen = o.gen_dir()
+    var all: [str] = []
+    loop d in paths.ancestors(gen) {
+        if paths.same(d, t) { break }
+        all.push(d)
+    }
+    loop p in [o.objects(), o.pgo_dir(), o.lock()] { all.push(p) }
+    fix there: [str] = sys.list(gen) else []
+    loop f in there { all.push(paths.join(gen, f)) }
+    all.push(paths.join(t, options.TAG_FILE))
+    fix p = first_link(all)
+    if p == "" { return }
+    fail Trouble.Refused(
+        code: "",
+        what: "`{trust.name(p)}` is a link that zex did not make",
+        help: "remove it; `ZEX_TARGET_DIR` gives another place for what is built",
+    )
+}
+
+// --------------------------------------------------------- `ZEX_HOME/cache`
+
+/// Identifies the cache in `ZEX_HOME` for an output directory.
+type Key {
+    name: str
+    /// The contents of its `options.PROJECT` file.
+    record: bytes
+}
+
+/// The name of the directory in `ZEX_HOME/cache` for the output directory `t`, and the
+/// contents of its `options.PROJECT` file: the real path of `t` (of its nearest existing
+/// parent, plus the rest as written) and that parent's device and inode. So a project that
+/// was moved or renamed, or another one in the same place, gets a different cache, as does
+/// another machine sharing the `ZEX_HOME`. Below the nearest existing level names are taken
+/// literally, including `..`, the way zex creates them (directories, not links):
+/// `new/../open/t` is `open/t`. A `t` ending in `..` is resolved in place. `none` if it has
+/// no last name.
+fc cache_key(t: str): Key? {
+    fix abs = paths.absolute(t) else { return none }
+    var parts = paths.components(abs)
+    fix last = parts.pop() else { return none }
+    if last == ".." {
+        fix it = sys.canonicalize(abs) else { return none }
+        if paths.file_name(it) == none { return none }
+        return cache_key(it)
+    }
+    if !paths.is_name(last) { return none }
+    var path = ""
+    var k = parts.len()
+    loop k > 0 {
+        path = sys.canonicalize(joined(parts, k)) else ""
+        if path != "" { break }
+        k -= 1
+    }
+    if path == "" { return none }
+    loop i in k..parts.len() {
+        fix c = parts[i]
+        if c == ".." {
+            path = paths.parent(path) else path
+        } else if paths.is_name(c) {
+            path = paths.join(path, c)
+        }
+    }
+    // Of the nearest existing level: the real one, or one above it after a `..`.
+    var id = ""
+    loop d in paths.ancestors(path) {
+        id = stamps.dir_id(d) else ""
+        if id != "" { break }
+    }
+    if id == "" { return none }
+    fix record = sys.joined([escaped(sys.raw(paths.join(path, last))), "\n{id}\n".to_bytes()])
+    Key(name: sha256.hex(record), record: record)
+}
+
+/// The first `k` components of a path.
+fc joined(parts: [str], k: int): str {
+    var p = ""
+    loop i in 0..k { p = paths.join(p, parts[i]) }
+    p
+}
+
+/// A path's bytes as the first line of an `options.PROJECT` file: `\` and all control bytes, most
+/// importantly newlines, are written as `\xHH`, so that the line is the whole path. `unescaped`
+/// reverses this.
+fc escaped(b: bytes): bytes {
+    var out: [u8] = []
+    loop i in 0..b.len() {
+        fix c = b[i]
+        if c == 92 || c < 32 || c == 127 {
+            out.push(92)
+            out.push(120)
+            out.push(digit(c.to_int() / 16))
+            out.push(digit(c.to_int() % 16))
+        } else {
+            out.push(c)
+        }
+    }
+    sys.of_list(own out)
+}
+
+fc digit(n: int): u8 { (if n < 10 { 48 + n } else { 87 + n }).to_u8() }
+
+fc of_digit(c: int): int {
+    match c {
+        48..=57 -> c - 48
+        65..=70 -> c - 55
+        97..=102 -> c - 87
+        _ -> -1
+    }
+}
+
+/// The bytes that `escaped` turned into `e`, or `none` if `e` is not valid.
+fc unescaped(e: bytes): bytes? {
+    var out: [u8] = []
+    var i = 0
+    loop i < e.len() {
+        fix c = e[i]
+        if c == 92 {
+            if i + 3 >= e.len() || e[i + 1] != 120 { return none }
+            fix (a, b) = (of_digit(e[i + 2].to_int()), of_digit(e[i + 3].to_int()))
+            if a < 0 || b < 0 { return none }
+            out.push((a * 16 + b).to_u8())
+            i += 4
+        } else {
+            if c < 32 || c == 127 { return none }
+            out.push(c)
+            i += 1
+        }
+    }
+    sys.of_list(own out)
+}
+
+/// Why a project has no cache in `ZEX_HOME` (`home_cache`).
+type NoCache: Error, Copy, Eq {
+    /// `ZEX_HOME` cannot be used, or zex did not create the directory there for this project.
+    | Unusable
+    /// Another zex created the directory between the check and the `mkdir`.
+    | Racing
+
+    pub fc message(self): str { "no cache" }
+}
+
+type Cache: Copy {
+    dir: str
+    /// It was just created.
+    new: bool
+}
+
+/// The directory in `ZEX_HOME/cache` for the output directory `t`, created if missing, with its
+/// `options.PROJECT` file. `ZEX_HOME/cache` gets a `CACHEDIR.TAG`. Fails if `ZEX_HOME` cannot be
+/// used (`kept.kept_dir`) or zex did not create the directory for `t`.
+fc home_cache(home: str, t: str): Cache ! NoCache {
+    fix cache = kept.kept_dir(home, "cache") else { fail NoCache.Unusable }
+    fix tag = paths.join(cache, options.TAG_FILE)
+    fix now = trust.read_trusted(tag) else "".to_bytes()
+    if now != TAG.to_bytes() { trust.put(tag, TAG.to_bytes()) else {} }
+    fix key = cache_key(t) else { fail NoCache.Unusable }
+    fix dir = paths.join(cache, key.name)
+    fix project = paths.join(dir, options.PROJECT)
+    if !names.is_there(dir) {
+        trust.new_own_dir(dir) else {
+            // Don't use what another zex has only half created.
+            fail if err.exists() { NoCache.Racing } else { NoCache.Unusable }
+        }
+        trust.put(project, key.record) else { fail NoCache.Unusable }
+        trim_caches(cache)
+        return Cache(dir: dir, new: true)
+    }
+    if trust.trusted_dir(dir) != none { fail NoCache.Unusable }
+    fix r = trust.read_trusted(project) else {
+        if !err.not_found() { fail NoCache.Unusable }
+        // A zex was stopped before it could write it.
+        trust.put(project, key.record) else { fail NoCache.Unusable }
+        return Cache(dir: dir, new: false)
+    }
+    if r != key.record { fail NoCache.Unusable }
+    Cache(dir: dir, new: false)
+}
+
+/// Removes the directories in `ZEX_HOME/cache` (`cache`) whose project was moved, renamed or
+/// deleted: the place named in their `options.PROJECT` file now has a different key, and the
+/// directory that contained `target/` no longer exists on this machine. A project recreated in the
+/// same place therefore keeps its old cache, and sharing a `ZEX_HOME` between machines is not
+/// supported for the cache. One locked by another zex is skipped without waiting. Only removes
+/// zex's own names (`remove_cache`). Runs whenever a cache directory is created.
+fc trim_caches(cache: str) {
+    fix all = sys.list(cache) else { return }
+    loop name in all {
+        if !stamps.is_hash(name) { continue }
+        fix dir = paths.join(cache, name)
+        fix record = trust.read_trusted(paths.join(dir, options.PROJECT)) else { continue }
+        var n = 0
+        loop n < record.len() && record[n] != 10 { n += 1 }
+        if n == record.len() { continue }
+        fix t = sys.path_of(unescaped(record.slice(0, n)) else { continue })
+        if !is_gone(paths.parent(t) else { continue }) { continue }
+        fix key = cache_key(t)
+        if key != none && key.name == name { continue }
+        remove_cache(dir) else { continue }
+    }
+}
+
+/// Whether we know for certain that nothing is there.
+fc is_gone(p: str): bool {
+    sys.link_metadata(p) else { return err.not_found() }
+    false
+}
+
+/// Removes a directory of `ZEX_HOME/cache` the way `zex clean` removes `target/`: only zex's own
+/// names (`clean`; `options.PROJECT` is one of them), then the directory if it is empty. Does
+/// nothing if another zex holds its lock, and does not wait for it.
+fc remove_cache(dir: str): Cleaned ! Trouble { try clean_as(dir, false) }
+
+// --------------------------------------------------------- temporary caches
+
+/// A new temporary cache, locked and marked.
+fc new_temp(): str ! IoError {
+    fix d = try trust.fresh_temp_named(options.TEMP_PREFIX)
+    hold_temp(d) else {
+        // Just created by this zex, for this user alone.
+        sys.remove_all(d) else {}
+        fail err
+    }
+    d
+}
+
+/// Holds the lock of the new temporary cache `dir` shared for as long as this zex runs, then
+/// marks it for removal (`options.TEMP_MARK`). A mark without anyone holding the lock is from a
+/// zex that is gone (`sweep_temps`). Where files have no locks nothing is marked, so nothing is
+/// ever swept.
+fc hold_temp(dir: str) ! IoError {
+    fix f = try trust.lock_file(paths.join(dir, options.STAMP_LOCK))
+    if ask(f, true) != Asked.Held { return }
+    hold(own f)
+    try trust.put(paths.join(dir, options.TEMP_MARK), "".to_bytes())
+}
+
+/// Removes the temporary caches in `base` (`TMPDIR`, whose path `trust.fresh_temp_named` found
+/// safe) left behind by a zex that was stopped, for example by Ctrl-C while `zex run` waited for
+/// the program. Skips `new`, and takes only those `may_sweep` allows; one that is kept on purpose
+/// has no mark. Removes zex's own names (`clean`), then the directory if it is empty.
+fc sweep_temps(base: str, new: str) {
+    fix all = sys.list(base) else { return }
+    loop name in all {
+        fix d = paths.join(base, name)
+        if d != new && may_sweep(d) { clean(d) else { continue } }
+    }
+}
+
+/// Whether `sweep_temps` may clean `d`: it is named like a temporary cache (`names.is_temp`), is a
+/// directory and not a link (`lstat`), belongs to this user, has mode 0700 and its mark
+/// (`options.TEMP_MARK`, a file of this user), and nobody holds its lock, so the zex that created
+/// it is gone. The only thing modified in it is the lock file, which is created if missing. The
+/// lock is released at once.
+fc may_sweep(d: str): bool {
+    if !names.is_temp(paths.file_name(d) else "") { return false }
+    fix m = sys.link_metadata(d) else { return false }
+    if !m.is_dir() || !trust.is_me(m.uid) || m.mode & 0o777 != 0o700 { return false }
+    fix mark = sys.link_metadata(paths.join(d, options.TEMP_MARK)) else { return false }
+    if !mark.is_file() || !trust.is_me(mark.uid) { return false }
+    fix f = trust.lock_file(paths.join(d, options.STAMP_LOCK)) else { return false }
+    ask(f, false) == Asked.Held
+}
+
+// ----------------------------------------------------------------- removing
+
+/// Checks every level that zex removes from in the output directory `t` before removing anything:
+/// `t` and the directories of the machines and profiles. If another user owns one, or others can
+/// write to it, a directory below could be swapped for a link while zex removes its contents, so
+/// that is E1125. The directories zex creates in those are checked along the way (`names.clear`),
+/// and the ones above `t` beforehand (`open_above`). A level that disappeared since it was listed
+/// (another `zex clean`) has nothing to remove and is not an error; `zex clean` then finds `t` gone
+/// when it takes the lock, and is done.
+fc judge_levels(t: str) ! Trouble {
+    var all = [t]
+    loop n in target.NAMES {
+        fix d = paths.join(t, n)
+        if names.is_real_dir(d) { all.push(d) }
+    }
+    loop d in profiles(t) { all.push(d) }
+    loop d in all {
+        fix m = sys.link_metadata(d) else {
+            if err.not_found() { continue }
+            fail options.io_err("find", d, err)
+        }
+        fix why = trust.judge(m, true, trust.is_me)
+        if why == none { continue }
+        if why.is_security() { fail options.open_to_others(d, why) }
+        fail Trouble.Env(what: "zex removes nothing in `{sys.shown(d)}`: {why.message()}")
+    }
+}
+
+/// The profile directories in the output directory `t`, for every machine, that are directories and
+/// not links.
+fc profiles(t: str): [str] {
+    var tops = [t]
+    loop n in target.NAMES { tops.push(paths.join(t, n)) }
+    var all: [str] = []
+    loop top in tops {
+        if !names.is_real_dir(top) { continue }
+        loop p in options.PROFILES {
+            fix d = paths.join(top, p)
+            if names.is_real_dir(d) { all.push(d) }
+        }
+    }
+    all
+}
+
+/// Removes zex's files in the output directory `t`, in the directories of each profile and
+/// machine that zex reads from (`names.MADE`): only files and links with names that zex uses,
+/// and directories that are empty afterwards. Anything zex didn't create stays, wherever it is.
+/// No link is followed: where a zex directory should be, the link itself is removed; where a
+/// profile or machine directory should be, it is left alone. If something with a zex name is not
+/// a file or link, or is still there afterwards, that is an error (E1127) and nothing there is
+/// used.
+fc forget(t: str) ! Trouble {
+    try judge_levels(t)
+    loop d in profiles(t) {
+        loop (m, kind) in names.MADE { try names.clear(paths.join(d, m), kind) }
+    }
+}
+
+/// What `zex clean` did.
+pub type Cleaned: Copy, Eq {
+    /// There was no output directory.
+    | Nothing
+    /// It is gone.
+    | Whole
+    /// zex's files are gone; other files stay, and so does the directory.
+    | Part
+    /// It has to be checked again. Never returned to other modules.
+    | Again
+}
+
+/// `zex clean`: removes zex's files in the output directory by name, like a build does if the
+/// stamp doesn't match (`forget`): the stamp and its lock, the contents of the directories zex
+/// reads from, and the executables of programs that have a directory in `gen.c/`. Anything zex
+/// didn't create stays, along with the directories it is in. Nothing is removed through a link
+/// (E1123).
+pub fc clean(t: str): Cleaned ! Trouble { try clean_as(t, true) }
+
+fc clean_as(t: str, wait: bool): Cleaned ! Trouble {
+    // A concurrent `zex clean`: check again.
+    loop _ in 0..TRIES {
+        fix c = try clean_once(t, wait)
+        if c != Cleaned.Again { return c }
+    }
+    fail again(t)
+}
+
+/// What `zex clean` did for a project (`clean_project`).
+pub type CleanedProject {
+    /// In `target/`.
+    pub target: Cleaned
+    /// If `target/` is unsafe nothing is removed there, and this says why; else empty.
+    pub kept: str
+    /// The directory in `ZEX_HOME/cache` that zex used for it, or empty if there was none, followed
+    /// by what was done there.
+    pub cache: str
+    pub in_cache: Cleaned
+}
+
+/// `zex clean` for the output directory `t`: runs `clean` on `t` if the path to it is safe
+/// (`trust.chain`), and on the directory in `ZEX_HOME/cache` that zex used instead (`place`), after
+/// its `options.PROJECT` file confirms that it belongs to `t`. No other project's files are
+/// touched.
+pub fc clean_project(t: str, home: str): CleanedProject ! Trouble {
+    var all = CleanedProject(
+        target: Cleaned.Nothing,
+        kept: "",
+        cache: "",
+        in_cache: Cleaned.Nothing,
+    )
+    fix bad = trust.chain(t)
+    if bad.is_empty() {
+        all.target = clean(t) else {
+            all.kept = try only_unsafe(own err)
+            Cleaned.Nothing
+        }
+    } else {
+        all.kept = bad[0].why.of(bad[0].at)
+    }
+    fix key = cache_key(t) else { return all }
+    fix caches = kept.kept_dir(home, "cache") else { return all }
+    fix dir = paths.join(caches, key.name)
+    if trust.trusted_dir(dir) != none { return all }
+    fix record = trust.read_trusted(paths.join(dir, options.PROJECT)) else { return all }
+    if record == key.record {
+        all.in_cache = try remove_cache(dir)
+        all.cache = dir
+    }
+    all
+}
+
+/// The text of an E1125; any other error stays an error.
+fc only_unsafe(own e: Trouble): str ! Trouble {
+    match e {
+        Refused(code, what, _) if code == "E1125" -> { return what }
+        _ -> {}
+    }
+    fail e
+}
+
+/// A single `clean`. Without `wait`, does nothing if another zex holds the lock.
+fc clean_once(t: str, wait: bool): Cleaned ! Trouble {
+    // A link at `target` or on the path to it, whatever is there.
+    fix up = first_link(above(t))
+    if up != "" { fail through(up) }
+    fix bad = open_above(t)
+    if bad != none { fail open_above_error(t, bad.at, bad.why) }
+    fix m = sys.link_metadata(t) else {
+        if err.not_found() { return Cleaned.Nothing }
+        fail options.io_err("find", t, err)
+    }
+    if m.is_link() { fail through(t) }
+    if !m.is_dir() { fail Trouble.Env(what: "`{sys.shown(t)}` is not a directory") }
+    try judge_levels(t)
+    // Held exclusively while everything is removed, with the lock file going last. Without waiting,
+    // a directory locked by another zex is left alone.
+    fix alone = try take(t, false, wait)
+    if alone.busy { return Cleaned.Nothing }
+    if alone.again { return Cleaned.Again }
+    try names.clear(t, Dir.Target)
+    fix tag = paths.join(t, options.TAG_FILE)
+    if is_tag(tag) { sys.remove(tag) else {} }
+    sys.remove_dir(t) else {}
+    if names.is_there(t) { Cleaned.Part } else { Cleaned.Whole }
+}
+
+/// Whether the file has the text zex writes there.
+fc is_tag(p: str): bool {
+    var f = trust.open_nofollow(p, sys.READ) else { return false }
+    fix b = f.read_to_end() else { return false }
+    b == TAG.to_bytes()
+}
+
+fc through(at: str): Trouble {
+    Trouble.Refused(
+        code: "E1123",
+        what: "`{sys.shown(at)}` is a link to `{sys.shown(leads_to(at))}`, and zex removes nothing by going through a link",
+        help: "remove the link `{sys.shown(at)}` itself; zex removes nothing by going through it",
+    )
+}
+
+test "the place of a project on one line" {
+    fix b = "/a \\ b\n\u{7f}/é".to_bytes()
+    fix e = escaped(b)
+    assert(e == "/a \\x5c b\\x0a\\x7f/é".to_bytes())
+    assert((unescaped(e) else "".to_bytes()) == b)
+    loop bad in ["a\n", "\\", "\\x4", "\\x4g", "\\n41"] {
+        assert(unescaped(bad.to_bytes()) == none, bad)
+    }
+}
+
+test "paths in the order of their names" {
+    assert_eq(in_order(["/a-b", "/a/b", "/a", "/a/b"]), ["/a", "/a/b", "/a-b"])
+}
+
+test "the key of a cache" {
+    // A level that doesn't exist is taken by name, and `..` goes back up.
+    fix a = cache_key("/not-there-1/../t") else panic("it has a last name")
+    fix b = cache_key("/t") else panic("it has a last name")
+    assert(a.name == b.name && a.record == b.record && stamps.is_hash(a.name))
+    assert(cache_key("/") == none)
+}

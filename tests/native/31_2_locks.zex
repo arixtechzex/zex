@@ -1,0 +1,174 @@
+// `RwLock`, `Semaphore` and `Once` (§31.2), for tasks and for threads.
+import std.sync.{Atomic, Mutex, Once, RwLock, Semaphore}
+import std.thread
+import std.time
+
+static SLOTS: Semaphore = Semaphore(permits: 3)
+static TABLE: RwLock<int> = RwLock(0)
+static NAME: Once<str> = Once()
+
+type Loud: Drop {
+    n: int
+    fc drop(mut self) { print("gone {self.n}") }
+}
+
+/// Records the most that were inside at the same time.
+type Most {
+    now: Atomic<int>
+    most: Atomic<int>
+
+    fc come(self) {
+        fix n = self.now.add(1) + 1
+        loop {
+            fix m = self.most.load()
+            if m >= n || self.most.compare_swap(m, n) { break }
+        }
+    }
+    fc go(self) { self.now.sub(1) }
+}
+
+fc most(): shared Most { shared Most(now: Atomic(0), most: Atomic(0)) }
+
+fc permits() ! {
+    fix at = most()
+    group {
+        loop _ in 0..40 {
+            spawn {
+                with SLOTS.acquire() {
+                    at.come()
+                    time.sleep(100us)
+                    at.go()
+                }
+            }
+        }
+    }
+    print("permits: {at.most.load() <= 3} {at.now.load()}")
+    // Leaving the block gives the permit back, however that happens.
+    loop i in 0..20 {
+        fix t = spawn {
+            with SLOTS.acquire() {
+                if i % 2 == 0 { fail error("no") }
+                time.sleep(1s)
+            }
+        }
+        if i % 2 == 1 {
+            time.sleep(20us)
+            t.cancel()
+        }
+        t.wait() else { }
+    }
+    fix all = spawn { with SLOTS.acquire() { with SLOTS.acquire() { with SLOTS.acquire() { 3 } } } }
+    print("again: {try all.wait()}")
+}
+
+fc readers() ! {
+    fix at = most()
+    fix both = shared Atomic(0)
+    fix rw = shared RwLock((0, 0))
+    group {
+        loop i in 0..30 {
+            spawn {
+                loop _ in 0..20 {
+                    if i % 5 == 0 {
+                        with p = rw.write() {
+                            p.0 += 1
+                            if at.now.load() != 0 { both.add(1) }
+                            time.sleep(1us)
+                            p.1 += 1
+                        }
+                    } else {
+                        with p = rw.read() {
+                            at.come()
+                            if p.0 != p.1 { both.add(1) }
+                            time.sleep(1us)
+                            at.go()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    with p = rw.read() { print("pairs: {p.0} {p.1}, wrong {both.load()}") }
+    // Many read at the same time: each of these waits for the other one.
+    fix met = shared Atomic(0)
+    group {
+        loop _ in 0..2 {
+            spawn {
+                with _p = rw.read() {
+                    met.add(1)
+                    loop met.load() < 2 { time.sleep(10us) }
+                }
+            }
+        }
+    }
+    print("two at a time: {met.load()}")
+}
+
+/// A writer gets its turn even while readers keep coming.
+fc not_starved() ! {
+    fix rw = shared RwLock(0)
+    fix stop = shared Atomic(false)
+    fix rs = spawn {
+        group {
+            loop _ in 0..8 { spawn { loop !stop.load() { with _v = rw.read() { time.sleep(50us) } } } }
+        }
+    }
+    time.sleep(1ms)
+    loop _ in 0..20 { with v = rw.write() { v += 1 } }
+    stop.store(true)
+    try rs.wait()
+    print("writer: {rw.read()}")
+}
+
+fc once() ! {
+    fix calls = shared Atomic(0)
+    fix o: shared Once<[int]> = shared Once()
+    group {
+        loop i in 0..20 {
+            spawn {
+                with xs = o.get(fc() { calls.add(1); time.sleep(1ms); [7, 8] }) {
+                    if xs[0] + xs[1] != 15 { print("task {i} sees {xs}") }
+                }
+            }
+        }
+    }
+    print("made {calls.load()} time, {o.get(fc() { [] }).len()} in it")
+    print(NAME.get(fc() { "first" }))
+    print(NAME.get(fc() { "second" }))
+
+    // An initializer that panics or is cancelled makes nothing.
+    fix p: shared Once<Loud> = shared Once()
+    fix a = spawn { print(p.get(fc() { panic("not now") }).n) }
+    a.wait() else { print(err.message()) }
+    fix b = spawn { print(p.get(fc() { time.sleep(1s); Loud(n: 1) }).n) }
+    time.sleep(1ms)
+    b.cancel()
+    b.wait() else { print(err.message()) }
+    print(p.get(fc() { Loud(n: 2) }).n)
+}
+
+fc threads() ! {
+    var ts: [thread.Thread<void>] = []
+    loop i in 0..4 {
+        ts.push(thread.spawn(own fc() {
+            loop _ in 0..1000 {
+                with SLOTS.acquire() { with v = TABLE.write() { v += 1 } }
+                if i == 0 { with _v = TABLE.read() { } }
+            }
+        }))
+    }
+    loop t in own ts { try t.join() }
+    print("threads: {TABLE.read()}")
+}
+
+fc main() ! {
+    try permits()
+    try readers()
+    try not_starved()
+    try once()
+    try threads()
+    fix none_left = spawn { fix s = Semaphore(permits: 0); with s.acquire() { } }
+    none_left.wait() else { print(err.message()) }
+    fix m = shared Mutex(1)
+    print(m.lock())
+}

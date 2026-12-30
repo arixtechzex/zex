@@ -1,0 +1,800 @@
+// Which local holds which loan at a program point, how loans move through memory, and the errors
+// reported when a loan forbids an operation. Covers the parts of `Flow` in `borrow.rs` that deal
+// with a single point; the walk over the function is in `borrow.zex`.
+
+import app.asks.{
+    Cx,
+    How,
+    facts,
+    has_cell,
+    hands_nothing,
+    is_fn,
+    is_raw,
+    may,
+    may_from,
+    mut_paths,
+    opens,
+    parts,
+    place_name,
+    ptr_to,
+    reach,
+    type_of,
+    ways,
+}
+import app.form.{form, named_fn}
+import app.ir.{Func, FuncId, FuncKind, LocalId, Operand, Place, Proj, Projs, Root, Ty, TyId}
+import app.limits.{pay}
+import app.loans.{
+    Acc,
+    Again,
+    At,
+    Bits,
+    Form,
+    Ids,
+    Kind,
+    Loan,
+    NO_LOAN,
+    Op,
+    PARAM,
+    Spot,
+    State,
+    Step,
+    Sum,
+    Way,
+    Ways,
+    What,
+    Wrong,
+    all_in,
+    all_own,
+    conflict,
+    derefs,
+    key,
+    line_at,
+    rest,
+    whole,
+}
+
+/// A place and an assumption about it (`items.zex`).
+pub type Item: Copy {
+    pub place: Place
+    pub what: What
+}
+
+/// What one step does to the items, by item number.
+pub type Does {
+    pub needs: [int] = []
+    /// `Taken` items the step must not touch.
+    pub avoids: [int] = []
+    /// Checked again, or filled with the assumed value.
+    pub sure: [int] = []
+    pub unsure: [int] = []
+    /// `P = move Q`: the first becomes as certain as the second.
+    pub like: [(int, int)] = []
+    /// An index compared with a length: the first becomes certain if the second is.
+    pub gains: [(int, int)] = []
+    pub call: bool = false
+    pub ends: bool = false
+}
+
+pub type Parts {
+    pub items: [Item] = []
+    pub by_root: {int: [int]} = {}
+    // Indexes over the items, so that nothing has to scan all items of a root (their number grows
+    // with the function): by the item itself, and for `Taken` items by root.
+    pub by_item: {Item: int} = {}
+    pub taken: {int: [int]} = {}
+    /// By block and step.
+    pub does: (shared [[Does]])? = none
+    /// What a local always points to.
+    pub behind: [Place?] = []
+    /// An index that is a copy of another number wherever it is used.
+    pub same: {LocalId: LocalId} = {}
+    /// The places of the loans, as normalized by `plain`.
+    pub of_loan: {int: Place} = {}
+    /// Items that any function may change: parts of a `static var`.
+    pub vars: [int] = []
+    /// The items each body needs for a given environment, with the number of the `Need`.
+    pub of_body: {(LocalId, FuncId): [(int, int)]} = {}
+    /// In a body: what may have changed by the time it asks for more.
+    pub ended: Ids = Ids()
+}
+
+/// Where a raw pointer held in a local comes from.
+pub type From: Copy { pub p: Place? }
+
+/// What is known about a function during its check.
+pub type Data {
+    pub loans: [Loan] = []
+    /// The loans of places in one local or global.
+    pub by_root: {int: [int]} = {}
+    /// Memo table of `tamed`.
+    read_of: {int: int} = {}
+    /// Memo table of `behind`.
+    behind_of: {int: [int]} = {}
+    /// Loans that went into a function or interface value on creation, or that one returned by a
+    /// call may hold: what a closure borrows, which its type does not say.
+    pub fn_loans: Ids = Ids()
+    /// For loans created by `tamed` and `behind`, the loan they came from.
+    from: {int: int} = {}
+    /// Locals with a `shared` that contains a `Cell` or something opaque. Computed once per
+    /// function.
+    shared_locals: (shared [LocalId])? = none
+    pub raw_from: (shared {LocalId: From})? = none
+    pub parts: Parts = Parts()
+    /// The index of each local that may hold something, -1 if none.
+    pub num: [int] = []
+    pub tracked: [LocalId] = []
+    pub live_in: [Bits] = []
+    /// Values that must not be created, whatever happens to them.
+    pub never: [(At, str)] = []
+    pub sum: Sum = Sum()
+
+    pub fc new(): Data { Data() }
+}
+
+pub view type Flow {
+    pub cx: Cx
+    pub form: shared Form
+    pub id: FuncId
+    pub mut d: Data
+
+    // -------------------------------------------------------------- loans
+
+    pub fc loan(mut self, place: Place, kind: Kind, at: At): int {
+        fix w = ways(self.cx, self.form.f, place)
+        var cell = -1
+        var shut = -1
+        loop (i, x) in w.enumerate() {
+            match x {
+                Cell -> { cell = i }
+                Read | Raw -> { shut = i }
+                _ -> {}
+            }
+        }
+        // The lender of the pointer keeps what is behind it alive, and nobody modifies it.
+        if shut > cell { return NO_LOAN }
+        fix fixed = w.each().all(fc(x) { x == Way.In || x == Way.Mut || x == Way.Read })
+        fix still = fixed && !place.proj.each().any(fc(x) {
+            match x {
+                Variant(_) -> true
+                _ -> false
+            }
+        })
+        pay(8)
+        self.push(Loan(
+            place: place,
+            ways: w,
+            ty: type_of(self.cx, self.form.f, place),
+            kind: kind,
+            still: still,
+            guards: shared [],
+            at: at,
+        ))
+    }
+
+    fc push(mut self, l: Loan): int {
+        fix id = self.d.loans.len()
+        fix k = key(l.place.root)
+        if !self.d.by_root.contains(k) { self.d.by_root[k] = [] }
+        self.d.by_root[k].push(id)
+        self.d.loans.push(l)
+        id
+    }
+
+    pub fc op(self, p: Place, acc: Acc, flows: bool): Op {
+        fix w = ways(self.cx, self.form.f, p)
+        Op(
+            place: p,
+            ways: w,
+            acc: acc,
+            flows: flows,
+            ty: type_of(self.cx, self.form.f, p),
+            raw: w.contains(Way.Raw),
+        )
+    }
+
+    /// Whether loan `x` is of a place in local `l`.
+    pub fc roots_in(self, x: int, l: LocalId): bool {
+        x < PARAM && self.d.loans[x].place.root == Root.Local(l: l)
+    }
+
+    /// Whether a `t` can hold what `x` stands for.
+    pub fc can(self, t: TyId, x: int): bool {
+        if x >= PARAM { return may_from(self.cx, t, self.form.f.locals[x - PARAM].ty) }
+        may(self.cx, t, self.d.loans[x].ty)
+    }
+
+    pub fc held(self, l: LocalId, st: State): Ids {
+        fix n = self.d.num[l.n]
+        if n < 0 || !st.held.contains(n) { return Ids() }
+        pay(st.held[n].v.len() / 16)
+        st.held[n].clone()
+    }
+
+    /// Loan `x` as seen by a pointer that only reads what a `&mut` points to: others may read there
+    /// as well.
+    pub fc tamed(mut self, x: int): int {
+        if x >= PARAM || self.d.loans[x].kind != Kind.Mut { return x }
+        fix have = self.d.read_of.get(x)
+        if have != none { return have }
+        var l = self.d.loans[x]
+        l.kind = Kind.Read
+        l.waits = false
+        l.twin = NO_LOAN
+        fix id = self.push(l)
+        self.d.read_of[x] = id
+        self.d.from[id] = x
+        id
+    }
+
+    /// What remains of loan `x` in a result that cannot borrow the place itself: only what is
+    /// behind the `&mut`s in it.
+    pub fc behind(mut self, x: int): [int] {
+        if self.d.behind_of.contains(x) { return self.d.behind_of[x].clone() }
+        var out: [int] = []
+        fix l = self.d.loans[x]
+        loop path in mut_paths(self.cx, l.ty) {
+            var place = l.place
+            loop p in path.each() { place = place.plus(p) }
+            fix y = self.loan(place.deref(), l.kind, l.at)
+            if y == NO_LOAN { continue }
+            self.d.loans[y].guards = l.guards
+            if !self.d.from.contains(y) { self.d.from[y] = x }
+            out.push(y)
+        }
+        self.d.behind_of[x] = out.clone()
+        out
+    }
+
+    /// The loans that `tamed` and `behind` derived from `x`.
+    pub fc made_from(self, x: int): [int] {
+        var out: [int] = []
+        fix y = self.d.read_of.get(x)
+        if y != none { out.push(y) }
+        if self.d.behind_of.contains(x) { loop y in self.d.behind_of[x] { out.push(y) } }
+        out
+    }
+
+    /// Whether the function works on variables of another one and may run again while those exist.
+    pub fc body(self): bool {
+        self.form.f.kind == FuncKind.Body || self.form.f.kind == FuncKind.Closure
+    }
+
+    /// A place with pointers that always have the same origin resolved.
+    pub fc plain(self, p: Place): Place {
+        fix l = p.root_local()
+        var q = p
+        if l != none && derefs(p.proj, 0) && l.n < self.d.parts.behind.len() {
+            fix to = self.d.parts.behind[l.n]
+            if to != none {
+                q = to
+                loop x in rest(p.proj, 1).each() { q = q.plus(x) }
+            }
+        }
+        if self.d.parts.same.is_empty() { return q }
+        fix copy = q.proj.each().any(fc(x) {
+            match x {
+                Index(l) -> self.d.parts.same.contains(l)
+                _ -> false
+            }
+        })
+        if !copy { return q }
+        var ps: [Proj] = []
+        loop x in q.proj.each() {
+            ps.push(match x {
+                Index(l) -> Proj.Index(l: self.d.parts.same.get(l) else l)
+                _ -> x
+            })
+        }
+        Place(root: q.root, proj: Projs.of(own ps))
+    }
+
+    // ----------------------------------------------- what goes into memory
+
+    /// Removes the loans of places in `l` from the state: `l` has a new value.
+    pub fc forget_root(self, l: LocalId, mut st: State) {
+        if !self.d.by_root.contains(l.n) { return }
+        fix ids = self.d.by_root[l.n]
+        pay(ids.len() / 8)
+        if !ids.each().any(fc(x) { st.begun.has(x) || self.d.loans[x].waits }) { return }
+        pay(st.size())
+        var gone: [int] = []
+        var all: [int] = []
+        loop (n, _s) in st.held { all.push(n) }
+        loop n in all {
+            st.held[n].keep(fc(x) { !self.roots_in(x, l) })
+            if st.held[n].is_empty() { gone.push(n) }
+        }
+        loop n in gone { st.held.remove(n) }
+        st.begun.keep(fc(x) { !self.roots_in(x, l) })
+    }
+
+    /// Local `l` no longer holds anything.
+    pub fc empties(self, l: LocalId, mut st: State) {
+        self.forget_root(l, mut st)
+        fix n = self.d.num[l.n]
+        if n >= 0 { st.held.remove(n) }
+    }
+
+    /// Adds `h` to what local `l` holds.
+    pub fc give(self, l: LocalId, h: Ids, mut st: State) {
+        fix n = self.d.num[l.n]
+        if n < 0 { return }
+        fix t = self.form.f.locals[l.n].ty
+        var add = Ids()
+        pay(1 + h.v.len() / 4)
+        loop x in h.v { if !self.roots_in(x, l) && self.can(t, x) { add.add(x) } }
+        if !add.is_empty() { st.hold(n, add) }
+    }
+
+    /// Adds `h` to what local `l` holds, except loans of its own places.
+    pub fc keep_in(self, l: LocalId, h: Ids, mut st: State) {
+        fix n = self.d.num[l.n]
+        if n < 0 { return }
+        var add = Ids()
+        pay(1 + h.v.len() / 4)
+        loop x in h.v { if !self.roots_in(x, l) { add.add(x) } }
+        if !add.is_empty() { st.hold(n, add) }
+    }
+
+    /// Adds `h` to what `l` holds, as something a call stores in a `Cell` or behind a `&mut` of it.
+    /// If its type has a `Cell` or something opaque, it may hold anything.
+    pub fc give_kept(self, l: LocalId, h: Ids, mut st: State) {
+        if has_cell(self.cx, self.form.f.locals[l.n].ty) {
+            self.keep_in(l, h, mut st)
+        } else {
+            self.give(l, h, mut st)
+        }
+    }
+
+    /// Whether a `&mut` in a `t` leads to a place of type `to`.
+    fc leads_to(self, t: TyId, to: TyId): bool {
+        fix m = self.cx.m
+        fix of = match m.ty(t) {
+            Ptr(a, false) -> a
+            _ -> t
+        }
+        fix all = reach(self.cx, of)
+        pay(all.list.len() / 4)
+        all.list.each().any(fc(x) {
+            match m.ty(x) {
+                Ptr(a, true) -> a == to || all.has(to) && x != to
+                _ -> false
+            }
+        })
+    }
+
+    /// Stores what `h` holds into memory reached by a pointer held in `l`. Returns the parameters
+    /// that lead there too.
+    pub fc fill_behind(self, l: LocalId, t: TyId, h: Ids, mut st: State): [int] {
+        var seen: Set<LocalId> = Set()
+        seen.add(l)
+        var work = [l]
+        var params: [int] = []
+        loop {
+            fix x = work.pop() else { return params }
+            fix all = self.held(x, st)
+            loop y in all.v {
+                if y >= PARAM {
+                    if self.leads_to(self.form.f.locals[y - PARAM].ty, t) { params.push(y) }
+                    continue
+                }
+                fix loan = self.d.loans[y]
+                if loan.kind != Kind.Mut || !reach(self.cx, loan.ty).has(t) { continue }
+                fix r = loan.place.root_local() else { continue }
+                if !seen.contains(r) {
+                    seen.add(r)
+                    self.give(r, h, mut st)
+                    work.push(r)
+                }
+            }
+        }
+    }
+
+    /// Stores what `h` holds into every place that code given `l` can store it in: whatever a
+    /// `&mut` held by `l` leads to, through further `&mut`s held there (a view with a `mut` field),
+    /// and whatever contains a `Cell`. A `&` to a `Cell` is a path to mutable memory, and so is a
+    /// copy of a `shared` one, so `l` itself then holds `h`; opaque memory counts as mutable. Loans
+    /// in `skip` are not followed. Returns the parameters that lead to such a place too.
+    pub fc fill_reached(mut self, l: LocalId, h: Ids, mut st: State, skip: Ids): [int] {
+        fix form = self.form
+        fix f = form.f
+        if has_cell(self.cx, f.locals[l.n].ty) { self.give_kept(l, h, mut st) }
+        var seen: Set<LocalId> = Set()
+        seen.add(l)
+        var work = [l]
+        var params: [int] = []
+        loop {
+            fix x = work.pop() else { break }
+            fix all = self.held(x, st)
+            loop y in all.v {
+                if y >= PARAM {
+                    if !opens(self.cx, f.locals[y - PARAM].ty).kept.is_empty() &&
+                            !params.contains(y) {
+                        params.push(y)
+                    }
+                    continue
+                }
+                if skip.has(y) { continue }
+                fix loan = self.d.loans[y]
+                if loan.kind != Kind.Mut && !has_cell(self.cx, loan.ty) { continue }
+                fix r = loan.place.root_local() else { continue }
+                if !seen.contains(r) {
+                    seen.add(r)
+                    self.give_kept(r, h, mut st)
+                    work.push(r)
+                }
+            }
+        }
+        // All values of a `shared` type containing a `Cell` may be the same memory; a copy of one
+        // borrows nothing.
+        var types: Set<TyId> = Set()
+        var any = false
+        loop r in seen {
+            fix o = opens(self.cx, f.locals[r.n].ty)
+            if o.any_shared { any = true }
+            loop t in o.shareds { types.add(t) }
+        }
+        if types.is_empty() && !any { return params }
+        fix locals = self.with_shared()
+        pay(locals.len())
+        loop v in locals.each() {
+            fix o = opens(self.cx, f.locals[v.n].ty)
+            fix same = o.any_shared || any || o.shareds.each().any(fc(t) { types.contains(t) })
+            if !same { continue }
+            if v.n >= 1 && v.n <= f.params && !params.contains(PARAM + v.n) {
+                params.push(PARAM + v.n)
+            }
+            if !seen.contains(v) { self.give_kept(v, h, mut st) }
+        }
+        params
+    }
+
+    fc with_shared(mut self): shared [LocalId] {
+        fix have = self.d.shared_locals
+        if have != none { return have }
+        var out: [LocalId] = []
+        loop (i, l) in self.form.f.locals.enumerate() {
+            fix o = opens(self.cx, l.ty)
+            if o.any_shared || !o.shareds.is_empty() { out.push(LocalId(n: i)) }
+        }
+        fix r: shared [LocalId] = shared own out
+        self.d.shared_locals = r
+        r
+    }
+
+    /// `h` is stored, as a value of type `t`, into what the parameters `to` point to. Returns
+    /// whether that is an error.
+    pub fc goes_to_params(self, at: At, t: TyId, h: Ids, to: [int]): bool {
+        loop q in to {
+            fix param = LocalId(n: q - PARAM)
+            loop x in h.v {
+                if !self.is_own(x, q) && self.can(t, x) {
+                    fix name = local_name(self.form, param)
+                    self.error(
+                        at,
+                        "a value that borrows {self.what(x)} goes into what {name} points to",
+                        x,
+                    )
+                    return true
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether `x` is what parameter `q` brought in, or a loan of what is behind a `&mut` in it.
+    pub fc is_own(self, x: int, q: int): bool {
+        x == q || self.roots_in(x, LocalId(n: q - PARAM)) && self.d.loans[x].ways.contains(Way.Mut)
+    }
+
+    // ------------------------------------------- function and interface values
+
+    /// Whether `p` is a local that only ever holds a body's function value (the rest of a
+    /// statement), copied or moved there.
+    pub fc goes_on(self, p: Place): bool {
+        var l = p.as_local() else { return false }
+        loop _i in 0..self.form.d.len() + 1 {
+            pay(1)
+            match self.form.d[l.n] {
+                One(Use(o)) -> {
+                    fix k = whole(o) else { return false }
+                    l = k
+                }
+                One(MakeFn(code, _, false)) -> {
+                    fix g = named_fn(code) else { return false }
+                    return self.cx.m.funcs[g.n].kind == FuncKind.Body
+                }
+                _ -> return false
+            }
+        }
+        false
+    }
+
+    /// The part of `h` that a function or interface value may hold: loans that went into one on
+    /// creation, everything one returned by a call may hold, what was derived from those (`tamed`,
+    /// `behind`), and what came in through a pointer parameter. Other borrows only go where a
+    /// value's type says. What came in through a parameter passed by value is visible to the caller
+    /// wherever the call stores it.
+    pub fc fn_part(self, h: Ids): Ids {
+        var s = Ids()
+        loop x in h.v {
+            fix keep = if x < PARAM {
+                self.went_into_fn(x)
+            } else {
+                ptr_to(self.cx.m, self.form.f.locals[x - PARAM].ty) != none
+            }
+            if keep { s.add(x) }
+        }
+        s
+    }
+
+    /// Whether loan `of`, or one it was derived from, went into a function or interface value.
+    pub fc went_into_fn(self, of: int): bool {
+        // `from` can be cyclic, through a loan that `behind` found already created.
+        var x = of
+        loop _i in 0..self.d.from.len() + 1 {
+            pay(1)
+            if self.d.fn_loans.has(x) { return true }
+            fix y = self.d.from.get(x) else { return false }
+            x = y
+        }
+        false
+    }
+
+    /// Whether local `l` holds a closure created here that puts nothing that borrows into an
+    /// `Error` it returns (`error_holds_nothing`).
+    pub fc closure_gives_nothing(self, l: LocalId, st: State): bool {
+        self.form.closures.locals.contains(l) && self.gives_nothing(self.held(l, st), true, st)
+    }
+
+    /// Whether the function value that the call reaches through `brought` puts nothing that borrows
+    /// into the `Error` the call returns. "No" also covers "unknown".
+    ///
+    /// `taken_back` assumes that an opaque result may hold everything held by memory behind a lent
+    /// function value. For a closure that means its environment and the addresses of its captures,
+    /// which would rule out `try each(3, fc(i) { .. })` in any function returning `T!`. This query
+    /// handles one kind of result, a `T!` whose `T` has no function, interface value, sequence or
+    /// pointer. The result holds no loan from the function value if all of these hold (see
+    /// `borrow/gives.rs` for the reasoning):
+    ///
+    ///  1. The value is a closure created in this function or a `&fc` parameter, seen only through
+    ///     read-only pointers.
+    ///  2. Its environment and the loans ON its captures are pointers. The result type has room for
+    ///     one only inside the `Error`, and what goes there is checked where the error is created.
+    ///  3. What the captured memory HOLDS has nothing to take (`hands_nothing`).
+    ///  4. The same three hold for any captured closure that is only read.
+    pub fc error_holds_nothing(self, brought: Ids, st: State): bool {
+        self.gives_nothing(brought, false, st)
+    }
+
+    /// `sure`: the function value is known to be a closure created here.
+    fc gives_nothing(self, brought: Ids, sure: bool, st: State): bool {
+        fix m = self.cx.m
+        fix a_fn = fc(t: TyId): bool {
+            match m.ty(t) {
+                Ptr(a, false) -> is_fn(m, a)
+                _ -> false
+            }
+        }
+        var known = sure
+        var seen: Set<int> = Set()
+        // `brought` includes what the closure holds (`brings`) and what any closure it captured
+        // holds.
+        var work = brought.v.clone()
+        loop {
+            fix x = work.pop() else { return known }
+            pay(1)
+            if seen.contains(x) { continue }
+            seen.add(x)
+            if x >= PARAM {
+                fix l = self.form.f.locals.get(x - PARAM) else { return false }
+                if a_fn(l.ty) {
+                    known = true
+                } else if !hands_nothing(self.cx, l.ty) {
+                    return false
+                }
+                continue
+            }
+            fix loan = self.d.loans[x]
+            fix l = if loan.kind == Kind.Read { loan.place.as_local() } else { none }
+            if l != none && self.form.closures.locals.contains(l) {
+                known = true
+                fix held = self.held(l, st)
+                loop y in held.v { work.push(y) }
+            } else if l != none && self.form.closures.envs.contains(l) {
+                // Each pointer in it contributed a loan of its target, or a parameter. Those are
+                // examined here in their own right.
+                loop t in parts(self.cx, loan.ty) {
+                    if !a_fn(t) && !hands_nothing(self.cx, t) { return false }
+                }
+            } else if !hands_nothing(self.cx, loan.ty) {
+                return false
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- the rules
+
+    /// Nothing is modified through a `&T`.
+    pub fc through_read(self, at: At, acc: Acc, p: Place, w: Ways) {
+        if !acc.changes() { return }
+        var i = w.len() - 1
+        loop i >= 0 && (w[i] == Way.In || w[i] == Way.Own) { i -= 1 }
+        if i < 0 || w[i] != Way.Read { return }
+        if acc == Acc.Move && !facts(self.cx, type_of(self.cx, self.form.f, p)).owned { return }
+        fix q = Place(root: p.root, proj: p.proj.first(i))
+        fix m = "{acc.verb()} {self.place_name(p)} through {self.place_name(q)}, which is only read"
+        self.error(at, m, NO_LOAN)
+    }
+
+    /// A closure modifies nothing it captured as `&T`: its value says so, and whoever has the
+    /// closure may rely on that.
+    pub fc through_fixed(self, at: At, acc: Acc, p: Place, w: Ways) {
+        if !acc.changes() { return }
+        fix l = p.root_local() else { return }
+        if !self.form.fixed.contains(l) || !all_own(w) { return }
+        if acc == Acc.Move && !facts(self.cx, type_of(self.cx, self.form.f, p)).owned { return }
+        self.error(
+            at,
+            "{acc.verb()} {self.place_name(p)}, which the closure has only to read",
+            NO_LOAN,
+        )
+    }
+
+    /// Looks for a live loan other than `but` that forbids doing this to `p`.
+    pub fc access(self, at: At, acc: Acc, p: Place, w: Ways, alive: Ids, st: State, but: int) {
+        fix k = key(p.root)
+        if !self.d.by_root.contains(k) { return }
+        pay(self.d.by_root[k].len() / 8)
+        if alive.is_empty() { return }
+        var mine: shared [int] = shared []
+        if w.contains(Way.Cell) {
+            mine = if but != NO_LOAN {
+                self.d.loans[but].guards
+            } else {
+                shared guards(self.form, st.cells, p, w)
+            }
+        }
+        loop x in self.d.by_root[k] {
+            if x == but || !alive.has(x) { continue }
+            if conflict(acc, p, w, mine, self.d.loans[x], st.begun.has(x)) {
+                self.say(at, acc, p, x)
+                return
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- errors
+
+    /// The body must not run a second time.
+    pub fc again_at(mut self, at: At, text: str) {
+        if self.d.sum.again == none { self.d.sum.again = Again(at: at, text: text) }
+    }
+
+    pub fc say(self, at: At, acc: Acc, p: Place, x: int) {
+        fix how = if self.d.loans[x].kind == Kind.Mut {
+            "borrowed to change it"
+        } else {
+            "borrowed"
+        }
+        self.error(at, "{acc.verb()} {self.place_name(p)} while it is {how}", x)
+    }
+
+    pub fc what(self, x: int): str {
+        if x >= PARAM { return "what {local_name(self.form, LocalId(n: x - PARAM))} points to" }
+        self.place_name(self.d.loans[x].place)
+    }
+
+    pub fc place_name(self, p: Place): str { named(self.cx, self.form, p) }
+
+    /// `x` is the loan that causes the error, or `NO_LOAN`.
+    pub fc error(self, at: At, m: str, x: int) {
+        wrong(
+            self.cx,
+            self.id,
+            at,
+            m,
+            if x >= 0 && x < self.d.loans.len() { self.d.loans[x].at } else { none },
+        )
+    }
+}
+
+/// What `sum` found for a function that was already checked.
+pub fc sum_of(cx: Cx, id: FuncId): shared Sum {
+    fix have = cx.k.sums.read().get(id)
+    if have != none { have } else { shared Sum() }
+}
+
+/// For each `Cell` on the path to `p`, which borrow of its contents applies; -1 if none.
+pub fc guards(form: shared Form, begun: [int], p: Place, w: Ways): [int] {
+    var out: [int] = []
+    loop (i, x) in w.enumerate() {
+        if x != Way.Cell { continue }
+        pay(1 + begun.len() / 4)
+        fix k = last_of(form, begun, Place(root: p.root, proj: p.proj.first(i)))
+        out.push(if k >= 0 { begun[k] } else { -1 })
+    }
+    out
+}
+
+/// The innermost active borrow of the contents of cell `p`, -1 if none.
+pub fc last_of(form: shared Form, begun: [int], p: Place): int {
+    var i = begun.len()
+    loop i > 0 {
+        i -= 1
+        fix c = form.cells.get(begun[i])
+        if c != none && c.cell == p { return i }
+    }
+    -1
+}
+
+pub fc local_name(form: shared Form, l: LocalId): str {
+    fix f = form.f
+    pay(1)
+    fix n = f.locals[l.n].name
+    if n != none { return "`{n}`" }
+    if l.n >= form.outer { return "the variable {l.n - form.outer} around the body" }
+    // The variable a temporary is assigned to or comes from.
+    pay(f.weight())
+    loop b in f.blocks {
+        loop s in b.stmts {
+            match s {
+                Assign(p, Use(o)) -> {
+                    fix q = whole(o) else { continue }
+                    if q != l { continue }
+                    fix p = p.as_local() else { continue }
+                    fix n = f.locals[p.n].name
+                    if n != none { return "the value of `{n}`" }
+                }
+                _ -> {}
+            }
+        }
+    }
+    "a value without a name ({l.show()})"
+}
+
+pub fc named(cx: Cx, form: shared Form, p: Place): str {
+    fix root = match p.root {
+        Local(l) -> local_name(form, l)
+        Global(g) -> "`{cx.m.globals[g.n].name}`"
+    }
+    place_name(cx, form.f, p, root)
+}
+
+fc pos(cx: Cx, form: shared Form, at: At): str {
+    fix (file, n) = line_at(form, at)
+    if file < cx.m.files.len() { return "{cx.m.files[file]}:{n}" }
+    if form.f.loc.is_empty() { "code made by the compiler" } else { form.f.loc }
+}
+
+/// Reports an error in `id`, possibly caused by a borrow created at another step.
+pub fc wrong(cx: Cx, id: FuncId, at: At, m: str, borrowed: At?) {
+    fix form = form(cx, id)
+    fix said = if borrowed != none { "{m} (borrowed at {pos(cx, form, borrowed)})" } else { m }
+    fix text = "{pos(cx, form, at)}: {said}"
+    put(cx, id, Wrong(at: at, text: text, large: false, line: line_at(form, at), said: said))
+}
+
+/// The check of `id` hit its limit.
+pub fc too_large(cx: Cx, id: FuncId, at: At, what: str) {
+    fix form = form(cx, id)
+    put(
+        cx,
+        id,
+        Wrong(
+            at: at,
+            text: "{pos(cx, form, at)}: {what}",
+            large: true,
+            line: line_at(form, at),
+            said: what,
+        ),
+    )
+}
+
+fc put(cx: Cx, id: FuncId, w: Wrong) {
+    with errs = cx.k.errs.edit() {
+        if !errs.contains(id) { errs[id] = [] }
+        if !errs[id].contains(w) { errs[id].push(w) }
+    }
+}

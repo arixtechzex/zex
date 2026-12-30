@@ -1,0 +1,98 @@
+// Every time a lock is taken, a cancelled task leaves there, even when the lock is free
+// (§28, §30.2, §31.2). The loops here meet nothing but free locks. The task is cancelled
+// inside a `defer`, where it stays, so what comes next is the first round: that one begins,
+// and no other. Without a place to leave there would be `MOST` rounds.
+import std.rt
+import std.sync.{Atomic, Condition, Mutex, RwLock, Semaphore}
+import std.time
+
+const MOST: int = 1000
+const KINDS: int = 9
+
+fc name(kind: int): str {
+    fix names = ["lock", "lock_timeout", "read", "read_timeout", "write", "write_timeout",
+        "acquire", "acquire_timeout", "wait of a condition"]
+    names[kind]
+}
+
+type Locks {
+    m: Mutex<int>
+    rw: RwLock<int>
+    s: Semaphore
+    c: Condition
+    // The task is there and may be cancelled.
+    there: Atomic<bool>
+    // Rounds that began afterwards, and locks taken in the `defer` at the end.
+    rounds: Atomic<int>
+    cleaned: Atomic<int>
+}
+
+fc locks(): Locks {
+    Locks(m: Mutex(0), rw: RwLock(0), s: Semaphore(permits: 1), c: Condition(),
+        there: Atomic(false), rounds: Atomic(0), cleaned: Atomic(0))
+}
+
+fc take(l: shared Locks, kind: int) ! {
+    match kind {
+        0 -> with n = l.m.lock() { n += 1 }
+        1 -> with n = try l.m.lock_timeout(1h) { n += 1 }
+        2 -> with _n = l.rw.read() { }
+        3 -> with _n = try l.rw.read_timeout(1h) { }
+        4 -> with n = l.rw.write() { n += 1 }
+        5 -> with n = try l.rw.write_timeout(1h) { n += 1 }
+        6 -> with l.s.acquire() { }
+        7 -> with try l.s.acquire_timeout(1h) { }
+        _ -> with n = l.c.wait(l.m, fc(_n) { true }) { n += 1 }
+    }
+}
+
+/// Stays until the task was cancelled, or for longer than the limit.
+fc until_told(l: shared Locks, limit: bool) {
+    defer {
+        l.there.store(true)
+        if limit { time.sleep(3ms) } else { loop !rt.cancelled() { rt.yield_now() } }
+    }
+}
+
+// The `defer` takes the same locks in a task that has to end, and there it stays.
+fc turns(l: shared Locks, kind: int, limit: bool) ! {
+    defer { loop k in 0..KINDS { take(l, k) else { }; l.cleaned.add(1) } }
+    until_told(l, limit)
+    loop l.rounds.load() < MOST { l.rounds.add(1); try take(l, kind) }
+}
+
+fc said(l: shared Locks): str {
+    take_now(l) else return "somebody still has a lock"
+    "{l.rounds.load()} round, {l.cleaned.load()} locks in the defer"
+}
+
+fc take_now(l: shared Locks) ! {
+    with _n = try l.m.try_lock() { }
+    with _n = try l.rw.try_write() { }
+    with try l.s.try_acquire() { }
+}
+
+fc wait_for(l: shared Locks) { loop !l.there.load() { rt.yield_now() } }
+
+fc main() {
+    loop kind in 0..KINDS {
+        fix a = shared locks()
+        fix t = spawn { turns(a, kind, false) else { } }
+        wait_for(a)
+        t.cancel()
+        var how = "went on"
+        t.wait() else { how = err.message() }
+        print("{name(kind)}: {how}: {said(a)}")
+        fix b = shared locks()
+        how = "went on"
+        time.timeout(1ms, fc(): void! { try turns(b, kind, true) }) else { how = err.message() }
+        print("    {how}: {said(b)}")
+    }
+    // The end of the program is a reason as well.
+    fix last = shared locks()
+    spawn {
+        defer { print("the end of the program: {said(last)}") }
+        turns(last, 0, false) else { }
+    }
+    wait_for(last)
+}

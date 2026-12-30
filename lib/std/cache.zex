@@ -1,0 +1,494 @@
+// An in-process cache: keys and values with a time to live, limits on their number and
+// total weight, negative entries ("there is none" is an answer that is cached too),
+// and concurrent loads of the same key collapsed into one. No clock, no lock and no
+// tasks: `now` is a parameter (see `std.steady`), and waiting for someone else's load
+// happens elsewhere.
+//
+// Eviction uses SIEVE (Zhang et al., NSDI 2024). Values stand in a queue ordered by
+// age, each with a bit that says whether it was requested. A hand moves from old to
+// new, clears the bit where it is set, and evicts the first value without one. A
+// hit only sets the bit, and every step of the hand undoes one bit that a hit has
+// set, so each call is O(1) amortised. A single call may take as many steps as
+// there are values.
+//
+// Its strength: while some of the values haven't been requested again, a
+// scan (many new keys, each requested once) evicts those and its own keys,
+// and the values that were requested again survive, where LRU would lose
+// them all. It does not help
+//
+// - when every value has been requested again: the first new key clears all the bits, and each
+//   one after it evicts a value;
+// - when the new keys are requested twice;
+// - a key first seen during the scan, which survives only if it is requested again before
+//   the hand gets there.
+//
+// So it is no defence against an attacker, who simply asks twice. For that, limit
+// how often each client may ask (`std.ratelimit`), and keep what must stay in a
+// cache of its own.
+//
+// Keys are untrusted. Negative entries have their own queue and their own limit, so asking for
+// things that don't exist never evicts a value. The bytes of a key count towards the weight, and
+// the cache copies each key. What a value keeps alive is for the caller to weigh: a value that is a
+// slice of a string keeps the whole string.
+//
+// Expired values and negative entries don't linger forever: each write examines the
+// next two slots in rotation, plus eight more when there is no room, and frees the
+// expired ones. `sweep` does the same for an idle process. Neither touches loads, so
+// whether a slow load is kept doesn't depend on what happens to other keys; the limit
+// for those is `Limits.loads`.
+//
+// A load handed out by `begin` stands for everyone who asks for its key, and they wait for it. So
+// it must run to completion even if the client it was started for goes away, and every way it can
+// end must be reported to the cache; `Turn.Load` shows how. If a program aborts a load along with
+// its client, an attacker who asks, leaves and asks again after each `load_timeout` can keep a
+// value from everybody.
+//
+// Limiting loads that outlive their clients is up to the program: a client that requests new keys
+// and leaves starts one with each. See `Turn.Load`.
+//
+// Invariants, after every call:
+//
+// 1. A slot is either in the queue of its kind, or its kind is FREE and it is in `free`; never
+//    both. `places` has the key of every slot that isn't free, and nothing else.
+// 2. A queue links `count` slots from `oldest` to `newest` through `newer`, and back through
+//    `older`. `hand` is -1 or one of them.
+// 3. `total` is the sum of the weights of all slots; only a VALUE has a weight above 0.
+// 4. There are at most `entries` values with a total weight of at most `weight`, at most
+//    `absent` negative entries, and at most `loads` loads.
+//
+// Only `add`, `take_out` and `clear` modify queues, `free`, `places` and `total`. `evict` is only
+// called on a non-empty queue: on an empty one `full` is false, since `put` has checked the weight
+// before. One round of the hand clears every bit, so it terminates.
+
+import alloc.text
+import std.steady
+import std.steady.{Steady}
+
+/// The limits of a cache.
+pub type Limits {
+    /// Most values.
+    pub entries: int = 10_000
+    /// Most weight of all values together: the weight the caller gives each one, in bytes or any
+    /// other unit, plus the bytes of its key.
+    pub weight: int = 64 * 1024 * 1024
+    /// Most keys known to have no value.
+    pub absent: int = 1_000
+    /// Most loads in progress that others are told to wait for. It doesn't cap how many the program
+    /// starts: beyond it `begin` still returns `Load`. Set it higher than the number of loads that
+    /// can be in progress at once. With this many slow loads running, someone asking for that many
+    /// different keys keeps all other loads from being shared and stored, until theirs end or
+    /// `load_timeout` has passed.
+    pub loads: int = 1_000
+    /// Longest key; anything longer is never stored.
+    pub key_bytes: int = 1024
+    /// After this long a load counts as lost, and the next caller loads again. It
+    /// is a last resort, since everyone else waits for nothing until then. Give
+    /// the load itself a shorter time limit and report hitting it with `give_up`
+    /// (see `Turn.Load`).
+    pub load_timeout: Duration = 30s
+}
+
+/// Result of `get`.
+pub type Found<V> {
+    | Hit(value: V)
+    /// Known not to exist.
+    | Absent
+    /// Nothing is known.
+    | Miss
+}
+
+/// Result of `begin`.
+pub type Turn<V> {
+    | Hit(value: V)
+    /// Known not to exist.
+    | Absent
+    /// The caller has to load the value and then call `finish`, `finish_absent` or
+    /// `give_up` with the ticket.
+    ///
+    /// The load stands for everyone waiting for this key. It must run to completion even if its
+    /// client is gone, and every way it can end, errors and timeouts included, must call one of the
+    /// three. Until that happens, or `Limits.load_timeout` has passed, nobody gets the value. So
+    /// run it in a task of its own, not in the one that is cancelled with the request, nor in a
+    /// `group` of that task:
+    ///
+    ///     // Not compiled in this version, which has no tasks.
+    ///     match own store.lock().begin(key, start.elapsed()) {
+    ///         Load(ticket) -> {
+    ///             if !ticket.is_shared() { return try read(key) }
+    ///             fix _ = spawn fill(store, own ticket, key, start)
+    ///         }
+    ///         _ -> {}
+    ///     }
+    ///
+    ///     fc fill(store: shared Mutex<Cache<str>>, own ticket: Ticket, key: str, start: Instant) {
+    ///         fix value = time.timeout(10s, fc() { read(key) }) else {
+    ///             store.lock().give_up(own ticket)
+    ///             return
+    ///         }
+    ///         store.lock().finish(own ticket, value, start.elapsed(), ttl: 1m)
+    ///     }
+    ///
+    /// A panic in `read` ends that task without reporting anything, and the others wait until
+    /// `Limits.load_timeout` has passed.
+    ///
+    /// A load that isn't shared stays in its request's task and is cancelled with it, since
+    /// nobody waits for it. 100,000 new keys mean 100,000 `Load` answers, but never more than
+    /// `Limits.loads` run in tasks of their own, provided each ends within
+    /// `Limits.load_timeout` and nobody sets or removes its key or clears the cache meanwhile:
+    /// any of these makes room for another load while the first still runs. Limit how often
+    /// each client may ask (`std.ratelimit`) and may change what is cached, or a single client
+    /// can take all the slots.
+    | Load(ticket: Ticket)
+    /// Somebody else is loading it. Ask again when they are done, or after `at_most`, when their
+    /// load counts as lost.
+    | Wait(at_most: Duration)
+}
+
+/// The right to report the result of a load. It is valid until somebody sets or removes the key or
+/// clears the cache. Past `Limits.load_timeout` it stays valid until somebody asks for the key, or
+/// until another load needs the slot because there are `Limits.loads` of them. Nothing that happens
+/// to other keys affects it.
+///
+/// Only use it with the cache that issued it. Another cache can't tell that the ticket is foreign
+/// and may mistake it for one of its own loads, which puts the value in the wrong cache. That
+/// includes a new cache created to replace an old one; `clear`, on the other hand, does
+/// invalidate old tickets.
+pub type Ticket {
+    key: str
+    /// 0 for a load nobody is told to wait for and whose result isn't stored.
+    id: int
+
+    /// Whether others who ask for the key are told to wait for this load, and `finish` may
+    /// store the result. `false` if `begin` found `Limits.loads` loads in progress, the key is
+    /// longer than `Limits.key_bytes`, or `Limits.load_timeout` is 0 or less. Decided at
+    /// `begin` and never changed: it says neither whether anybody is waiting nor whether the
+    /// ticket is still valid.
+    pub fc is_shared(self): bool { self.id != 0 }
+}
+
+/// Counters since the cache was created.
+pub type Stats: Copy {
+    /// Values found, by `get` and by `begin`.
+    pub hits: int = 0
+    /// Lookups answered by a negative entry.
+    pub absent: int = 0
+    /// Lookups that found nothing, including those where somebody else was already loading.
+    pub misses: int = 0
+    /// Entries evicted for lack of room.
+    pub evicted: int = 0
+    /// Entries that had expired when they were removed.
+    pub expired: int = 0
+}
+
+const VALUE: int = 0
+const ABSENT: int = 1
+const LOADING: int = 2
+const FREE: int = 3
+
+/// Wraps a value. A plain `V?` isn't enough: `V` may itself be optional, and a stored `none` would
+/// then look like no value.
+type Box<V> {
+    v: V
+}
+
+/// A slot, in the queue of its `kind`.
+type Slot<V> {
+    kind: int
+    key: str
+    /// Set only for kind VALUE.
+    value: Box<V>?
+    /// The first moment at which it has expired.
+    until: int
+    weight: int
+    /// Requested since the hand last passed.
+    used: bool
+    /// The next newer and next older slot in the queue, or -1.
+    newer: int
+    older: int
+    /// Only for a load.
+    id: int
+}
+
+/// A queue of slots in the order they were filled.
+type Row {
+    newest: int = -1
+    oldest: int = -1
+    /// Where the hand continues; -1 for the oldest.
+    hand: int = -1
+    count: int = 0
+}
+
+pub type Cache<V: Clone> {
+    lim: Limits
+    clock: Steady
+    places: {str: int} = {}
+    slots: [Slot<V>] = []
+    free: [int] = []
+    /// The queues of VALUE, ABSENT and LOADING.
+    rows: [Row]
+    total: int = 0
+    /// The slot `tidy` examines next.
+    look: int = 0
+    last_id: int = 0
+    seen: Stats = Stats()
+
+    /// What is known about `key`. The value is a copy, so store anything large as
+    /// a `shared` value.
+    pub fc get(mut self, key: str, now: Duration): Found<V> {
+        fix t = self.clock.read(now)
+        fix p = self.live(key, t)
+        if p >= 0 && self.slots[p].kind == VALUE { return Found.Hit(value: self.hit(p)) }
+        if p >= 0 && self.slots[p].kind == ABSENT {
+            self.hit_absent(p)
+            return Found.Absent
+        }
+        self.seen.misses += 1
+        Found.Miss
+    }
+
+    /// Stores `value` under `key` for `ttl`, replacing what was known and cancelling a load in
+    /// progress. Returns `false` if it isn't stored: it weighs less than 0 or more than the
+    /// whole cache may hold, its key is too long, or `ttl` isn't above 0. The previous entry is
+    /// gone in that case too.
+    pub fc set(mut self, key: str, own value: V, now: Duration, ttl: Duration, weight: int = 1): bool {
+        fix t = self.clock.read(now)
+        self.put(VALUE, key, Box<V>(v: own value), t, ttl, weight)
+    }
+
+    /// Records for `ttl` that there is no value; otherwise like `set`.
+    pub fc set_absent(mut self, key: str, now: Duration, ttl: Duration): bool {
+        fix t = self.clock.read(now)
+        self.put(ABSENT, key, none, t, ttl, 0)
+    }
+
+    /// Like `get`, for a caller that will load what is missing: of all who ask for a key at
+    /// the same time, only the first is told to `Load`. With `Limits.loads` loads in
+    /// progress, or a key that is too long, everyone is, and `finish` doesn't store what
+    /// they find; `set` does.
+    pub fc begin(mut self, key: str, now: Duration): Turn<V> {
+        fix t = self.clock.read(now)
+        fix p = self.live(key, t)
+        if p >= 0 && self.slots[p].kind == VALUE { return Turn.Hit(value: self.hit(p)) }
+        if p >= 0 && self.slots[p].kind == ABSENT {
+            self.hit_absent(p)
+            return Turn.Absent
+        }
+        self.seen.misses += 1
+        if p >= 0 { return Turn.Wait(at_most: 1ns * (self.slots[p].until - t)) }
+        fix until = t.saturating_add(self.lim.load_timeout.to_ns())
+        if key.len() > self.lim.key_bytes || until <= t { return Turn.Load(ticket: Ticket(key: key, id: 0)) }
+        self.tidy(t, 2)
+        if self.rows[LOADING].count >= self.lim.loads {
+            // All loads have the same timeout, so the oldest expires first.
+            fix old = self.rows[LOADING].oldest
+            if old < 0 || self.slots[old].until > t { return Turn.Load(ticket: Ticket(key: key, id: 0)) }
+            self.expire(old)
+        }
+        self.last_id += 1
+        self.add(LOADING, key, none, until, 0, false, self.last_id)
+        Turn.Load(ticket: Ticket(key: key, id: self.last_id))
+    }
+
+    /// Completes a load with a value, like `set`. Also returns `false` if the load is no
+    /// longer valid because the key was set or removed in the meantime, or somebody else is
+    /// loading it by now: what was read could be stale. The caller can still use the value,
+    /// but it isn't stored.
+    pub fc finish(mut self, own ticket: Ticket, own value: V, now: Duration, ttl: Duration, weight: int = 1): bool {
+        fix t = self.clock.read(now)
+        if !self.close(ticket) { return false }
+        self.put(VALUE, ticket.key, Box<V>(v: own value), t, ttl, weight)
+    }
+
+    /// Completes a load that found nothing, like `set_absent`.
+    pub fc finish_absent(mut self, own ticket: Ticket, now: Duration, ttl: Duration): bool {
+        fix t = self.clock.read(now)
+        if !self.close(ticket) { return false }
+        self.put(ABSENT, ticket.key, none, t, ttl, 0)
+    }
+
+    /// Ends a load that failed. The next caller loads again.
+    pub fc give_up(mut self, own ticket: Ticket) { self.close(ticket) }
+
+    /// Forgets `key` and cancels a load in progress. Returns whether something was known, which
+    /// includes an expired value that was still there.
+    pub fc remove(mut self, key: str): bool {
+        fix p = self.places.get(key) else return false
+        fix known = self.slots[p].kind != LOADING
+        self.take_out(p)
+        known
+    }
+
+    /// Forgets everything and cancels all loads.
+    pub fc clear(mut self) {
+        self.places.clear()
+        self.slots.clear()
+        self.free.clear()
+        self.rows = [Row(), Row(), Row()]
+        self.total = 0
+        self.look = 0
+    }
+
+    /// Examines the next `most` slots and frees the expired ones, except loads; returns
+    /// how many there were. Meant for a timer; a cache that is being written to does
+    /// this on its own.
+    pub fc sweep(mut self, now: Duration, most: int = 100): int {
+        fix t = self.clock.read(now)
+        fix before = self.seen.expired
+        self.tidy(t, most.min(self.slots.len()))
+        self.seen.expired - before
+    }
+
+    /// The number of values, including expired ones that are still there.
+    pub fc len(self): int { self.rows[VALUE].count }
+
+    /// The total weight of the values, keys included.
+    pub fc weight(self): int { self.total }
+
+    pub fc stats(self): Stats { self.seen }
+
+    // ------------------------------------------------------------ inside
+
+    /// The slot of `key` if it hasn't expired, or -1. An expired one is removed.
+    fc live(mut self, key: str, t: int): int {
+        fix p = self.places.get(key) else return -1
+        if self.slots[p].until > t { return p }
+        self.expire(p)
+        -1
+    }
+
+    fc hit(mut self, p: int): V {
+        self.seen.hits += 1
+        self.slots[p].used = true
+        match self.slots[p].value {
+            none -> panic("cache: a value is missing")
+            b -> b.v.clone()
+        }
+    }
+
+    fc hit_absent(mut self, p: int) {
+        self.seen.absent += 1
+        self.slots[p].used = true
+    }
+
+    /// Removes the load of `ticket`; returns whether it was still valid.
+    fc close(mut self, ticket: Ticket): bool {
+        if ticket.id == 0 { return false }
+        fix p = self.places.get(ticket.key) else return false
+        if self.slots[p].kind != LOADING || self.slots[p].id != ticket.id { return false }
+        self.take_out(p)
+        true
+    }
+
+    fc put(mut self, kind: int, key: str, own value: Box<V>?, t: int, ttl: Duration, weight: int): bool {
+        // A requested key stays marked when its value is replaced.
+        var used = false
+        fix p = self.live(key, t)
+        if p >= 0 {
+            used = self.slots[p].used && self.slots[p].kind == kind
+            self.take_out(p)
+        }
+        self.tidy(t, 2)
+        if key.len() > self.lim.key_bytes || ttl.to_ns() <= 0 { return false }
+        fix most = if kind == VALUE { self.lim.entries } else { self.lim.absent }
+        if most <= 0 { return false }
+        var w = 0
+        if kind == VALUE {
+            if weight < 0 || weight > self.lim.weight - key.len() { return false }
+            w = weight + key.len()
+        }
+        if self.full(kind, most, w) { self.tidy(t, 8) }
+        loop self.full(kind, most, w) { self.evict(kind) }
+        self.add(kind, key, own value, t.saturating_add(ttl.to_ns()), w, used, 0)
+        true
+    }
+
+    /// Whether the queue has no room for another entry of weight `w`.
+    fc full(self, kind: int, most: int, w: int): bool {
+        self.rows[kind].count >= most || (kind == VALUE && self.total + w > self.lim.weight)
+    }
+
+    /// Evicts the entry SIEVE picks. The queue must not be empty.
+    fc evict(mut self, kind: int) {
+        var p = self.rows[kind].hand
+        if p < 0 { p = self.rows[kind].oldest }
+        loop self.slots[p].used {
+            self.slots[p].used = false
+            p = self.slots[p].newer
+            if p < 0 { p = self.rows[kind].oldest }
+        }
+        self.rows[kind].hand = self.slots[p].newer
+        self.seen.evicted += 1
+        self.take_out(p)
+    }
+
+    fc expire(mut self, p: int) {
+        self.seen.expired += 1
+        self.take_out(p)
+    }
+
+    /// Examines the next `n` slots and frees the expired ones. Skips loads, or whether a slow one
+    /// is kept would depend on requests for other keys.
+    fc tidy(mut self, t: int, n: int) {
+        fix count = self.slots.len()
+        if count == 0 { return }
+        loop _ in 0..n {
+            if self.look >= count { self.look = 0 }
+            fix p = self.look
+            self.look += 1
+            fix kind = self.slots[p].kind
+            if kind != FREE && kind != LOADING && self.slots[p].until <= t { self.expire(p) }
+        }
+    }
+
+    /// Appends an entry at the new end of its queue. The key must not have one. The key is copied:
+    /// it may be a slice of a much longer string, and only its own bytes count in the weight.
+    fc add(mut self, kind: int, asked: str, own value: Box<V>?, until: int, weight: int, used: bool, id: int) {
+        fix key = text.apart(asked)
+        fix last = self.rows[kind].newest
+        var slot = Slot<V>(
+            kind: kind, key: key, value: own value, until: until, weight: weight, used: used,
+            newer: -1, older: last, id: id,
+        )
+        var p = self.slots.len()
+        fix spare = self.free.pop()
+        if spare != none {
+            p = spare
+            self.slots[p] = own slot
+        } else {
+            self.slots.push(own slot)
+        }
+        if last >= 0 { self.slots[last].newer = p } else { self.rows[kind].oldest = p }
+        self.rows[kind].newest = p
+        self.rows[kind].count += 1
+        self.total += weight
+        self.places[key] = p
+    }
+
+    /// Unlinks the entry in slot `p` and frees the slot.
+    fc take_out(mut self, p: int) {
+        fix kind = self.slots[p].kind
+        fix newer = self.slots[p].newer
+        fix older = self.slots[p].older
+        if self.rows[kind].hand == p { self.rows[kind].hand = newer }
+        if newer >= 0 { self.slots[newer].older = older } else { self.rows[kind].newest = older }
+        if older >= 0 { self.slots[older].newer = newer } else { self.rows[kind].oldest = newer }
+        self.rows[kind].count -= 1
+        self.total -= self.slots[p].weight
+        self.places.remove(self.slots[p].key)
+        self.slots[p].kind = FREE
+        self.slots[p].key = ""
+        self.slots[p].value = none
+        self.slots[p].weight = 0
+        self.free.push(p)
+    }
+}
+
+/// Cap on the weight, so that sums stay below 2^63.
+const MOST_WEIGHT: int = 0x3FFF_FFFF_FFFF_FFFF
+
+/// An empty cache.
+pub fc cache<V: Clone>(limits: Limits = Limits()): Cache<V> {
+    var lim = limits.clone()
+    lim.weight = lim.weight.max(0).min(MOST_WEIGHT)
+    Cache<V>(lim: own lim, clock: steady.steady(), rows: [Row(), Row(), Row()])
+}

@@ -1,0 +1,149 @@
+// Shows the bytes of a file, or of stdin, in hexadecimal and as text:
+//
+//   $ printf 'Zex\n\001' | zex run hexdump.zex
+//   00000000  5a 65 78 0a 01                                    |Zex..|
+//
+//   zex run hexdump.zex -- -s 512 -n 64 disk.img     64 bytes, starting at byte 512
+//
+// It reads only the part of a file that it shows, so large files are no problem. `dump`
+// takes any `Reader`, so the tests need no file. `zex run --interp` cannot run it, because
+// it works with bytes in memory.
+import core.fmt.{Format}
+
+import std.env
+import std.fs
+import std.io
+import std.proc
+import std.test
+
+type Request {
+    skip: int where it >= 0 = 0
+    most: int where it >= 0 = 9_223_372_036_854_775_807
+    file: str? = none
+}
+
+fc request(args: [str]): Request! {
+    var (skip, most) = (0, Request().most)
+    var file: str? = none
+    var i = 0
+    loop i < args.len() {
+        fix a = args[i]
+        i += 1
+        if a == "-s" || a == "-n" {
+            fix n = try (args.get(i) else fail error("{a} needs a number")).to_int()
+            if a == "-s" { skip = n } else { most = n }
+            i += 1
+        } else if a.starts_with("-") || file != none {
+            fail error("{a} is not understood")
+        } else {
+            file = a
+        }
+    }
+    try Request.check(skip: skip, most: most, file: file)
+}
+
+/// Skips the first `n` bytes of `from` by reading them. This also works for a pipe.
+fc pass<R: io.Reader>(mut from: R, n: int) ! {
+    var piece: [u8] = (0..4096).step(1).map(fc(_): u8 { 0 }).to_list()
+    var left = n
+    loop left > 0 {
+        fix got = try from.read(mut piece[..left.min(4096)])
+        if got == 0 { fail error("there are only {n - left} bytes") }
+        left -= got
+    }
+}
+
+/// Writes up to `most` bytes of `from` as lines. `at` is the position of the first byte.
+fc dump<R: io.Reader, W: Format>(mut from: R, at: int, most: int, mut out: W) ! {
+    var row: [u8] = (0..16).step(1).map(fc(_): u8 { 0 }).to_list()
+    var (at_now, left) = (at, most)
+    loop left > 0 {
+        // A pipe may return fewer bytes than asked for, so read until the row is full.
+        var n = 0
+        loop n < left.min(16) {
+            fix got = try from.read(mut row[n..left.min(16)])
+            if got == 0 { break }
+            n += got
+        }
+        if n == 0 { break }
+        out.put("{at_now:08x} ")
+        loop i in 0..16 {
+            if i == 8 { out.put(" ") }
+            if i < n { out.put(" {row[i]:02x}") } else { out.put("   ") }
+        }
+        out.put("  |")
+        loop b in row[..n] {
+            fix c = b.to_char() else '.'
+            out.put(if b >= 32 && b < 127 { c.to_str() } else { "." })
+        }
+        out.put("|\n")
+        at_now += n
+        left -= n
+    }
+}
+
+fc show(q: Request) ! {
+    var out = io.BufWriter(io.stdout())
+    if q.file == none {
+        var from = io.stdin()
+        try pass(mut from, q.skip)
+        try dump(mut from, q.skip, q.most, mut out)
+    } else {
+        var from = try fs.open(q.file else "")
+        try from.seek(q.skip)
+        try dump(mut from, q.skip, q.most, mut out)
+    }
+    try out.flush()
+}
+
+fc main() {
+    fix q = request(env.args()) else {
+        eprint("hexdump: {err.message()}\nusage: hexdump [-s <skip>] [-n <bytes>] [file]")
+        proc.exit(2)
+    }
+    show(q) else {
+        eprint("hexdump: {err.message()}")
+        proc.exit(1)
+    }
+}
+
+/// Collects what `dump` writes, for the tests.
+type Pieces: Format {
+    all: [str] = []
+
+    fc put(mut self, text: str) { self.all.push(text) }
+}
+
+fc shown(s: str, skip: int, most: int): str! {
+    var from = io.Bytes(s.to_bytes())
+    var out = Pieces()
+    try pass(mut from, skip)
+    try dump(mut from, skip, most, mut out)
+    out.all.join("")
+}
+
+test "lines of sixteen bytes" {
+    assert_eq(try shown("", 0, 9), "")
+    assert_eq(try shown("Zex\n\u{1}", 0, 100), """
+        00000000  5a 65 78 0a 01                                    |Zex..|
+
+        """)
+    fix two = try shown("0123456789abcdefgh", 0, 100)
+    assert(
+        two.ends_with("\n00000010  67 68                                             |gh|\n"),
+        two,
+    )
+}
+
+test "only a part" {
+    assert((try shown("0123456789", 3, 2)).starts_with("00000003  33 34   "))
+    assert_eq(test.expect_fail(shown("012", 4, 1)).message(), "there are only 3 bytes")
+}
+
+test "arguments" {
+    fix q = try request(["-s", "31", "-n", "4", "f"])
+    assert_eq((q.skip, q.most, q.file), (31, 4, "f"))
+    loop line in ["-s", "-n x", "-n -1", "-x", "a b", "-s 99999999999999999999"] {
+        fix _ = test.expect_fail(request(line.split(" ").to_list()))
+    }
+}

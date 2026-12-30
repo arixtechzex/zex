@@ -1,0 +1,58 @@
+// §37.4 std.regex: any pattern that `compile_dyn` accepts must fit on a task's stack.
+// It accepts 200 levels and used to recurse for each, up to four calls deep: 48 nested
+// loops needed 381,831 bytes with gcc -O2, and a task has
+// 262,144. Now open groups wait in a list. The deepest patterns allowed compile
+// here on a thread with half of that stack (the least that Linux allows a thread on
+// ARM64), for each way to nest groups; one level more, and a great many more, is an
+// error. The pattern itself is a level, and so is a class (form 5).
+import std.regex
+
+extern "C" {
+    fc on_thread(depth: i32, kind: i32, size: i64): i32
+}
+
+/// Half of a task's stack, which does not grow.
+@if(build.mode == "debug")
+fc half_stack(): int { 512 * 1024 }
+@if(build.mode == "release")
+fc half_stack(): int { 128 * 1024 }
+
+const FORMS: int = 6
+
+/// `d` nested groups: alone, in a loop with an alternative, the same with pieces
+/// before it, counted, as the last alternative, and in a lazy `{0,1}`.
+fc pattern(d: int, kind: int): str {
+    match kind {
+        0 -> "(".repeat(d) + "a" + ")".repeat(d)
+        1 -> "(?:".repeat(d) + "a" + "|b)*".repeat(d)
+        2 -> "(?:a*".repeat(d) + "c" + "|b)*".repeat(d)
+        3 -> "(a".repeat(d) + "\\x\{41}" + "|b)\{1}".repeat(d)
+        4 -> "(b|".repeat(d) + "a" + ")".repeat(d)
+        _ -> "(?:b|a*".repeat(d) + "[^\\w]" + ")\{0,1}?".repeat(d)
+    }
+}
+
+fc compile(d: int, kind: int): str {
+    fix re = regex.compile_dyn(pattern(d, kind)) else return err.message()
+    if re.is_match("aaaa") { "compiled, a match" } else { "compiled, no match" }
+}
+
+/// 1: compiled; 2: too many levels; 3: too big in another way.
+@export("zex_regex_probe")
+extern "C" fc probe(depth: i32, kind: i32): i32 {
+    fix r = compile(depth.to_int(), kind.to_int())
+    if r.starts_with("compiled") { return 1 }
+    if r.ends_with(" levels") { 2 } else { 3 }
+}
+
+fc main() {
+    loop kind in 0..FORMS {
+        print("form {kind}: 40 {compile(40, kind)}; 198 {compile(198, kind)}; 199 {compile(199, kind)}; 200 {compile(200, kind)}")
+        var got: [i32] = []
+        loop n in [40, 198, 199, 200, 40_000] {
+            // SAFETY: the helper makes a thread, waits for it and gives back what it gave
+            got.push(unsafe { on_thread(n.to_i32(), kind.to_i32(), half_stack().to_i64()) })
+        }
+        print("  on half of a task's stack: {got}")
+    }
+}

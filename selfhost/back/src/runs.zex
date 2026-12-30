@@ -1,0 +1,393 @@
+// Which bodies a call may run, and how often. A body that was not inlined, because its generator is
+// recursive or unknown, is run by a call that only receives a pointer to it. So what the
+// surrounding code assumes is checked at that call. Port of `borrow/runs.rs`.
+
+import app.asks.{Cx, is_fn}
+import app.flow.{edges, rvalue_operands, rvalue_places}
+import app.form.{form, named_fn}
+import app.ir.{Callee, FuncId, FuncKind, IfaceId, LocalId, Module, Operand, Rvalue}
+import app.limits.{pay}
+import app.loans.{Count, Form, Graph, Made, NOBODY_KNOWS, ONE, Run, copied, place_of, whole}
+
+/// How often a generator calls its last parameter, the function `k`. Starts from the most
+/// optimistic answer and removes what does not hold until it is stable. For a recursive generator
+/// this is an induction: a call inside it is right if all less deep ones are.
+fc count(cx: Cx, g: FuncId): Count {
+    if !cx.k.counted.get() { count_all(cx) }
+    counted(cx, g)
+}
+
+fc counted(cx: Cx, g: FuncId): Count {
+    cx.k.counts.read().get(g) else NOBODY_KNOWS
+}
+
+fc count_all(cx: Cx) {
+    fix m = cx.m
+    // The generators, plus those methods in vtables that take a function as the last parameter:
+    // they run a body for a `dyn` value.
+    var shims: Set<FuncId> = Set()
+    loop v in m.vtables { loop g in v.methods { if takes_fn(m, g) { shims.add(g) } } }
+    var gens: [FuncId] = []
+    var all: {FuncId: Count} = {}
+    loop (i, f) in m.funcs.enumerate() {
+        fix g = FuncId(n: i)
+        if (f.kind == FuncKind.Generator || shims.contains(g)) && !f.blocks.is_empty() &&
+                f.params > 0 {
+            gens.push(g)
+            all[g] = ONE
+        }
+    }
+    cx.k.counts.set(own all)
+    cx.k.counted.set(true)
+    loop {
+        pay(1 + gens.len())
+        var changed = false
+        loop g in gens {
+            fix now = count_in(cx, g, [LocalId(n: m.funcs[g.n].params)])
+            if counted(cx, g) != now {
+                changed = true
+                cx.k.counts.edit()[g] = now
+            }
+        }
+        if !changed { return }
+    }
+}
+
+/// How often function `id` calls one of `ks`.
+fc count_in(cx: Cx, id: FuncId, ks: [LocalId]): Count {
+    fix form = form(cx, id)
+    fix f = form.f
+    // The calls, and two walks over the blocks.
+    pay(3 * f.weight())
+    fix from = reached_from(form, ks)
+    // Per block: how often its call does. `none` if it receives nothing derived from them.
+    var calls: [Count?] = []
+    loop b in 0..f.blocks.len() { calls.push(count_call(cx, form, b, ks, from)) }
+    var once = true
+    // A call that can follow another call.
+    var seen = f.blocks.map(fc(_b) { false })
+    var work: [int] = []
+    loop (b, c) in calls.enumerate() {
+        if c == none { continue }
+        if !c.once { once = false }
+        loop (to, _u) in edges(f.blocks[b].term) { work.push(to.n) }
+    }
+    loop {
+        fix b = work.pop() else { break }
+        if seen[b] { continue }
+        seen[b] = true
+        if calls[b] != none { once = false }
+        loop (to, _u) in edges(f.blocks[b].term) { work.push(to.n) }
+    }
+    // A path to the end without any.
+    var sure = true
+    var past = f.blocks.map(fc(_b) { false })
+    work.push(0)
+    loop {
+        fix b = work.pop() else { break }
+        if past[b] { continue }
+        past[b] = true
+        fix fails = f.blocks[b].stmts.each().any(fc(s) {
+            match s {
+                Assign(p, Aggregate(Res(true), _)) -> {
+                    fix l = p.as_local()
+                    l != none && l.n == 0
+                }
+                _ -> false
+            }
+        })
+        if fails { continue }
+        fix c = calls[b]
+        if c != none && c.sure { continue }
+        match f.blocks[b].term {
+            Return -> { sure = false }
+            _ -> {}
+        }
+        loop (to, unwind) in edges(f.blocks[b].term) { if !unwind { work.push(to.n) } }
+    }
+    Count(once: once, sure: sure)
+}
+
+/// How often the call at the end of block `b` calls one of `ks`, given that it receives something
+/// derived from them (`from`).
+fc count_call(cx: Cx, form: shared Form, b: int, ks: [LocalId], from: Set<LocalId>): Count? {
+    fix c = match form.f.blocks[b].term {
+        Call(c) -> c
+        _ -> return none
+    }
+    var first = -1
+    var last = -1
+    loop (i, o) in c.args.enumerate() {
+        fix p = place_of(o) else { continue }
+        fix l = p.root_local() else { continue }
+        if !from.contains(l) { continue }
+        if first < 0 { first = i }
+        last = i
+    }
+    if first < 0 { return none }
+    if first != last { return NOBODY_KNOWS }
+    fix arg = copied(c.args[first]) else { return NOBODY_KNOWS }
+    fix at_end = first + 1 == c.args.len()
+    match c.callee {
+        Value if first == 0 && is_one_of(form, arg, ks) -> ONE
+        Func(g) if first == 0 && cx.m.funcs[g.n].kind == FuncKind.Body -> {
+            fix t = env_of(form, arg)
+            if t != none { count_body(cx, form, t, g, ks, from) } else { NOBODY_KNOWS }
+        }
+        Func(g) if at_end && cx.m.funcs[g.n].kind == FuncKind.Generator -> count_given(
+            cx,
+            form,
+            count(cx, g),
+            arg,
+            ks,
+            from,
+        )
+        // Through a `dyn` value: any implementing type's method.
+        Virtual(i, k) if at_end -> {
+            fix here = count_method(cx, i, k) else { return NOBODY_KNOWS }
+            count_given(cx, form, here, arg, ks, from)
+        }
+        _ -> NOBODY_KNOWS
+    }
+}
+
+fc count_method(cx: Cx, i: IfaceId, k: int): Count? {
+    var here = ONE
+    loop v in cx.m.vtables {
+        if v.iface != i { continue }
+        pay(1)
+        fix g = v.methods.get(k) else { return none }
+        if !takes_fn(cx.m, g) { return none }
+        here = here.both(count(cx, g))
+    }
+    here
+}
+
+/// How often `arg` calls one of `ks`, given to code that calls its argument like `here`.
+fc count_given(
+    cx: Cx,
+    form: shared Form,
+    here: Count,
+    arg: LocalId,
+    ks: [LocalId],
+    from: Set<LocalId>,
+): Count {
+    if is_one_of(form, arg, ks) { return here }
+    fix (h, t) = made_fn(form, arg) else { return NOBODY_KNOWS }
+    if cx.m.funcs[h.n].kind != FuncKind.Body { return NOBODY_KNOWS }
+    here.both(count_body(cx, form, t, h, ks, from))
+}
+
+/// How often a body calls one of `ks` each time it runs.
+fc count_body(
+    cx: Cx,
+    form: shared Form,
+    t: LocalId,
+    g: FuncId,
+    ks: [LocalId],
+    from: Set<LocalId>,
+): Count {
+    fix first = cx.m.funcs[g.n].locals.len()
+    var inner: [LocalId] = []
+    if form.envs.contains(t) {
+        pay(1 + form.envs[t].len() / 4)
+        loop (i, x) in form.envs[t].enumerate() {
+            fix q = form.to.get(x.0) else { continue }
+            fix l = q.root_local() else { continue }
+            if !from.contains(l) { continue }
+            if !q.proj.is_empty() || !is_one_of(form, l, ks) { return NOBODY_KNOWS }
+            inner.push(LocalId(n: first + i))
+        }
+    }
+    count_in(cx, g, inner)
+}
+
+/// The bodies that the call at the end of block `b` may run, given the environments `envs`.
+pub fc runs(cx: Cx, form: shared Form, b: int, envs: [LocalId]): shared [Run] {
+    fix key: (int, shared [LocalId]) = (b, shared envs.clone())
+    fix have = form.runs_of.read().get(key)
+    if have != none { return have }
+    fix r: shared [Run] = shared runs_now(cx, form, b, envs)
+    form.runs_of.edit()[key] = r
+    r
+}
+
+fc runs_now(cx: Cx, form: shared Form, b: int, envs: [LocalId]): [Run] {
+    var out: [Run] = []
+    fix c = match form.f.blocks[b].term {
+        Call(c) -> c
+        _ -> return out
+    }
+    pay(1 + envs.len())
+    // The environment of the body, if the call is of the body itself.
+    fix o = c.args.get(0)
+    fix l = if o != none { copied(o) } else { none }
+    fix env = if l != none { env_of(form, l) } else { none }
+    loop t in envs {
+        if !form.bodies.contains(t) { continue }
+        loop g in form.bodies[t] {
+            pay(1)
+            fix is_it = match c.callee {
+                Func(h) -> h == g
+                _ -> false
+            }
+            fix here = is_it && env != none && env == t
+            fix made = made_with(form, t)
+            // A `Seq` is walked only once; anything else is an error.
+            fix count = if form.seqs.contains(t) {
+                Count(once: true, sure: false)
+            } else if here {
+                ONE
+            } else {
+                count_call(cx, form, b, made.ks, made.from) else NOBODY_KNOWS
+            }
+            out.push(Run(body: g, env: t, count: count, here: here))
+        }
+    }
+    out
+}
+
+/// Whether the last parameter of `g` is a function value.
+fc takes_fn(m: Module, g: FuncId): bool {
+    fix f = m.funcs[g.n]
+    f.params > 0 && f.params < f.locals.len() && is_fn(m, f.locals[f.params].ty)
+}
+
+/// The locals that hold something derived from `ks`.
+fc reached_from(form: shared Form, ks: [LocalId]): Set<LocalId> {
+    fix g = graph(form)
+    var out: Set<LocalId> = Set()
+    loop k in ks { out.add(k) }
+    var work = ks.clone()
+    loop {
+        fix l = work.pop() else { return out }
+        pay(1)
+        if !g.into.contains(l) { continue }
+        pay(g.into[l].len() / 4)
+        loop x in g.into[l] {
+            if !out.contains(x) {
+                out.add(x)
+                work.push(x)
+            }
+        }
+    }
+}
+
+/// Computed once per function, since every call that may run a body needs it.
+fc graph(form: shared Form): shared Graph {
+    fix have = form.graph.get()
+    if have != none { return have }
+    var g = Graph()
+    pay(2 * form.f.weight())
+    loop b in form.f.blocks {
+        loop s in b.stmts {
+            fix (p, r) = match s {
+                Assign(p, r) -> (p, r)
+                _ -> continue
+            }
+            match r {
+                MakeFn(_, e, _) -> {
+                    fix l = whole(e)
+                    fix t = if l != none { env_of(form, l) } else { none }
+                    fix to = p.as_local()
+                    if t != none && to != none {
+                        if !g.made.contains(t) { g.made[t] = [] }
+                        g.made[t].push(to)
+                    }
+                }
+                Discriminant(_) | Len(_) | BinOp(..) -> continue
+                _ -> {}
+            }
+            fix to = p.root_local() else { continue }
+            var qs = rvalue_places(r)
+            loop o in rvalue_operands(r) {
+                fix q = place_of(o)
+                if q != none { qs.push(q) }
+            }
+            loop q in qs {
+                fix l = q.root_local() else { continue }
+                if !g.into.contains(l) { g.into[l] = [] }
+                g.into[l].push(to)
+            }
+        }
+    }
+    fix r: shared Graph = shared own g
+    form.graph.set(r)
+    r
+}
+
+/// Whether `of` is one of `ks`, a copy of one, or a pointer to one.
+fc is_one_of(form: shared Form, of: LocalId, ks: [LocalId]): bool {
+    var l = of
+    loop _i in 0..form.d.len() + 1 {
+        pay(1)
+        if ks.contains(l) { return true }
+        fix q = match form.d[l.n] {
+            One(Ref(q, _)) | One(Use(Copy(q))) -> q
+            _ -> return false
+        }
+        fix n = q.as_local() else { return false }
+        l = n
+    }
+    false
+}
+
+/// The environment that `of` points to.
+pub fc env_of(form: shared Form, of: LocalId): LocalId? {
+    var l = of
+    loop _i in 0..form.d.len() + 1 {
+        pay(1)
+        match form.d[l.n] {
+            One(Ref(q, _)) -> {
+                fix t = q.as_local() else { return none }
+                return if form.bodies.contains(t) { t } else { none }
+            }
+            One(Use(Copy(q))) -> {
+                fix n = q.as_local() else { return none }
+                l = n
+            }
+            _ -> return none
+        }
+    }
+    none
+}
+
+/// The code and environment of the function value in `of`, or behind it.
+fc made_fn(form: shared Form, of: LocalId): (FuncId, LocalId)? {
+    var l = of
+    loop _i in 0..form.d.len() + 1 {
+        pay(1)
+        match form.d[l.n] {
+            One(MakeFn(code, e, _)) -> {
+                fix g = named_fn(code) else { return none }
+                fix e = whole(e) else { return none }
+                fix t = env_of(form, e) else { return none }
+                return (g, t)
+            }
+            One(Ref(q, _)) | One(Use(Copy(q))) -> {
+                fix n = q.as_local() else { return none }
+                l = n
+            }
+            _ -> return none
+        }
+    }
+    none
+}
+
+/// The environment of the `Seq` that `l` is created as, if it is one.
+pub fc seq_env(form: shared Form, l: LocalId): LocalId? {
+    fix (_g, t) = made_fn(form, l) else { return none }
+    if form.seqs.contains(t) { t } else { none }
+}
+
+/// The function values created with environment `t`. Memoized.
+fc made_with(form: shared Form, t: LocalId): shared Made {
+    fix have = form.made_of.read().get(t)
+    if have != none { return have }
+    fix g = graph(form)
+    fix ks = if g.made.contains(t) { g.made[t].clone() } else { [] }
+    fix from = reached_from(form, ks)
+    fix r: shared Made = shared Made(ks: own ks, from: own from)
+    form.made_of.edit()[t] = r
+    r
+}

@@ -1,0 +1,488 @@
+// Content negotiation (RFC 9110 §12), without I/O: picks which of the
+// representations a server can send suits the client best, from `Accept`,
+// `Accept-Encoding` and `Accept-Language` with their `q` weights. The caller passes
+// the header value (`none` if the field is absent; several field lines joined with
+// `, `) and its offers, most preferred first. Among offers the client weighs
+// equally, the first wins.
+//
+// The headers are untrusted: bytes and elements are limited (`Limits`), and a
+// header that breaks the RFC's syntax is an error. A server may answer that with
+// 400 or carry on as if the field were absent (§12.1 lets it ignore the header).
+// Carrying on, with `none` for the header, is the better choice for all three:
+// they express a preference and protect nothing, and some old programs send
+// `*; q=.2` on every request. (Never do that with an error from
+// `std.http.conditional`.) The offers are the caller's own; each is compared as
+// text, ignoring ASCII case.
+//
+// A response that depends on one of these headers must say so in `Vary`.
+//
+// Invariants:
+// - The result is one of the offers exactly as the program wrote it, or `identity`, or none.
+//   Nothing from the header ends up in it.
+// - An offer whose most specific match has weight 0 is never chosen.
+// - Among offers of equal weight the first wins (for languages, the first range).
+// - A header is parsed completely or is an error. Only a comma can separate two elements.
+
+import alloc.text
+
+/// Limits for one header.
+pub type Limits {
+    /// Most bytes of the header.
+    pub bytes: int = 4096
+    /// Most elements in the list, including empty ones.
+    pub items: int = 64
+    /// Most parameters of a single media range.
+    pub params: int = 16
+}
+
+/// What is wrong with a header. `at` is the byte offset, from 0.
+pub type NegotiateError: Error {
+    | Syntax(at: int, what: str)
+    | TooBig(what: str)
+    /// An offer that isn't a valid media type, coding or language tag.
+    | Offer(offer: str)
+
+    fc message(self): str {
+        match self {
+            Syntax(at, what) -> "negotiate: {what} at byte {at}"
+            TooBig(what) -> "negotiate: too big: {what}"
+            Offer(offer) -> "negotiate: an offer that is not valid: {text.shown(offer)}"
+        }
+    }
+}
+
+/// Picks the media type to send, one of `offers` (`text/html`,
+/// `text/html;charset=utf-8`), or `none` if the client accepts none of them. Then answer
+/// 406 or send one anyway, RFC 9110 §15.5.7 allows both. With no header, or an empty one,
+/// the first offer is returned.
+///
+/// An offer gets the weight of the most specific range that matches it
+/// (§12.5.1): `type/subtype` with parameters, all of which the offer must have,
+/// the more the better; then `type/subtype`; then `type/*`; then `*/*`. Weight 0
+/// is a refusal. Parameters of an offer that no range mentions don't matter.
+/// `type/*` or `*/*` with a parameter matches nothing. On an error, carry on as
+/// if the header were absent.
+pub fc media(accept: str?, offers: [str], limits: Limits = Limits()): str? ! NegotiateError {
+    var mine: [Media] = []
+    loop o in offers {
+        fix r = media_ranges(o, Limits(bytes: o.len(), items: 1, params: limits.params)) else fail NegotiateError.Offer(offer: o)
+        if r.len() != 1 || r[0].main == "*" || r[0].sub == "*" || r[0].weighed { fail NegotiateError.Offer(offer: o) }
+        mine.push(r[0].clone())
+    }
+    if offers.is_empty() { return none }
+    fix ranges = if accept == none { no_ranges() } else { try media_ranges(accept, limits) }
+    if ranges.is_empty() { return some(offers[0]) }
+    var best = 0
+    var pick: str? = none
+    loop (k, o) in mine.enumerate() {
+        var q = 0
+        var level = -1
+        loop r in ranges {
+            fix s = specific(r, o)
+            // Of two equal ranges the first counts.
+            if s > level {
+                level = s
+                q = r.q
+            }
+        }
+        if level >= 0 && q > best {
+            best = q
+            pick = offers[k]
+        }
+    }
+    pick
+}
+
+/// Picks the content coding to send: one of `offers` (`br`, `gzip`), `identity` to send the content
+/// as is, or `none` if the client refuses even that (`identity;q=0` or `*;q=0`). In that case
+/// answer 406, or send it as is.
+///
+/// Without the header the answer is `identity`: such a client accepts any coding (RFC 9110
+/// §12.5.3) but often understands none. The coding with the highest weight wins, and at
+/// equal weight one of `offers` beats `identity`. If the header mentions `identity`
+/// neither by name nor through `*`, it ranks below every coding the client accepts.
+/// `x-gzip` and `x-compress` mean `gzip` and `compress` (§8.4.1). On an error, carry on as
+/// if the header were absent.
+pub fc encoding(accept: str?, offers: [str], limits: Limits = Limits()): str? ! NegotiateError {
+    loop o in offers {
+        if !is_token(o) || o == "*" { fail NegotiateError.Offer(offer: o) }
+    }
+    if accept == none { return some("identity") }
+    fix items = try simple(accept, limits, false)
+    var best = 0
+    var pick: str? = none
+    loop o in offers {
+        fix q = weight_of(items, plain_coding(o), 0)
+        if q > best {
+            best = q
+            pick = o
+        }
+    }
+    // `identity` is acceptable unless refused by name or by `*;q=0`.
+    fix same = weight_of(items, "identity", -1)
+    if same > best { return some("identity") }
+    if pick != none { return pick }
+    if same == 0 { return none }
+    some("identity")
+}
+
+/// Picks the language to send, one of `offers` (`en`, `pt-BR`), or `none` if none fits. Send
+/// the default in that case, a 406 helps no one. With no header, or an empty one, the first
+/// offer is returned.
+///
+/// Ranges are tried by weight, equal ones in order of appearance. For each range: an
+/// identical offer; then, as in Lookup (RFC 4647 §3.4), the range with its last
+/// subtag removed, repeatedly (`zh-Hant-TW`, `zh-Hant`, `zh`; a single letter or
+/// digit goes together with the subtag after it); then, as in Basic Filtering
+/// (§3.3.1), the first offer that starts with the range (`en` accepts `en-GB`). `*`
+/// stands for the first offer that no other range matches. An offer whose longest
+/// matching range (`*` is the shortest) has weight 0 is never sent, not even as the
+/// shortened form of another range: `en-GB, *;q=0` does not accept `en`. On an error,
+/// carry on as if the header were absent.
+pub fc language(accept: str?, offers: [str], limits: Limits = Limits()): str? ! NegotiateError {
+    loop o in offers {
+        if !is_tag(o) || o == "*" { fail NegotiateError.Offer(offer: o) }
+    }
+    if offers.is_empty() { return none }
+    if accept == none { return some(offers[0]) }
+    fix items = try simple(accept, limits, true)
+    if items.is_empty() { return some(offers[0]) }
+    // Refused offers stay refused, whatever matches them later.
+    var mine: [str] = []
+    var refused: [bool] = []
+    var named: [bool] = []
+    loop o in offers {
+        fix l = lower(o)
+        var q = -1
+        // 0 for `*`, so that every other range is longer.
+        var size = -1
+        loop i in items {
+            fix long = if i.name == "*" { 0 } else if starts_tag(l, i.name) { i.name.len() } else { -1 }
+            if long > size {
+                size = long
+                q = i.q
+            }
+        }
+        mine.push(l)
+        refused.push(q == 0)
+        named.push(size > 0)
+    }
+    loop q in weights(items) {
+        loop i in items {
+            if i.q != q { continue }
+            if i.name == "*" {
+                loop k in 0..mine.len() {
+                    if !named[k] && !refused[k] { return some(offers[k]) }
+                }
+                continue
+            }
+            var range = i.name
+            loop range != "" {
+                loop k in 0..mine.len() {
+                    if !refused[k] && mine[k] == range { return some(offers[k]) }
+                }
+                range = shorter(range)
+            }
+            loop k in 0..mine.len() {
+                if !refused[k] && starts_tag(mine[k], i.name) { return some(offers[k]) }
+            }
+        }
+    }
+    none
+}
+
+// ------------------------------------------------------------ inside
+
+/// A media range or media type, names in lower case.
+type Media {
+    main: str
+    sub: str
+    params: [(str, str)] = []
+    /// The weight in thousandths, and whether it was given explicitly.
+    q: int = 1000
+    weighed: bool = false
+}
+
+/// A coding or language range with its weight.
+type Item {
+    name: str
+    q: int
+}
+
+fc some(s: str): str? { s }
+
+fc no_ranges(): [Media] { [] }
+
+fc byte_at(b: bytes, i: int): int {
+    fix x = b.get(i) else return -1
+    x.to_int()
+}
+
+fc is_digit(c: int): bool { c >= 48 && c <= 57 }
+
+fc is_alpha(c: int): bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+/// tchar (RFC 9110 §5.6.2).
+fc is_tchar(c: int): bool {
+    is_alpha(c) || is_digit(c) || c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 || c == 42 || c == 43 || c == 45 || c == 46 || c == 94 || c == 95 || c == 96 || c == 124 || c == 126
+}
+
+fc is_token(s: str): bool {
+    fix b = s.to_bytes()
+    loop i in 0..b.len() {
+        if !is_tchar(b[i].to_int()) { return false }
+    }
+    b.len() > 0
+}
+
+/// Whether `s` is a language range (RFC 4647 §2.1): `*`, or subtags of 1 to 8 letters and digits
+/// separated by `-`, the first letters only.
+fc is_tag(s: str): bool {
+    if s == "*" { return true }
+    fix b = s.to_bytes()
+    var size = 0
+    var first = true
+    loop i in 0..b.len() {
+        fix c = b[i].to_int()
+        if c == 45 {
+            if size == 0 { return false }
+            size = 0
+            first = false
+        } else {
+            if !is_alpha(c) && (first || !is_digit(c)) { return false }
+            size += 1
+            if size > 8 { return false }
+        }
+    }
+    size > 0
+}
+
+/// Lower-cases ASCII letters. Callers have checked that `s` is ASCII, or don't care
+/// about other characters.
+fc lower(s: str): str {
+    var parts: [str] = []
+    loop c in s.chars() { parts.push(if is_alpha(c.to_int()) { c.to_lower().to_str() } else { c.to_str() }) }
+    parts.join("")
+}
+
+/// The header's bytes, if within the limit.
+fc start(s: str, lim: Limits): bytes ! NegotiateError {
+    if s.len() > lim.bytes { fail NegotiateError.TooBig(what: "a header of more than {lim.bytes} bytes") }
+    s.to_bytes()
+}
+
+/// The first offset from `i` that isn't a space or tab.
+fc skip(b: bytes, i: int): int {
+    var k = i
+    loop byte_at(b, k) == 32 || byte_at(b, k) == 9 { k += 1 }
+    k
+}
+
+/// The end of the token starting at `i`.
+fc token_end(b: bytes, i: int): int {
+    var k = i
+    loop is_tchar(byte_at(b, k)) { k += 1 }
+    k
+}
+
+/// Parses a weight (RFC 9110 §12.4.2) into thousandths: `0` or `1`, then at most three digits after
+/// a dot, all 0 after a 1. Also returns where it ends.
+fc weight(b: bytes, i: int): (int, int) ! NegotiateError {
+    fix first = byte_at(b, i)
+    if first != 48 && first != 49 { fail NegotiateError.Syntax(at: i, what: "a weight that is not 0 to 1") }
+    var q = (first - 48) * 1000
+    var k = i + 1
+    if byte_at(b, k) == 46 {
+        k += 1
+        var unit = 100
+        loop is_digit(byte_at(b, k)) {
+            if unit == 0 { fail NegotiateError.Syntax(at: k, what: "a weight with more than three digits after the dot") }
+            q += (byte_at(b, k) - 48) * unit
+            unit /= 10
+            k += 1
+        }
+        if q > 1000 { fail NegotiateError.Syntax(at: i, what: "a weight of more than 1") }
+    }
+    (q, k)
+}
+
+/// Parses a list of codings or languages: names, each optionally followed by
+/// `;q=` and a weight.
+fc simple(s: str, lim: Limits, tags: bool): [Item] ! NegotiateError {
+    fix b = try start(s, lim)
+    fix n = b.len()
+    var out: [Item] = []
+    var i = 0
+    var count = 0
+    loop i <= n {
+        count += 1
+        if count > lim.items { fail NegotiateError.TooBig(what: "more than {lim.items} elements") }
+        i = skip(b, i)
+        fix e = token_end(b, i)
+        if e > i {
+            fix name = lower(s.slice(i, e))
+            if tags && !is_tag(name) { fail NegotiateError.Syntax(at: i, what: "a language range that is not valid") }
+            var q = 1000
+            var k = skip(b, e)
+            if byte_at(b, k) == 59 {
+                k = skip(b, k + 1)
+                if (byte_at(b, k) != 113 && byte_at(b, k) != 81) || byte_at(b, k + 1) != 61 { fail NegotiateError.Syntax(at: k, what: "a parameter that is not q=") }
+                fix (v, to) = try weight(b, k + 2)
+                q = v
+                k = skip(b, to)
+            }
+            out.push(Item(name: if tags { name } else { plain_coding(name) }, q: q))
+            i = k
+        }
+        if i < n && byte_at(b, i) != 44 { fail NegotiateError.Syntax(at: i, what: "something that is not a list of names and weights") }
+        i += 1
+    }
+    out
+}
+
+/// Parses the media ranges of an Accept header. Whatever follows `q` is an extension that RFC 9110
+/// dropped: it is parsed and discarded.
+fc media_ranges(s: str, lim: Limits): [Media] ! NegotiateError {
+    fix b = try start(s, lim)
+    fix n = b.len()
+    var out: [Media] = []
+    var i = 0
+    var count = 0
+    loop i <= n {
+        count += 1
+        if count > lim.items { fail NegotiateError.TooBig(what: "more than {lim.items} elements") }
+        i = skip(b, i)
+        if i < n && byte_at(b, i) != 44 {
+            fix e = token_end(b, i)
+            if e == i || byte_at(b, e) != 47 { fail NegotiateError.Syntax(at: i, what: "a media range that is not type/subtype") }
+            fix f = token_end(b, e + 1)
+            if f == e + 1 { fail NegotiateError.Syntax(at: f, what: "a media range without a subtype") }
+            var r = Media(main: lower(s.slice(i, e)), sub: lower(s.slice(e + 1, f)))
+            if r.main == "*" && r.sub != "*" { fail NegotiateError.Syntax(at: i, what: "a media range */ with a subtype") }
+            var k = skip(b, f)
+            var params = 0
+            loop byte_at(b, k) == 59 {
+                k = skip(b, k + 1)
+                fix to = token_end(b, k)
+                // `;` with nothing after it (§5.6.6).
+                if to == k { continue }
+                params += 1
+                if params > lim.params { fail NegotiateError.TooBig(what: "more than {lim.params} parameters") }
+                fix name = lower(s.slice(k, to))
+                if byte_at(b, to) != 61 {
+                    if !r.weighed { fail NegotiateError.Syntax(at: to, what: "a parameter without a value") }
+                    k = skip(b, to)
+                    continue
+                }
+                if name == "q" && !r.weighed {
+                    fix (v, after) = try weight(b, to + 1)
+                    r.q = v
+                    r.weighed = true
+                    k = skip(b, after)
+                    continue
+                }
+                fix (value, after) = try param_value(s, b, to + 1)
+                if !r.weighed { r.params.push((name, value)) }
+                k = skip(b, after)
+            }
+            i = k
+            out.push(own r)
+        }
+        if i < n && byte_at(b, i) != 44 { fail NegotiateError.Syntax(at: i, what: "something that is not a list of media ranges") }
+        i += 1
+    }
+    out
+}
+
+/// Parses a token or quoted string at `i`; also returns where it ends.
+fc param_value(s: str, b: bytes, i: int): (str, int) ! NegotiateError {
+    if byte_at(b, i) != 34 {
+        fix e = token_end(b, i)
+        if e == i { fail NegotiateError.Syntax(at: i, what: "a parameter without a value") }
+        return (s.slice(i, e), e)
+    }
+    var parts: [str] = []
+    var from = i + 1
+    var k = from
+    loop {
+        fix c = byte_at(b, k)
+        if c == 34 { break }
+        if c == 92 {
+            parts.push(s.slice(from, k))
+            k += 1
+            from = k
+        }
+        fix d = byte_at(b, k)
+        if d < 0 { fail NegotiateError.Syntax(at: i, what: "a quoted string without its end") }
+        if (d < 32 && d != 9) || d == 127 { fail NegotiateError.Syntax(at: k, what: "a control byte") }
+        k += 1
+    }
+    parts.push(s.slice(from, k))
+    (parts.join(""), k + 1)
+}
+
+/// How specifically range `r` matches offer `o`; -1 if it doesn't.
+fc specific(r: Media, o: Media): int {
+    if r.main == "*" { return if r.params.is_empty() { 0 } else { -1 } }
+    if r.main != o.main { return -1 }
+    if r.sub == "*" { return if r.params.is_empty() { 1 } else { -1 } }
+    if r.sub != o.sub { return -1 }
+    loop (name, value) in r.params {
+        var has = false
+        loop (n, v) in o.params {
+            // charset values are case-insensitive (RFC 9110 §8.3.2).
+            if n == name && (v == value || (name == "charset" && lower(v) == lower(value))) { has = true }
+        }
+        if !has { return -1 }
+    }
+    2 + r.params.len()
+}
+
+/// The coding a name stands for.
+fc plain_coding(s: str): str {
+    fix l = lower(s)
+    if l == "x-gzip" { return "gzip" }
+    if l == "x-compress" { return "compress" }
+    l
+}
+
+/// The weight of `name`: from the first element with that name, else from `*`,
+/// else `missing`.
+fc weight_of(items: [Item], name: str, missing: int): int {
+    var star = missing
+    var seen = false
+    loop i in items {
+        if i.name == name { return i.q }
+        if i.name == "*" && !seen {
+            star = i.q
+            seen = true
+        }
+    }
+    star
+}
+
+/// The distinct weights above 0, largest first.
+fc weights(items: [Item]): [int] {
+    var out: [int] = []
+    loop i in items {
+        if i.q > 0 && !out.contains(i.q) { out.push(i.q) }
+    }
+    out.sort()
+    out.reverse()
+    out
+}
+
+/// Whether `tag` starts with the subtags of `range`; both lower case.
+fc starts_tag(tag: str, range: str): bool {
+    tag == range || (tag.starts_with(range) && byte_at(tag.to_bytes(), range.len()) == 45)
+}
+
+/// The range without its last subtag, and without a single letter or digit that would then be last
+/// (RFC 4647 §3.4); `""` when nothing is left.
+fc shorter(range: str): str {
+    fix b = range.to_bytes()
+    var i = b.len() - 1
+    loop i > 0 && byte_at(b, i) != 45 { i -= 1 }
+    if i >= 2 && byte_at(b, i - 2) == 45 { i -= 2 }
+    range.slice(0, i.max(0))
+}

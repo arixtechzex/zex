@@ -1,0 +1,108 @@
+// `main` sits in a C function that calls back into the program and doesn't return for long,
+// like a window's event loop. The tasks of its worker keep running, even with no other
+// worker (§32.1), and if all of them wait for such a callback, that is no deadlock.
+import core.ptr
+import std.c.{c_int, c_void}
+import std.net
+import std.sync.{Atomic}
+import std.thread
+import std.time
+
+extern "C" fc c_loop(ms: c_int, tick: extern fc(*c_void): c_int, arg: *c_void)
+
+type Quiet {
+    ch: Channel<int>
+    ticks: int
+}
+
+/// Sends once, after a while in which nobody else does anything.
+extern "C" fc quiet(arg: *c_void): c_int {
+    // SAFETY: `main` keeps it while C runs, and nobody else looks at it
+    unsafe {
+        fix d = arg.cast<Quiet>()
+        d.deref().ticks += 1
+        if d.deref().ticks == 10 { d.deref().ch.send(7) else { print(err.message()) } }
+        if d.deref().ticks == 14 { 1 } else { 0 }
+    }
+}
+
+type Seen {
+    in_c: Atomic<bool>
+    slept: Atomic<bool>
+    read: Atomic<bool>
+    began: Atomic<bool>
+    started: Atomic<bool>
+    got: Atomic<bool>
+}
+
+type Desk {
+    seen: shared Seen
+    ch: Channel<int>
+}
+
+extern "C" fc busy(arg: *c_void): c_int {
+    // SAFETY: `main` keeps it while C runs, and this only reads it
+    fix d = arg.cast<Desk>()
+    fix (seen, mine) = unsafe { (d.deref().seen.clone(), d.deref().seen.clone()) }
+    fix _t = spawn { mine.started.store(true) }
+    // SAFETY: as above
+    unsafe {
+        select {
+            d.deref().ch.send(1) -> { }
+            else -> { }
+        }
+    }
+    fix all = seen.slept.load() && seen.read.load() && seen.began.load() && seen.started.load() && seen.got.load()
+    if all { 1 } else { 0 }
+}
+
+fc main() ! {
+    fix ch = Channel<int>(capacity: 0)
+    fix waits = spawn { ch.recv() else -1 }
+    try (spawn { }).wait()
+    var q = Quiet(ch: ch, ticks: 0)
+    // SAFETY: `q` lives until C returns
+    unsafe { c_loop(20_000, quiet, ptr.of(mut q).cast<c_void>()) }
+    print("all waited, and got {try waits.wait()}")
+
+    fix seen = shared Seen(in_c: Atomic(false), slept: Atomic(false), read: Atomic(false), began: Atomic(false), started: Atomic(false), got: Atomic(false))
+    var d = Desk(seen: seen.clone(), ch: Channel(capacity: 100))
+    fix (s1, s2, s3, s4) = (seen.clone(), seen.clone(), seen.clone(), seen.clone())
+    fix sleeps = spawn {
+        loop {
+            fix there = s1.in_c.load()
+            time.sleep(2ms)
+            if there { s1.slept.store(true); break }
+        }
+    }
+    fix l = try net.listen("127.0.0.1:0")
+    var far = try net.connect(l.addr())
+    var near = try l.accept()
+    fix reads = spawn {
+        var room: [u8; 8] = [0; 8]
+        fix n = near.read(mut room[..]) else 0
+        if n == 1 && s2.in_c.load() { s2.read.store(true) }
+    }
+    fix sent = d.ch
+    fix gets = spawn { if (sent.recv() else 0) == 1 { s3.got.store(true) } }
+    // Time for all of them to begin, most on the worker of `main`.
+    time.sleep(10ms)
+    fix peer = thread.spawn(own fc() {
+        loop !s4.in_c.load() { thread.sleep(1ms) }
+        thread.sleep(5ms)
+        fix b: [u8; 1] = [1]
+        far.write_all(b[..]) else { print(err.message()) }
+        far
+    })
+    fix s5 = seen.clone()
+    fix late = spawn { s5.began.store(true) }
+    seen.in_c.store(true)
+    // SAFETY: `d` lives until C returns
+    unsafe { c_loop(20_000, busy, ptr.of(mut d).cast<c_void>()) }
+    print("while main was in C: slept {seen.slept.load()}, read {seen.read.load()}, began {seen.began.load()}, started from C {seen.started.load()}, got what C sent {seen.got.load()}")
+    fix _far = try peer.join()
+    try sleeps.wait()
+    try reads.wait()
+    try gets.wait()
+    try late.wait()
+}

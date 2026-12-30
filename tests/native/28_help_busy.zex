@@ -1,0 +1,76 @@
+// A worker called to look for tasks may always have some of its own. Then another one has to
+// be called, or the tasks of a computing worker wait while the other workers sleep.
+// Here `lead`'s partner computes on every message, while `lead` spawns tasks that must all
+// run at the same time, each on its own worker. (`lead` isn't `main` because `main` can only
+// continue on the first thread, and that one may be running one of the tasks.)
+import std.rt
+import std.sync.{Atomic}
+
+extern "C" {
+    fc zx_steady_ns(): int
+}
+
+fc now(): int {
+    // SAFETY: reads a clock
+    unsafe { zx_steady_ns() }
+}
+
+const ROUNDS: int = 300
+const LIMIT: int = 5_000_000_000
+
+type Seen {
+    over: Atomic<int>
+    /// Tasks of the round that are running now.
+    here: Atomic<int>
+    round: Atomic<int>
+}
+
+/// Computes from each message to the end of the round, so its worker has work of its own.
+fc partner(from: Channel<int>, seen: shared Seen) {
+    loop r in from {
+        loop { if seen.over.load() > r { break } }
+    }
+}
+
+fc one(seen: shared Seen, r: int) {
+    seen.here.add(1)
+    loop { if seen.over.load() > r { break } }
+}
+
+fc lead() {
+    // `lead`, the partner, and at least two for the tasks.
+    fix free = rt.workers().min(6) - 2
+    if free < 2 { print("ok"); return }
+    fix seen = shared Seen(over: Atomic(0), here: Atomic(0), round: Atomic(0))
+    fix ch: Channel<int> = Channel.new(capacity: 1)
+    fix p = spawn partner(ch, seen)
+    loop r in 0..ROUNDS {
+        // In some rounds most workers are asleep by the end of this; in others they still look.
+        fix rest = now() + r % 30 * 10_000
+        loop { if now() >= rest { break } }
+        seen.here.store(0)
+        var ts: [Task<void>] = []
+        // Message and first task at about the same time: the worker woken for one may be
+        // the worker called for the other.
+        if r % 2 == 0 { ch.send(r) else { print(err.message()) } }
+        loop k in 0..free {
+            ts.push(spawn one(seen, r))
+            if k == 0 && r % 2 == 1 { ch.send(r) else { print(err.message()) } }
+        }
+        fix end = now() + LIMIT
+        var stuck = false
+        loop {
+            if seen.here.load() == free { break }
+            if now() > end { stuck = true; break }
+        }
+        seen.over.store(r + 1)
+        if stuck { print("round {r}: {seen.here.load()} of {free} ran at the same time") }
+        loop t in own ts { t.wait() else { print(err.message()) } }
+        if stuck { break }
+    }
+    ch.close()
+    p.wait() else { print(err.message()) }
+    print("ok")
+}
+
+fc main() { (spawn lead()).wait() else { print(err.message()) } }

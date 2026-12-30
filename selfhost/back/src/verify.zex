@@ -1,0 +1,1252 @@
+// The ZIR verifier: types agree, edges lead to blocks, no dead value is
+// read, every owner is dropped or moved exactly once per path. Port of `verify.rs`.
+
+import app.flow
+import app.flow.{
+    INIT,
+    Slots,
+    analyze,
+    edge_effect,
+    edges,
+    moved,
+    order_of,
+    rvalue_operands,
+    rvalue_places,
+    stmt_effect,
+    term_operands,
+    term_pre,
+}
+import app.ir
+import app.ir.{
+    AggKind,
+    BlockId,
+    CallTerm,
+    Const,
+    Func,
+    FuncId,
+    FuncKind,
+    IntK,
+    ItemMode,
+    LocalId,
+    LocalKind,
+    Module,
+    Operand,
+    Place,
+    Proj,
+    Projs,
+    Root,
+    Rvalue,
+    Stmt,
+    Terminator,
+    Ty,
+    TyId,
+    Tys,
+    takes,
+}
+import app.limits.{pay}
+import app.loans.{starts_with}
+
+/// One line per error.
+pub fc check(m: Module): [str] {
+    var errs: [str] = []
+    var cells: [bool] = []
+    loop t in 0..m.tys.len() { cells.push(m.holds_cell(TyId(n: t))) }
+    loop (i, f) in m.funcs.enumerate() {
+        m.at(i)
+        pay(2 * f.weight())
+        fix slots = Slots.all(f.locals.len())
+        fix owners = owner_words(f)
+        fix log = Log(block: Cell(0), errs: Cell([]))
+        fix rets = rets_of(f)
+        func(V(m: m, f: f, cells: cells, slots: slots, owners: owners, rets: rets, log: log))
+        with mine = log.errs.read() { loop e in mine { errs.push("in `{f.name}`: {e}") } }
+    }
+    loop t in m.tests {
+        if m.funcs.get(t.func.n) == none { errs.push("test `{t.name}` names no function") }
+    }
+    errs
+}
+
+/// The words of a state that contain an owner, with a mask of the "holds a value" bits.
+type Word: Copy {
+    at: int
+    mask: u64
+}
+
+/// The locals that hold the result; just `_0` in a correct function.
+fc rets_of(f: Func): [int] {
+    var out: [int] = []
+    loop (i, d) in f.locals.enumerate() { if d.kind == LocalKind.Ret { out.push(i) } }
+    out
+}
+
+/// A long `main` has many locals and a possible panic after every statement, but few owners.
+/// Checking only those keeps the cost down.
+fc owner_words(f: Func): [Word] {
+    pay(1 + f.locals.len() / 16)
+    var out: [Word] = []
+    loop (i, d) in f.locals.enumerate() {
+        if d.kind != LocalKind.Owner { continue }
+        fix bit = INIT.to_u64() << (i % 32 * 2).to_u64()
+        fix last = out.len() - 1
+        if last >= 0 && out[last].at == i / 32 {
+            out[last].mask = out[last].mask | bit
+        } else {
+            out.push(Word(at: i / 32, mask: bit))
+        }
+    }
+    out
+}
+
+/// The errors found in a function, and the current block.
+type Log {
+    block: Cell<int>
+    errs: Cell<[str]>
+}
+
+view type V {
+    m: Module
+    f: Func
+    /// Per type, whether its values contain a `Cell`.
+    cells: [bool]
+    slots: Slots
+    owners: [Word]
+    /// The locals that hold the result.
+    rets: [int]
+    log: Log
+
+    fc err(self, msg: str) { self.all("bb{self.log.block.get()}: {msg}") }
+
+    /// Reports an error that concerns the whole function.
+    fc all(self, msg: str) { self.log.errs.edit().push(msg) }
+
+    fc at(self, b: int) { self.log.block.set(b) }
+
+    fc kind(self, l: LocalId): LocalKind { self.f.locals[l.n].kind }
+
+    fc is_owner(self, l: LocalId): bool { self.kind(l) == LocalKind.Owner }
+
+    fc name(self, t: TyId): str { self.m.ty_name(t) }
+
+    /// What is known about local `l`; 0 if nothing is.
+    fc state(self, st: flow.State, l: LocalId): int {
+        if l.n < self.slots.count { flow.get(st, l.n) } else { 0 }
+    }
+
+    /// Whether local `l` may hold a value.
+    fc may_hold(self, st: flow.State, l: LocalId): bool { self.state(st, l) & INIT != 0 }
+
+    fc place_ty(self, p: Place): TyId? {
+        fix t = self.m.place_ty(self.f, p) else { return none }
+        t
+    }
+
+    fc op_ty(self, o: Operand): TyId? {
+        fix (c, t) = match o {
+            Copy(p) | Move(p) -> return self.place_ty(p)
+            Const(c, t) -> (c, t)
+        }
+        if !self.fits(c, t) { self.err("constant {shown(c)} of type {self.name(t)}") }
+        t
+    }
+
+    fc fits(self, c: Const, t: TyId): bool {
+        match (c, self.m.ty(t)) {
+            (Void, Void) | (Bool(_), Bool) | (Char(_), Char) | (Str(_), Str) | (Bytes(_), Bytes) |
+                    (Duration(_), Duration) | (Size(_), Size) | (Func(_), FnPtr(..)) |
+                    (CStr(_), Raw(_)) -> true
+            (CFunc(c), CFn(ps, r)) -> {
+                if c.n >= self.m.cfuncs.len() { return false }
+                self.m.cfuncs[c.n].params == ps.map(fc(p) { p }) && self.m.cfuncs[c.n].ret == r
+            }
+            (Int(_, k), Int(q)) -> k == q
+            (Float(_, single), F64) -> !single
+            (Float(_, single), F32) -> single
+            _ -> false
+        }
+    }
+
+    fc expect(self, what: str, got: TyId, want: TyId) {
+        if got != want { self.err("{what}: {self.name(got)} where {self.name(want)} is expected") }
+    }
+
+    /// `o`, if its type is known, must be a `want`.
+    fc expect_of(self, what: str, o: Operand, want: TyId) {
+        fix t = self.op_ty(o)
+        if t != none { self.expect(what, t, want) }
+    }
+}
+
+fc shown(c: Const): str {
+    match c {
+        Void -> "Void"
+        Bool(b) -> "Bool({b})"
+        Char(c) -> "Char({c})"
+        Int(v, k) -> "Int({v.to_str()}, {k.name()})"
+        Float(x, single) -> "Float({x}, {single})"
+        Str(s) -> "Str({s})"
+        Bytes(_) -> "Bytes"
+        Duration(n) -> "Duration({n})"
+        Size(n) -> "Size({n})"
+        Func(f) -> "Func({f.show()})"
+        CFunc(c) -> "CFunc({c.show()})"
+        CStr(s) -> "CStr({s})"
+    }
+}
+
+fc unwind_of(t: Terminator): BlockId? {
+    match t {
+        Call(c) -> c.unwind
+        Drop(d) -> d.unwind
+        Panic(p) -> p.unwind
+        _ -> none
+    }
+}
+
+fc is_return(t: Terminator): bool {
+    match t {
+        Return -> true
+        _ -> false
+    }
+}
+
+fc is_resume(t: Terminator): bool {
+    match t {
+        Resume -> true
+        _ -> false
+    }
+}
+
+fc func(v: V) {
+    fix f = v.f
+    if f.locals.is_empty() || f.locals[0].kind != LocalKind.Ret {
+        v.all("local _0 is not the return value")
+        return
+    }
+    if f.params >= f.locals.len() {
+        v.all("more parameters than locals")
+        return
+    }
+    if f.blocks.is_empty() {
+        v.all("no blocks")
+        return
+    }
+    loop b in 0..f.blocks.len() {
+        v.at(b)
+        ways_out(v)
+    }
+    if !v.log.errs.read().is_empty() { return }
+    fix found = analyze(f, v.slots)
+    loop b in 0..f.blocks.len() {
+        if !found.reached[b] { continue }
+        v.at(b)
+        pay(1 + found.states[b].len() / 8)
+        var st = found.states[b].clone()
+        block_rules(v, mut st)
+    }
+    parts_gone(v)
+    var pairs: [(LocalId, LocalId)] = []
+    var seen: Set<(LocalId, LocalId)> = Set()
+    loop b in f.blocks {
+        match b.term {
+            Drop(d) -> {
+                fix flag = d.flag else { continue }
+                fix l = d.place.as_local() else { continue }
+                if !seen.contains((l, flag)) {
+                    seen.add((l, flag))
+                    pairs.push((l, flag))
+                }
+            }
+            _ -> {}
+        }
+    }
+    if !pairs.is_empty() { flags_agree(v, pairs) }
+}
+
+/// Checks the successors of the blocks.
+fc ways_out(v: V) {
+    fix f = v.f
+    fix n = f.blocks.len()
+    fix t = f.blocks[v.log.block.get()].term
+    fix cleanup = f.blocks[v.log.block.get()].cleanup
+    loop s in t.successors() { if s.n >= n { v.err("jump to missing block {s.show()}") } }
+    fix u = unwind_of(t)
+    if u != none {
+        if u.n < n {
+            if !f.blocks[u.n].cleanup {
+                v.err("unwind edge to {u.show()}, which is not a cleanup block")
+            }
+            match f.blocks[u.n].term {
+                Unreachable -> v.err("unwind edge to {u.show()}, which goes nowhere")
+                _ -> {}
+            }
+        }
+        if cleanup { v.err("a cleanup block that unwinds again") }
+    }
+    if !cleanup {
+        loop (s, unwind) in edges(t) {
+            if !unwind && s.n < n && f.blocks[s.n].cleanup {
+                v.err("normal edge into cleanup block {s.show()}")
+            }
+        }
+    }
+    if cleanup && is_return(t) { v.err("return from a cleanup block") }
+    if !cleanup && is_resume(t) { v.err("resume outside a cleanup block") }
+}
+
+/// A part of an owner that was moved out.
+type Part: Copy {
+    l: LocalId
+    p: Projs
+}
+
+/// The part of an owner that an operand moves out.
+fc part_of(v: V, o: Operand): Part? {
+    fix p = match o {
+        Move(p) -> p
+        _ -> return none
+    }
+    if p.proj.is_empty() { return none }
+    fix l = p.root_local() else { return none }
+    fix here = p.proj.each().all(fc(x) {
+        match x {
+            Variant(_) | Field(_) -> true
+            _ -> false
+        }
+    })
+    if !here || !(v.is_owner(l) || l.n == 0) { return none }
+    fix t = v.place_ty(p) else { return none }
+    if v.m.needs_drop(t) { Part(l: l, p: p.proj) } else { none }
+}
+
+fc parts_moved(v: V, os: [Operand]): bool { os.each().any(fc(o) { part_of(v, o) != none }) }
+
+/// An owner that lost a part to a `move` may only be dropped, moved or returned as a whole after
+/// being forgotten and filled again, since the part now has another owner.
+fc parts_gone(v: V) {
+    fix f = v.f
+    fix some = f.blocks.each().any(fc(b) {
+        parts_moved(v, term_operands(b.term)) || b.stmts.each().any(fc(s) {
+            match s {
+                Assign(_, r) -> parts_moved(v, rvalue_operands(r))
+                _ -> false
+            }
+        })
+    })
+    if !some { return }
+    var bad: [(int, int)] = []
+    var there = f.blocks.map(fc(_b) { false })
+    var ins: [[Part]] = []
+    loop _b in f.blocks { ins.push([]) }
+    there[0] = true
+    var work = [0]
+    loop {
+        fix b = work.pop() else { break }
+        var st = ins[b].clone()
+        fix blk = f.blocks[b]
+        pay(1 + st.len() + (1 + st.len() / 8) * blk.stmts.len())
+        loop s in blk.stmts {
+            match s {
+                Assign(p, r) -> {
+                    take(v, b, rvalue_operands(r), mut st, mut bad)
+                    full(p, mut st)
+                }
+                Forget(l) | Init(l) -> full(Place.local(l), mut st)
+                Line(..) -> {}
+            }
+        }
+        take(v, b, term_operands(blk.term), mut st, mut bad)
+        match blk.term {
+            Drop(d) -> {
+                fix l = d.place.as_local()
+                if l != none && lacks(st, l) { bad.push((b, l.n)) }
+            }
+            Return if lacks(st, LocalId(n: 0)) -> bad.push((b, 0))
+            _ -> {}
+        }
+        loop (to, unwind) in edges(blk.term) {
+            var out = st.clone()
+            match blk.term {
+                Call(c) if !unwind -> full(c.dest, mut out)
+                _ -> {}
+            }
+            fix n = ins[to.n].len()
+            pay(1 + n * (1 + out.len() / 8))
+            loop x in out { if !ins[to.n].contains(x) { ins[to.n].push(x) } }
+            if !there[to.n] || ins[to.n].len() != n {
+                there[to.n] = true
+                work.push(to.n)
+            }
+        }
+    }
+    loop b in 0..f.blocks.len() {
+        loop l in 0..f.locals.len() {
+            if bad.is_empty() { return }
+            if !bad.contains((b, l)) { continue }
+            v.at(b)
+            v.err("{LocalId(n: l).show()} is used up whole after a part was moved out")
+        }
+    }
+}
+
+fc lacks(st: [Part], l: LocalId): bool { st.each().any(fc(x) { x.l == l }) }
+
+/// `p` holds a complete value again.
+fc full(p: Place, mut st: [Part]) {
+    fix l = p.root_local() else { return }
+    if lacks(st, l) { st = st.filter(fc(x) { x.l != l || !starts_with(x.p, p.proj) }) }
+}
+
+fc take(v: V, b: int, os: [Operand], mut st: [Part], mut bad: [(int, int)]) {
+    loop o in os {
+        fix l = moved(o)
+        if l != none && lacks(st, l) { bad.push((b, l.n)) }
+    }
+    loop o in os {
+        fix x = part_of(v, o)
+        if x != none && !st.contains(x) { st.push(x) }
+    }
+}
+
+// ------------------------------------------------------------- the flags
+
+/// What a statement does to pair `p`: to the owner (now full, or empty) or to the flag.
+type Does: Copy {
+    p: int
+    flag: bool
+    on: bool
+}
+
+/// The pairs in which local `l` is the owner, or the flag.
+type Role: Copy {
+    p: int
+    flag: bool
+}
+
+/// `x` is the set of possible (holds a value, flag) combinations of each pair, bit `h + 2 * f`.
+/// Returns it after the owner's half was set to `h`.
+fc holds(x: u64, h: bool): u64 {
+    var out: u64 = 0
+    if x & 3 != 0 { out = out | (if h { 2 } else { 1 }) }
+    if x & 12 != 0 { out = out | (if h { 8 } else { 4 }) }
+    out
+}
+
+/// The same after the flag was set to `f`.
+fc says(x: u64, f: bool): u64 {
+    var out: u64 = 0
+    if x & 5 != 0 { out = out | (if f { 4 } else { 1 }) }
+    if x & 10 != 0 { out = out | (if f { 8 } else { 2 }) }
+    out
+}
+
+fc four(s: [u64], p: int): u64 { (s[p / 16] >> (p % 16 * 4).to_u64()) & 15 }
+
+fc set_four(mut s: [u64], p: int, x: u64) {
+    fix at = (p % 16 * 4).to_u64()
+    fix mask: u64 = 15
+    s[p / 16] = (s[p / 16] & ~(mask << at)) | (x << at)
+}
+
+/// Checks that wherever an owner with a flag is dropped, the flag says exactly whether it holds a
+/// value. Tracks which (holds a value, flag) combinations are possible for each (owner, flag) pair:
+/// four bits each, sixteen pairs to a word. All pairs are done in one pass, since a pass per pair
+/// would walk the whole function once for every owner with a flag.
+fc flags_agree(v: V, pairs: [(LocalId, LocalId)]) {
+    fix f = v.f
+    fix words = (pairs.len() + 15) / 16
+    var roles: {LocalId: [Role]} = {}
+    loop (i, pair) in pairs.enumerate() {
+        fix (l, flag) = pair
+        if !roles.contains(l) { roles[l] = [] }
+        roles[l].push(Role(p: i, flag: false))
+        if !roles.contains(flag) { roles[flag] = [] }
+        roles[flag].push(Role(p: i, flag: true))
+    }
+    // What the statements of each block do to the pairs, in order. For the flag only its value
+    // matters, for the owner only whether it is there.
+    pay(2 * f.weight())
+    var steps: [[Does]] = []
+    loop blk in f.blocks {
+        var out: [Does] = []
+        loop s in blk.stmts {
+            match s {
+                Assign(p, r) -> {
+                    loop o in rvalue_operands(r) {
+                        fix l = moved(o)
+                        if l != none { add(roles, l, false, false, mut out) }
+                    }
+                    fix l = p.as_local() else { continue }
+                    add(roles, l, false, true, mut out)
+                    match r {
+                        Use(Const(Bool(x), _)) -> add(roles, l, true, x, mut out)
+                        _ -> {}
+                    }
+                }
+                Forget(l) -> add(roles, l, false, false, mut out)
+                Init(l) -> add(roles, l, false, true, mut out)
+                Line(..) -> {}
+            }
+        }
+        loop o in term_operands(blk.term) {
+            fix l = moved(o)
+            if l != none { add(roles, l, false, false, mut out) }
+        }
+        steps.push(own out)
+    }
+    // A flag starts out undefined; the entry block has to set it.
+    var first: [u64] = []
+    loop _i in 0..words { first.push(0) }
+    loop (i, pair) in pairs.enumerate() {
+        set_four(mut first, i, if pair.0.n <= f.params { 10 } else { 5 })
+    }
+    fix order = order_of(f)
+    var at = f.blocks.map(fc(_b) { 0 })
+    loop (i, b) in order.enumerate() { at[b] = i }
+    var ins: [[u64]] = []
+    loop _b in f.blocks { ins.push([]) }
+    ins[0] = own first
+    var told = pairs.map(fc(_x) { false })
+    var queued = order.map(fc(_b) { false })
+    queued[0] = true
+    var i = 0
+    loop i < order.len() {
+        if !queued[i] {
+            i += 1
+            continue
+        }
+        queued[i] = false
+        fix b = order[i]
+        pay(1 + steps[b].len() + words / 8)
+        var set = ins[b].clone()
+        loop x in steps[b] {
+            fix old = four(set, x.p)
+            set_four(mut set, x.p, if x.flag { says(old, x.on) } else { holds(old, x.on) })
+        }
+        fix t = f.blocks[b].term
+        // The pairs whose owner is dropped here: the flag is false afterwards.
+        var cleared: [int] = []
+        match t {
+            Drop(d) -> {
+                fix l = d.place.as_local()
+                if l != none && roles.contains(l) {
+                    loop x in roles[l] {
+                        if x.flag { continue }
+                        fix bad = four(set, x.p) & (if d.flag != none { 6 } else { 5 })
+                        if bad != 0 && !told[x.p] {
+                            told[x.p] = true
+                            fix (o, flag) = pairs[x.p]
+                            v.at(b)
+                            v.err("drop of {o.show()}: {flag.show()} does not say whether it is there")
+                        }
+                        if d.flag != none { cleared.push(x.p) }
+                    }
+                }
+            }
+            _ -> {}
+        }
+        var next = i + 1
+        loop (to, unwind) in edges(t) {
+            pay(1 + words / 16)
+            var out = set.clone()
+            fix e = edge_effect(t, unwind)
+            if e != none && roles.contains(e.0) {
+                loop x in roles[e.0] {
+                    if x.flag { continue }
+                    fix old = four(out, x.p)
+                    set_four(mut out, x.p, holds(old, e.1 == INIT))
+                }
+            }
+            loop p in cleared {
+                fix old = four(out, p)
+                set_four(mut out, p, says(old, false))
+            }
+            var changed = false
+            if ins[to.n].is_empty() {
+                ins[to.n] = own out
+                changed = true
+            } else {
+                loop (k, y) in out.enumerate() {
+                    fix x = ins[to.n][k] | y
+                    if x != ins[to.n][k] {
+                        ins[to.n][k] = x
+                        changed = true
+                    }
+                }
+            }
+            if changed {
+                queued[at[to.n]] = true
+                next = next.min(at[to.n])
+            }
+        }
+        i = next
+    }
+}
+
+fc add(roles: {LocalId: [Role]}, l: LocalId, flag: bool, on: bool, mut out: [Does]) {
+    if !roles.contains(l) { return }
+    loop x in roles[l] { if x.flag == flag { out.push(Does(p: x.p, flag: flag, on: on)) } }
+}
+
+// ------------------------------------------------------------- a block
+
+fc block_rules(v: V, mut st: flow.State) {
+    fix f = v.f
+    fix b = v.log.block.get()
+    loop s in f.blocks[b].stmts {
+        match s {
+            Assign(p, r) -> assign(v, p, r, st)
+            Forget(l) -> {
+                if !v.is_owner(l) {
+                    v.err("forget of {l.show()}, which is not an owner")
+                } else if v.state(st, l) != INIT {
+                    v.err("forget of {l.show()}, which may be gone")
+                }
+            }
+            Init(l) -> {
+                if v.is_owner(l) && v.may_hold(st, l) {
+                    v.err("init of {l.show()}, which may still own a value")
+                }
+            }
+            Line(file, n) -> {
+                if file >= v.m.files.len() || n == 0 {
+                    v.err("line {n} of file {file}, which is not there")
+                }
+            }
+        }
+        stmt_effect(s, mut st, v.slots)
+    }
+    fix t = f.blocks[b].term
+    loop o in term_operands(t) { operand(v, o, st) }
+    term_ty(v, t)
+    ownership(v, t)
+    match t {
+        Drop(d) -> drop_ok(v, d.place, d.flag, st)
+        Call(c) -> {
+            place_ok(v, c.dest, st, true)
+            fix l = c.dest.as_local()
+            if l == none {
+                // The callee may write the result before it has finished reading its arguments.
+                v.err("call result into a part of a value")
+            } else if v.is_owner(l) && v.may_hold(st, l) {
+                v.err("call result into {l.show()}, which may still own a value")
+            }
+        }
+        Return -> {
+            if v.state(st, LocalId(n: 0)) != INIT { v.err("return before _0 holds the result") }
+            no_owner_left(v, st, "return")
+        }
+        Resume -> no_owner_left(v, st, "resume")
+        _ -> {}
+    }
+    term_pre(t, mut st, v.slots)
+    // An edge out of the function: a panic, or a call with nothing to clean up.
+    if !f.blocks[b].cleanup && unwind_of(t) == none && v.m.can_panic(f, t) {
+        fix e = edge_effect(t, true)
+        if e != none { flow.set(mut st, e.0.n, e.1) }
+        no_owner_left(v, st, "a panic without clean-up")
+    }
+}
+
+fc assign(v: V, p: Place, r: Rvalue, st: flow.State) {
+    place_ok(v, p, st, true)
+    fix is_ref = match r {
+        Ref(..) -> true
+        _ -> false
+    }
+    // `&` of a whole local is fine before it holds a value: outlined code stores through it.
+    loop q in rvalue_places(r) { place_ok(v, q, st, is_ref && q.proj.is_empty()) }
+    loop o in rvalue_operands(r) { operand(v, o, st) }
+    fix l = p.as_local()
+    if l != none && v.is_owner(l) && v.may_hold(st, l) {
+        v.err("{l.show()} is assigned while it may still own a value")
+    }
+    fix t = v.place_ty(p)
+    if t != none { rvalue_ty(v, r, t) }
+    // A local that is dropped later owns what it holds; one that is not may hold bitwise copies.
+    if l != none && (v.kind(l) == LocalKind.Plain || v.kind(l) == LocalKind.Flag) { return }
+    match r {
+        BinOp(..) | MakeDyn(..) -> {}
+        _ -> {
+            loop o in rvalue_operands(r) { owned_arg(v, o, true, "a value that owns its parts") }
+        }
+    }
+}
+
+fc drop_ok(v: V, p: Place, flag: LocalId?, st: flow.State) {
+    fix l = p.as_local()
+    if l != none {
+        // A panic on the way out discards the result.
+        if !v.is_owner(l) && !(l.n == 0 && v.f.blocks[v.log.block.get()].cleanup) {
+            v.err("drop of {l.show()}, which is not an owner")
+        } else if flag == none {
+            if v.state(st, l) != INIT { v.err("drop of {l.show()}, which may be gone") }
+        } else if v.kind(flag) != LocalKind.Flag {
+            v.err("drop flag {flag.show()} is not a flag")
+        }
+        return
+    }
+    fix r = p.root_local()
+    fix x = p.proj.get(0)
+    if r != none && x != none && x == Proj.Deref {
+        // Glue drops the parts of the value it is given.
+        if v.f.kind == FuncKind.Glue && r.n >= 1 && r.n <= v.f.params { return }
+        // `value.destroy` ends the value a raw pointer points to.
+        if p.proj.len() == 1 && is_raw(v, v.f.locals[r.n].ty) { return }
+    }
+    v.err("drop of a place that is not a local")
+}
+
+fc is_raw(v: V, t: TyId): bool {
+    match v.m.ty(t) {
+        Raw(_) -> true
+        _ -> false
+    }
+}
+
+/// The callee must be entitled to give away its result, and an argument is handed over if and only
+/// if the callee drops it.
+fc ownership(v: V, t: Terminator) {
+    fix c = match t {
+        Call(c) -> c
+        _ -> return
+    }
+    match c.callee {
+        Func(g) -> {
+            if g.n >= v.m.funcs.len() { return }
+            loop (i, a) in c.args.enumerate() {
+                fix d = v.m.funcs[g.n].locals.get(i + 1)
+                fix owned = if d != none { d.kind == LocalKind.Owner } else { false }
+                owned_arg(v, a, owned, "argument {i + 1} of `{v.m.funcs[g.n].name}`")
+            }
+        }
+        Intrinsic(n, _) -> {
+            fix owned = takes(n)
+            loop (i, a) in c.args.enumerate() {
+                owned_arg(v, a, owned.contains(i), "argument {i + 1} of `{n}`")
+            }
+        }
+        C(_) | CValue -> {
+            loop a in c.args.each() { owned_arg(v, a, false, "argument of a C function") }
+        }
+        Value | Known(_) | Virtual(..) -> {}
+    }
+}
+
+fc owned_arg(v: V, a: Operand, owned: bool, what: str) {
+    fix (p, moves) = match a {
+        Copy(p) -> (p, false)
+        Move(p) -> (p, true)
+        Const(..) -> return
+    }
+    fix t = v.place_ty(p) else { return }
+    if owned && !moves && v.m.needs_drop(t) {
+        v.err("{what}: a copy of a {v.name(t)} that has an owner")
+    }
+    if !owned && moves { v.err("{what}: a value moved into a borrow") }
+}
+
+/// Whether the result is also accessed by address: a body stores it, or a flag says whether it is
+/// there.
+fc result_by_address(f: Func): bool {
+    f.blocks.each().any(fc(b) {
+        b.stmts.each().any(fc(s) {
+            match s {
+                Assign(_, Ref(p, true)) -> {
+                    fix l = p.as_local()
+                    l != none && l.n == 0
+                }
+                _ -> false
+            }
+        })
+    })
+}
+
+fc no_owner_left(v: V, st: flow.State, at: str) {
+    fix f = v.f
+    if f.cleaning && at != "return" { return }
+    pay(1 + v.owners.len() / 16)
+    if at != "return" {
+        loop i in v.rets {
+            fix l = LocalId(n: i)
+            if v.may_hold(st, l) && v.m.needs_drop(f.locals[i].ty) && !result_by_address(f) {
+                v.err("{l.show()} may still own a value at {at}")
+            }
+        }
+    }
+    // Owners only, by the word of the state they are in.
+    loop w in v.owners {
+        fix hit = st[w.at] & w.mask
+        if hit == 0 { continue }
+        loop i in 0..32 {
+            if (hit >> (i * 2).to_u64()) & 1 == 1 {
+                v.err("{LocalId(n: w.at * 32 + i).show()} may still own a value at {at}")
+            }
+        }
+    }
+}
+
+/// Checks a place used as a value (`write`: assigned) and the state of its root.
+fc place_ok(v: V, p: Place, st: flow.State, write: bool) {
+    fix l = p.root_local()
+    if l != none {
+        if l.n >= v.f.locals.len() {
+            v.err("no local {l.show()}")
+            return
+        }
+        if !(write && p.proj.is_empty()) && v.state(st, l) != INIT {
+            v.err("use of {l.show()}, which may not hold a value")
+        }
+    }
+    fix t = v.m.place_ty(v.f, p) else {
+        v.err(err.message())
+        TyId(n: 0)
+    }
+    if t.n < 0 { return }
+    loop x in p.proj.each() {
+        match x {
+            Index(i) -> {
+                if v.state(st, i) != INIT { v.err("index {i.show()} may not hold a value") }
+            }
+            _ -> {}
+        }
+    }
+}
+
+/// Whether the place holds a value with an owner and is a global or reached through a read borrow.
+fc through_read(v: V, p: Place): bool {
+    var last = -1
+    var i = 0
+    loop x in p.proj.each() {
+        if x == Proj.Deref { last = i }
+        i += 1
+    }
+    fix read = if last >= 0 {
+        fix t = v.place_ty(Place(root: p.root, proj: p.proj.first(last))) else { return false }
+        match v.m.ty(t) {
+            Ptr(_, false) -> true
+            _ -> false
+        }
+    } else {
+        match p.root {
+            Global(g) -> !v.m.globals[g.n].mutable
+            Local(_) -> false
+        }
+    }
+    if !read { return false }
+    fix t = v.place_ty(p) else { return false }
+    v.m.needs_drop(t)
+}
+
+fc operand(v: V, o: Operand, st: flow.State) {
+    fix (p, moves) = match o {
+        Copy(p) -> (p, false)
+        Move(p) -> (p, true)
+        Const(..) -> return
+    }
+    place_ok(v, p, st, false)
+    if !moves {
+        // A `Cell` must stay in one place: anyone reading a copy would see a stale value, or one
+        // that is gone. A value containing one is therefore moved or cloned, never copied bitwise,
+        // not even just to be read.
+        fix t = v.place_ty(p)
+        if t != none && v.cells[t.n] {
+            v.err("a copy of the bytes of a {v.name(t)}, which holds a `Cell`")
+        }
+        return
+    }
+    if through_read(v, p) { v.err("move out of a read borrow") }
+    fix l = p.as_local()
+    if l != none && v.kind(l) == LocalKind.Plain && v.m.needs_drop(v.f.locals[l.n].ty) {
+        v.err("move out of {l.show()}, which does not own its value")
+    }
+    match p.root {
+        Global(g) -> {
+            fix d = v.m.globals[g.n]
+            if !d.mutable && v.m.needs_drop(d.ty) { v.err("move out of global {g.show()}") }
+        }
+        Local(_) -> {}
+    }
+}
+
+// ------------------------------------------------------------- the types
+
+/// Checks the memory a box is created in.
+fc block_op(v: V, o: Operand) {
+    fix t = v.op_ty(o)
+    if t != none && !is_raw(v, t) { v.err("a block of type {v.name(t)}") }
+}
+
+fc rvalue_ty(v: V, r: Rvalue, dest: TyId) {
+    fix m = v.m
+    fix dt = m.ty(dest)
+    match r {
+        Use(o) -> v.expect_of("assignment", o, dest)
+        Retain(p) -> {
+            fix t = v.place_ty(p)
+            if t != none { v.expect("retain", t, dest) }
+        }
+        Ref(p, mt) -> {
+            if m.misaligned(v.f.locals, p) { v.err("a borrow of a part of a packed record") }
+            fix t = v.place_ty(p)
+            if t != none && dt != Ty.Ptr(t: t, m: mt) {
+                fix is_mut = if mt { "mut " } else { "" }
+                v.err("reference: {v.name(dest)} where &{is_mut}{v.name(t)} is expected")
+            }
+        }
+        BinOp(op, a, b) -> {
+            fix ta = v.op_ty(a)
+            fix tb = v.op_ty(b)
+            if ta == none || tb == none { return }
+            if op != ir.BinOp.Shl && op != ir.BinOp.Shr { v.expect("operands", tb, ta) }
+            if !op.is_cmp() {
+                v.expect("operation", ta, dest)
+            } else if dt != Ty.Bool {
+                v.err("comparison into {v.name(dest)}")
+            }
+        }
+        CheckedBinOp(_, a, b) -> {
+            fix ta = v.op_ty(a)
+            fix tb = v.op_ty(b)
+            if ta == none || tb == none { return }
+            v.expect("operands", tb, ta)
+            fix good = match dt {
+                Tuple(ts) -> ts.len() == 2 && ts[0] == ta && m.ty(ts[1]) == Ty.Bool
+                _ -> false
+            }
+            if !good { v.err("checked operation into {v.name(dest)}") }
+        }
+        UnOp(op, a) -> v.expect_of(
+            match op {
+                Neg -> "Neg"
+                Not -> "Not"
+                BitNot -> "BitNot"
+            },
+            a,
+            dest,
+        )
+        Cast(a, t) -> {
+            v.op_ty(a)
+            v.expect("cast", t, dest)
+        }
+        Aggregate(k, os) -> aggregate(v, k, os, dest)
+        Discriminant(_) | Len(_) -> {
+            match dt {
+                Int(_) -> {}
+                _ -> v.err("discriminant or length into {v.name(dest)}")
+            }
+        }
+        BoxNew(b, o) -> {
+            block_op(v, b)
+            fix t = v.op_ty(o)
+            if t != none && dt != Ty.Box(t: t) { v.err("box of {v.name(t)} into {v.name(dest)}") }
+        }
+        MakeDyn(o, vt) -> {
+            fix want = m.vtables[vt.n].ty
+            fix t = v.op_ty(o)
+            if t != none {
+                // A box makes an owned interface value; a pointer makes one that is only read (or
+                // modified) while the data is borrowed.
+                fix good = match m.ty(t) {
+                    Box(x) | Ptr(x, _) -> x == want
+                    _ -> false
+                }
+                if !good { v.err("dyn data {v.name(t)} for {v.name(want)}") }
+            }
+            if dt != Ty.Dyn(i: m.vtables[vt.n].iface) { v.err("dyn value into {v.name(dest)}") }
+        }
+        DynIs(p, vt) -> {
+            dyn_in(v, p, Ty.Dyn(i: m.vtables[vt.n].iface))
+            if dt != Ty.Bool { v.err("interface data into {v.name(dest)}") }
+        }
+        DynData(p, vt) -> {
+            dyn_in(v, p, Ty.Dyn(i: m.vtables[vt.n].iface))
+            if dt != Ty.Ptr(t: m.vtables[vt.n].ty, m: false) {
+                v.err("interface data into {v.name(dest)}")
+            }
+        }
+        MakeFn(a, b, _) -> {
+            v.op_ty(a)
+            v.op_ty(b)
+            match dt {
+                Fn(..) | Seq(..) -> {}
+                _ -> v.err("function value into {v.name(dest)}")
+            }
+        }
+        SharedNew(b, o) -> {
+            block_op(v, b)
+            fix t = v.op_ty(o)
+            if t != none && dt != Ty.Shared(t: t) {
+                v.err("shared of {v.name(t)} into {v.name(dest)}")
+            }
+        }
+    }
+}
+
+fc dyn_in(v: V, p: Place, want: Ty) {
+    fix t = v.place_ty(p)
+    if t != none && v.m.ty(t) != want { v.err("the type in {v.name(t)}") }
+}
+
+fc aggregate(v: V, k: AggKind, os: shared [Operand], dest: TyId) {
+    // -1 if unknown.
+    var ts: [TyId] = []
+    loop o in os.each() {
+        fix t = v.op_ty(o)
+        ts.push(if t != none { t } else { TyId(n: -1) })
+    }
+    fix want = parts_of(v, k, os.len(), dest) else {
+        v.err("aggregate {agg_name(k)} into {v.name(dest)}")
+        return
+    }
+    if want.len() != ts.len() {
+        v.err("aggregate {agg_name(k)}: {ts.len()} parts where {want.len()} are expected")
+    }
+    loop (i, w) in want.enumerate() {
+        fix t = ts.get(i) else { break }
+        if t.n >= 0 { v.expect("part {i}", t, w) }
+    }
+}
+
+fc agg_name(k: AggKind): str {
+    match k {
+        Tuple -> "Tuple"
+        Adt(a, none) -> "Adt(AdtId({a.n}), None)"
+        Adt(a, v) -> "Adt(AdtId({a.n}), Some({v}))"
+        Opt -> "Opt"
+        Res(e) -> "Res({e})"
+        Range -> "Range"
+        Array -> "Array"
+        Coll -> "Coll"
+    }
+}
+
+/// The types of the `n` parts of a value of type `dest`; `none` if it is not built that way.
+fc parts_of(v: V, k: AggKind, n: int, dest: TyId): [TyId]? {
+    match (k, v.m.ty(dest)) {
+        (Tuple, Tuple(xs)) -> xs.map(fc(x) { x })
+        (Adt(a, none), Adt(b)) if a == b -> match v.m.adts[a.n].kind {
+            Record(fs) -> fs.map(fc(f) { f.ty })
+            _ -> none
+        }
+        (Adt(a, i), Adt(b)) if a == b -> match v.m.adts[a.n].kind {
+            Choice(vs) -> {
+                fix d = vs.get(i) else { return none }
+                d.fields.map(fc(f) { f.ty })
+            }
+            _ -> none
+        }
+        (Opt, Opt(a)) -> if n == 0 { [] } else { [a] }
+        (Res(false), Res(a, _)) -> [a]
+        (Res(true), Res(_, b)) -> [b]
+        (Range, Range(a)) -> [a, a, v.m.ty_map[Ty.Bool]]
+        // Handled first, without a list of types: an array can be very long.
+        (Array, Array(a, len)) -> {
+            if n != len { return none }
+            var out: [TyId] = []
+            loop _i in 0..n { out.push(a) }
+            out
+        }
+        (Coll, List(_)) | (Coll, Map(..)) | (Coll, Set(_)) -> {
+            fix fs = v.m.colls.get(dest) else { return none }
+            fs.map(fc(f) { f.ty })
+        }
+        _ -> none
+    }
+}
+
+fc is_i32(v: V, t: TyId): bool { v.m.ty(t) == Ty.Int(k: IntK.I32) }
+
+/// Walking a `Seq<x>`: `value(&seq, k) -> i32`, where `k` takes the items as `x` or as a pointer to
+/// it.
+fc seq_call(v: V, x: TyId, args: shared [Operand], dt: TyId?) {
+    fix a = args.get(1)
+    fix kt = if a != none { v.op_ty(a) } else { none }
+    var good = false
+    if args.len() == 2 && kt != none {
+        match v.m.ty(kt) {
+            Fn(ps, r) if ps.len() == 1 && is_i32(v, r) -> {
+                good = ps[0] == x || match v.m.ty(ps[0]) {
+                    Ptr(q, _) -> q == x
+                    _ -> false
+                }
+            }
+            _ -> {}
+        }
+    }
+    if !good { v.err("walk of a sequence without a continuation of its items") }
+    if dt != none && !is_i32(v, dt) { v.err("result of a walk of a sequence that is not i32") }
+}
+
+/// A call into C, with the arguments from index `from` on. `ends`: it has no target.
+fc c_call(v: V, ps: Tys, r: TyId, args: shared [Operand], from: int, dt: TyId?, ends: bool) {
+    loop (i, a) in args.enumerate() {
+        if i < from { continue }
+        fix t = v.op_ty(a)
+        fix p = ps.get(i - from)
+        if t != none && p != none { v.expect("argument of a C function", t, p) }
+    }
+    if dt != none { v.expect("result of a C function", r, dt) }
+    if (v.m.ty(r) == Ty.Never) != ends {
+        v.err("call of a C function: a target exactly when it returns")
+    }
+}
+
+fc term_ty(v: V, t: Terminator) {
+    match t {
+        Branch(c, ..) -> {
+            fix t = v.op_ty(c)
+            if t != none && v.m.ty(t) != Ty.Bool { v.err("branch on {v.name(t)}") }
+        }
+        Switch(c, ..) -> {
+            fix t = v.op_ty(c) else { return }
+            match v.m.ty(t) {
+                Int(_) | Char -> {}
+                _ -> v.err("switch on {v.name(t)}")
+            }
+        }
+        Panic(p) -> {
+            fix t = v.op_ty(p.msg)
+            if t != none && v.m.ty(t) != Ty.Str { v.err("panic with a {v.name(t)} message") }
+        }
+        Call(c) -> call_ty(v, c)
+        _ -> {}
+    }
+}
+
+fc call_ty(v: V, c: CallTerm) {
+    fix m = v.m
+    fix dt = v.place_ty(c.dest)
+    fix ends = c.target == none
+    match c.callee {
+        Func(id) -> {
+            if id.n >= m.funcs.len() {
+                v.err("call of missing function {id.show()}")
+                return
+            }
+            fix g = m.funcs[id.n]
+            if g.locals.is_empty() { return }
+            if c.args.len() != g.params {
+                v.err("call of `{g.name}` with {c.args.len()} arguments for {g.params} parameters")
+                return
+            }
+            loop (i, a) in c.args.enumerate() {
+                v.expect_of("argument {i + 1} of `{g.name}`", a, g.locals[i + 1].ty)
+            }
+            if dt != none { v.expect("result of `{g.name}`", g.ret_ty(), dt) }
+            if (m.ty(g.ret_ty()) == Ty.Never) != ends {
+                v.err("call of `{g.name}`: a target exactly when it returns")
+            }
+        }
+        Virtual(i, k) -> {
+            fix there = i.n < m.ifaces.len() && k < m.ifaces[i.n].methods.len()
+            if !there {
+                v.err("virtual call of missing method {k} of {i.show()}")
+                return
+            }
+            fix d = m.ifaces[i.n].methods[k]
+            if c.args.len() != d.params.len() + 1 {
+                v.err("virtual call of `{d.name}`: argument count")
+                return
+            }
+            fix owns = d.recv == ItemMode.Own
+            fix t = v.op_ty(c.args[0])
+            if t != none {
+                // The value itself if the method consumes its data, or its address.
+                fix good = match m.ty(t) {
+                    Dyn(x) -> x == i && (owns || d.up)
+                    Ptr(x, _) -> !owns && m.ty(x) == Ty.Dyn(i: i)
+                    _ -> false
+                }
+                if !good { v.err("virtual call of `{d.name}`: what on") }
+            }
+            loop (n, p) in d.params.enumerate() {
+                v.expect_of("argument of `{d.name}`", c.args[n + 1], p)
+            }
+            if dt != none { v.expect("result of `{d.name}`", d.ret, dt) }
+        }
+        Value -> { value_call(v, c, dt) }
+        Known(id) -> {
+            fix (ps, r) = value_call(v, c, dt) else { return }
+            if id.n >= m.funcs.len() {
+                v.err("call of missing function {id.show()}")
+                return
+            }
+            fix g = m.funcs[id.n]
+            // After the pointer to its environment.
+            var good = g.ret_ty() == r && ps.len() == (g.params - 1).max(0)
+            loop (n, p) in ps.enumerate() { if good && g.locals[n + 2].ty != p { good = false } }
+            if !good { v.err("`{g.name}` is not the code of this value") }
+        }
+        C(id) -> {
+            if id.n >= m.cfuncs.len() {
+                v.err("call of missing C function {id.show()}")
+                return
+            }
+            fix g = m.cfuncs[id.n]
+            if c.args.len() < g.params.len() || c.args.len() > g.params.len() && !g.variadic {
+                v.err("call of `{g.name}`: argument count")
+                return
+            }
+            c_call(v, shared g.params.clone(), g.ret, c.args, 0, dt, ends)
+        }
+        CValue -> {
+            fix a = c.args.get(0)
+            fix t = if a != none { v.op_ty(a) } else { none }
+            fix sig: (Tys, TyId)? = if t != none {
+                match m.ty(t) {
+                    CFn(ps, r) -> (ps, r)
+                    _ -> none
+                }
+            } else {
+                none
+            }
+            fix (ps, r) = sig else {
+                v.err("call of a value that is not an `extern fn`")
+                return
+            }
+            if c.args.len() != ps.len() + 1 {
+                v.err("call of an `extern fn` value: argument count")
+                return
+            }
+            c_call(v, ps, r, c.args, 1, dt, ends)
+        }
+        Intrinsic(..) -> { loop a in c.args.each() { v.op_ty(a) } }
+    }
+}
+
+/// A call of a function value. Returns its parameters and result if the value has a valid type.
+fc value_call(v: V, c: CallTerm, dt: TyId?): (Tys, TyId)? {
+    fix m = v.m
+    fix a = c.args.get(0)
+    fix t = if a != none { v.op_ty(a) } else { none }
+    fix of = if t != none {
+        match m.ty(t) {
+            Ptr(f, false) -> m.ty(f)
+            _ -> Ty.Void
+        }
+    } else {
+        Ty.Void
+    }
+    match of {
+        Seq(x, _) -> {
+            seq_call(v, x, c.args, dt)
+            none
+        }
+        Fn(ps, r) -> {
+            if c.args.len() != ps.len() + 1 {
+                v.err("call of a value: argument count")
+                return none
+            }
+            loop (n, p) in ps.enumerate() {
+                v.expect_of("argument of a function value", c.args[n + 1], p)
+            }
+            if dt != none { v.expect("result of a function value", r, dt) }
+            (ps, r)
+        }
+        _ -> {
+            v.err("call of a value not through `&fn`")
+            none
+        }
+    }
+}

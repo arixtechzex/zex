@@ -1,0 +1,152 @@
+// `TaskLocal`: a value visible to everything a function calls, and to the tasks and threads
+// that begin there.
+import std.mem
+import std.par
+import std.rt
+import std.rt.{TaskLocal}
+import std.sync.{Atomic}
+import std.thread
+import std.time
+
+static REQUEST: TaskLocal<str> = TaskLocal()
+static USER: TaskLocal<int> = TaskLocal()
+
+type Tok: Drop, Clone {
+    n: int
+    alive: shared Atomic<int>
+    fc drop(mut self) { self.alive.sub(1) }
+    fc clone(self): Tok { self.alive.add(1); Tok(n: self.n, alive: self.alive) }
+}
+
+fc who(): str { "{REQUEST.get() else "-"}/{USER.get() else 0}" }
+
+fc nested() ! {
+    print(who())
+    fix n = REQUEST.run("a", fc() {
+        print(who())
+        USER.run(7, fc() {
+            print(who())
+            REQUEST.run("b", fc() { print(who()) })
+            print(who())
+        })
+        print(who())
+        3
+    })
+    print("{n} {who()}")
+}
+
+fc started() ! {
+    // Those that begin inside have it as long as they run; those outside don't.
+    fix late = REQUEST.run("request 1", fc() {
+        fix t = spawn {
+            fix before = who()
+            time.sleep(2ms)
+            fix inner = spawn who()
+            "{before} {who()} {inner.wait() else "?"}"
+        }
+        fix h = thread.spawn(own fc() { who() })
+        print(h.join() else "?")
+        print(rt.blocking(fc() { who() }))
+        print(par.map([1, 2, 3, 4, 5, 6, 7, 8], fc(x) { if who() == "request 1/0" { x } else { 0 } }))
+        fix (a, b) = group {
+            fix a = spawn who()
+            fix b = spawn { USER.run(5, fc() { rt.yield_now(); who() }) }
+            (a.wait() else "?", b.wait() else "?")
+        }
+        print("{a} {b}")
+        t
+    })
+    print(who())
+    print(try late.wait())
+}
+
+// Many at the same time, each with its own.
+fc beside() ! {
+    var ts: [Task<int>] = []
+    loop i in 1..=200 {
+        ts.push(spawn {
+            USER.run(i, fc() {
+                var bad = 0
+                loop k in 0..20 {
+                    if (USER.get() else 0) != i { bad += 1 }
+                    if k % 3 == 0 { rt.yield_now() }
+                    fix inner = USER.run(i + 1000, fc() { rt.yield_now(); USER.get() else 0 })
+                    if inner != i + 1000 { bad += 1 }
+                }
+                bad
+            })
+        })
+    }
+    var bad = 0
+    loop t in own ts { bad += try t.wait() }
+    print("beside: bad {bad}")
+}
+
+// Taken back after a panic, a cancel and a time limit, and every value is dropped.
+fc taken_back() {
+    fix alive = shared Atomic(0)
+    {
+        fix local = TaskLocal<Tok>()
+        fix moved = own local
+        fix tok = fc(n: int): Tok { alive.add(1); Tok(n: n, alive: alive) }
+        moved.run(tok(1), fc() {
+            fix t = spawn { USER.run(1, fc() { if who() != "" { panic("no") } }) }
+            t.wait() else { print(err.message()) }
+            fix s = spawn { USER.run(2, fc() { time.sleep(1h) }) }
+            time.sleep(1ms)
+            s.cancel()
+            s.wait() else { print(err.message()) }
+            time.timeout(1ms, fc() ! { USER.run(3, fc() { time.sleep(1h) }) }) else { print(err.message()) }
+            print("{who()} {(moved.get() else tok(0)).n}")
+            // Cancelled, most often before it began.
+            fix never = spawn who()
+            never.cancel()
+            fix _who = never.wait() else ""
+        })
+        print((moved.get() else tok(0)).n)
+    }
+    print("alive {alive.load()}")
+}
+
+// A value that outlives the allocator that was current.
+fc in_an_arena() ! {
+    var a = mem.Arena(mem.heap())
+    fix xs = [1, 2, 3]
+    fix t = with allocator(a) {
+        REQUEST.run("number {xs.len()}", fc() { spawn { time.sleep(1ms); who() } })
+    }
+    print(try t.wait())
+}
+
+static GENERATION: TaskLocal<Life> = TaskLocal()
+type Life: Clone, Drop {
+    alive: shared Atomic<int>
+    fc clone(self): Life { self.alive.add(1); Life(alive: self.alive) }
+    fc drop(mut self) { self.alive.sub(1) }
+}
+// Each spawns the next one in its own `run`: values of older ones must not pile up.
+fc next(n: int, alive: shared Atomic<int>, most: shared Atomic<int>, done: Channel<int>) {
+    alive.add(1)
+    GENERATION.run(Life(alive: alive), fc() {
+        if alive.load() > most.load() { most.store(alive.load()) }
+        if n == 0 { done.send(1) else { } } else {
+            fix _t = spawn next(n - 1, alive, most, done)
+        }
+    })
+}
+fc for_ever() {
+    fix (alive, most) = (shared Atomic(0), shared Atomic(0))
+    fix done = Channel<int>()
+    next(30000, alive, most, done)
+    fix _d = done.recv()
+    print("for ever: {most.load() < 1000}")
+}
+
+fc main() ! {
+    for_ever()
+    try nested()
+    try started()
+    try beside()
+    taken_back()
+    try in_an_arena()
+}

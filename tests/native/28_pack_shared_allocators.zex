@@ -1,0 +1,424 @@
+// Memory from `std.mem` allocators that task P made, freed by another task while P waits.
+//
+// Each cell: task P makes a value, gives it to Q, and waits to read from a connection, so
+// its stack may be packed (28_pack_cancel). Meanwhile Q uses the value and lets go of it, and
+// only then wakes P, which goes on with what it has. Q is a task or a thread, and either P
+// keeps a handle of its own or Q has the last one, unless the value moves. No `group`: it would pin the stack.
+// Each cell's name goes to stderr before it begins; `<program> <cell>` runs one alone,
+// and `<program> list` names them all.
+import std.env
+import std.fs
+import std.mem
+import std.net
+import std.proc
+import std.sync.{Atomic, Mutex}
+import std.thread
+import std.time
+
+/// Waits for the one byte with which Q wakes P.
+fc rest(mut c: net.Conn) {
+    var b: [u8; 1] = [0]
+    c.read_exact(mut b[..]) else { print("not woken: {err.message()}") }
+}
+
+fc wake(own far: net.Conn) {
+    var f = own far
+    f.write_str("!") else { print("cannot wake: {err.message()}") }
+}
+
+/// Long enough that P most likely waits.
+fc nap() { time.sleep(2ms) }
+
+type Q {
+    | OfTask(t: Task<str>)
+    | OfThread(t: thread.Thread<str>)
+
+    /// Q's result, once it has ended.
+    fc end(own self): str {
+        match own self {
+            OfTask(t) -> t.wait() else { "failed: {err.message()}" }
+            OfThread(t) -> t.join() else { "failed: {err.message()}" }
+        }
+    }
+}
+
+/// One value in a list. `own v` copies a handle such as `shared T`, and the old one lives
+/// until its block ends; taken out of a list, it is gone after the call that receives it.
+fc hold<T>(own v: T): [T] { var l: [T] = []; l.push(own v); l }
+
+/// Uses the value while P waits, drops it, and wakes P. `left`: how many are alive then.
+fc q<T: Send>(own held: [T], own far: net.Conn, alive: shared Atomic<int>, use: fc(own T): str): str {
+    var h = own held
+    nap()
+    fix said = "{use(h.remove(0))}, left {alive.load()}"
+    wake(own far)
+    said
+}
+
+/// Counts live instances.
+type Tok: Drop {
+    n: int
+    alive: shared Atomic<int>
+    fc drop(mut self) { self.alive.sub(1) }
+}
+
+fc tok(n: int, alive: shared Atomic<int>): Tok { alive.add(1); Tok(n: n, alive: alive) }
+
+type Tree {
+    | Leaf
+    | Node(left: Tree, value: int, right: Tree)
+    fc sum(self): int { match self { Leaf -> 0; Node(l, v, r) -> l.sum() + v + r.sum() } }
+}
+
+fc build(d: int): Tree {
+    if d == 0 { Tree.Leaf } else { Tree.Node(left: build(d - 1), value: d, right: build(d - 1)) }
+}
+
+/// Values of several kinds, all from the allocator that is current when `load` runs.
+type Load { box: shared [str]; list: [Tok]; map: {str: [int]}; tree: Tree; m: shared Mutex<[int]> }
+
+fc load(alive: shared Atomic<int>): Load {
+    var list: [Tok] = []
+    var map: {str: [int]} = {}
+    loop i in 0..6 {
+        list.push(tok(i, alive))
+        map["k{i}"] = [i, i]
+    }
+    Load(box: shared ["s{alive.load()}", "t"], list: own list, map: own map, tree: build(4), m: shared Mutex([1]))
+}
+
+/// Uses all of it, allocates more, and lets go.
+fc unload(own v: Load): str {
+    var l = own v
+    loop i in 0..30 {
+        l.list.push(tok(i, l.list[0].alive))
+        l.map["n{i}"] = [i]
+    }
+    l.m.lock().push(2)
+    "{l.box.join("+")} {l.list.len()} {l.map.len()} {l.tree.sum()} {l.m.lock().len()}"
+}
+
+fc q_load(own v: Load, own far: net.Conn, alive: shared Atomic<int>): str {
+    nap()
+    fix said = "{unload(own v)}, left {alive.load()}"
+    wake(own far)
+    said
+}
+
+fc none_yet(alive: shared Atomic<int>): Load { with allocator(mem.heap()) { load(alive) } }
+
+fc p_heap(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        {
+            with allocator(mem.heap()) {
+                fix v = load(alive)
+                fix mine: (shared [str])? = if last { none } else { v.box }
+                fix q = if th {
+                    Q.OfThread(t: thread.spawn(own fc() { q_load(own v, own far, alive) }))
+                } else {
+                    Q.OfTask(t: spawn { q_load(own v, own far, alive) })
+                }
+                rest(mut w)
+                fix here = ["P", "{alive.load()}"]
+                // What outlives the block must not come from `a`.
+                with allocator(mem.heap()) { all = "{q.end()} | {here.join(" ")} {if mine != none { mine.len() } else { 0 }}" }
+            }
+        }
+        all = "{all}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc p_arena(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix a = mem.Arena(mem.heap(), chunk: 1kb)
+        {
+            with allocator(a) {
+                fix v = load(alive)
+                fix mine: (shared [str])? = if last { none } else { v.box }
+                fix q = if th {
+                    Q.OfThread(t: thread.spawn(own fc() { q_load(own v, own far, alive) }))
+                } else {
+                    Q.OfTask(t: spawn { q_load(own v, own far, alive) })
+                }
+                rest(mut w)
+                fix here = ["P", "{alive.load()}"]
+                // What outlives the block must not come from `a`.
+                with allocator(mem.heap()) { all = "{q.end()} | {here.join(" ")} {if mine != none { mine.len() } else { 0 }}" }
+            }
+        }
+        all = "{all}, blocks {a.blocks()}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+// P waits after the end of `with allocator(a)`, with the values still in `a`.
+fc p_arena_left(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix a = mem.Arena(mem.heap(), chunk: 1kb)
+        {
+            var v = none_yet(alive)
+            with allocator(a) { v = load(alive) }
+            fix mine: (shared [str])? = if last { none } else { v.box }
+            fix q = if th {
+                Q.OfThread(t: thread.spawn(own fc() { q_load(own v, own far, alive) }))
+            } else {
+                Q.OfTask(t: spawn { q_load(own v, own far, alive) })
+            }
+            rest(mut w)
+            all = "{q.end()} | {if mine != none { mine.len() } else { 0 }}"
+        }
+        all = "{all}, blocks {a.blocks()}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc p_pool(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix a = mem.Pool<Tree>(mem.heap())
+        {
+            with allocator(a) {
+                fix v = load(alive)
+                fix mine: (shared [str])? = if last { none } else { v.box }
+                fix q = if th {
+                    Q.OfThread(t: thread.spawn(own fc() { q_load(own v, own far, alive) }))
+                } else {
+                    Q.OfTask(t: spawn { q_load(own v, own far, alive) })
+                }
+                rest(mut w)
+                fix here = ["P", "{alive.load()}"]
+                // What outlives the block must not come from `a`.
+                with allocator(mem.heap()) { all = "{q.end()} | {here.join(" ")} {if mine != none { mine.len() } else { 0 }}" }
+            }
+        }
+        all = "{all}, blocks {a.blocks()}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc p_pool_left(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix a = mem.Pool<Tree>(mem.heap())
+        {
+            var v = none_yet(alive)
+            with allocator(a) { v = load(alive) }
+            fix mine: (shared [str])? = if last { none } else { v.box }
+            fix q = if th {
+                Q.OfThread(t: thread.spawn(own fc() { q_load(own v, own far, alive) }))
+            } else {
+                Q.OfTask(t: spawn { q_load(own v, own far, alive) })
+            }
+            rest(mut w)
+            all = "{q.end()} | {if mine != none { mine.len() } else { 0 }}"
+        }
+        all = "{all}, blocks {a.blocks()}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc p_tracking(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix a = mem.Tracking(mem.heap())
+        {
+            with allocator(a) {
+                fix v = load(alive)
+                fix mine: (shared [str])? = if last { none } else { v.box }
+                fix q = if th {
+                    Q.OfThread(t: thread.spawn(own fc() { q_load(own v, own far, alive) }))
+                } else {
+                    Q.OfTask(t: spawn { q_load(own v, own far, alive) })
+                }
+                rest(mut w)
+                fix here = ["P", "{alive.load()}"]
+                // What outlives the block must not come from `a`.
+                with allocator(mem.heap()) { all = "{q.end()} | {here.join(" ")} {if mine != none { mine.len() } else { 0 }}" }
+            }
+        }
+        all = "{all}, blocks {a.blocks()}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc p_tracking_left(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix a = mem.Tracking(mem.heap())
+        {
+            var v = none_yet(alive)
+            with allocator(a) { v = load(alive) }
+            fix mine: (shared [str])? = if last { none } else { v.box }
+            fix q = if th {
+                Q.OfThread(t: thread.spawn(own fc() { q_load(own v, own far, alive) }))
+            } else {
+                Q.OfTask(t: spawn { q_load(own v, own far, alive) })
+            }
+            rest(mut w)
+            all = "{q.end()} | {if mine != none { mine.len() } else { 0 }}"
+        }
+        all = "{all}, blocks {a.blocks()}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc p_one_in_another(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix t = mem.Tracking(mem.heap())
+        fix r = mem.Arena(t, chunk: 1kb)
+        fix a = mem.Pool<Tree>(r)
+        {
+            with allocator(a) {
+                fix v = load(alive)
+                fix mine: (shared [str])? = if last { none } else { v.box }
+                fix q = if th {
+                    Q.OfThread(t: thread.spawn(own fc() { q_load(own v, own far, alive) }))
+                } else {
+                    Q.OfTask(t: spawn { q_load(own v, own far, alive) })
+                }
+                rest(mut w)
+                fix here = ["P", "{alive.load()}"]
+                // What outlives the block must not come from `a`.
+                with allocator(mem.heap()) { all = "{q.end()} | {here.join(" ")} {if mine != none { mine.len() } else { 0 }}" }
+            }
+        }
+        all = "{all}, blocks {a.blocks()} {t.blocks() > 0}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc give_load(own far: net.Conn, th: bool, alive: shared Atomic<int>): Q {
+    fix a = mem.Arena(mem.heap(), chunk: 1kb)
+    var v = none_yet(alive)
+    with allocator(a) { v = load(alive) }
+    fix q = if th {
+        Q.OfThread(t: thread.spawn(own fc() { q_load(own v, own far, alive) }))
+    } else {
+        Q.OfTask(t: spawn { q_load(own v, own far, alive) })
+    }
+    q
+}
+
+// The arena is gone before P waits; its memory stays for Q.
+fc p_arena_that_ends_first(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix q = give_load(own far, th, alive)
+        rest(mut w)
+        all = q.end()
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc grows(own v: [str], own m: {int: str}, own far: net.Conn): str {
+    nap()
+    fix said = grown(own v, own m)
+    wake(own far)
+    said
+}
+
+fc grown(own v: [str], own m: {int: str}): str {
+    var (xs, by) = (own v, own m)
+    loop i in 0..50 { xs.push("x{i}"); by[i] = "y" }
+    "{xs.len()} {by.len()}"
+}
+
+// `.in(a)`: these grow where `a` is, in Q's hands too.
+fc p_list_in_an_arena(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix a = mem.Tracking(mem.heap())
+        {
+            var (xs, by) = (List<str>.in(a), Map<int, str>.in(a))
+            xs.push("first {alive.load()}")
+            by[100] = "z"
+            fix q = if th {
+                Q.OfThread(t: thread.spawn(own fc() { grows(own xs, own by, own far) }))
+            } else {
+                Q.OfTask(t: spawn { grows(own xs, own by, own far) })
+            }
+            rest(mut w)
+            all = q.end()
+        }
+        all = "{all}, blocks {a.blocks()}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc run(cell: int, own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    match cell {
+        0 -> p_heap(own c, own far, th, last)
+        1 -> p_arena(own c, own far, th, last)
+        2 -> p_arena_left(own c, own far, th, last)
+        3 -> p_pool(own c, own far, th, last)
+        4 -> p_pool_left(own c, own far, th, last)
+        5 -> p_tracking(own c, own far, th, last)
+        6 -> p_tracking_left(own c, own far, th, last)
+        7 -> p_one_in_another(own c, own far, th, last)
+        8 -> p_arena_that_ends_first(own c, own far, th, last)
+        9 -> p_list_in_an_arena(own c, own far, th, last)
+        _ -> "no such cell"
+    }
+}
+
+fc main() ! {
+    fix only = env.args()
+    fix l = try net.listen("unix:{fs.temp_dir()}/zex-m-{proc.id()}.sock")
+    try (spawn { }).wait()
+    // `true`: who drops last can't vary, so there is one run per kind of Q.
+    fix cells = [
+        ("heap", false),
+        ("arena", false),
+        ("arena left", false),
+        ("pool", false),
+        ("pool left", false),
+        ("tracking", false),
+        ("tracking left", false),
+        ("one in another", false),
+        ("arena that ends first", true),
+        ("list in an arena", true),
+    ]
+    loop cell in 0..cells.len() {
+        fix (short, once) = cells[cell]
+        loop way in 0..(if once { 2 } else { 4 }) {
+            fix (th, last) = (way % 2 == 1, way >= 2)
+            fix end = if once { "" } else if last { ", Q last" } else { ", P last" }
+            fix name = "{short}, {if th { "thread" } else { "task" }}{end}"
+            if !only.is_empty() && only[0] == "list" {
+                print(name)
+                continue
+            }
+            if !only.is_empty() && only[0] != short && only[0] != name { continue }
+            eprint(name)
+            fix c = try net.connect(l.addr(), timeout: 5s)
+            fix far = try l.accept()
+            fix p = spawn run(cell, own c, own far, th, last)
+            print("{name}: {p.wait() else err.message()}")
+        }
+    }
+}

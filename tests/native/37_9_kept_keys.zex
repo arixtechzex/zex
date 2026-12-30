@@ -1,0 +1,94 @@
+// Long-lived tables keep the bytes of a key, not the long text it was sliced from. A slice
+// holds the block of the whole text: a cache of 1000 bytes used to hold 90 MB, and a login
+// limit keyed by a name from a JSON body kept the body of each request.
+import std.cache
+import std.http.jar
+import std.mem
+import std.metrics
+import std.ratelimit
+import std.url
+
+const BIG: int = 200_000
+
+/// A text of `BIG` bytes that begins with a number of ten digits.
+fc big(i: int): str { "{1_000_000_000 + i}{"x".repeat(BIG - 10)}" }
+
+/// Whether less than `most` bytes are in use after `work`, while its result is still alive.
+fc held<T>(name: str, work: fc(): T, most: int = BIG) {
+    fix t = mem.Tracking(mem.heap())
+    fix bytes = with allocator(t) {
+        fix _kept = work()
+        t.bytes()
+    }
+    print("{name}: {if bytes < most { "small" } else { "{bytes} bytes" }}")
+}
+
+fc main() {
+    held("cache", fc() {
+        var c = cache.cache<int>(cache.Limits(weight: 1000))
+        loop i in 0..90 {
+            fix b = big(i)
+            fix _ = c.set(b.slice(0, 10), i, 0s, 60s, 0)
+        }
+        print("{c.len()} entries, weight {c.weight()}")
+        c
+    })
+    held("cache, what is not there", fc() {
+        var c = cache.cache<int>()
+        loop i in 0..90 {
+            fix b = big(i)
+            fix _ = c.set_absent(b.slice(0, 10), 0s, 60s)
+        }
+        c
+    })
+    held("ratelimit", fc() {
+        fix r = ratelimit.rate(1, 60s) else panic(err.message())
+        var t = ratelimit.table(r)
+        loop i in 0..90 {
+            fix b = big(i)
+            fix _ = t.take(b.slice(0, 10), 0s)
+        }
+        print("{t.len()} keys")
+        t
+    })
+    held("metrics", fc() {
+        var m = metrics.registry()
+        fix a = m.counter("a_total", "One label.", ["user"]) else panic(err.message())
+        fix b = m.counter("b_total", "Two.", ["user", "way"]) else panic(err.message())
+        loop i in 0..90 {
+            fix s = big(i)
+            m.add(a, 1.0, [s]) else panic(err.message())
+            m.add(b, 1.0, [s.slice(0, 10), s]) else panic(err.message())
+        }
+        m
+    })
+    held("jar", fc() {
+        fix from = url.parse("https://a.example/b/c") else panic(err.message())
+        var j = jar.new()
+        loop i in 0..20 {
+            // A header is a slice of the head, which may be long.
+            fix h = "n{i}=v; Path=/b; Domain=a.example; {" ".repeat(BIG)}"
+            fix _ = j.set(from, h.slice(0, 40), 0) else panic(err.message())
+        }
+        print("{j.len()} cookies")
+        j
+    })
+    held("a jar out of a text", fc() {
+        fix from = url.parse("https://a.example/b/c") else panic(err.message())
+        var j = jar.new()
+        loop i in 0..200 {
+            fix _ = j.set(from, "n{i % 40}={"v".repeat(2000)}; Path=/b{i}; Max-Age=1000", 0)
+                else panic(err.message())
+        }
+        var saved = j.save()
+        j.clear()
+        var l = jar.load(saved, 0) else panic(err.message())
+        saved = ""
+        // A site has room for 50: the last ones, /b150 to /b199.
+        loop c in l.jar.cookies() {
+            if c.path != "/b157" { fix _ = l.jar.remove(c.domain, c.path, c.name) }
+        }
+        print("{l.jar.len()} cookie of the text")
+        l
+    })
+}

@@ -1,0 +1,298 @@
+// Base64 from RFC 4648 (spec §37.4).
+//
+// `encode` and `decode` use the standard alphabet (§4) with `=` padding; `encode_url`
+// and `decode_url` the URL- and filename-safe one (§5), without `=`. Decoding is
+// strict: every byte string has exactly one text, so two readers never see different
+// bytes in the same text.
+//
+// Both directions collect their output in a `List<u8>` and turn it into one block at the end
+// (`list.bytes_of`). In native builds the peak memory of a call is under twice the bytes in and
+// out (measured on texts of 13 to 67 MB). The interpreter stores a value for each byte of the
+// list, so it needs more.
+//
+// `encoder`, `encoder_url`, `decoder` and `decoder_url` do the same for data that arrives
+// in pieces, for files and streams too large for a single text. Between pieces they only
+// keep a few numbers.
+//
+// Invariants:
+// - Every byte string has one text, and `decode` accepts no other: bits that belong to no byte
+//   are 0, and `=` only appears where the length requires it.
+// - A `Decoder` gives the same bytes as `decode`, however the text was split, and the same
+//   errors, except that a wrong byte is reported before a wrong length.
+// - Between pieces it holds at most 3 characters (or 2 bytes), as a number. After an error, and
+//   after a `=`, it accepts no more characters.
+
+import alloc.list
+
+/// What is wrong with a text passed to `decode` or `decode_url`. `at`
+/// counts bytes from 0.
+pub type Base64Error: Error {
+    /// `decode`: the length isn't a multiple of 4. `decode_url`: the length leaves a remainder of 1
+    /// when divided by 4, which no byte string produces.
+    | BadLength(len: int)
+    /// A byte outside the alphabet, or a `=` where none is allowed.
+    | BadChar(at: int)
+    /// The last character has bits set that belong to no byte. Each byte string has only one text,
+    /// the one where those bits are 0.
+    | NotCanonical(at: int)
+
+    pub fc message(self): str {
+        match self {
+            BadLength(n) -> "base64: a text of length {n} is not base64"
+            BadChar(i) -> "base64: the byte at {i} does not belong there"
+            NotCanonical(i) -> "base64: the character at {i} has bits that belong to no byte"
+        }
+    }
+}
+
+const STANDARD: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const URL_SAFE: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+/// Encodes with the standard alphabet, padded with `=` to a multiple of 4.
+pub fc encode(data: bytes): str { encoded(data, STANDARD, true) }
+
+/// Encodes with `-` and `_` in place of `+` and `/`, without `=`.
+pub fc encode_url(data: bytes): str { encoded(data, URL_SAFE, false) }
+
+/// Decodes exactly the texts that `encode` produces: the length is a multiple of
+/// 4, `=` appears only at the end and only as often as needed, the bits after the
+/// last byte are 0, and there are no spaces or line breaks. The alphabet of
+/// `encode_url` isn't accepted.
+pub fc decode(s: str): bytes! { decoded(s, false) }
+
+/// Decodes exactly the texts that `encode_url` produces: no `=`, and the alphabet
+/// with `-` and `_`.
+pub fc decode_url(s: str): bytes! { decoded(s, true) }
+
+/// `encode` for data that arrives in pieces.
+pub fc encoder(): Encoder { Encoder(url: false) }
+
+/// `encode_url` for data that arrives in pieces.
+pub fc encoder_url(): Encoder { Encoder(url: true) }
+
+/// `decode` for a text that arrives in pieces.
+pub fc decoder(): Decoder { Decoder(url: false) }
+
+/// `decode_url` for a text that arrives in pieces.
+pub fc decoder_url(): Decoder { Decoder(url: true) }
+
+/// Encodes data that arrives in pieces of any size. The texts returned by `add`, in
+/// order, followed by that of `finish`, form the text of all the data. Created by
+/// `encoder` or `encoder_url`.
+pub type Encoder {
+    url: bool
+    /// Bytes not encoded yet, as a number, and how many: 0, 1 or 2.
+    left: int = 0
+    held: int = 0
+
+    /// Adds a piece and returns the text of every group of 3 bytes that is now complete.
+    pub fc add(mut self, data: bytes): str {
+        fix n = data.len()
+        fix a = (if self.url { URL_SAFE } else { STANDARD }).to_bytes()
+        var out = list.with_room<u8>(n / 3 * 4 + 4)
+        loop i in 0..n {
+            self.left = self.left * 256 + data[i].to_int()
+            self.held += 1
+            if self.held == 3 {
+                fix v = self.left
+                out.push(a[v >> 18])
+                out.push(a[(v >> 12) & 63])
+                out.push(a[(v >> 6) & 63])
+                out.push(a[v & 63])
+                self.left = 0
+                self.held = 0
+            }
+        }
+        list.bytes_of(own out).to_str() else panic("base64: the letters are not UTF-8")
+    }
+
+    /// The text of the last 1 or 2 bytes, if any are left, with its `=`. Afterwards the encoder
+    /// can be used afresh.
+    pub fc finish(mut self): str {
+        fix v = self.left
+        fix held = self.held
+        self.left = 0
+        self.held = 0
+        var rest: [u8] = []
+        if held == 2 { rest.push((v >> 8).to_u8()) }
+        if held > 0 { rest.push((v & 255).to_u8()) }
+        encoded(list.bytes_of(own rest), if self.url { URL_SAFE } else { STANDARD }, !self.url)
+    }
+}
+
+/// Decodes a text that arrives in pieces of any size. The bytes returned by `add`,
+/// followed by those of `finish`, are what `decode` (or `decode_url`) returns for the
+/// whole text, and the errors are the same, with `at` and `len` counted from the start of
+/// the first piece. One difference: a wrong byte is reported as soon as it arrives, even
+/// if the length turns out wrong as well, which `decode` reports first. Created by
+/// `decoder` or `decoder_url`.
+///
+/// The text is only complete once `finish` says so. Until then, the output may be the start of a
+/// text that was cut off or is wrong further on. After an error, `add` keeps failing with the same
+/// error until `finish`.
+pub type Decoder {
+    url: bool
+    /// Bytes of text so far.
+    count: int = 0
+    /// Characters of an incomplete group of 4, as a number with 6 bits for
+    /// each, and how many.
+    acc: int = 0
+    held: int = 0
+    /// How many `=` have arrived (nothing else can follow one), and the
+    /// position of the first.
+    pads: int = 0
+    pad_at: int = 0
+    /// Position of the first wrong byte, or -1.
+    bad: int = -1
+
+    /// Adds a piece and returns the bytes of every group of 4 characters that is now complete. If
+    /// the data isn't a multiple of 3 bytes long, its last bytes wait for `finish`.
+    pub fc add(mut self, piece: bytes): bytes! {
+        if self.bad >= 0 { fail Base64Error.BadChar(at: self.bad) }
+        fix n = piece.len()
+        var out = list.with_room<u8>(n / 4 * 3 + 3)
+        loop i in 0..n {
+            fix at = self.count + i
+            fix v = value(piece[i], self.url)
+            if v >= 0 && self.pads == 0 {
+                self.acc = self.acc * 64 + v
+                self.held += 1
+                if self.held == 4 {
+                    out.push((self.acc >> 16).to_u8())
+                    out.push(((self.acc >> 8) & 255).to_u8())
+                    out.push((self.acc & 255).to_u8())
+                    self.acc = 0
+                    self.held = 0
+                }
+                continue
+            }
+            // A `=` can be the third and fourth character of a group, or just the
+            // fourth. If anything comes after them, the first `=` is the one that
+            // is out of place.
+            if self.pads == 0 { self.pad_at = at }
+            fix pad = !self.url && piece[i].to_int() == 61
+            if pad && self.held >= 2 && self.held + self.pads < 4 {
+                self.pads += 1
+                continue
+            }
+            self.bad = self.pad_at
+            fail Base64Error.BadChar(at: self.bad)
+        }
+        self.count += n
+        list.bytes_of(own out)
+    }
+
+    /// Ends the text and returns its last 1 or 2 bytes, if still outstanding. Fails
+    /// if a piece had an error, if no byte string has a text of this length, or if
+    /// the last character has bits that belong to no byte. Afterwards the decoder
+    /// can be used afresh.
+    pub fc finish(mut self): bytes! {
+        fix count = self.count
+        fix acc = self.acc
+        fix held = self.held
+        fix pads = self.pads
+        fix bad = self.bad
+        self.count = 0
+        self.acc = 0
+        self.held = 0
+        self.pads = 0
+        self.bad = -1
+        if bad >= 0 { fail Base64Error.BadChar(at: bad) }
+        if held == 1 || (!self.url && count % 4 != 0) { fail Base64Error.BadLength(len: count) }
+        var out: [u8] = []
+        if held == 2 {
+            if acc % 16 != 0 { fail Base64Error.NotCanonical(at: count - pads - 1) }
+            out.push((acc >> 4).to_u8())
+        } else if held == 3 {
+            if acc % 4 != 0 { fail Base64Error.NotCanonical(at: count - pads - 1) }
+            out.push((acc >> 10).to_u8())
+            out.push(((acc >> 2) & 255).to_u8())
+        }
+        list.bytes_of(own out)
+    }
+}
+
+fc encoded(data: bytes, abc: str, pad: bool): str {
+    fix n = data.len()
+    fix a = abc.to_bytes()
+    var out = list.with_room<u8>((n + 2) / 3 * 4)
+    var i = 0
+    loop i + 3 <= n {
+        fix v = data[i].to_int() * 65536 + data[i + 1].to_int() * 256 + data[i + 2].to_int()
+        out.push(a[v >> 18])
+        out.push(a[(v >> 12) & 63])
+        out.push(a[(v >> 6) & 63])
+        out.push(a[v & 63])
+        i += 3
+    }
+    if n - i == 1 {
+        fix v = data[i].to_int()
+        out.push(a[v >> 2])
+        out.push(a[(v & 3) * 16])
+        if pad {
+            out.push(PAD)
+            out.push(PAD)
+        }
+    } else if n - i == 2 {
+        fix v = data[i].to_int() * 256 + data[i + 1].to_int()
+        out.push(a[v >> 10])
+        out.push(a[(v >> 4) & 63])
+        out.push(a[(v & 15) * 4])
+        if pad { out.push(PAD) }
+    }
+    // The alphabets and `=` are ASCII, hence valid UTF-8.
+    list.bytes_of(own out).to_str() else panic("base64: the letters are not UTF-8")
+}
+
+/// `=`
+const PAD: u8 = 61
+
+fc decoded(s: str, url: bool): bytes! {
+    fix n = s.len()
+    fix b = s.to_bytes()
+    // How many characters carry bits: all except the `=` at the end.
+    var m = n
+    if url {
+        if n % 4 == 1 { fail Base64Error.BadLength(len: n) }
+    } else {
+        if n % 4 != 0 { fail Base64Error.BadLength(len: n) }
+        if n > 0 && b[n - 1].to_int() == 61 {
+            m = n - 1
+            if b[n - 2].to_int() == 61 { m = n - 2 }
+        }
+    }
+    var out = list.with_room<u8>(m * 3 / 4)
+    var acc = 0
+    var bits = 0
+    loop i in 0..m {
+        fix v = value(b[i], url)
+        if v < 0 { fail Base64Error.BadChar(at: i) }
+        acc = acc * 64 + v
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push((acc >> bits).to_u8())
+            acc = acc & ((1 << bits) - 1)
+        }
+    }
+    // What remains are the 2 or 4 bits after the last byte, or none. (`m % 4` is never 1: the
+    // length and the `=` were checked above.)
+    if acc != 0 { fail Base64Error.NotCanonical(at: m - 1) }
+    list.bytes_of(own out)
+}
+
+/// The value of a character of the alphabet, or -1. `=` has none.
+fc value(c: u8, url: bool): int {
+    fix v = c.to_int()
+    if v >= 65 && v <= 90 { return v - 65 }         // A-Z
+    if v >= 97 && v <= 122 { return v - 71 }        // a-z
+    if v >= 48 && v <= 57 { return v + 4 }          // 0-9
+    if url {
+        if v == 45 { return 62 }                    // -
+        if v == 95 { return 63 }                    // _
+    } else {
+        if v == 43 { return 62 }                    // +
+        if v == 47 { return 63 }                    // /
+    }
+    -1
+}

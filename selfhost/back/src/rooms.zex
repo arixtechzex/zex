@@ -1,0 +1,1224 @@
+// Owners that a region may take (`carry.rs`). To the verifier these are plain memory with a `bool`
+// next to each saying whether the value is there, so uses after a move are found here, along every
+// path through the function. The compiler's own `bool`s and the exit codes of regions are tracked
+// exactly, leaving only the paths the program really has. Port of `borrow/rooms.rs`.
+//
+// Owners are checked one at a time: they are independent, and together they have far too many
+// states. A body that was not inlined is walked at the call that runs it, as often as that call may
+// run it.
+
+import app.asks.{Cx, is_mut_ptr, type_of, ways}
+import app.flow
+import app.flow.{Slots, analyze, edges, rvalue_operands, rvalue_places, term_operands}
+import app.form.{form}
+import app.ir.{
+    AggKind,
+    BinOp,
+    BlockId,
+    Const,
+    FuncId,
+    FuncKind,
+    IntK,
+    LocalId,
+    LocalKind,
+    Operand,
+    Place,
+    Proj,
+    Projs,
+    Root,
+    Rvalue,
+    Stmt,
+    Terminator,
+    Ty,
+    TyId,
+    UnOp,
+}
+import app.limits.{pay}
+import app.loans.{At, Bits, Form, Ids, Run, Sum, Way, all_in, overlap, place_of, rest, starts_with}
+import app.track.{named, sum_of, too_large, wrong}
+
+/// What is known about the value in a slot.
+const MAY: int = 0
+const THERE: int = 1
+const GONE: int = 2
+/// This and above: parts were moved out one by one. The offset is the number of the list of parts.
+const PARTS: int = 3
+
+/// An unknown exit code.
+const ANY: int = -9223372036854775807 - 1
+/// Stands for the exit code of a fallible generator that failed.
+const FAILED: int = -9223372036854775807
+
+/// Limit on the number of states, plus a few per block. A state is a block together with what is
+/// known on entry to it, for one owner.
+const MOST: int = 100_000
+const MOST_FOR_A_BLOCK: int = 100
+
+/// An owner: a local, or what the pointer in a local leads to.
+type Room: Copy {
+    root: LocalId
+    deref: bool
+
+    /// The key in a set: ordered by local, the local itself before what it points to.
+    fc n(self): int { self.root.n * 2 + (if self.deref { 1 } else { 0 }) }
+
+    fc of(n: int): Room { Room(root: LocalId(n: n / 2), deref: n % 2 == 1) }
+
+    /// The rest of `p` below the slot, if it is inside it.
+    fc rest(self, p: Place): Projs? {
+        if p.root != Root.Local(l: self.root) { return none }
+        if !self.deref { return p.proj }
+        fix x = p.proj.get(0)
+        if x != none && x == Proj.Deref { rest(p.proj, 1) } else { none }
+    }
+}
+
+/// What is known at a point: the slot first, then each exit code.
+type Now: Copy, Ord {
+    v: shared [int]
+
+    fc compare(self, o: Now): int {
+        loop (i, x) in self.v.enumerate() {
+            fix y = o.v.get(i) else { return 1 }
+            if x != y { return if x < y { -1 } else { 1 } }
+        }
+        self.v.len() - o.v.len()
+    }
+}
+
+/// How a body returns: the slot, the outer codes, and the code it returns.
+type End: Copy {
+    room: int
+    codes: shared [int]
+    code: int
+}
+
+/// The possible outcomes of a body.
+type Ends {
+    returns: [End] = []
+    /// The same for a panic; the code is meaningless.
+    panics: [End] = []
+    /// The first place where it ends without the value, if there is one.
+    empty: At? = none
+    /// It calls something while the value is missing, possibly another body that uses it.
+    away: bool = false
+}
+
+/// The `bool`s and exit codes of a function that can be tracked.
+type Codes {
+    num: {LocalId: int} = {}
+    /// Those that are live on entry to each block.
+    live: [Bits] = []
+    /// `.0` is computed from `.1`.
+    from: [(LocalId, LocalId)] = []
+}
+
+type Key: Copy {
+    id: FuncId
+    room: Room
+    start: int
+    given: shared [(LocalId, int)]
+}
+
+/// Cached results per function.
+pub type Rooms {
+    codes: {FuncId: shared Codes} = {}
+    ends: {Key: shared Ends} = {}
+    /// The outer owners that a body moves, directly or in a nested body (`Room.n`).
+    moved: {FuncId: shared Ids} = {}
+    /// The `bool`s next to whatever fills or takes a slot.
+    flags: {(FuncId, Room): shared Ids} = {}
+    /// The lists of moved-out parts.
+    parts: [shared [Projs]] = []
+
+    pub fc new(): Rooms { Rooms() }
+
+    /// The number of a list of parts.
+    fc list(mut self, v: [Projs]): int {
+        if v.is_empty() { return THERE }
+        pay(1 + v.len() + self.parts.len() / 16)
+        var paths = v.map(fc(p) { Path(p: p, name: spelled(p)) })
+        paths.sort()
+        var out: [Projs] = []
+        loop x in paths { if !out.contains(x.p) { out.push(x.p) } }
+        fix made: shared [Projs] = shared own out
+        loop (i, x) in self.parts.enumerate() { if x == made { return PARTS + i } }
+        self.parts.push(made)
+        PARTS + self.parts.len() - 1
+    }
+}
+
+/// A path to a part, in a form that can be ordered so that lists of parts are canonical.
+type Path: Copy, Ord {
+    p: Projs
+    name: str
+
+    fc compare(self, o: Path): int { self.name.compare(o.name) }
+}
+
+fc spelled(p: Projs): str {
+    p.each().map(fc(x) {
+        match x {
+            Field(i) -> "f{i}"
+            Variant(i) -> "v{i}"
+            Index(l) -> "i{l.n}"
+            ConstIndex(i) -> "c{i}"
+            Deref -> "d"
+        }
+    }).to_list().join(".")
+}
+
+/// Checks the owners of a function, and the outer ones if nobody else does.
+pub fc look_at_rooms(cx: Cx, mut k: Rooms, id: FuncId) {
+    fix form = form(cx, id)
+    pay(1 + form.f.weight())
+    var mine = rooms_of(cx, form)
+    loop (t, gs) in form.bodies {
+        loop g in gs {
+            loop n in moved(cx, mut k, g).v {
+                fix r = room_around(cx, form, t, g, Room.of(n))
+                if r == none {
+                    must_stay(cx, mut k, g, Room.of(n), THERE)
+                } else if r.root.n < form.outer {
+                    // Otherwise the enclosing function checks it.
+                    mine.add(r.n())
+                }
+            }
+        }
+    }
+    loop n in mine.v {
+        pay(1)
+        fix room = Room.of(n)
+        fix is_given = room.root.n >= 1 && room.root.n <= form.f.params
+        if is_given && room.deref {
+            // What the caller passed as `mut` has to hold a value again at the end.
+            must_stay(cx, mut k, id, room, THERE)
+        } else {
+            ends(cx, mut k, id, room, if is_given { THERE } else { GONE }, [])
+        }
+    }
+    // A closure puts back whatever it was not given to keep.
+    if form.f.kind == FuncKind.Closure {
+        loop n in moved(cx, mut k, id).v { must_stay(cx, mut k, id, Room.of(n), THERE) }
+    }
+    lent_empty(cx, mut k, form)
+}
+
+/// The owners of a function that are tracked here: those in plain memory, those filled by a body,
+/// and those taken while a pointer for a body exists.
+fc rooms_of(cx: Cx, form: shared Form): Ids {
+    var out = Ids()
+    loop (l, _p) in form.rooms { out.add(l.n * 2) }
+    pay(1 + form.f.weight() + out.v.len() / 4)
+    taken_beside_body(cx, form, mut out)
+    loop b in form.f.blocks {
+        loop s in b.stmts {
+            match s {
+                Init(l) -> { if cx.m.needs_drop(form.f.locals[l.n].ty) { out.add(l.n * 2) } }
+                _ -> {}
+            }
+        }
+    }
+    out
+}
+
+/// Whether `l` is an owner of this function rather than an outer one.
+fc owns(cx: Cx, form: shared Form, l: LocalId): bool {
+    l.n < form.outer && form.f.locals[l.n].kind == LocalKind.Owner &&
+        cx.m.needs_drop(form.f.locals[l.n].ty)
+}
+
+/// The owners that the function takes and that an inlined body reaches through a pointer. The
+/// verifier tracks owners by name only and does not see such a use. A body that was not inlined
+/// needs nothing here: the loan in its environment lasts as long as the call, and `lent_empty`
+/// checks what it receives.
+fc taken_beside_body(cx: Cx, form: shared Form, mut out: Ids) {
+    if form.idle_ptrs.is_empty() { return }
+    fix f = form.f
+    pay(2 * f.weight())
+    var lent = Ids()
+    loop b in f.blocks {
+        loop s in b.stmts {
+            match s {
+                Assign(p, Ref(q, _)) -> {
+                    fix l = p.as_local() else { continue }
+                    fix r = q.root_local() else { continue }
+                    if form.idle_ptrs.contains(l) && owns(cx, form, r) { lent.add(r.n) }
+                }
+                _ -> {}
+            }
+        }
+    }
+    if lent.is_empty() { return }
+    loop b in f.blocks {
+        loop s in b.stmts {
+            match s {
+                Assign(_, r) -> { loop o in rvalue_operands(r) { taken(o, lent, mut out) } }
+                _ -> {}
+            }
+        }
+        loop o in term_operands(b.term) { taken(o, lent, mut out) }
+    }
+}
+
+fc taken(o: Operand, lent: Ids, mut out: Ids) {
+    match o {
+        Move(p) -> {
+            fix l = p.root_local() else { return }
+            if lent.has(l.n) { out.add(l.n * 2) }
+        }
+        _ -> {}
+    }
+}
+
+/// `room` must hold a value when the function ends.
+fc must_stay(cx: Cx, mut k: Rooms, id: FuncId, room: Room, start: int) {
+    fix ends = ends(cx, mut k, id, room, start, [])
+    fix at = ends.empty else { return }
+    var p = Place.local(room.root)
+    if room.deref { p = p.deref() }
+    fix name = named(cx, form(cx, id), p)
+    wrong(cx, id, at, "ends without a value in {name}, which was taken out", none)
+}
+
+/// A pointer to an owner, the body it is for, and that body's environment.
+type Lent: Copy {
+    p: LocalId
+    g: FuncId
+    t: LocalId
+}
+
+/// An owner that is empty when lent to a body must be filled there before it is used.
+fc lent_empty(cx: Cx, mut k: Rooms, form: shared Form) {
+    fix f = form.f
+    var lent: [Lent] = []
+    loop (t, gs) in form.bodies {
+        if !form.envs.contains(t) { continue }
+        loop (p, c) in form.envs[t] {
+            fix q = form.to.get(p) else { continue }
+            fix l = q.as_local() else { continue }
+            if c.used && owns(cx, form, l) { loop g in gs { lent.push(Lent(p: p, g: g, t: t)) } }
+        }
+    }
+    if lent.is_empty() { return }
+    pay(2 * f.weight())
+    // Only what is lent to those pointers matters.
+    var asked = f.locals.map(fc(_l) { false })
+    loop b in f.blocks {
+        loop s in b.stmts {
+            fix (p, l) = whole_ref(s) else { continue }
+            if lent.each().any(fc(x) { x.p == p }) { asked[l.n] = true }
+        }
+    }
+    fix slots = Slots.some(asked)
+    fix found = analyze(f, slots)
+    loop (b, blk) in f.blocks.enumerate() {
+        if !found.reached[b] { continue }
+        pay(1 + blk.stmts.len() * (1 + lent.len() / 8))
+        var st = found.states[b].clone()
+        loop s in blk.stmts {
+            fix r = whole_ref(s)
+            if r != none {
+                fix (p, l) = r
+                loop x in lent {
+                    if x.p != p { continue }
+                    fix now = flow.get(st, slots.of(l))
+                    if now == flow.INIT { continue }
+                    loop room in rooms_in(cx, form, x.t, x.g, Room(root: l, deref: false)) {
+                        ends(cx, mut k, x.g, room, if now == flow.UNINIT { GONE } else { MAY }, [])
+                    }
+                }
+            }
+            flow.stmt_effect(s, mut st, slots)
+        }
+    }
+}
+
+/// `_p = &_l`.
+fc whole_ref(s: Stmt): (LocalId, LocalId)? {
+    match s {
+        Assign(p, Ref(q, _)) -> {
+            fix p = p.as_local() else { return none }
+            fix l = q.as_local() else { return none }
+            (p, l)
+        }
+        _ -> none
+    }
+}
+
+// ------------------------------------------------- an owner in a body and around
+
+/// The name of `room` inside the body `g` with environment `t`.
+fc rooms_in(cx: Cx, form: shared Form, t: LocalId, g: FuncId, room: Room): [Room] {
+    var out: [Room] = []
+    pay(1)
+    if !form.envs.contains(t) { return out }
+    fix inner = app_form(cx, g)
+    pay(form.envs[t].len() / 4)
+    loop (i, x) in form.envs[t].enumerate() {
+        fix q = form.to.get(x.0) else { continue }
+        fix r = q.as_local() else { continue }
+        if r != room.root { continue }
+        fix l = inner.f.locals.get(inner.outer + i) else { continue }
+        fix same = l.ty == form.f.locals[r.n].ty
+        // Or the pointer to the carried slot.
+        if same || !room.deref {
+            out.push(Room(root: LocalId(n: inner.outer + i), deref: !same || room.deref))
+        }
+    }
+    out
+}
+
+fc app_form(cx: Cx, g: FuncId): shared Form { form(cx, g) }
+
+/// The name of a body's `room` in the function around `g`.
+fc room_around(cx: Cx, form: shared Form, t: LocalId, g: FuncId, room: Room): Room? {
+    fix inner = app_form(cx, g)
+    fix i = room.root.n - inner.outer
+    if i < 0 || !form.envs.contains(t) { return none }
+    fix x = form.envs[t].get(i) else { return none }
+    fix q = form.to.get(x.0) else { return none }
+    fix root = q.as_local() else { return none }
+    if inner.f.locals[room.root.n].ty == form.f.locals[root.n].ty {
+        return Room(root: root, deref: room.deref)
+    }
+    if room.deref { Room(root: root, deref: false) } else { none }
+}
+
+/// The outer owners that `id` takes, directly or in a nested body.
+fc moved(cx: Cx, mut k: Rooms, id: FuncId): shared Ids {
+    fix have = k.moved.get(id)
+    if have != none { return have }
+    fix form = form(cx, id)
+    pay(2 * form.f.weight())
+    var out = Ids()
+    loop b in form.f.blocks {
+        loop s in b.stmts {
+            match s {
+                Assign(_, r) -> { loop o in rvalue_operands(r) { takes(cx, form, o, mut out) } }
+                _ -> {}
+            }
+        }
+        loop o in term_operands(b.term) { takes(cx, form, o, mut out) }
+        match b.term {
+            Drop(d) -> takes_place(cx, form, d.place, mut out)
+            _ -> {}
+        }
+    }
+    loop (t, gs) in form.bodies {
+        loop g in gs {
+            loop n in moved(cx, mut k, g).v {
+                fix r = room_around(cx, form, t, g, Room.of(n))
+                if r != none && r.root.n >= form.outer { out.add(r.n()) }
+            }
+        }
+    }
+    fix r: shared Ids = shared own out
+    k.moved[id] = r
+    r
+}
+
+fc takes(cx: Cx, form: shared Form, o: Operand, mut out: Ids) {
+    match o {
+        Move(p) -> takes_place(cx, form, p, mut out)
+        _ -> {}
+    }
+}
+
+fc takes_place(cx: Cx, form: shared Form, p: Place, mut out: Ids) {
+    fix root = p.root_local() else { return }
+    if root.n < form.outer { return }
+    fix w = ways(cx, form.f, p)
+    fix deref = !p.proj.is_empty() && is_mut_ptr(cx.m, form.f.locals[root.n].ty)
+    if !cx.m.needs_drop(type_of(cx, form.f, p)) { return }
+    if w.enumerate().all(fc(x) { x.1 == Way.In || deref && x.0 == 0 }) {
+        out.add(Room(root: root, deref: deref).n())
+    }
+}
+
+// ---------------------------------------------------------------- codes
+
+fc is_i32(cx: Cx, t: TyId): bool {
+    match cx.m.ty(t) {
+        Int(I32) -> true
+        _ -> false
+    }
+}
+
+/// Whether the compiler keeps an exit code in `l`.
+fc is_code(cx: Cx, form: shared Form, l: LocalId): bool {
+    fix d = form.f.locals[l.n]
+    if l.n != 0 && l.n <= form.f.params || d.name != none { return false }
+    match cx.m.ty(d.ty) {
+        Bool -> true
+        Res(a, _) -> is_i32(cx, a)
+        _ -> is_i32(cx, d.ty)
+    }
+}
+
+/// Whether a pointer only exists to give a body its environment.
+fc for_body(form: shared Form, l: LocalId): bool {
+    form.env_ptrs.contains(l) || form.idle_ptrs.contains(l)
+}
+
+fc codes(cx: Cx, mut k: Rooms, id: FuncId): shared Codes {
+    fix have = k.codes.get(id)
+    if have != none { return have }
+    fix form = form(cx, id)
+    fix f = form.f
+    pay(2 * f.weight())
+    var is: [bool] = []
+    loop l in 0..f.locals.len() { is.push(is_code(cx, form, LocalId(n: l))) }
+    var from: [(LocalId, LocalId)] = []
+    loop b in f.blocks {
+        loop s in b.stmts {
+            fix (p, r) = match s {
+                Assign(p, r) -> (p, r)
+                _ -> continue
+            }
+            fix l = p.as_local()
+            match r {
+                Ref(q, _) -> {
+                    // Not one that can be changed behind our back.
+                    fix root = q.root_local()
+                    if root != none && (l == none || !for_body(form, l)) { is[root.n] = false }
+                    continue
+                }
+                _ -> {}
+            }
+            if l == none { continue }
+            match r {
+                Discriminant(q) -> {
+                    if f.locals[l.n].name == none && l.n > f.params { is[l.n] = true }
+                    fix q = q.as_local()
+                    if q != none { from.push((l, q)) }
+                }
+                _ -> {}
+            }
+            loop o in rvalue_operands(r) {
+                fix q = place_of(o) else { continue }
+                fix of = q.root_local() else { continue }
+                from.push((l, of))
+            }
+        }
+    }
+    var out = Codes()
+    loop (l, x) in is.enumerate() { if x { out.num[LocalId(n: l)] = out.num.len() } }
+    pay(1 + from.len() / 4)
+    loop (a, b) in from { if out.num.contains(a) && out.num.contains(b) { out.from.push((a, b)) } }
+    out.live = live_codes(cx, id, form, out.num)
+    fix r: shared Codes = shared own out
+    k.codes[id] = r
+    r
+}
+
+/// Marks a code as used.
+fc used(num: {LocalId: int}, p: Place, mut now: Bits) {
+    fix l = p.root_local() else { return }
+    fix n = num.get(l)
+    if n != none { now.add(n) }
+}
+
+fc cleared(num: {LocalId: int}, p: Place, mut now: Bits) {
+    fix l = p.as_local() else { return }
+    fix n = num.get(l)
+    if n != none { now.remove(n) }
+}
+
+/// There are few codes, and most are dead soon after they are set. Without liveness, paths would be
+/// kept apart by values that nobody reads again.
+fc live_codes(cx: Cx, id: FuncId, form: shared Form, num: {LocalId: int}): [Bits] {
+    fix f = form.f
+    fix sum = sum_of(cx, id)
+    var outers: [int] = []
+    loop (l, n) in num { if l.n >= form.outer || l.n == 0 { outers.push(n) } }
+    var live = f.blocks.map(fc(_b) { Bits() })
+    loop {
+        var more = false
+        var b = f.blocks.len()
+        loop b > 0 {
+            b -= 1
+            fix blk = f.blocks[b]
+            pay(1 + blk.stmts.len() / 4 + num.len() / 512)
+            var now = Bits()
+            loop (to, _u) in edges(blk.term) { now.join(live[to.n]) }
+            match blk.term {
+                Call(c) -> cleared(num, c.dest, mut now)
+                Return | Resume -> { loop n in outers { now.add(n) } }
+                _ -> {}
+            }
+            loop o in term_operands(blk.term) {
+                fix p = place_of(o)
+                if p != none { used(num, p, mut now) }
+            }
+            match blk.term {
+                // `drop x if flag` reads the flag.
+                Drop(d) -> {
+                    fix l = d.flag
+                    if l != none { used(num, Place.local(l), mut now) }
+                }
+                _ -> {}
+            }
+            // A body uses what it is given.
+            fix runs = sum.runs.get(b)
+            if runs != none {
+                loop r in runs.each() {
+                    if !form.envs.contains(r.env) { continue }
+                    loop (p, _c) in form.envs[r.env] {
+                        fix q = form.to.get(p)
+                        if q != none { used(num, q, mut now) }
+                    }
+                }
+            }
+            var i = blk.stmts.len()
+            loop i > 0 {
+                i -= 1
+                fix (p, r) = match blk.stmts[i] {
+                    Assign(p, r) -> (p, r)
+                    _ -> continue
+                }
+                cleared(num, p, mut now)
+                match r {
+                    Ref(..) -> {}
+                    _ -> { loop q in rvalue_places(r) { used(num, q, mut now) } }
+                }
+                loop o in rvalue_operands(r) {
+                    fix q = place_of(o)
+                    if q != none { used(num, q, mut now) }
+                }
+            }
+            if live[b].join(now) { more = true }
+        }
+        if !more { return live }
+    }
+}
+
+/// The `bool`s that say whether `room` holds a value: those set next to whatever fills or takes it.
+/// Not finding one is safe, but then paths that the program does not have look possible.
+fc flags(cx: Cx, mut k: Rooms, id: FuncId, room: Room): shared Ids {
+    fix have = k.flags.get((id, room))
+    if have != none { return have }
+    fix form = form(cx, id)
+    fix f = form.f
+    var out = Ids()
+    pay(2 * f.weight())
+    loop b in f.blocks {
+        loop (i, s) in b.stmts.enumerate() {
+            fix (p, r) = match s {
+                Assign(p, r) -> (p, r)
+                _ -> continue
+            }
+            if room.rest(p) != none ||
+                    rvalue_operands(r).each().any(fc(o) { takes_room(room, o) }) {
+                near_before(form, b.stmts, i, mut out)
+                near_after(form, b.stmts, i + 1, mut out)
+            }
+        }
+        fix next_to = match b.term {
+            Drop(d) -> {
+                fix is = room.rest(d.place) != none
+                fix l = d.flag
+                if is && l != none { out.add(l.n) }
+                is
+            }
+            Call(c) -> room.rest(c.dest) != none || c.args.each().any(fc(o) { takes_room(room, o) })
+            t -> term_operands(t).each().any(fc(o) { takes_room(room, o) })
+        }
+        if next_to {
+            near_before(form, b.stmts, b.stmts.len(), mut out)
+            loop (to, _u) in edges(b.term) { near_after(form, f.blocks[to.n].stmts, 0, mut out) }
+        }
+    }
+    loop (t, gs) in form.bodies {
+        loop g in gs {
+            loop r in rooms_in(cx, form, t, g, room) {
+                fix inner = app_form(cx, g).outer
+                loop l in flags(cx, mut k, g, r).v {
+                    if l < inner || !form.envs.contains(t) { continue }
+                    fix x = form.envs[t].get(l - inner) else { continue }
+                    fix q = form.to.get(x.0) else { continue }
+                    fix flag = q.as_local() else { continue }
+                    out.add(flag.n)
+                }
+            }
+        }
+    }
+    fix r: shared Ids = shared own out
+    k.flags[(id, room)] = r
+    r
+}
+
+fc takes_room(room: Room, o: Operand): bool {
+    match o {
+        Move(q) -> room.rest(q) != none
+        _ -> false
+    }
+}
+
+/// The `bool`s set in the statements before `n`, with nothing in between except other such `bool`s
+/// or a value being passed on.
+fc near_before(form: shared Form, stmts: [Stmt], n: int, mut out: Ids) {
+    var i = n
+    loop i > 0 {
+        i -= 1
+        if !near(form, stmts[i], mut out) { return }
+    }
+}
+
+fc near_after(form: shared Form, stmts: [Stmt], from: int, mut out: Ids) {
+    loop i in from..stmts.len() { if !near(form, stmts[i], mut out) { return } }
+}
+
+fc near(form: shared Form, s: Stmt, mut out: Ids): bool {
+    match s {
+        Assign(p, Use(o)) -> {
+            match o {
+                Const(Bool(_), _) -> {
+                    fix l = p.as_local()
+                    if l != none && form.f.locals[l.n].name == none { out.add(l.n) }
+                }
+                _ -> {}
+            }
+            true
+        }
+        Assign(..) -> false
+        _ -> true
+    }
+}
+
+/// The codes to track for `room`.
+fc codes_for(
+    cx: Cx,
+    mut k: Rooms,
+    id: FuncId,
+    room: Room,
+    given: shared [(LocalId, int)],
+): [LocalId] {
+    fix form = form(cx, id)
+    fix c = codes(cx, mut k, id)
+    fix flags = flags(cx, mut k, id, room)
+    var out = Ids()
+    pay(1 + c.num.len() / 4 + given.len() / 4)
+    loop (l, _n) in c.num {
+        if l.n >= form.outer { continue }
+        fix is = match cx.m.ty(form.f.locals[l.n].ty) {
+            Bool -> flags.has(l.n)
+            _ -> true
+        }
+        if is { out.add(l.n) }
+    }
+    loop x in given.each() { if c.num.contains(x.0) { out.add(x.0.n) } }
+    loop {
+        pay(1 + c.from.len() / 4)
+        fix n = out.v.len()
+        loop (to, of) in c.from { if to.n < form.outer && out.has(of.n) { out.add(to.n) } }
+        if out.v.len() == n { return out.v.map(fc(l) { LocalId(n: l) }) }
+    }
+}
+
+// ------------------------------------------------------------------ ways
+
+/// One owner in one function.
+view type Walk {
+    cx: Cx
+    id: FuncId
+    room: Room
+    form: shared Form
+    /// The position of each code in a state.
+    slot: {LocalId: int}
+    /// The codes of the enclosing function.
+    given: shared [(LocalId, int)]
+    sum: shared Sum
+
+    /// The position of the code stored in `p`, -1 if `p` is not exactly a code.
+    fc at(self, p: Place): int {
+        fix l = p.as_local() else { return -1 }
+        self.slot.get(l) else -1
+    }
+
+    /// The value of an operand that is a code.
+    fc code(self, st: [int], o: Operand): int {
+        fix p = match o {
+            Const(Bool(b), _) -> return if b { 1 } else { 0 }
+            Const(Int(i, _), _) -> return known(i.to_int())
+            Const(..) -> return ANY
+            Copy(p) | Move(p) -> p
+        }
+        fix l = p.root_local() else { return ANY }
+        fix n = self.slot.get(l) else { return ANY }
+        if p.proj.is_empty() { return st[n] }
+        // The exit code of a generator that did not fail.
+        fix good = Projs.of([Proj.Variant(v: 0), Proj.Field(i: 0)])
+        if st[n] != FAILED && p.proj == good { st[n] } else { ANY }
+    }
+
+    fc value(self, st: [int], v: Rvalue): int {
+        match v {
+            Use(o) -> self.code(st, o)
+            Aggregate(Res(true), _) -> FAILED
+            Aggregate(Res(false), os) -> {
+                fix o = os.get(0) else { return ANY }
+                self.code(st, o)
+            }
+            BinOp(Eq, a, b) -> same(self.code(st, a), self.code(st, b), true)
+            BinOp(Ne, a, b) -> same(self.code(st, a), self.code(st, b), false)
+            UnOp(Not, o) -> {
+                fix c = self.code(st, o)
+                if c == 0 || c == 1 { 1 - c } else { ANY }
+            }
+            Discriminant(p) -> {
+                fix n = self.at(p)
+                if n < 0 || st[n] == ANY { return ANY }
+                if st[n] == FAILED { 1 } else { 0 }
+            }
+            _ -> ANY
+        }
+    }
+
+    /// Records that `o` turned out to be `v`.
+    fc is(self, mut st: [int], o: Operand, v: int) {
+        match o {
+            Copy(p) -> {
+                fix n = self.at(p)
+                if n >= 0 { st[n] = v }
+            }
+            _ -> {}
+        }
+    }
+
+    /// What is known about the outer codes.
+    fc around(self, st: [int]): shared [int] {
+        var out: [int] = []
+        loop x in self.given.each() {
+            fix n = self.slot.get(x.0)
+            out.push(if n != none { st[n] } else { ANY })
+        }
+        shared own out
+    }
+}
+
+fc known(i: int?): int { if i != none && i > FAILED { i } else { ANY } }
+
+fc same(a: int, b: int, want: bool): int {
+    if a <= FAILED || b <= FAILED { return ANY }
+    if (a == b) == want { 1 } else { 0 }
+}
+
+/// The outcomes of `id` for `room`, given its state `start` on entry.
+fc ends(
+    cx: Cx,
+    mut k: Rooms,
+    id: FuncId,
+    room: Room,
+    start: int,
+    own given: [(LocalId, int)],
+): shared Ends {
+    fix key = Key(id: id, room: room, start: start, given: shared own given)
+    fix have = k.ends.get(key)
+    if have != none { return have }
+    fix form = form(cx, id)
+    fix f = form.f
+    fix codes = codes(cx, mut k, id)
+    fix mine = codes_for(cx, mut k, id, room, key.given)
+    var slot: {LocalId: int} = {}
+    // For each position in a state, the local of the code.
+    var nums = [-1]
+    loop (i, l) in mine.enumerate() {
+        slot[l] = i + 1
+        nums.push(codes.num[l])
+    }
+    fix w = Walk(
+        cx: cx,
+        id: id,
+        room: room,
+        form: form,
+        slot: slot,
+        given: key.given,
+        sum: sum_of(cx, id),
+    )
+    var st = nums.map(fc(_n) { ANY })
+    st[0] = start
+    loop x in key.given.each() {
+        fix n = slot.get(x.0)
+        if n != none { st[n] = x.1 }
+    }
+    var out = Ends()
+    var seen: [Set<Now>] = []
+    loop _b in f.blocks { seen.push(Set()) }
+    var work: [(int, Now)] = [(0, Now(v: shared own st))]
+    fix most = MOST + MOST_FOR_A_BLOCK * f.blocks.len()
+    var steps = 0
+    loop {
+        fix (b, now) = work.pop() else { break }
+        steps += 1
+        if steps > most {
+            fix what = named(cx, form, Place.local(room.root))
+            too_large(cx, id, (0, 0), "{what} may be moved in too many ways")
+            break
+        }
+        loop x in block(mut k, w, b, now.v.map(fc(x) { x }), mut out) {
+            pay(2 + nums.len() / 4)
+            var next = x.st.clone()
+            loop i in 1..nums.len() { if !codes.live[x.to].has(nums[i]) { next[i] = ANY } }
+            fix there = Now(v: shared own next)
+            if !seen[x.to].contains(there) {
+                seen[x.to].add(there)
+                work.push((x.to, there))
+            }
+        }
+    }
+    fix r: shared Ends = shared own out
+    k.ends[key] = r
+    r
+}
+
+/// A successor of a block, and what is known there.
+type Go {
+    to: int
+    st: [int]
+}
+
+/// Walks one block.
+fc block(mut k: Rooms, w: Walk, b: int, own first: [int], mut out: Ends): [Go] {
+    fix blk = w.form.f.blocks[b]
+    pay(2 + blk.stmts.len() / 2)
+    var st = own first
+    loop (i, s) in blk.stmts.enumerate() {
+        fix (p, v) = match s {
+            Assign(p, v) -> (p, v)
+            Forget(l) -> {
+                if l == w.room.root && !w.room.deref { st[0] = GONE }
+                continue
+            }
+            Init(l) -> {
+                if l == w.room.root && !w.room.deref && st[0] != THERE {
+                    fix what = named(w.cx, w.form, Place.local(l))
+                    wrong(w.cx, w.id, (b, i), "goes on as if there was a value in {what}", none)
+                }
+                continue
+            }
+            _ -> continue
+        }
+        // The address of a slot, taken for outer code or for a body.
+        if is_address(w.form, p, v) { continue }
+        fix tag = match v {
+            Discriminant(_) -> true
+            _ -> false
+        }
+        loop q in rvalue_places(v) { use_room(mut k, w, mut st, (b, i), q, false, tag) }
+        loop o in rvalue_operands(v) { take(mut k, w, mut st, (b, i), o) }
+        put(mut k, w, mut st, (b, i), p, w.value(st, v))
+    }
+    fix at: At = (b, blk.stmts.len())
+    loop o in term_operands(blk.term) { take(mut k, w, mut st, at, o) }
+    var to: [Go] = []
+    match blk.term {
+        Branch(o, yes, no) -> {
+            fix c = w.code(st, o)
+            if c == ANY || c == 1 { to.push(seen_as(w, st, o, 1, yes)) }
+            if c == ANY || c == 0 { to.push(seen_as(w, st, o, 0, no)) }
+        }
+        Switch(o, cases, other) -> {
+            fix c = w.code(st, o)
+            if c == ANY {
+                loop x in cases.each() {
+                    fix v = x.0.to_int()
+                    to.push(seen_as(w, st, o, if v != none { v } else { ANY }, x.1))
+                }
+                to.push(Go(to: other.n, st: own st))
+            } else {
+                var next = other
+                loop x in cases.each() {
+                    fix v = x.0.to_int()
+                    if v != none && v == c {
+                        next = x.1
+                        break
+                    }
+                }
+                to.push(Go(to: next.n, st: own st))
+            }
+        }
+        Call(c) -> {
+            if st[0] != THERE { out.away = true }
+            fix rs = w.sum.runs.get(at.0)
+            fix done = if rs != none && !rs.is_empty() {
+                run(mut k, w, own st, rs, c.dest)
+            } else {
+                Done(on: [After(st: st.clone(), code: ANY)], panics: [st.clone()])
+            }
+            fix unwind = c.unwind
+            if unwind != none { loop x in done.panics { to.push(Go(to: unwind.n, st: x.clone())) } }
+            fix target = c.target
+            if target != none {
+                loop x in done.on {
+                    var next = x.st.clone()
+                    fix n = w.at(c.dest)
+                    if n >= 0 { next[n] = x.code } else { fill(mut k, w, mut next, at, c.dest) }
+                    to.push(Go(to: target.n, st: own next))
+                }
+            }
+        }
+        Drop(d) -> {
+            fix l = d.flag
+            fix flag = Operand.Copy(p: Place.local(if l != none { l } else { LocalId(n: 0) }))
+            fix c = if l != none { w.code(st, flag) } else { 1 }
+            loop v in if c == ANY { [0, 1] } else { [c] } {
+                var next = st.clone()
+                if l != none { w.is(mut next, flag, 0) }
+                if l == none || v != 0 { use_room(mut k, w, mut next, at, d.place, true, false) }
+                loop (e, _u) in edges(blk.term) { to.push(Go(to: e.n, st: next.clone())) }
+            }
+        }
+        Return | Resume -> {
+            if st[0] != THERE && out.empty == none { out.empty = at }
+            match blk.term {
+                Return -> {
+                    fix n = w.slot.get(LocalId(n: 0))
+                    fix end = End(
+                        room: st[0],
+                        codes: w.around(st),
+                        code: if n != none { st[n] } else { ANY },
+                    )
+                    if !out.returns.contains(end) { out.returns.push(end) }
+                }
+                _ -> {
+                    fix end = End(room: st[0], codes: w.around(st), code: ANY)
+                    if !out.panics.contains(end) { out.panics.push(end) }
+                }
+            }
+        }
+        Goto(_) | Panic(_) | Unreachable -> {
+            loop (e, _u) in edges(blk.term) { to.push(Go(to: e.n, st: st.clone())) }
+        }
+    }
+    to
+}
+
+fc is_address(form: shared Form, p: Place, v: Rvalue): bool {
+    fix q = match v {
+        Ref(q, _) -> q
+        _ -> return false
+    }
+    fix l = p.as_local() else { return false }
+    if for_body(form, l) { return true }
+    fix x = q.root_local() else { return false }
+    fix to = form.rooms.get(x)
+    to != none && to == l
+}
+
+/// Goes on to `to`, where `o` turned out to be `v`.
+fc seen_as(w: Walk, st: [int], o: Operand, v: int, to: BlockId): Go {
+    var next = st.clone()
+    w.is(mut next, o, v)
+    Go(to: to.n, st: own next)
+}
+
+/// `p` is assigned, with exit code `v`.
+fc put(mut k: Rooms, w: Walk, mut st: [int], at: At, p: Place, v: int) {
+    fix n = w.at(p)
+    if n >= 0 {
+        st[n] = v
+        return
+    }
+    fix l = p.root_local()
+    fix part = if l != none { w.slot.get(l) } else { none }
+    if part != none { st[part] = ANY }
+    fill(mut k, w, mut st, at, p)
+}
+
+/// A use of the slot or a part of it. `tag` means that only the variant is read, which remains
+/// valid after its parts are gone.
+fc use_room(mut k: Rooms, w: Walk, mut st: [int], at: At, p: Place, moves: bool, tag: bool) {
+    fix rest = w.room.rest(p) else { return }
+    fix gone = if st[0] >= PARTS {
+        fix parts = k.parts[st[0] - PARTS]
+        pay(parts.len() / 4)
+        parts.each().any(fc(q) { !(tag && q.len() > rest.len()) && overlap(q, rest) })
+    } else {
+        st[0] != THERE
+    }
+    if gone {
+        wrong(w.cx, w.id, at, "uses {named(w.cx, w.form, p)}, whose value was taken out", none)
+    }
+    if !moves { return }
+    if rest.is_empty() {
+        st[0] = GONE
+        return
+    }
+    // Moved from memory the value owns: that is for `items.zex` to check.
+    fix ws = ways(w.cx, w.form.f, p)
+    fix from = ws.len() - rest.len()
+    if ws.enumerate().any(fc(x) { x.0 >= from && x.1 != Way.In }) { return }
+    if !w.cx.m.needs_drop(type_of(w.cx, w.form.f, p)) || st[0] == MAY || st[0] == GONE { return }
+    var parts: [Projs] = []
+    if st[0] >= PARTS { loop q in k.parts[st[0] - PARTS].each() { parts.push(q) } }
+    parts.push(rest)
+    st[0] = k.list(parts)
+}
+
+fc take(mut k: Rooms, w: Walk, mut st: [int], at: At, o: Operand) {
+    match o {
+        Copy(p) -> use_room(mut k, w, mut st, at, p, false, false)
+        Move(p) -> use_room(mut k, w, mut st, at, p, true, false)
+        Const(..) -> {}
+    }
+}
+
+fc fill(mut k: Rooms, w: Walk, mut st: [int], at: At, p: Place) {
+    fix rest = w.room.rest(p) else { return }
+    if rest.is_empty() {
+        st[0] = THERE
+        return
+    }
+    // A part that is put back.
+    fix by_index = rest.each().any(fc(x) {
+        match x {
+            Index(_) -> true
+            _ -> false
+        }
+    })
+    if st[0] >= PARTS && !by_index {
+        fix old = k.parts[st[0] - PARTS]
+        var left: [Projs] = []
+        loop q in old.each() { if !starts_with(q, rest) { left.push(q) } }
+        if left.len() < old.len() {
+            st[0] = k.list(left)
+            return
+        }
+    }
+    use_room(mut k, w, mut st, at, p, false, false)
+}
+
+/// What is known after a call, with the code it returns.
+type After {
+    st: [int]
+    code: int
+}
+
+type Done {
+    on: [After]
+    panics: [[int]]
+}
+
+/// A body that may run, and its name for the slot.
+type With: Copy {
+    r: Run
+    room: Room
+}
+
+/// A call that may run bodies. Returns the states after it, each with the code returned, and the
+/// states if it panics.
+fc run(mut k: Rooms, w: Walk, own first: [int], runs: shared [Run], dest: Place): Done {
+    fix form = w.form
+    var st = own first
+    var with_room: [With] = []
+    pay(1 + runs.len())
+    loop r in runs.each() {
+        fix rooms = rooms_in(w.cx, form, r.env, r.body, w.room)
+        if (rooms.is_empty() || runs.len() > 1) && form.envs.contains(r.env) {
+            // Its effect on the codes is not tracked.
+            loop (p, c) in form.envs[r.env] {
+                if !c.changed { continue }
+                fix q = form.to.get(p) else { continue }
+                fix l = q.root_local() else { continue }
+                fix n = w.slot.get(l)
+                if n != none { st[n] = ANY }
+            }
+        }
+        loop x in rooms { with_room.push(With(r: r, room: x)) }
+    }
+    if with_room.is_empty() {
+        return Done(on: [After(st: st.clone(), code: ANY)], panics: [st.clone()])
+    }
+    if with_room.len() > 1 || runs.len() > 1 {
+        // One may run inside another, or after it. A body that puts back what it took before it
+        // calls anything or ends has no net effect.
+        var takes: [bool] = []
+        loop x in with_room {
+            fix e = ends(w.cx, mut k, x.r.body, x.room, st[0], [])
+            fix is_moved = moved(w.cx, mut k, x.r.body).has(x.room.n())
+            fix left = e.returns.each().any(fc(y) { y.room != st[0] }) ||
+                e.panics.each().any(fc(y) { y.room != st[0] })
+            takes.push(is_moved && (e.away || left))
+        }
+        loop (i, x) in with_room.enumerate() {
+            ends(w.cx, mut k, x.r.body, x.room, st[0], [])
+            if takes.enumerate().any(fc(y) { y.1 && y.0 != i }) {
+                ends(w.cx, mut k, x.r.body, x.room, MAY, [])
+            }
+        }
+        if takes.contains(true) { st[0] = MAY }
+        return Done(on: [After(st: st.clone(), code: ANY)], panics: [st.clone()])
+    }
+    fix r = with_room[0].r
+    fix room = with_room[0].room
+    fix outer = app_form(w.cx, r.body).outer
+    // The codes shared with the body: their names there and here.
+    var both: [(LocalId, int)] = []
+    if form.envs.contains(r.env) {
+        loop (i, x) in form.envs[r.env].enumerate() {
+            fix q = form.to.get(x.0) else { continue }
+            fix n = w.at(q)
+            if n >= 0 { both.push((LocalId(n: outer + i), n)) }
+        }
+    }
+    // The states in which it may run, and those after it if the generator continues or stops.
+    var before = [Now(v: shared own st)]
+    var on: [(Now, int)] = []
+    var stop: [(Now, int)] = []
+    var panics: [Now] = []
+    var i = 0
+    loop i < before.len() {
+        fix now = before[i]
+        pay(2 + now.v.len() / 4 + before.len() / 8)
+        i += 1
+        fix e = ends(w.cx, mut k, r.body, room, now.v[0], both.map(fc(x) { (x.0, now.v[x.1]) }))
+        pay(1 + (e.returns.len() + e.panics.len()) * (1 + (on.len() + stop.len()) / 8))
+        loop x in e.returns {
+            fix st = back(now, both, x)
+            if x.code == 0 || x.code == ANY || r.here {
+                if !r.here && !r.count.once && !before.contains(st) { before.push(st) }
+                fix end = (st, if r.here { x.code } else { 0 })
+                if !on.contains(end) { on.push(end) }
+            }
+            if x.code != 0 && !r.here && !stop.contains((st, x.code)) { stop.push((st, x.code)) }
+        }
+        loop x in e.panics {
+            fix st = back(now, both, x)
+            if !panics.contains(st) { panics.push(st) }
+        }
+    }
+    if !r.here && !r.count.sure { loop st in before { on.push((st, 0)) } }
+    var all: [Now] = []
+    loop x in on { all.push(x.0) }
+    loop x in stop { all.push(x.0) }
+    loop x in before { all.push(x) }
+    pay(1 + all.len())
+    all.sort()
+    var each: [Now] = []
+    loop x in all {
+        fix last = each.last()
+        if last == none || last != x { each.push(x) }
+    }
+    loop x in each { panics.push(x) }
+    loop x in stop { on.push(x) }
+    match w.cx.m.ty(type_of(w.cx, form.f, dest)) {
+        Int(I32) -> {}
+        // It may also fail, whatever the body did.
+        Res(a, _) if is_i32(w.cx, a) -> { loop x in each { on.push((x, FAILED)) } }
+        // No code tells how the body ended.
+        _ -> { on = each.map(fc(x) { (x, ANY) }) }
+    }
+    Done(
+        on: on.map(fc(x) { After(st: x.0.v.map(fc(y) { y }), code: x.1) }),
+        panics: panics.map(fc(x) { x.v.map(fc(y) { y }) }),
+    )
+}
+
+/// What is known after the body ended with `x`, given what was known before.
+fc back(now: Now, both: [(LocalId, int)], x: End): Now {
+    var st = now.v.map(fc(y) { y })
+    st[0] = x.room
+    loop (i, y) in both.enumerate() { st[y.1] = x.codes[i] }
+    Now(v: shared own st)
+}

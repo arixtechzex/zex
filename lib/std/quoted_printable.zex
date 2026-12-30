@@ -1,0 +1,190 @@
+// Quoted-printable from RFC 2045 §6.7 (spec §37.4): bytes as lines of printable
+// ASCII, for mail. A byte that isn't printable becomes `=` and two hex digits.
+// A line has at most 76 characters, and a `=` at its end means that it
+// continues (a soft break).
+//
+// `encode` takes any bytes, `encode_text` text, whose line endings stay line endings.
+// The output of both only contains printable ASCII, tabs and CR LF, never a CR or LF on
+// its own. A line can start with a dot, which SMTP wants doubled; that is up to whoever
+// sends it. The variant used in headers, `=?utf-8?Q?...?=` (RFC 2047), is a different
+// one and isn't here.
+//
+// `decode` reads untrusted input. It is stricter than the RFC's advice for "robust"
+// readers: a CR or LF on its own, a control byte, a byte outside ASCII and a `=`
+// without two hex digits are errors rather than kept as they are. It is looser than
+// the grammar in these points: lowercase hex digits are accepted, lines can be
+// longer than 76 (`Limits.line`), and the data can end in a soft break, as some
+// writers leave it.
+//
+// Invariants:
+// - No output line has more than 76 characters, counting the `=` of a soft break, and none ends
+//   in a space or a tab. A `=XX` is never split.
+// - `decode` reverses `encode` for any bytes. After `encode_text`, every line ending is CR LF.
+// - The output of `decode` is never longer than its input, and time is linear in the length:
+//   spaces are looked at once, and copied only if something follows them on the line.
+
+import alloc.list
+
+/// Limits for decoding.
+pub type Limits {
+    /// Most bytes in a line, without its CR LF. RFC 2045 says 76, but many
+    /// writers exceed it; 998 is the maximum for any line of mail
+    /// (RFC 5322 §2.1.1).
+    pub line: int = 998
+}
+
+/// What went wrong. `at` counts bytes from 0.
+pub type QpError: Error {
+    /// Violates RFC 2045 §6.7.
+    | Syntax(at: int, what: str)
+    /// Over a limit.
+    | TooBig(what: str)
+
+    pub fc message(self): str {
+        match self {
+            Syntax(at, what) -> "quoted-printable: {what} at byte {at}"
+            TooBig(what) -> "quoted-printable: too big: {what}"
+        }
+    }
+}
+
+fc syntax(at: int, what: str): QpError { QpError.Syntax(at: at, what: what) }
+
+/// Most characters in an output line, including the `=` of a soft break.
+const LINE: int = 76
+
+const HEX: str = "0123456789ABCDEF"
+
+/// Encodes any bytes; `decode` returns exactly the same ones. Line endings are treated like any
+/// other bytes (`=0D=0A`), so the only line breaks are soft.
+pub fc encode(data: bytes): str { written(data, false) }
+
+/// Encodes text: LF and CR LF both become the line ending CR LF, and a CR on its own becomes `=0D`.
+/// `decode` returns the text with CR LF for every line ending.
+pub fc encode_text(s: str): str { written(s.to_bytes(), true) }
+
+fc written(d: bytes, text: bool): str {
+    fix n = d.len()
+    fix hex = HEX.to_bytes()
+    var out = list.with_room<u8>(n + n / 16 + 16)
+    // Characters on the current line.
+    var on = 0
+    var i = 0
+    loop i < n {
+        fix c = d[i].to_int()
+        if text {
+            fix end = line_end(d, i)
+            if end > 0 {
+                out.push(13)
+                out.push(10)
+                on = 0
+                i += end
+                continue
+            }
+        }
+        // Whether the line ends after this byte, in which case it needs no `=` there.
+        fix last = i + 1 == n || (text && line_end(d, i + 1) > 0)
+        fix plain = (c >= 33 && c <= 126 && c != 61) || ((c == 32 || c == 9) && !last)
+        fix wide = if plain { 1 } else { 3 }
+        if on + wide > (if last { LINE } else { LINE - 1 }) {
+            out.push(61)
+            out.push(13)
+            out.push(10)
+            on = 0
+        }
+        if plain {
+            out.push(d[i])
+        } else {
+            out.push(61)
+            out.push(hex[c >> 4])
+            out.push(hex[c & 15])
+        }
+        on += wide
+        i += 1
+    }
+    // All of it is ASCII, hence valid UTF-8.
+    list.bytes_of(own out).to_str() else panic("quoted-printable: the text written is not UTF-8")
+}
+
+/// Length in bytes of the line ending at `i`: 2 for CR LF, 1 for LF, 0 if
+/// there is none.
+fc line_end(d: bytes, i: int): int {
+    fix c = d[i].to_int()
+    if c == 10 { return 1 }
+    if c == 13 && i + 1 < d.len() && d[i + 1].to_int() == 10 { return 2 }
+    0
+}
+
+/// Decodes quoted-printable data. Spaces and tabs at the end of a line are
+/// dropped, as the RFC demands (something along the way added them); line
+/// endings are CR LF and stay CR LF. If your text uses LF alone, add the CRs
+/// first. The result is never longer than `s`. It can be any bytes: `=0D` and
+/// `=0A` can put a CR or LF on its own into it, so don't let it into a header or
+/// a command as is.
+pub fc decode(s: bytes, limits: Limits = Limits()): bytes ! QpError {
+    fix n = s.len()
+    var out = list.with_room<u8>(n)
+    // Where the line starts, and where its trailing spaces start so far, or -1. They are kept only
+    // if something follows them.
+    var start = 0
+    var blank = -1
+    var i = 0
+    loop i < n {
+        fix c = s[i].to_int()
+        if c == 13 {
+            if i + 1 == n || s[i + 1].to_int() != 10 { fail syntax(i, "a CR without a LF after it") }
+            out.push(13)
+            out.push(10)
+            i += 2
+            start = i
+            blank = -1
+            continue
+        }
+        if i - start >= limits.line { fail QpError.TooBig(what: "a line of more than {limits.line} bytes") }
+        if c == 32 || c == 9 {
+            if blank < 0 { blank = i }
+            i += 1
+            continue
+        }
+        if c == 10 { fail syntax(i, "a LF without a CR before it") }
+        if c < 32 || c == 127 { fail syntax(i, "a control byte") }
+        if c > 127 { fail syntax(i, "a byte outside ASCII") }
+        if blank >= 0 {
+            loop k in blank..i { out.push(s[k]) }
+            blank = -1
+        }
+        if c != 61 {
+            out.push(s[i])
+            i += 1
+            continue
+        }
+        // `=`: two hex digits, or spaces and the line ending of a soft break.
+        fix hi = digit(s, i + 1)
+        if hi >= 0 {
+            fix lo = digit(s, i + 2)
+            if lo < 0 { fail syntax(i, "a = with one hex digit") }
+            if i + 3 - start > limits.line { fail QpError.TooBig(what: "a line of more than {limits.line} bytes") }
+            out.push((hi * 16 + lo).to_u8())
+            i += 3
+            continue
+        }
+        var k = i + 1
+        loop k < n && (s[k].to_int() == 32 || s[k].to_int() == 9) { k += 1 }
+        if k - start > limits.line { fail QpError.TooBig(what: "a line of more than {limits.line} bytes") }
+        if k == n { fail syntax(i, "a = at the end of the data") }
+        if s[k].to_int() != 13 || k + 1 == n || s[k + 1].to_int() != 10 { fail syntax(i, "a = without two hex digits or a line end after it") }
+        i = k + 2
+        start = i
+    }
+    list.bytes_of(own out)
+}
+
+/// The value of the hex digit at `i`, or -1.
+fc digit(s: bytes, i: int): int {
+    if i >= s.len() { return -1 }
+    fix c = s[i].to_int()
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    -1
+}

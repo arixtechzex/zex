@@ -1,0 +1,1639 @@
+// The tokens, tree and diagnostics of a file as text, for comparison with the Rust compiler
+// (`zex dump-syntax`, compiler/zex_cli/src/dump_syntax.rs). The format is that of Rust's `{:?}`:
+// names, field order and escapes follow the types there. After `float` there is one function for
+// each type of the tree.
+
+import std.io
+import std.text.{StrBuilder}
+
+import app.ast.{Annotation, AnnotationDecl, Arg, Arm, AssignOp, BinOp, BindName, Block}
+import app.ast.{ClosureParam, ConstAssert, ConstDecl, Expr, ExprKind, Field, FnDecl, FnQual}
+import app.ast.{GenericParam, Ident, ImplRef, Import, ImportKind, InterfaceDecl, Item, ItemKind}
+import app.ast.{LoopKind, Member, Mode, Param, PatKind, Pattern, RetType, SelectArm, SelectArmKind}
+import app.ast.{StaticDecl, Stmt, StmtKind, StrPart, SubPat, TestDecl, TypeArg, TypeBody, TypeDecl}
+import app.ast.{TypeExpr, TypeExprKind, UnOp, UseMode, Value, Variant}
+import app.build.{BuildCfg}
+import app.chars
+import app.diag
+import app.lexer
+import app.limits
+import app.parser
+import app.span
+import app.span.{FileId, Span}
+import app.token.{Align, FmtKind, FormatSpec, Kw, StrPiece, Tok, Token}
+
+/// Everything about the file at `path`.
+pub fc dump(path: str, cfg: BuildCfg): str {
+    var o = StrBuilder()
+    ascii(mut o, "== {path}\n")
+    // Also fails if the text is not UTF-8.
+    fix source = io.read_file(path) else {
+        o.add("unreadable\n")
+        return o.to_str()
+    }
+    if source.len() > limits.FILE_BYTES {
+        o.add("too large\n")
+        return o.to_str()
+    }
+    fix file = FileId(n: 0)
+    o.add("-- tokens\n")
+    // The parser's diagnostics include the lexer's again.
+    var unused = diag.no_diags()
+    loop t in lexer.lex(source, file, mut unused) {
+        o.add("{t.span.lo}..{t.span.hi} ")
+        tok(mut o, t.tok)
+        o.add("\n")
+    }
+    var diags = diag.no_diags()
+    var next_id = 0
+    fix m = parser.parse_module_with(source, file, mut next_id, mut diags, cfg)
+    o.add("-- tree\nFileId({m.file.n}) code {m.code} ids {next_id}\n")
+    loop it in m.items {
+        item(mut o, it)
+        o.add("\n")
+    }
+    var sm = span.source_map()
+    sm.add(path, source)
+    o.add("-- diagnostics\n")
+    // As reported, not sorted by location, because the order is part of the comparison.
+    loop d in diags.list { ascii(mut o, d.render(sm)) }
+    if diags.more > 0 { o.add("{diags.more} more\n") }
+    o.to_str()
+}
+
+/// The text with `\u{..}` for each non-ASCII character.
+pub fc ascii(mut o: StrBuilder, s: str) {
+    loop c in s.chars() {
+        if c.to_int() < 128 { o.add_char(c) } else { o.add(chars.hex_escape(c)) }
+    }
+}
+
+/// A character inside quotes of kind `quote`, the only kind that is escaped.
+fc escaped(mut o: StrBuilder, c: char, quote: char) {
+    fix n = c.to_int()
+    if (c == '"' || c == '\'') && c != quote {
+        o.add_char(c)
+    } else if n < 127 {
+        o.add(chars.escape_debug(c))
+    } else {
+        o.add(chars.hex_escape(c))
+    }
+}
+
+/// The text in quotes.
+pub fc text(mut o: StrBuilder, s: str) {
+    o.add("\"")
+    loop c in s.chars() { escaped(mut o, c, '"') }
+    o.add("\"")
+}
+
+fc character(mut o: StrBuilder, c: char) {
+    o.add("'")
+    escaped(mut o, c, '\'')
+    o.add("'")
+}
+
+/// Literals are never negative.
+fc float(mut o: StrBuilder, v: f64) {
+    if v > 1.7976931348623157e308 {
+        o.add("inf")
+    } else if v >= 1e16 || (v < 1e-4 && v != 0.0) {
+        o.add("{v:e}")
+    } else {
+        fix s = "{v}"
+        o.add(s)
+        if !s.contains(".") { o.add(".0") }
+    }
+}
+
+fc opt_span(mut o: StrBuilder, x: Span?) {
+    match x {
+        none -> o.add("None")
+        v -> o.add("Some({v.lo}..{v.hi})")
+    }
+}
+
+fc opt_usize(mut o: StrBuilder, x: int?) {
+    match x {
+        none -> o.add("None")
+        v -> o.add("Some({v})")
+    }
+}
+
+fc kw_name(x: Kw): str {
+    match x {
+        As -> "As"
+        Break -> "Break"
+        Const -> "Const"
+        Continue -> "Continue"
+        Defer -> "Defer"
+        Else -> "Else"
+        Fail -> "Fail"
+        False -> "False"
+        Fc -> "Fc"
+        Fix -> "Fix"
+        Fn -> "Fn"
+        If -> "If"
+        Import -> "Import"
+        In -> "In"
+        Interface -> "Interface"
+        Let -> "Let"
+        Loop -> "Loop"
+        Match -> "Match"
+        Mut -> "Mut"
+        None -> "None"
+        Own -> "Own"
+        Pub -> "Pub"
+        Return -> "Return"
+        SelfValue -> "SelfValue"
+        True -> "True"
+        Try -> "Try"
+        Type -> "Type"
+        Var -> "Var"
+        Where -> "Where"
+        Extern -> "Extern"
+        Shared -> "Shared"
+        Spawn -> "Spawn"
+        Static -> "Static"
+        Unsafe -> "Unsafe"
+        Weak -> "Weak"
+        With -> "With"
+        Yield -> "Yield"
+    }
+}
+
+fc opt_align(mut o: StrBuilder, x: Align?) {
+    match x {
+        none -> o.add("None")
+        v -> o.add("Some({align_name(v)})")
+    }
+}
+
+fc align_name(x: Align): str {
+    match x {
+        Left -> "Left"
+        Right -> "Right"
+        Center -> "Center"
+    }
+}
+
+fc opt_fmt_kind(mut o: StrBuilder, x: FmtKind?) {
+    match x {
+        none -> o.add("None")
+        v -> o.add("Some({fmt_kind_name(v)})")
+    }
+}
+
+fc fmt_kind_name(x: FmtKind): str {
+    match x {
+        LowerHex -> "LowerHex"
+        UpperHex -> "UpperHex"
+        Binary -> "Binary"
+        Octal -> "Octal"
+        Exp -> "Exp"
+    }
+}
+
+fc format_spec(mut o: StrBuilder, d: FormatSpec) {
+    o.add("FormatSpec \{ fill: ")
+    character(mut o, d.fill)
+    o.add(", align: ")
+    opt_align(mut o, d.align)
+    o.add(", plus: {d.plus}, zero: {d.zero}, width: ")
+    opt_usize(mut o, d.width)
+    o.add(", precision: ")
+    opt_usize(mut o, d.precision)
+    o.add(", kind: ")
+    opt_fmt_kind(mut o, d.kind)
+    o.add(", span: {d.span.lo}..{d.span.hi} }")
+}
+
+fc list_str_piece(mut o: StrBuilder, xs: shared [StrPiece]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        str_piece(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc str_piece(mut o: StrBuilder, k: StrPiece) {
+    match k {
+        Text(a) -> {
+            o.add("Text(")
+            text(mut o, a)
+            o.add(")")
+        }
+        Interp(tokens, none, span) -> {
+            o.add("Interp \{ tokens: ")
+            list_token(mut o, tokens)
+            o.add(", format: None, span: {span.lo}..{span.hi} }")
+        }
+        Interp(tokens, format, span) -> {
+            o.add("Interp \{ tokens: ")
+            list_token(mut o, tokens)
+            o.add(", format: Some(")
+            format_spec(mut o, format)
+            o.add("), span: {span.lo}..{span.hi} }")
+        }
+    }
+}
+
+fc tok(mut o: StrBuilder, k: Tok) {
+    match k {
+        Ident(a) -> {
+            o.add("Ident(")
+            text(mut o, a)
+            o.add(")")
+        }
+        Int(a) -> o.add("Int({a.to_str()})")
+        Float(a) -> {
+            o.add("Float(")
+            float(mut o, a)
+            o.add(")")
+        }
+        Duration(a) -> o.add("Duration({a})")
+        Size(a) -> o.add("Size({a})")
+        Char(a) -> {
+            o.add("Char(")
+            character(mut o, a)
+            o.add(")")
+        }
+        Str(a) -> {
+            o.add("Str(")
+            list_str_piece(mut o, a)
+            o.add(")")
+        }
+        CStr(a) -> {
+            o.add("CStr(")
+            text(mut o, a)
+            o.add(")")
+        }
+        Kw(a) -> o.add("Kw({kw_name(a)})")
+        LParen -> o.add("LParen")
+        RParen -> o.add("RParen")
+        LBracket -> o.add("LBracket")
+        RBracket -> o.add("RBracket")
+        LBrace -> o.add("LBrace")
+        RBrace -> o.add("RBrace")
+        Comma -> o.add("Comma")
+        Dot -> o.add("Dot")
+        QDot -> o.add("QDot")
+        Question -> o.add("Question")
+        Colon -> o.add("Colon")
+        Semi -> o.add("Semi")
+        Arrow -> o.add("Arrow")
+        FatArrow -> o.add("FatArrow")
+        At -> o.add("At")
+        Assign -> o.add("Assign")
+        EqEq -> o.add("EqEq")
+        Ne -> o.add("Ne")
+        Lt -> o.add("Lt")
+        Le -> o.add("Le")
+        Gt -> o.add("Gt")
+        Ge -> o.add("Ge")
+        Plus -> o.add("Plus")
+        Minus -> o.add("Minus")
+        Star -> o.add("Star")
+        Slash -> o.add("Slash")
+        Percent -> o.add("Percent")
+        Amp -> o.add("Amp")
+        Pipe -> o.add("Pipe")
+        Caret -> o.add("Caret")
+        Tilde -> o.add("Tilde")
+        Bang -> o.add("Bang")
+        NotIn -> o.add("NotIn")
+        Shl -> o.add("Shl")
+        Shr -> o.add("Shr")
+        AndAnd -> o.add("AndAnd")
+        OrOr -> o.add("OrOr")
+        DotDot -> o.add("DotDot")
+        DotDotEq -> o.add("DotDotEq")
+        Ellipsis -> o.add("Ellipsis")
+        PlusEq -> o.add("PlusEq")
+        MinusEq -> o.add("MinusEq")
+        StarEq -> o.add("StarEq")
+        SlashEq -> o.add("SlashEq")
+        PercentEq -> o.add("PercentEq")
+        AmpEq -> o.add("AmpEq")
+        PipeEq -> o.add("PipeEq")
+        CaretEq -> o.add("CaretEq")
+        ShlEq -> o.add("ShlEq")
+        ShrEq -> o.add("ShrEq")
+        Newline -> o.add("Newline")
+        Eof -> o.add("Eof")
+    }
+}
+
+fc list_token(mut o: StrBuilder, xs: shared [Token]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        token(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc token(mut o: StrBuilder, d: Token) {
+    o.add("Token \{ tok: ")
+    tok(mut o, d.tok)
+    o.add(", span: {d.span.lo}..{d.span.hi} }")
+}
+
+fc list_ident(mut o: StrBuilder, xs: [Ident]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        ident(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc opt_ident(mut o: StrBuilder, x: Ident?) {
+    match x {
+        none -> o.add("None")
+        v -> {
+            o.add("Some(")
+            ident(mut o, v)
+            o.add(")")
+        }
+    }
+}
+
+fc ident(mut o: StrBuilder, d: Ident) {
+    o.add("Ident \{ name: ")
+    text(mut o, d.name)
+    o.add(", span: {d.span.lo}..{d.span.hi} }")
+}
+
+fc list_annotation(mut o: StrBuilder, xs: [Annotation]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        annotation(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc annotation(mut o: StrBuilder, d: Annotation) {
+    o.add("Annotation \{ id: NodeId({d.id.n}), path: ")
+    list_ident(mut o, d.path)
+    o.add(", args: ")
+    opt_list_arg(mut o, d.args)
+    o.add(", span: {d.span.lo}..{d.span.hi} }")
+}
+
+fc item(mut o: StrBuilder, d: Item) {
+    o.add("Item \{ id: NodeId({d.id.n}), annotations: ")
+    list_annotation(mut o, d.annotations)
+    o.add(", is_pub: {d.is_pub}, kind: ")
+    item_kind(mut o, d.kind)
+    o.add(", span: {d.span.lo}..{d.span.hi} }")
+}
+
+fc item_kind(mut o: StrBuilder, k: ItemKind) {
+    match k {
+        Import(a) -> {
+            o.add("Import(")
+            import_decl(mut o, a)
+            o.add(")")
+        }
+        Const(a) -> {
+            o.add("Const(")
+            const_decl(mut o, a)
+            o.add(")")
+        }
+        Fn(a) -> {
+            o.add("Fn(")
+            fn_decl(mut o, a)
+            o.add(")")
+        }
+        Type(a) -> {
+            o.add("Type(")
+            type_decl(mut o, a)
+            o.add(")")
+        }
+        Interface(a) -> {
+            o.add("Interface(")
+            interface_decl(mut o, a)
+            o.add(")")
+        }
+        Test(a) -> {
+            o.add("Test(")
+            test_decl(mut o, a)
+            o.add(")")
+        }
+        Static(a) -> {
+            o.add("Static(")
+            static_decl(mut o, a)
+            o.add(")")
+        }
+        Link -> o.add("Link")
+        AnnotationDecl(a) -> {
+            o.add("AnnotationDecl(")
+            annotation_decl(mut o, a)
+            o.add(")")
+        }
+        ConstAssert(a) -> {
+            o.add("ConstAssert(")
+            const_assert(mut o, a)
+            o.add(")")
+        }
+    }
+}
+
+fc import_decl(mut o: StrBuilder, d: Import) {
+    o.add("Import \{ path: ")
+    list_ident(mut o, d.path)
+    o.add(", kind: ")
+    import_kind(mut o, d.kind)
+    o.add(" }")
+}
+
+fc import_kind(mut o: StrBuilder, k: ImportKind) {
+    match k {
+        Plain -> o.add("Plain")
+        Alias(a) -> {
+            o.add("Alias(")
+            ident(mut o, a)
+            o.add(")")
+        }
+        Names(a) -> {
+            o.add("Names(")
+            list_ident(mut o, a)
+            o.add(")")
+        }
+    }
+}
+
+fc const_decl(mut o: StrBuilder, d: shared ConstDecl) {
+    o.add("ConstDecl \{ id: NodeId({d.id.n}), name: ")
+    ident(mut o, d.name)
+    o.add(", ty: ")
+    opt_type_expr(mut o, d.ty)
+    o.add(", value: ")
+    expr(mut o, d.value)
+    o.add(" }")
+}
+
+fc fn_qual_name(x: FnQual): str {
+    match x {
+        Plain -> "Plain"
+        Const -> "Const"
+        Unsafe -> "Unsafe"
+    }
+}
+
+fc list_fn_decl(mut o: StrBuilder, xs: [shared FnDecl]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        fn_decl(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc fn_decl(mut o: StrBuilder, d: shared FnDecl) {
+    o.add("FnDecl \{ id: NodeId({d.id.n}), qual: {fn_qual_name(d.qual)}, is_pub: {d.is_pub}, annotations: ")
+    list_annotation(mut o, d.annotations)
+    o.add(", name: ")
+    ident(mut o, d.name)
+    o.add(", generics: ")
+    list_generic_param(mut o, d.generics)
+    o.add(", params: ")
+    list_param(mut o, d.params)
+    o.add(", ret: ")
+    opt_ret_type(mut o, d.ret)
+    o.add(", body: ")
+    opt_block(mut o, d.body)
+    o.add(", variadic: {d.variadic}, is_extern: {d.is_extern}, span: {d.span.lo}..{d.span.hi} }")
+}
+
+fc opt_ret_type(mut o: StrBuilder, x: RetType?) {
+    match x {
+        none -> o.add("None")
+        v -> {
+            o.add("Some(")
+            ret_type(mut o, v)
+            o.add(")")
+        }
+    }
+}
+
+fc ret_type(mut o: StrBuilder, k: RetType) {
+    match k {
+        Type(a) -> {
+            o.add("Type(")
+            type_expr(mut o, a)
+            o.add(")")
+        }
+        Bang(a) -> o.add("Bang({a.lo}..{a.hi})")
+    }
+}
+
+fc list_generic_param(mut o: StrBuilder, xs: [GenericParam]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        generic_param(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc generic_param(mut o: StrBuilder, d: GenericParam) {
+    o.add("GenericParam \{ id: NodeId({d.id.n}), name: ")
+    ident(mut o, d.name)
+    o.add(", bounds: ")
+    list_type_expr(mut o, d.bounds)
+    o.add(", is_const: {d.is_const}, const_ty: ")
+    opt_type_expr(mut o, d.const_ty)
+    o.add(", span: {d.span.lo}..{d.span.hi} }")
+}
+
+fc mode_name(x: Mode): str {
+    match x {
+        Read -> "Read"
+        Mut -> "Mut"
+        Own -> "Own"
+        Const -> "Const"
+    }
+}
+
+fc list_param(mut o: StrBuilder, xs: [Param]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        param(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc param(mut o: StrBuilder, d: Param) {
+    o.add("Param \{ id: NodeId({d.id.n}), annotations: ")
+    list_annotation(mut o, d.annotations)
+    o.add(", mode: {mode_name(d.mode)}, mode_span: ")
+    opt_span(mut o, d.mode_span)
+    o.add(", is_self: {d.is_self}, name: ")
+    ident(mut o, d.name)
+    o.add(", ty: ")
+    opt_type_expr(mut o, d.ty)
+    o.add(", where_clause: ")
+    opt_expr(mut o, d.where_clause)
+    o.add(", default: ")
+    opt_expr(mut o, d.default)
+    o.add(", span: {d.span.lo}..{d.span.hi} }")
+}
+
+fc type_decl(mut o: StrBuilder, d: shared TypeDecl) {
+    o.add("TypeDecl \{ name: ")
+    ident(mut o, d.name)
+    o.add(", generics: ")
+    list_generic_param(mut o, d.generics)
+    o.add(", is_view: {d.is_view}, impls: ")
+    list_impl_ref(mut o, d.impls)
+    o.add(", body: ")
+    type_body(mut o, d.body)
+    o.add(" }")
+}
+
+fc list_impl_ref(mut o: StrBuilder, xs: [ImplRef]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        impl_ref(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc impl_ref(mut o: StrBuilder, d: ImplRef) {
+    o.add("ImplRef \{ is_unsafe: {d.is_unsafe}, ty: ")
+    type_expr(mut o, d.ty)
+    o.add(" }")
+}
+
+fc type_body(mut o: StrBuilder, k: TypeBody) {
+    match k {
+        Members(a) -> {
+            o.add("Members(")
+            list_member(mut o, a)
+            o.add(")")
+        }
+        Opaque -> o.add("Opaque")
+        Alias(ty, none) -> {
+            o.add("Alias \{ ty: ")
+            type_expr(mut o, ty)
+            o.add(", where_clause: None }")
+        }
+        Alias(ty, where_clause) -> {
+            o.add("Alias \{ ty: ")
+            type_expr(mut o, ty)
+            o.add(", where_clause: Some(")
+            expr(mut o, where_clause)
+            o.add(") }")
+        }
+    }
+}
+
+fc list_member(mut o: StrBuilder, xs: [Member]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        member(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc member(mut o: StrBuilder, k: Member) {
+    match k {
+        Field(a) -> {
+            o.add("Field(")
+            field(mut o, a)
+            o.add(")")
+        }
+        Variant(a) -> {
+            o.add("Variant(")
+            variant(mut o, a)
+            o.add(")")
+        }
+        Method(a) -> {
+            o.add("Method(")
+            fn_decl(mut o, a)
+            o.add(")")
+        }
+    }
+}
+
+fc list_field(mut o: StrBuilder, xs: [Field]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        field(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc opt_list_field(mut o: StrBuilder, x: [Field]?) {
+    match x {
+        none -> o.add("None")
+        v -> {
+            o.add("Some(")
+            list_field(mut o, v)
+            o.add(")")
+        }
+    }
+}
+
+fc field(mut o: StrBuilder, d: Field) {
+    o.add("Field \{ id: NodeId({d.id.n}), annotations: ")
+    list_annotation(mut o, d.annotations)
+    o.add(", is_pub: {d.is_pub}, mode: {mode_name(d.mode)}, name: ")
+    ident(mut o, d.name)
+    o.add(", ty: ")
+    type_expr(mut o, d.ty)
+    o.add(", where_clause: ")
+    opt_expr(mut o, d.where_clause)
+    o.add(", default: ")
+    opt_expr(mut o, d.default)
+    o.add(", span: {d.span.lo}..{d.span.hi} }")
+}
+
+fc variant(mut o: StrBuilder, d: Variant) {
+    o.add("Variant \{ id: NodeId({d.id.n}), annotations: ")
+    list_annotation(mut o, d.annotations)
+    o.add(", name: ")
+    ident(mut o, d.name)
+    o.add(", fields: ")
+    opt_list_field(mut o, d.fields)
+    o.add(", value: ")
+    opt_expr(mut o, d.value)
+    o.add(", span: {d.span.lo}..{d.span.hi} }")
+}
+
+fc interface_decl(mut o: StrBuilder, d: shared InterfaceDecl) {
+    o.add("InterfaceDecl \{ is_unsafe: {d.is_unsafe}, name: ")
+    ident(mut o, d.name)
+    o.add(", generics: ")
+    list_generic_param(mut o, d.generics)
+    o.add(", supers: ")
+    list_type_expr(mut o, d.supers)
+    o.add(", methods: ")
+    list_fn_decl(mut o, d.methods)
+    o.add(" }")
+}
+
+fc test_decl(mut o: StrBuilder, d: shared TestDecl) {
+    o.add("TestDecl \{ name: ")
+    text(mut o, d.name)
+    o.add(", name_span: {d.name_span.lo}..{d.name_span.hi}, body: ")
+    block(mut o, d.body)
+    o.add(" }")
+}
+
+fc static_decl(mut o: StrBuilder, d: shared StaticDecl) {
+    o.add("StaticDecl \{ id: NodeId({d.id.n}), is_var: {d.is_var}, name: ")
+    ident(mut o, d.name)
+    o.add(", ty: ")
+    type_expr(mut o, d.ty)
+    o.add(", value: ")
+    expr(mut o, d.value)
+    o.add(" }")
+}
+
+fc annotation_decl(mut o: StrBuilder, d: AnnotationDecl) {
+    o.add("AnnotationDecl \{ name: ")
+    ident(mut o, d.name)
+    o.add(", params: ")
+    list_param(mut o, d.params)
+    o.add(", targets: ")
+    list_ident(mut o, d.targets)
+    o.add(" }")
+}
+
+fc const_assert(mut o: StrBuilder, d: ConstAssert) {
+    o.add("ConstAssert \{ cond: ")
+    expr(mut o, d.cond)
+    o.add(", message: ")
+    opt_expr(mut o, d.message)
+    o.add(" }")
+}
+
+fc list_type_expr(mut o: StrBuilder, xs: [TypeExpr]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        type_expr(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc pair_mode_type_expr(mut o: StrBuilder, p: (Mode, TypeExpr)) {
+    o.add("({mode_name(p.0)}, ")
+    type_expr(mut o, p.1)
+    o.add(")")
+}
+
+fc opt_type_expr(mut o: StrBuilder, x: TypeExpr?) {
+    match x {
+        none -> o.add("None")
+        v -> {
+            o.add("Some(")
+            type_expr(mut o, v)
+            o.add(")")
+        }
+    }
+}
+
+fc list_pair_mode_type_expr(mut o: StrBuilder, xs: [(Mode, TypeExpr)]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        pair_mode_type_expr(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc type_expr(mut o: StrBuilder, d: TypeExpr) {
+    o.add("TypeExpr \{ id: NodeId({d.id.n}), kind: ")
+    type_expr_kind(mut o, d.kind)
+    o.add(", span: {d.span.lo}..{d.span.hi} }")
+}
+
+fc type_expr_kind(mut o: StrBuilder, k: TypeExprKind) {
+    match k {
+        Path(segs, args) -> {
+            o.add("Path \{ segs: ")
+            list_ident(mut o, segs)
+            o.add(", args: ")
+            list_type_arg(mut o, args)
+            o.add(" }")
+        }
+        Tuple(a) -> {
+            o.add("Tuple(")
+            list_type_expr(mut o, a)
+            o.add(")")
+        }
+        Fn(is_extern, params, none) -> {
+            o.add("Fn \{ is_extern: {is_extern}, params: ")
+            list_pair_mode_type_expr(mut o, params)
+            o.add(", ret: None }")
+        }
+        Fn(is_extern, params, ret) -> {
+            o.add("Fn \{ is_extern: {is_extern}, params: ")
+            list_pair_mode_type_expr(mut o, params)
+            o.add(", ret: Some(")
+            ret_type(mut o, ret)
+            o.add(") }")
+        }
+        Optional(a) -> {
+            o.add("Optional(")
+            type_expr(mut o, a)
+            o.add(")")
+        }
+        Result(ok, none) -> {
+            o.add("Result \{ ok: ")
+            type_expr(mut o, ok)
+            o.add(", err: None }")
+        }
+        Result(ok, err) -> {
+            o.add("Result \{ ok: ")
+            type_expr(mut o, ok)
+            o.add(", err: Some(")
+            type_expr(mut o, err)
+            o.add(") }")
+        }
+        Array(elem, len) -> {
+            o.add("Array \{ elem: ")
+            type_expr(mut o, elem)
+            o.add(", len: ")
+            expr(mut o, len)
+            o.add(" }")
+        }
+        Pointer(a) -> {
+            o.add("Pointer(")
+            type_expr(mut o, a)
+            o.add(")")
+        }
+        Shared(a) -> {
+            o.add("Shared(")
+            type_expr(mut o, a)
+            o.add(")")
+        }
+        Weak(a) -> {
+            o.add("Weak(")
+            type_expr(mut o, a)
+            o.add(")")
+        }
+        Error -> o.add("Error")
+    }
+}
+
+fc list_type_arg(mut o: StrBuilder, xs: [TypeArg]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        type_arg(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc type_arg(mut o: StrBuilder, k: TypeArg) {
+    match k {
+        Type(a, b) -> {
+            o.add("Type({mode_name(a)}, ")
+            type_expr(mut o, b)
+            o.add(")")
+        }
+        Expr(a) -> {
+            o.add("Expr(")
+            expr(mut o, a)
+            o.add(")")
+        }
+    }
+}
+
+fc opt_block(mut o: StrBuilder, x: (shared Block)?) {
+    match x {
+        none -> o.add("None")
+        v -> {
+            o.add("Some(")
+            block(mut o, v)
+            o.add(")")
+        }
+    }
+}
+
+fc block(mut o: StrBuilder, d: shared Block) {
+    o.add("Block \{ id: NodeId({d.id.n}), stmts: ")
+    list_stmt(mut o, d.stmts)
+    o.add(", span: {d.span.lo}..{d.span.hi} }")
+}
+
+fc list_stmt(mut o: StrBuilder, xs: [shared Stmt]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        stmt(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc stmt(mut o: StrBuilder, d: shared Stmt) {
+    o.add("Stmt \{ id: NodeId({d.id.n}), kind: ")
+    stmt_kind(mut o, d.kind)
+    o.add(", span: {d.span.lo}..{d.span.hi} }")
+}
+
+fc assign_op_name(x: AssignOp): str {
+    match x {
+        Assign -> "Assign"
+        Add -> "Add"
+        Sub -> "Sub"
+        Mul -> "Mul"
+        Div -> "Div"
+        Rem -> "Rem"
+        BitAnd -> "BitAnd"
+        BitOr -> "BitOr"
+        BitXor -> "BitXor"
+        Shl -> "Shl"
+        Shr -> "Shr"
+    }
+}
+
+fc use_mode_name(x: UseMode): str {
+    match x {
+        Plain -> "Plain"
+        Mut -> "Mut"
+        Own -> "Own"
+    }
+}
+
+fc list_value(mut o: StrBuilder, xs: [Value]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        value(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc value(mut o: StrBuilder, d: Value) {
+    o.add("Value \{ mode: {use_mode_name(d.mode)}, mode_span: ")
+    opt_span(mut o, d.mode_span)
+    o.add(", expr: ")
+    expr(mut o, d.expr)
+    o.add(" }")
+}
+
+fc stmt_kind(mut o: StrBuilder, k: StmtKind) {
+    match k {
+        Let(is_var, pat, none, v) -> {
+            o.add("Let \{ is_var: {is_var}, pat: ")
+            pattern(mut o, pat)
+            o.add(", ty: None, value: ")
+            value(mut o, v)
+            o.add(" }")
+        }
+        Let(is_var, pat, ty, v) -> {
+            o.add("Let \{ is_var: {is_var}, pat: ")
+            pattern(mut o, pat)
+            o.add(", ty: Some(")
+            type_expr(mut o, ty)
+            o.add("), value: ")
+            value(mut o, v)
+            o.add(" }")
+        }
+        Const(a) -> {
+            o.add("Const(")
+            const_decl(mut o, a)
+            o.add(")")
+        }
+        ConstAssert(a) -> {
+            o.add("ConstAssert(")
+            const_assert(mut o, a)
+            o.add(")")
+        }
+        Assign(op, place, v) -> {
+            o.add("Assign \{ op: {assign_op_name(op)}, place: ")
+            expr(mut o, place)
+            o.add(", value: ")
+            value(mut o, v)
+            o.add(" }")
+        }
+        Loop(none, kind, body) -> {
+            o.add("Loop \{ label: None, kind: ")
+            loop_kind(mut o, kind)
+            o.add(", body: ")
+            block(mut o, body)
+            o.add(" }")
+        }
+        Loop(label, kind, body) -> {
+            o.add("Loop \{ label: Some(")
+            ident(mut o, label)
+            o.add("), kind: ")
+            loop_kind(mut o, kind)
+            o.add(", body: ")
+            block(mut o, body)
+            o.add(" }")
+        }
+        ConstLoop(binding, iter, body) -> {
+            o.add("ConstLoop \{ binding: ")
+            list_bind_name(mut o, binding)
+            o.add(", iter: ")
+            expr(mut o, iter)
+            o.add(", body: ")
+            block(mut o, body)
+            o.add(" }")
+        }
+        Defer(a) -> {
+            o.add("Defer(")
+            expr(mut o, a)
+            o.add(")")
+        }
+        Yield(none) -> o.add("Yield(None)")
+        Yield(a) -> {
+            o.add("Yield(Some(")
+            value(mut o, a)
+            o.add("))")
+        }
+        Expr(a) -> {
+            o.add("Expr(")
+            expr(mut o, a)
+            o.add(")")
+        }
+        Error -> o.add("Error")
+    }
+}
+
+fc list_bind_name(mut o: StrBuilder, xs: [BindName]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        bind_name(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc bind_name(mut o: StrBuilder, d: BindName) {
+    o.add("BindName \{ id: NodeId({d.id.n}), name: ")
+    ident(mut o, d.name)
+    o.add(" }")
+}
+
+fc loop_kind(mut o: StrBuilder, k: LoopKind) {
+    match k {
+        Infinite -> o.add("Infinite")
+        While(a) -> {
+            o.add("While(")
+            expr(mut o, a)
+            o.add(")")
+        }
+        For(binding, tuple, mode, iter) -> {
+            o.add("For \{ binding: ")
+            list_bind_name(mut o, binding)
+            o.add(", tuple: {tuple}, mode: {use_mode_name(mode)}, iter: ")
+            expr(mut o, iter)
+            o.add(" }")
+        }
+    }
+}
+
+fc list_expr(mut o: StrBuilder, xs: [shared Expr]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        expr(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc opt_expr(mut o: StrBuilder, x: (shared Expr)?) {
+    match x {
+        none -> o.add("None")
+        v -> {
+            o.add("Some(")
+            expr(mut o, v)
+            o.add(")")
+        }
+    }
+}
+
+fc pair_expr_value(mut o: StrBuilder, p: (shared Expr, Value)) {
+    o.add("(")
+    expr(mut o, p.0)
+    o.add(", ")
+    value(mut o, p.1)
+    o.add(")")
+}
+
+fc list_pair_expr_value(mut o: StrBuilder, xs: [(shared Expr, Value)]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        pair_expr_value(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc expr(mut o: StrBuilder, d: shared Expr) {
+    o.add("Expr \{ id: NodeId({d.id.n}), kind: ")
+    expr_kind(mut o, d.kind)
+    o.add(", span: {d.span.lo}..{d.span.hi} }")
+}
+
+fc un_op_name(x: UnOp): str {
+    match x {
+        Neg -> "Neg"
+        Not -> "Not"
+        BitNot -> "BitNot"
+    }
+}
+
+fc bin_op_name(x: BinOp): str {
+    match x {
+        Or -> "Or"
+        And -> "And"
+        Eq -> "Eq"
+        Ne -> "Ne"
+        Lt -> "Lt"
+        Le -> "Le"
+        Gt -> "Gt"
+        Ge -> "Ge"
+        In -> "In"
+        NotIn -> "NotIn"
+        BitOr -> "BitOr"
+        BitXor -> "BitXor"
+        BitAnd -> "BitAnd"
+        Shl -> "Shl"
+        Shr -> "Shr"
+        Add -> "Add"
+        Sub -> "Sub"
+        Mul -> "Mul"
+        Div -> "Div"
+        Rem -> "Rem"
+    }
+}
+
+fc list_str_part(mut o: StrBuilder, xs: [StrPart]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        str_part(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc str_part(mut o: StrBuilder, k: StrPart) {
+    match k {
+        Text(a) -> {
+            o.add("Text(")
+            text(mut o, a)
+            o.add(")")
+        }
+        Interp(x, none, span) -> {
+            o.add("Interp \{ expr: ")
+            expr(mut o, x)
+            o.add(", format: None, span: {span.lo}..{span.hi} }")
+        }
+        Interp(x, format, span) -> {
+            o.add("Interp \{ expr: ")
+            expr(mut o, x)
+            o.add(", format: Some(")
+            format_spec(mut o, format)
+            o.add("), span: {span.lo}..{span.hi} }")
+        }
+    }
+}
+
+fc list_arg(mut o: StrBuilder, xs: [Arg]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        arg(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc opt_list_arg(mut o: StrBuilder, x: [Arg]?) {
+    match x {
+        none -> o.add("None")
+        v -> {
+            o.add("Some(")
+            list_arg(mut o, v)
+            o.add(")")
+        }
+    }
+}
+
+fc arg(mut o: StrBuilder, d: Arg) {
+    o.add("Arg \{ name: ")
+    opt_ident(mut o, d.name)
+    o.add(", value: ")
+    value(mut o, d.value)
+    o.add(", span: {d.span.lo}..{d.span.hi} }")
+}
+
+fc list_closure_param(mut o: StrBuilder, xs: [ClosureParam]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        closure_param(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc closure_param(mut o: StrBuilder, d: ClosureParam) {
+    o.add("ClosureParam \{ id: NodeId({d.id.n}), mode: {mode_name(d.mode)}, name: ")
+    ident(mut o, d.name)
+    o.add(", ty: ")
+    opt_type_expr(mut o, d.ty)
+    o.add(" }")
+}
+
+fc list_arm(mut o: StrBuilder, xs: [Arm]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        arm(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc arm(mut o: StrBuilder, d: Arm) {
+    o.add("Arm \{ id: NodeId({d.id.n}), pats: ")
+    list_pattern(mut o, d.pats)
+    o.add(", guard: ")
+    opt_expr(mut o, d.guard)
+    o.add(", body: ")
+    expr(mut o, d.body)
+    o.add(", span: {d.span.lo}..{d.span.hi} }")
+}
+
+fc list_select_arm(mut o: StrBuilder, xs: [SelectArm]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        select_arm(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc select_arm(mut o: StrBuilder, d: SelectArm) {
+    o.add("SelectArm \{ kind: ")
+    select_arm_kind(mut o, d.kind)
+    o.add(", body: ")
+    expr(mut o, d.body)
+    o.add(", span: {d.span.lo}..{d.span.hi} }")
+}
+
+fc select_arm_kind(mut o: StrBuilder, k: SelectArmKind) {
+    match k {
+        Recv(none, x) -> {
+            o.add("Recv \{ name: None, expr: ")
+            expr(mut o, x)
+            o.add(" }")
+        }
+        Recv(name, x) -> {
+            o.add("Recv \{ name: Some(")
+            ident(mut o, name)
+            o.add("), expr: ")
+            expr(mut o, x)
+            o.add(" }")
+        }
+        After(a) -> {
+            o.add("After(")
+            expr(mut o, a)
+            o.add(")")
+        }
+        Else -> o.add("Else")
+    }
+}
+
+fc expr_kind(mut o: StrBuilder, k: ExprKind) {
+    match k {
+        Int(a) -> o.add("Int({a.to_str()})")
+        Float(a) -> {
+            o.add("Float(")
+            float(mut o, a)
+            o.add(")")
+        }
+        Duration(a) -> o.add("Duration({a})")
+        Size(a) -> o.add("Size({a})")
+        Char(a) -> {
+            o.add("Char(")
+            character(mut o, a)
+            o.add(")")
+        }
+        Bool(a) -> o.add("Bool({a})")
+        None -> o.add("None")
+        Str(a) -> {
+            o.add("Str(")
+            list_str_part(mut o, a)
+            o.add(")")
+        }
+        CStr(a) -> {
+            o.add("CStr(")
+            text(mut o, a)
+            o.add(")")
+        }
+        Name(a) -> {
+            o.add("Name(")
+            ident(mut o, a)
+            o.add(")")
+        }
+        SelfValue -> o.add("SelfValue")
+        Tuple(a) -> {
+            o.add("Tuple(")
+            list_value(mut o, a)
+            o.add(")")
+        }
+        List(a) -> {
+            o.add("List(")
+            list_value(mut o, a)
+            o.add(")")
+        }
+        RepeatList(elem, count) -> {
+            o.add("RepeatList \{ elem: ")
+            expr(mut o, elem)
+            o.add(", count: ")
+            expr(mut o, count)
+            o.add(" }")
+        }
+        Map(a) -> {
+            o.add("Map(")
+            list_pair_expr_value(mut o, a)
+            o.add(")")
+        }
+        Unary(op, x) -> {
+            o.add("Unary \{ op: {un_op_name(op)}, expr: ")
+            expr(mut o, x)
+            o.add(" }")
+        }
+        Binary(op, lhs, rhs) -> {
+            o.add("Binary \{ op: {bin_op_name(op)}, lhs: ")
+            expr(mut o, lhs)
+            o.add(", rhs: ")
+            expr(mut o, rhs)
+            o.add(" }")
+        }
+        Range(none, none, inclusive) -> o.add(
+            "Range \{ lo: None, hi: None, inclusive: {inclusive} }",
+        )
+        Range(lo, none, inclusive) -> {
+            o.add("Range \{ lo: Some(")
+            expr(mut o, lo)
+            o.add("), hi: None, inclusive: {inclusive} }")
+        }
+        Range(none, hi, inclusive) -> {
+            o.add("Range \{ lo: None, hi: Some(")
+            expr(mut o, hi)
+            o.add("), inclusive: {inclusive} }")
+        }
+        Range(lo, hi, inclusive) -> {
+            o.add("Range \{ lo: Some(")
+            expr(mut o, lo)
+            o.add("), hi: Some(")
+            expr(mut o, hi)
+            o.add("), inclusive: {inclusive} }")
+        }
+        Else(lhs, rhs) -> {
+            o.add("Else \{ lhs: ")
+            expr(mut o, lhs)
+            o.add(", rhs: ")
+            expr(mut o, rhs)
+            o.add(" }")
+        }
+        Try(a) -> {
+            o.add("Try(")
+            expr(mut o, a)
+            o.add(")")
+        }
+        Generic(base, args) -> {
+            o.add("Generic \{ base: ")
+            expr(mut o, base)
+            o.add(", args: ")
+            list_type_arg(mut o, args)
+            o.add(" }")
+        }
+        Call(callee, args) -> {
+            o.add("Call \{ callee: ")
+            expr(mut o, callee)
+            o.add(", args: ")
+            list_arg(mut o, args)
+            o.add(" }")
+        }
+        Index(base, index) -> {
+            o.add("Index \{ base: ")
+            expr(mut o, base)
+            o.add(", index: ")
+            value(mut o, index)
+            o.add(" }")
+        }
+        Field(base, name) -> {
+            o.add("Field \{ base: ")
+            expr(mut o, base)
+            o.add(", name: ")
+            ident(mut o, name)
+            o.add(" }")
+        }
+        SafeField(base, name) -> {
+            o.add("SafeField \{ base: ")
+            expr(mut o, base)
+            o.add(", name: ")
+            ident(mut o, name)
+            o.add(" }")
+        }
+        DotIndex(base, args) -> {
+            o.add("DotIndex \{ base: ")
+            expr(mut o, base)
+            o.add(", args: ")
+            list_expr(mut o, args)
+            o.add(" }")
+        }
+        As(x, ty) -> {
+            o.add("As \{ expr: ")
+            expr(mut o, x)
+            o.add(", ty: ")
+            type_expr(mut o, ty)
+            o.add(" }")
+        }
+        If(cond, then, none) -> {
+            o.add("If \{ cond: ")
+            expr(mut o, cond)
+            o.add(", then: ")
+            block(mut o, then)
+            o.add(", els: None }")
+        }
+        If(cond, then, els) -> {
+            o.add("If \{ cond: ")
+            expr(mut o, cond)
+            o.add(", then: ")
+            block(mut o, then)
+            o.add(", els: Some(")
+            expr(mut o, els)
+            o.add(") }")
+        }
+        Match(mode, scrutinee, arms) -> {
+            o.add("Match \{ mode: {use_mode_name(mode)}, scrutinee: ")
+            expr(mut o, scrutinee)
+            o.add(", arms: ")
+            list_arm(mut o, arms)
+            o.add(" }")
+        }
+        Block(a) -> {
+            o.add("Block(")
+            block(mut o, a)
+            o.add(")")
+        }
+        Closure(is_own, params, none, body) -> {
+            o.add("Closure \{ is_own: {is_own}, params: ")
+            list_closure_param(mut o, params)
+            o.add(", ret: None, body: ")
+            block(mut o, body)
+            o.add(" }")
+        }
+        Closure(is_own, params, ret, body) -> {
+            o.add("Closure \{ is_own: {is_own}, params: ")
+            list_closure_param(mut o, params)
+            o.add(", ret: Some(")
+            ret_type(mut o, ret)
+            o.add("), body: ")
+            block(mut o, body)
+            o.add(" }")
+        }
+        Return(none) -> o.add("Return(None)")
+        Return(a) -> {
+            o.add("Return(Some(")
+            expr(mut o, a)
+            o.add("))")
+        }
+        Fail(a) -> {
+            o.add("Fail(")
+            expr(mut o, a)
+            o.add(")")
+        }
+        Break(none) -> o.add("Break(None)")
+        Break(a) -> {
+            o.add("Break(Some(")
+            ident(mut o, a)
+            o.add("))")
+        }
+        Continue(none) -> o.add("Continue(None)")
+        Continue(a) -> {
+            o.add("Continue(Some(")
+            ident(mut o, a)
+            o.add("))")
+        }
+        With(none, x, body) -> {
+            o.add("With \{ name: None, expr: ")
+            expr(mut o, x)
+            o.add(", body: ")
+            block(mut o, body)
+            o.add(" }")
+        }
+        With(name, x, body) -> {
+            o.add("With \{ name: Some(")
+            ident(mut o, name)
+            o.add("), expr: ")
+            expr(mut o, x)
+            o.add(", body: ")
+            block(mut o, body)
+            o.add(" }")
+        }
+        ConstIf(cond, then, none) -> {
+            o.add("ConstIf \{ cond: ")
+            expr(mut o, cond)
+            o.add(", then: ")
+            block(mut o, then)
+            o.add(", els: None }")
+        }
+        ConstIf(cond, then, els) -> {
+            o.add("ConstIf \{ cond: ")
+            expr(mut o, cond)
+            o.add(", then: ")
+            block(mut o, then)
+            o.add(", els: Some(")
+            expr(mut o, els)
+            o.add(") }")
+        }
+        Spawn(a) -> {
+            o.add("Spawn(")
+            expr(mut o, a)
+            o.add(")")
+        }
+        Select(a) -> {
+            o.add("Select(")
+            list_select_arm(mut o, a)
+            o.add(")")
+        }
+        Group(a) -> {
+            o.add("Group(")
+            block(mut o, a)
+            o.add(")")
+        }
+        Unsafe(a) -> {
+            o.add("Unsafe(")
+            block(mut o, a)
+            o.add(")")
+        }
+        Shared(none, x) -> {
+            o.add("Shared \{ own: None, expr: ")
+            expr(mut o, x)
+            o.add(" }")
+        }
+        Shared(own_span, x) -> {
+            o.add("Shared \{ own: Some({own_span.lo}..{own_span.hi}), expr: ")
+            expr(mut o, x)
+            o.add(" }")
+        }
+        Error -> o.add("Error")
+    }
+}
+
+fc list_pattern(mut o: StrBuilder, xs: [Pattern]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        pattern(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc pattern(mut o: StrBuilder, d: Pattern) {
+    o.add("Pattern \{ id: NodeId({d.id.n}), kind: ")
+    pat_kind(mut o, d.kind)
+    o.add(", span: {d.span.lo}..{d.span.hi} }")
+}
+
+fc list_sub_pat(mut o: StrBuilder, xs: [SubPat]) {
+    o.add("[")
+    loop i in 0..xs.len() {
+        if i > 0 { o.add(", ") }
+        sub_pat(mut o, xs[i])
+    }
+    o.add("]")
+}
+
+fc sub_pat(mut o: StrBuilder, d: SubPat) {
+    o.add("SubPat \{ name: ")
+    opt_ident(mut o, d.name)
+    o.add(", pat: ")
+    pattern(mut o, d.pat)
+    o.add(" }")
+}
+
+fc pat_kind(mut o: StrBuilder, k: PatKind) {
+    match k {
+        Wild -> o.add("Wild")
+        Lit(a) -> {
+            o.add("Lit(")
+            expr(mut o, a)
+            o.add(")")
+        }
+        Range(lo, hi, inclusive) -> {
+            o.add("Range \{ lo: ")
+            expr(mut o, lo)
+            o.add(", hi: ")
+            expr(mut o, hi)
+            o.add(", inclusive: {inclusive} }")
+        }
+        None -> o.add("None")
+        Name(a) -> {
+            o.add("Name(")
+            ident(mut o, a)
+            o.add(")")
+        }
+        Ctor(path, subs, rest) -> {
+            o.add("Ctor \{ path: ")
+            list_ident(mut o, path)
+            o.add(", subs: ")
+            list_sub_pat(mut o, subs)
+            o.add(", rest: {rest} }")
+        }
+        Tuple(a) -> {
+            o.add("Tuple(")
+            list_pattern(mut o, a)
+            o.add(")")
+        }
+        Error -> o.add("Error")
+    }
+}

@@ -1,0 +1,263 @@
+// Maps keyed by names that share their common parts. The state of a function's names is kept for
+// every place in it and for every path through it, and neighbouring states differ in only a few
+// names.
+//
+// A map is a treap: a search tree by name, and a heap by a number derived from the name. Its
+// shape therefore depends only on the names, and maps derived from each other share whole
+// subtrees.
+//
+// `OwnMap` is a handle: `fix m = state.owners` costs one reference count, and `insert` only
+// modifies the variable it is called on. The Rust compiler compares addresses to see whether two
+// subtrees are the same; here every node has a number that is unique within the thread.
+
+import app.ast.{NodeId}
+import app.types.{OWN, work}
+
+type Node<V: Copy> {
+    made: int
+    key: NodeId
+    len: int
+    val: V
+    /// The names before `key`, and those after it.
+    lo: OwnMap<V>
+    hi: OwnMap<V>
+}
+
+@thread_local static var MADE: int = 0
+
+/// A name's position in the heap; unique for each name. Both products fit in an `int`, since the
+/// first factor has at most 32 bits and the second 31.
+fc rank(k: NodeId): int {
+    fix x = ((k.n ^ (k.n >> 16)) * 0x45d9_f3b5) & 0xFFFF_FFFF
+    fix y = ((x ^ (x >> 15)) * 0x2c1b_3c6d) & 0xFFFF_FFFF
+    y ^ (y >> 16)
+}
+
+fc tree<V: Copy>(key: NodeId, val: V, lo: OwnMap<V>, hi: OwnMap<V>): OwnMap<V> {
+    // SAFETY: thread-local
+    fix made = unsafe { MADE } + 1
+    unsafe { MADE = made }
+    OwnMap(
+        top: shared Node(
+            made: made,
+            key: key,
+            len: 1 + lo.len() + hi.len(),
+            val: val,
+            lo: lo,
+            hi: hi,
+        ),
+    )
+}
+
+/// `Map.node` in Rust: a new node, which costs a step.
+fc node<V: Copy>(key: NodeId, val: V, lo: OwnMap<V>, hi: OwnMap<V>): OwnMap<V> {
+    work(1, OWN)
+    tree(key, val, lo, hi)
+}
+
+pub type OwnMap<V: Copy>: Copy {
+    top: (shared Node<V>)? = none
+
+    /// The empty map.
+    pub fc new(): OwnMap<V> { OwnMap() }
+
+    pub fc len(self): int {
+        fix n = self.top else { return 0 }
+        n.len
+    }
+
+    pub fc is_empty(self): bool { self.top == none }
+
+    pub fc get(self, k: NodeId): V? {
+        var at = self.top
+        loop {
+            fix n = at else { return none }
+            if k.n == n.key.n { return n.val }
+            at = if k.n < n.key.n { n.lo.top } else { n.hi.top }
+        }
+    }
+
+    /// `contains_key` in Rust.
+    pub fc contains(self, k: NodeId): bool { self.get(k) != none }
+
+    /// The names in order, with their values. `iter` in Rust.
+    pub fc pairs(self): [(NodeId, V)] {
+        var out: [(NodeId, V)] = []
+        self.add_to(mut out)
+        out
+    }
+
+    fc add_to(self, mut out: [(NodeId, V)]) {
+        fix n = self.top else { return }
+        n.lo.add_to(mut out)
+        out.push((n.key, n.val))
+        n.hi.add_to(mut out)
+    }
+
+    pub fc keys(self): [NodeId] { self.pairs().map(fc(x) { x.0 }) }
+
+    fc same_part(self, o: OwnMap<V>): bool {
+        fix a = self.top else { return o.is_empty() }
+        fix b = o.top else { return false }
+        a.made == b.made
+    }
+
+    /// Whether both have the same names and `f` holds for each pair of values. `f` must hold for
+    /// equal values.
+    pub fc all_same(self, o: OwnMap<V>, f: fc(V, V): bool): bool {
+        work(1, OWN)
+        fix a = self.top else { return o.is_empty() }
+        fix b = o.top else { return false }
+        a.made == b.made ||
+            (a.key == b.key && a.len == b.len && f(a.val, b.val) && a.lo.all_same(b.lo, f) &&
+                a.hi.all_same(b.hi, f))
+    }
+
+    pub fc insert(mut self, k: NodeId, v: V) { self = self.with_one(k, v) }
+
+    /// The map with `v` for `k`. The nodes along the way are copied, as Rust does for a map that is
+    /// shared.
+    fc with_one(self, k: NodeId, v: V): OwnMap<V> {
+        work(1, OWN)
+        fix n = self.top
+        if n != none {
+            // If a node ranks below `k` in the heap, `k` cannot be underneath it.
+            if n.key == k { return tree(k, v, n.lo, n.hi) }
+            if rank(n.key) > rank(k) {
+                return if k.n < n.key.n {
+                    tree(n.key, n.val, n.lo.with_one(k, v), n.hi)
+                } else {
+                    tree(n.key, n.val, n.lo, n.hi.with_one(k, v))
+                }
+            }
+        }
+        fix (lo, _, hi) = self.split(k)
+        node(k, v, lo, hi)
+    }
+
+    pub fc remove(mut self, k: NodeId) {
+        if self.contains(k) {
+            fix (lo, _, hi) = self.split(k)
+            self = lo.then(hi)
+        }
+    }
+
+    /// The part before `k`, the value of `k`, and the part after it.
+    fc split(self, k: NodeId): (OwnMap<V>, V?, OwnMap<V>) {
+        fix n = self.top else { return (OwnMap(), none, OwnMap()) }
+        if n.key == k { return (n.lo, n.val, n.hi) }
+        if k.n < n.key.n {
+            fix (a, v, b) = n.lo.split(k)
+            return (a, v, node(n.key, n.val, b, n.hi))
+        }
+        fix (a, v, b) = n.hi.split(k)
+        (node(n.key, n.val, n.lo, a), v, b)
+    }
+
+    /// The union, provided that all names in `o` come after those in this one.
+    fc then(self, o: OwnMap<V>): OwnMap<V> {
+        fix a = self.top else { return o }
+        fix b = o.top else { return self }
+        if rank(a.key) > rank(b.key) {
+            return node(a.key, a.val, a.lo, a.hi.then(o))
+        }
+        node(b.key, b.val, self.then(b.lo), b.hi)
+    }
+
+    /// The names of both, combining values with `f` where both have one; `none` keeps this one's
+    /// value. `f` must do that for equal values.
+    pub fc join(self, o: OwnMap<V>, f: fc(V, V): V?): OwnMap<V> {
+        work(1, OWN)
+        fix a = self.top else { return o }
+        fix b = o.top else { return self }
+        if a.made == b.made { return self }
+        if a.key != b.key && rank(a.key) < rank(b.key) {
+            fix (lo, _, hi) = self.split(b.key)
+            fix lo2 = lo.join(b.lo, f)
+            return node(b.key, b.val, lo2, hi.join(b.hi, f))
+        }
+        var val: V? = none
+        var (lo, hi) = (b.lo, b.hi)
+        if a.key == b.key {
+            val = f(a.val, b.val)
+        } else {
+            fix (l, _, h) = o.split(a.key)
+            lo = l
+            hi = h
+        }
+        lo = a.lo.join(lo, f)
+        hi = a.hi.join(hi, f)
+        if val == none && lo.same_part(a.lo) && hi.same_part(a.hi) { return self }
+        node(a.key, val else a.val, lo, hi)
+    }
+}
+
+/// The same operations on a list with a slot for each name produce the same map.
+test "like a plain table" {
+    fix size = 60
+    var x = 1
+    var maps: [OwnMap<int>] = [OwnMap()]
+    var plain: [[int]] = [blank(size)]
+    loop step in 0..2_000 {
+        x = next(x)
+        fix at = pick(x, maps.len())
+        var m = maps[at]
+        var b = plain[at].clone()
+        x = next(x)
+        fix what = pick(x, 4)
+        if what < 2 {
+            loop _ in 0..1 + pick(x, 5) {
+                x = next(x)
+                fix k = pick(x, size)
+                m.insert(NodeId(n: k), step % 7)
+                b[k] = step % 7
+            }
+        } else if what == 2 {
+            x = next(x)
+            fix k = pick(x, size)
+            m.remove(NodeId(n: k))
+            b[k] = -1
+        } else {
+            x = next(x)
+            fix other = pick(x, maps.len())
+            m = m.join(maps[other], fc(p, q) { if q > p { q } else { none } })
+            loop k in 0..size { b[k] = b[k].max(plain[other][k]) }
+        }
+        assert_eq(as_list(m, size), b)
+        assert_eq(m.len(), b.filter(fc(v) { v >= 0 }).len())
+        loop i in 0..maps.len() {
+            assert_eq(m.all_same(maps[i], fc(p, q) { p == q }), b == plain[i])
+            assert_eq(as_list(maps[i], size), plain[i])
+        }
+        if maps.len() < 20 {
+            maps.push(m)
+            plain.push(own b)
+        } else {
+            maps[at] = m
+            plain[at] = own b
+        }
+    }
+}
+
+fc next(x: int): int { (x * 1_103_515_245 + 12_345) % 2_147_483_648 }
+
+/// The lowest bits of these numbers repeat after a short period.
+fc pick(x: int, n: int): int { x / 1024 % n }
+
+fc blank(n: int): [int] {
+    var out: [int] = []
+    loop _ in 0..n { out.push(-1) }
+    out
+}
+
+/// The value of each of the first `n` names, or -1; also checks that the names are in order.
+fc as_list(m: OwnMap<int>, n: int): [int] {
+    var out = blank(n)
+    var last = -1
+    loop (k, v) in m.pairs() {
+        assert(k.n > last)
+        last = k.n
+        out[k.n] = v
+    }
+    out
+}

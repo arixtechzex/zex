@@ -1,0 +1,499 @@
+// Programs as executables: `zex build`, and `zex run` on its result. Port of zex_cli's `native.rs`
+// without `test`, and of `report_build` in its `main.rs`.
+
+import std.env
+import std.text.{StrBuilder}
+
+import app.backend
+import app.backend.{Want}
+import app.build.{BuildCfg}
+import app.build_c
+import app.cache
+import app.cache.{Built, Test}
+import app.diag.{plain}
+import app.exe
+import app.front
+import app.front.{Target}
+import app.kept
+import app.loader.{LoadMode}
+import app.manifest.{Manifest, Placed}
+import app.options.{CCode, Options, Pages, Trouble}
+import app.outdir
+import app.paths
+import app.said
+import app.said.{Ended, MISSING}
+import app.span.{FileId}
+import app.sys
+import app.system
+import app.target
+import app.target.{Cc, Really}
+import app.times
+
+/// Builds a program of `t`, given its name and entry file, or finds that it is already built.
+/// `machine` selects another target.
+pub fc build(
+    t: Target,
+    name: str,
+    main: str,
+    mode: LoadMode,
+    cfg: BuildCfg,
+    machine: str?,
+): Built ! Ended {
+    fix wrong = weakening_c_flags()
+    if wrong != none {
+        said.fault("E0805", wrong, none)
+        fail Ended(code: 2)
+    }
+    fix lib_dirs = target.lib_dirs() else { fail no_lib(err.text, none) }
+    fix dir = front.target_dir(t.path)
+    var o = Options(
+        release: cfg.release,
+        target: machine,
+        target_dir: dir,
+        home: kept.home(),
+        name: name,
+        which: exe.which(main, dir),
+        cflags: env_words("ZEX_CFLAGS"),
+        libs: [],
+        c_code: [],
+        runs: Really(),
+    )
+    var read: [str] = []
+    var what = StrBuilder()
+    what.add(asked(mode, cfg))
+    loop d in lib_dirs { what.add(" {kept.quoted(d)}") }
+    what.add(" {main}")
+    fix package = t.package
+    if package != none {
+        read.push(paths.join(package.dir, "zex.toml"))
+        fix more = t.needs
+        if more != none { loop f in more.files { read.push(f) } }
+        if mode == LoadMode.Test {
+            // Tests can be in any file, so a new file is a change.
+            loop f in package.test_files() { what.add("\n{f}") }
+        } else if package.manifest.abort {
+            // A panicking test counts as failed, and the others continue.
+            o.cflags.push("-DZX_ABORT")
+        }
+        if package.manifest.ui != none {
+            // Only programs that use `std.ui.webview` are rejected because of this.
+            o.ui = Pages.Bad(code: "", message: "reading the pages of `[ui]` is")
+            what.add("\nui")
+        }
+        loop (d, m) in packages(t) {
+            o.c_code.push(CCode(sources: whole(d, m.c_sources), include: whole(d, m.c_include)))
+        }
+    }
+    // Where zex builds: `target/` only if nobody else can modify it, else `ZEX_HOME/cache`. This
+    // comes before reading anything there. A directory that does not exist yet is only created once
+    // there is something to build.
+    fix ready = outdir.prepare(mut o)
+    // A temporary cache is removed if the build produces no program. `Gone` in Rust.
+    fix reuse = ready else {
+        fix why = report_build(err)
+        exe.drop_temp(o)
+        fail why
+    }
+    build_in(t, main, mode, cfg, mut o, read, what.to_str(), reuse) else {
+        exe.drop_temp(o)
+        fail err
+    }
+}
+
+/// The files `all` of the package in `dir`, as full paths.
+fc whole(dir: str, all: [Placed]): [str] { all.map(fc(x) { paths.join(dir, x.text) }) }
+
+/// The build options as part of the cache key: everything that affects the program.
+fc asked(mode: LoadMode, c: BuildCfg): str {
+    fix m = match mode {
+        Run -> "run"
+        Check -> "check"
+        Test -> "test"
+    }
+    "{m} release={c.release} os={c.os else "-"} arch={c.arch else "-"} strict={c.strict} interp={c.interp}"
+}
+
+/// `build`, once the location of the cache is known.
+fc build_in(
+    t: Target,
+    main: str,
+    mode: LoadMode,
+    cfg: BuildCfg,
+    mut o: Options,
+    read: [str],
+    what: str,
+    reuse: bool,
+): Built ! Ended {
+    fix at = sys.clock()
+    fix key = cache.key(o, what, read)
+    fix found = if reuse && key != none { cache.load(o, key) } else { none }
+    times.say("build cache: key and look", at)
+    if found != none {
+        times.say("total, from the cache", times.start())
+        said.put_err(found.said)
+        return found
+    }
+    fix c = try front.compile(t, main, mode, cfg)
+    if mode == LoadMode.Test && c.program.tests.is_empty() {
+        return Built(exe: exe.in_place(o), id: "", said: c.said, tests: [])
+    }
+    // Includes the passes of a release build and the verifier's second run.
+    fix m = shared (try backend.whole(c.program, c.facts, Want.Build(release: o.release)))
+    var names = m.links.clone()
+    loop (_, p) in packages(t) { loop l in p.libs { names.push(l) } }
+    if !names.is_empty() {
+        // If there is no C compiler, the build itself reports it.
+        fix cc = a_compiler(o)
+        if cc != none {
+            o.libs = target.find_libs(names, cc, o.target) else { fail no_lib(err.text, o.target) }
+        }
+    }
+    fix files = try backend.c_of(c.program, m, o.release)
+    fix linked = build_c.build(files, o) else { fail report_build(err) }
+    var tests: [Test] = []
+    loop (i, x) in c.program.tests.enumerate() {
+        fix of_zir = m.tests.get(i) else { break }
+        tests.push(Test(
+            file: c.program.modules[x.module].path,
+            module: of_zir.module,
+            name: of_zir.name,
+            loc: of_zir.loc,
+        ))
+    }
+    fix made = Built(exe: exe.built(o), id: linked.id, said: c.said, tests: own tests)
+    // To trust an object later we need to know its headers.
+    fix heard = linked.heard
+    if key != none && heard != none {
+        fix at_save = sys.clock()
+        // A module has the same index as its file.
+        var own_files: [(str, bytes)] = []
+        loop (i, x) in c.program.modules.enumerate() {
+            if !x.is_lib {
+                own_files.push((x.path, c.program.sm.file(FileId(n: i)).text.to_bytes()))
+            }
+        }
+        loop f in linked.read { own_files.push(f) }
+        cache.save(o, key, own_files, heard, made)
+        times.say("build cache: save", at_save)
+    }
+    times.say("total", times.start())
+    made
+}
+
+fc a_compiler(o: Options): (shared Cc)? {
+    fix cc = target.cc_for(o.target, o.release) else { return none }
+    cc
+}
+
+/// Reports that a library was not found, or that `ZEX_LIB_DIRS` is invalid.
+fc no_lib(e: str, machine: str?): Ended {
+    fix help = "`ZEX_LIB_DIRS` lists more directories to look in, absolute and split as `PATH` is (zex explain E1102)"
+    fix install = if system.here(machine) { system.for_library(e) } else { none }
+    said.fault("E1102", e, system.with_help(install, help))
+    Ended(code: 2)
+}
+
+// ------------------------------------------------------ the flags of the user
+
+/// E0805: `ZEX_CFLAGS` may only contain flags from a short list, and `CC` names a single program
+/// without arguments, so that nothing passed to the C compiler can disable what the runtime and the
+/// generated code depend on (a `ZX_*` macro such as `ZX_ONE_THREAD`, the stack probes). Checked
+/// before the cache, so no build slips through. No variable passes flags to the linker:
+/// `ZEX_LDFLAGS` from older versions is rejected, not silently ignored. `CC` itself is the user's
+/// choice of compiler and is trusted like a toolchain.
+fc weakening_c_flags(): str? {
+    fix cc = env.get("CC") else ""
+    if cc.chars().any(fc(c) { c.is_whitespace() }) {
+        return "`CC` is `{cc}`: it names one program, with no arguments (zex explain E0805)"
+    }
+    if (env.get("ZEX_LDFLAGS") else "") != "" {
+        return "`ZEX_LDFLAGS` is not read any more: name the library in `[link] libs` of `zex.toml`, and its directory in `ZEX_LIB_DIRS` (zex explain E0805)"
+    }
+    loop w in env_words("ZEX_CFLAGS") {
+        if allowed(w) { continue }
+        fix why = if w == "-flto" || w.starts_with("-flto=") {
+            "link-time optimisation is refused until zex can check that a program built with it still probes its stack"
+        } else if w.starts_with("-l") || w.starts_with("-L") {
+            "name the library in `[link] libs` of `zex.toml`, and its directory in `ZEX_LIB_DIRS`"
+        } else {
+            "this flag is not allowed yet; tell the project if you need it"
+        }
+        return "`ZEX_CFLAGS` has `{w}`: {why} (zex explain E0805)"
+    }
+    none
+}
+
+const EXACT: [str; 26] = [
+    "-O0",
+    "-O1",
+    "-O2",
+    "-O3",
+    "-Os",
+    "-Oz",
+    "-Og",
+    "-g",
+    "-g0",
+    "-g1",
+    "-g2",
+    "-g3",
+    "-ggdb",
+    "-ggdb0",
+    "-ggdb1",
+    "-ggdb2",
+    "-ggdb3",
+    "-gdwarf-2",
+    "-gdwarf-3",
+    "-gdwarf-4",
+    "-gdwarf-5",
+    "-gline-tables-only",
+    "-gz",
+    "-fno-omit-frame-pointer",
+    "-fPIC",
+    "-fPIE",
+]
+/// Others take away the stack or its probes (`safe-stack`, `shadow-call-stack`) or change how calls
+/// work (`cfi`).
+const SANITIZERS: [str; 4] = ["address", "undefined", "leak", "thread"]
+
+/// Whether `ZEX_CFLAGS` may contain the word `w` (spec §39.2). Every form is matched completely,
+/// never as a prefix: an unknown option may take the next word as its value, and that would be one
+/// of zex's own flags (`-gen-cdb-fragment-path`). Only flags that don't change what the C code
+/// means: no `-D`, `-U`, `-I`, `-Ofast`, `-ffast-math`, `-mllvm`, `-mstack-probe-size=`, and no
+/// sanitizer other than `address`, `undefined`, `leak`, `thread`. No linker flags: no `-L`, `-l`,
+/// `-Wl,`. No `-flto` either: the probe check compiles with `-S`, which with LTO outputs bitcode
+/// and not the code produced at link time.
+fc allowed(w: str): bool {
+    if EXACT.contains(w) || w == "-pie" { return true }
+    fix sanitize = after(w, "-fsanitize=")
+    if sanitize != none { return sanitize.split(",").all(fc(s) { SANITIZERS.contains(s) }) }
+    loop p in ["-march=", "-mcpu=", "-mtune="] {
+        fix cpu = after(w, p)
+        if cpu != none { return is_name(cpu) }
+    }
+    // A warning: lowercase letters, digits, `=`, `+`, `-`. No comma, which excludes `-Wl,`, `-Wa,`,
+    // `-Wp,`; nor those without their comma, which aren't warnings. Not `-Wframe-larger-than=`,
+    // because the probe check uses large frames. That check also catches names the C compiler
+    // doesn't know (`Trouble.Flag`).
+    fix v = after(w, "-W") else { return false }
+    if v == "" { return false }
+    var name = ""
+    loop p in v.split("=") {
+        if p != "error" {
+            name = p
+            break
+        }
+    }
+    if ["l", "a", "p", "frame-larger-than"].contains(name) { return false }
+    v
+        .chars()
+        .all(fc(c) {
+            (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '=' || c == '+' || c == '-'
+        })
+}
+
+/// `strip_prefix`
+fc after(s: str, head: str): str? {
+    if s.starts_with(head) { s.slice(head.len(), s.len()) } else { none }
+}
+
+/// `[A-Za-z0-9_+.-]+`: the value of `-march=`, `-mcpu=`, `-mtune=`.
+fc is_name(v: str): bool {
+    v != "" &&
+        v
+            .chars()
+            .all(fc(c) {
+                (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                    "_+.-".contains("{c}")
+            })
+}
+
+/// The words of an environment variable with C compiler flags. Uses `split_whitespace` in Rust.
+fc env_words(name: str): [str] {
+    var out: [str] = []
+    var word = StrBuilder()
+    loop c in (env.get(name) else "").chars() {
+        if !c.is_whitespace() {
+            word.add_char(c)
+            continue
+        }
+        fix w = word.to_str()
+        if w != "" { out.push(w) }
+        word = StrBuilder()
+    }
+    fix w = word.to_str()
+    if w != "" { out.push(w) }
+    out
+}
+
+// ---------------------------------------------------------------- the places
+
+/// The directory and manifest of each package in the build; here only its own.
+fc packages(t: Target): [(str, shared Manifest)] {
+    fix p = t.package
+    if p == none { return [] }
+    var all = [(p.dir, p.manifest)]
+    fix more = t.needs
+    if more != none {
+        loop n in more.graph.packages { if !n.is_root { all.push((n.dir, n.manifest)) } }
+    }
+    all
+}
+
+// ----------------------------------------------------------------- `zex run`
+
+/// `zex run`: builds the program, then becomes it.
+pub fc run(t: Target, name: str, main: str, cfg: BuildCfg, args: [str]): int {
+    var b = build(t, name, main, LoadMode.Run, cfg, none) else { return err.code }
+    b.exe.run(args)
+}
+
+// ------------------------------------------------------- what a build refuses
+
+/// Explains why there is no program.
+pub fc report_build(e: Trouble): Ended {
+    match e {
+        // One item per line.
+        Unsupported(what) -> {
+            loop l in what.lines() { eprint("error: {l}") }
+            eprint("error: the native backend cannot build this program yet")
+        }
+        Env(what) -> {
+            eprint("error: {what}")
+            if what.starts_with(target.NO_CC) {
+                fix how = if kept.on_macos() {
+                    "run `xcode-select --install`"
+                } else {
+                    "install the package `clang` or `gcc`"
+                }
+                eprint("  = help: {how}; `zex run --interp` needs no C compiler")
+            }
+        }
+        NoProbes(why) -> {
+            eprint("error[E1101]: the C compiler cannot guard the stack: {why}")
+            eprint("  = help: use a gcc or clang that takes the flag, or set CC to one; `zex doctor` shows what was found")
+        }
+        Flag(flag, why) -> said.fault("E0805", "`ZEX_CFLAGS` has `{flag}`: {why}", none)
+        // This version does not read pages.
+        Ui(code, what) if code == "" -> return said.not_here(what)
+        Ui(code, what) -> eprint("error[{code}]: {what}")
+        Refused(code, what, help) -> said.fault(if code == "" { none } else { code }, what, help)
+        UserC(file, output) -> {
+            said.put_err(plain(output))
+            eprint("error: the C compiler refused {said.name(file)}, which `zex.toml` names")
+        }
+        Link(output) -> {
+            said.put_err(plain(output))
+            eprint("error: the program cannot be linked: see above what is missing")
+            eprint("  = help: a function of an `extern` block comes from a C file that `zex.toml` names, or from a library named in `[link] libs` or with `@link(\"...\")`")
+        }
+        Internal(file, output) -> {
+            said.put_err(plain(output))
+            eprint("internal error: the C compiler refused {said.name(file)}; this is a bug in zex")
+        }
+    }
+    Ended(code: 2)
+}
+
+test "allowed flags" {
+    loop w in [
+        "-O0",
+        "-O1",
+        "-O2",
+        "-O3",
+        "-Os",
+        "-Oz",
+        "-Og",
+        "-g",
+        "-g0",
+        "-g1",
+        "-g2",
+        "-g3",
+        "-ggdb",
+        "-ggdb0",
+        "-ggdb3",
+        "-gdwarf-2",
+        "-gdwarf-5",
+        "-gline-tables-only",
+        "-gz",
+        "-fsanitize=address",
+        "-fsanitize=undefined",
+        "-fsanitize=leak",
+        "-fsanitize=thread",
+        "-fsanitize=address,undefined",
+        "-march=native",
+        "-march=armv8.2-a+crypto",
+        "-mcpu=apple-m1",
+        "-mtune=generic",
+        "-fno-omit-frame-pointer",
+        "-fPIC",
+        "-fPIE",
+        "-pie",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused",
+        "-Werror=format",
+        "-Wc++-compat",
+    ] {
+        assert(allowed(w))
+    }
+    loop w in [
+        "-fsanitize=safe-stack",
+        "-fsanitize=undefined,shadow-call-stack",
+        "-fsanitize=",
+        "-fsanitize-recover=all",
+        "-mstack-probe-size=1073741824",
+        "-mno-red-zone",
+        "-march",
+        "-march=",
+        "-march=a,b",
+        "-mcpu=x/y",
+        "-mtune=@t",
+        "-Ofast",
+        "-O",
+        "-O4",
+        "-DX",
+        "-Ix",
+        "-UX",
+        "-mllvm",
+        "-gen-cdb-fragment-path",
+        "-gen-reproducer=always",
+        "-gcc-toolchain=/x",
+        "-gsplit-dwarf",
+        "-gdwarf",
+        "-gdwarf-6",
+        "-g4",
+        "-gz=zlib",
+        "-gmodules",
+        "-flto",
+        "-flto=thin",
+        "-flto=full",
+        "-flto=auto",
+        "-flto=8",
+        "-flto=",
+        "-flto=thinish",
+        "-flto-jobs=4",
+        "-flto=4x",
+        "-W",
+        "-Wl,-rpath,/x",
+        "-Wa,-q",
+        "-Wp,-DX",
+        "-WError",
+        "-Wa b",
+        "-Wl",
+        "-Wa",
+        "-Wp",
+        "-Wl=x",
+        "-Wframe-larger-than=1",
+        "-Wframe-larger-than=1000000000",
+        "-Werror=frame-larger-than=1",
+        "-Lx",
+        "-L/opt/x/lib",
+        "-lm",
+        "-ld_classic",
+        "-lazy_framework",
+        "-Wl,-rpath,@rpath",
+    ] {
+        assert(!allowed(w))
+    }
+}

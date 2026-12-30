@@ -1,0 +1,111 @@
+// std.ratelimit: `Table` against one bucket per key, counted by hand a nanosecond at a
+// time, for EVERY sequence of up to 6 calls on 3 keys with room for 2. (Of sequences that
+// differ only in the names of the keys, one is run.) The rate is 2 in 3 ns, at most 2 at
+// once, so that a nanosecond brings two thirds of a token. What must hold:
+//
+// - a key never gets more than its own bucket has, whatever the others do;
+// - while no more than two keys come, the verdict is that of its own bucket in every field;
+// - a key refused although its own bucket has enough is counted in `refused_full`, and
+//   that only happens when three keys came.
+import std.ratelimit
+import std.ratelimit.{Limits, Rate, Table}
+
+/// In units: a token has 3, and a nanosecond brings 2.
+const FULL: int = 6
+const TOKEN: int = 3
+/// Costs 1 and 2 and `forget` for each key, a cost of 0 for the last, and the time.
+const CALLS: int = 12
+const KEYS: [str] = ["a", "b", "c"]
+
+/// The nanoseconds until `units` have come.
+fc wait(units: int): int {
+    var n = 0
+    loop 2 * n < units { n += 1 }
+    n
+}
+
+fc play(r: Rate, ops: [int]): str {
+    var t = ratelimit.table(r, Limits(keys: 2))
+    var now = 0
+    // Missing units per key.
+    var gone = [0, 0, 0]
+    var three = false
+    loop op in ops {
+        if op == 9 || (op < 9 && op / 3 == 2) { three = true }
+    }
+    loop op in ops {
+        if op >= 10 {
+            loop _ in 0..op - 9 {
+                now += 1
+                loop k in 0..3 { gone[k] = (gone[k] - 2).max(0) }
+            }
+            continue
+        }
+        fix k = if op == 9 { 2 } else { op / 3 }
+        if op < 9 && op % 3 == 2 {
+            t.forget(KEYS[k], 1ns * now)
+            gone[k] = 0
+            continue
+        }
+        fix cost = if op == 9 { 0 } else { op % 3 + 1 }
+        fix before = t.refused_full()
+        fix v = t.take(KEYS[k], 1ns * now, cost)
+        fix may = gone[k] + cost * TOKEN <= FULL
+        if v.ok && !may { return "more than its rate" }
+        if !v.ok && may && t.refused_full() != before + 1 { return "refused and not counted" }
+        if v.ok { gone[k] += cost * TOKEN }
+        if !three {
+            if v.ok != may { return "refused with room for all" }
+            if v.remaining != (FULL - gone[k]) / TOKEN { return "remaining {v.remaining}" }
+            if v.reset_after != 1ns * wait(gone[k]) { return "reset_after {v.reset_after}" }
+            fix after = v.retry_after else -1ns
+            fix again = if v.ok { 0 } else { wait(gone[k] + cost * TOKEN - FULL) }
+            if after != 1ns * again { return "retry_after {after}" }
+            if t.refused_full() != 0 { return "counted with room for all" }
+        } else if v.remaining > (FULL - gone[k]) / TOKEN {
+            return "remaining {v.remaining}"
+        }
+    }
+    if t.len() > 2 { return "{t.len()} keys" }
+    ""
+}
+
+fc in_order(ops: [int]): bool {
+    var most = 0
+    loop op in ops {
+        if op >= 10 { continue }
+        fix k = if op == 9 { 2 } else { op / 3 }
+        if k > most { return false }
+        if k == most { most += 1 }
+    }
+    true
+}
+
+fc main() {
+    fix r = ratelimit.rate(2, 3ns) else panic(err.message())
+    var red = 0
+    loop n in 1..=6 {
+        var ops: [int] = []
+        loop _ in 0..n { ops.push(0) }
+        var played = 0
+        loop {
+            if in_order(ops) {
+                played += 1
+                fix wrong = play(r, ops)
+                if wrong != "" {
+                    red += 1
+                    if red <= 5 { print("{ops}: {wrong}") }
+                }
+            }
+            var i = n - 1
+            loop i >= 0 && ops[i] == CALLS - 1 {
+                ops[i] = 0
+                i -= 1
+            }
+            if i < 0 { break }
+            ops[i] += 1
+        }
+        print("{n} calls: {played} sequences")
+    }
+    print("{red} wrong")
+}

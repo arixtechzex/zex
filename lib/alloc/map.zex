@@ -1,0 +1,668 @@
+// `Map<K, V>` and `Set<T>` (spec §14, §37.4).
+//
+// The entries sit in one block, in insertion order. Behind them is
+// the index, an open-addressing table whose cells hold 0 or the
+// number of an entry plus 1.
+//
+// Invariant: the nonzero cells are exactly those of the live entries, one each,
+// and there is no zero between the first cell for an entry's hash and its own
+// cell. So removing an entry clears its cell at once and moves later ones up. The
+// length of a search depends only on how many entries there are now, at most
+// three for every four cells, not on what was there before. With tombstones, a
+// key that is added and removed over and over leaves a trail of them, and every
+// round takes longer than the last.
+//
+// In the block, a removed entry stays until the block is full and gets rebuilt:
+// twice as big if more than three quarters of it would be live with the new entry
+// (for a room of 6: if all would be), otherwise at the same size. So a map has room
+// for 6, or for at most 8/3 of the most entries it ever held or was asked to hold at
+// one time, and a rebuild frees at least a quarter of the block, which makes its
+// cost a constant share per new entry.
+//
+// Removed entries next to each other form a run. Invariant: `hash` of the first
+// and of the last entry of a run holds the length of the run, and the top bit
+// of `hash` is set for live entries and only for those. Iteration can then skip
+// a run in one step, however long it is; taking out the oldest entry again and
+// again, as a queue does, doesn't get slower with what was removed before.
+// Iteration always starts at 0 or right behind a live entry, so never in the
+// middle of a run (`next_entry`).
+//
+// The block never shrinks. `clear` wipes the whole index, `rehome`
+// copies the whole block, and `clone` allocates only the room it needs.
+// A map in a region (`in`) leaves its old block behind at every
+// rebuild, even one of the same size.
+//
+// In a `@no_overflow` function here, every number is that of an entry or a cell. There
+// are at most `MAX_ROOM` entries: `make_room`, which takes numbers from the program,
+// such as a capacity, makes sure of that.
+
+import alloc.block
+import alloc.block.{OutOfMemory, Record, Rooted}
+import alloc.text
+import core.ptr
+import core.value
+import std.hash.{Hasher}
+import std.mem
+
+type Entry<K, V> {
+    /// The top bit is set for live entries. Otherwise the entry
+    /// was removed; see above.
+    hash: u64
+    key: K
+    value: V
+}
+
+@lang("Map")
+type Map<K: Hash, V>: Drop {
+    /// Never null.
+    entries: *Entry<K, V>
+    /// Live entries.
+    count: int
+    /// Entries in the block, removed ones included.
+    used: u32
+    /// 1 if no outsider can choose the keys, so the fast
+    /// hash is good enough.
+    trusted: u32
+    /// How many entries fit in the block: three quarters of the index's cells.
+    room: int
+
+    @lang("map.len") pub fc len(self): int { self.count }
+    @lang("map.is_empty") pub fc is_empty(self): bool { self.count == 0 }
+
+    fc at(self, i: int): *Entry<K, V> { self.entries.offset(i.to_isize()) }
+    fc index(self): *u32 { self.at(self.room).cast<u32>() }
+
+    /// The number of the entry with this key, or -1. Looking up a key and then assigning
+    /// its value takes a single search (`@pure`).
+    @pure
+    @no_overflow
+    fc lookup(self, hash: u64, key: K): int {
+        if self.count == 0 { return -1 }
+        fix mask = (cells(self.room) - 1).to_u64()
+        fix index = self.index()
+        var c = hash & mask
+        // SAFETY: `c` is a cell of the index, which always has free ones; a cell
+        // that isn't free names an entry
+        unsafe {
+            loop {
+                fix n = index.offset(c.to_isize()).read()
+                if n == 0 { return -1 }
+                fix e = self.at(n.to_int() - 1)
+                if e.deref().hash == hash && value.eq(e.deref().key, key) {
+                    return n.to_int() - 1
+                }
+                c = (c + 1) & mask
+            }
+        }
+    }
+
+    /// Hashes the key and looks it up. Every lookup by key goes through here, so the C
+    /// compiler always sees the same two calls.
+    fc search(self, key: K): int { self.lookup(self.hash_key(key), key) }
+
+    /// The number of the entry here that has the same key as
+    /// `e`, an entry of `from`.
+    unsafe fc lookup_like(self, from: {K: V}, e: *Entry<K, V>): int {
+        if from.trusted != self.trusted { return self.search(e.deref().key) }
+        self.lookup(e.deref().hash, e.deref().key)
+    }
+
+    fc hash_key(self, key: K): u64 { hash_of(self.trusted, key) }
+    fc end(self): int { self.used.to_int() }
+
+    /// The address of the value for `key`; null if there is none.
+    @lang("map.find")
+    fc find(self, key: K): *V {
+        fix i = self.search(key)
+        if i < 0 { return ptr.null<V>() }
+        self.val(i)
+    }
+
+    @lang("map.contains")
+    pub fc contains(self, key: K): bool {
+        self.count != 0 && self.search(key) >= 0
+    }
+
+    @lang("map.get")
+    pub fc get(self, key: K): V? {
+        fix p = self.find(key)
+        if p.is_null() { return none }
+        // SAFETY: the value is in the map
+        unsafe { value.copy<V>(p.deref()) }
+    }
+
+    /// The first live entry from number `i` on, or -1. `i` is 0 or
+    /// right behind a live entry.
+    @lang("map.seek")
+    fc seek(self, i: int): int {
+        // SAFETY: the entries below `used` have a hash
+        unsafe { next_entry(self.entries, i, self.end()) }
+    }
+
+    @lang("map.key")
+    fc key(self, i: int): *K {
+        // SAFETY: only takes an address
+        unsafe { ptr.of(mut self.at(i).deref().key) }
+    }
+
+    @lang("map.val")
+    fc val(self, i: int): *V {
+        // SAFETY: only takes an address
+        unsafe { ptr.of(mut self.at(i).deref().value) }
+    }
+
+    /// Adds an entry for a key that isn't in the map yet. There must be room.
+    @no_overflow
+    fc add(mut self, hash: u64, own key: K, own v: V) {
+        fix i = self.end()
+        // SAFETY: entry `used` is free
+        unsafe {
+            place(self.index(), cells(self.room), hash, i)
+            ptr.of(mut self.at(i).deref().hash).write(hash)
+            self.key(i).write(own key)
+            self.val(i).write(own v)
+        }
+        self.used += 1
+        self.count += 1
+    }
+
+    /// An empty map that allocates from `a`, now and later (§21.2).
+    pub fc in<A: Rooted>(a: A): {K: V} {
+        // SAFETY: the record lives as long as `a`
+        fix p = unsafe { block.empty_in<Entry<K, V>>(a.record()) }
+        Map(entries: p, count: 0, used: 0, trusted: 0, room: 0)
+    }
+
+    /// An empty map with a hash that is several times as fast. Only for keys
+    /// that nobody outside the program can choose: anyone who can is able to
+    /// make it arbitrarily slow (§37.4).
+    pub fc trusted_keys(): {K: V} {
+        var m: {K: V} = {}
+        m.trusted = 1
+        m
+    }
+
+    /// The variants that report running out of memory (§21.4).
+    pub fc try_with_capacity(n: int): {K: V} ! OutOfMemory {
+        var m: {K: V} = {}
+        try m.try_reserve(n)
+        m
+    }
+
+    pub fc try_reserve(mut self, more: int) ! OutOfMemory {
+        if !self.make_room(more) { fail OutOfMemory() }
+    }
+
+    /// `m[key] = v`
+    pub fc try_set(mut self, own key: K, own v: V) ! OutOfMemory {
+        try self.try_reserve(1)
+        self.insert(own key, own v)
+    }
+
+    fc rehome(mut self, to: *Record) {
+        var i = self.seek(0)
+        loop i >= 0 {
+            // SAFETY: entry `i` is live
+            unsafe {
+                value.rehome(self.key(i), to)
+                value.rehome(self.val(i), to)
+            }
+            i = self.seek(i + 1)
+        }
+        // SAFETY: the table and its index are both in the block
+        unsafe {
+            fix size = if self.room == 0 { 0.to_usize() } else { table_bytes<K, V>(self.room) }
+            fix align = mem.align_of<Entry<K, V>>()
+            fix p = block.move_block(self.entries.cast<u8>(), size, align, to)
+            self.entries = p.cast<Entry<K, V>>()
+        }
+    }
+
+    fc reserve(mut self, more: int) {
+        if !self.make_room(more) { block.no_memory() }
+    }
+
+    /// Makes room for `more` additional entries; false if there was no memory.
+    fc make_room(mut self, more: int): bool {
+        if more > MAX_ROOM { return false }
+        if self.end() + more <= self.room { return true }
+        var room = self.room.max(6)
+        loop self.count + more > room - room / 4 {
+            if room > MAX_ROOM / 2 { return false }
+            room *= 2
+        }
+        // SAFETY: `entries` is a block or the address of an empty map
+        fix p = unsafe { new_table(self.entries, room) }
+        if p.is_null() { return false }
+        // SAFETY: the new block has room for every entry, and the
+        // old one is no longer used
+        unsafe {
+            fix index = p.offset(room.to_isize()).cast<u32>()
+            fix n = cells(room)
+            var to = 0
+            var i = self.seek(0)
+            loop i >= 0 {
+                fix e = self.at(i)
+                mem.copy(p.offset(to.to_isize()), e, 1)
+                place(index, n, e.deref().hash, to)
+                to += 1
+                i = self.seek(i + 1)
+            }
+            block.free_block(self.entries)
+        }
+        self.entries = p
+        self.used = self.count.to_u32()
+        self.room = room
+        true
+    }
+
+    @lang("map.insert")
+    fc insert(mut self, own key: K, own v: V) {
+        fix hash = self.hash_key(key)
+        fix i = self.lookup(hash, key)
+        if i >= 0 {
+            self.change(i, own v)
+            return
+        }
+        if self.end() == self.room { self.reserve(1) }
+        self.add(hash, own key, own v)
+    }
+
+    /// The same with a key the caller keeps.
+    @lang("map.put")
+    fc put(mut self, key: K, own v: V) {
+        fix i = self.search(key)
+        if i >= 0 {
+            self.change(i, own v)
+            return
+        }
+        if self.end() == self.room { self.reserve(1) }
+        self.add(self.hash_key(key), value.copy(key), own v)
+    }
+
+    /// Replaces the value of entry `i`.
+    fc change(mut self, i: int, own v: V) {
+        // SAFETY: the new value takes the place of the old
+        // one, which is dropped here
+        unsafe {
+            fix p = self.val(i)
+            fix old = p.read()
+            p.write(own v)
+            mem.drop(own old)
+        }
+    }
+
+    /// Removes entry `i` and returns its key and value.
+    @no_overflow
+    unsafe fc take(mut self, i: int): (K, V) {
+        fix e = self.at(i)
+        unplace(self.entries, self.index(), cells(self.room), e.deref().hash, i)
+        bury(self.entries, i, self.end())
+        self.count -= 1
+        (self.key(i).read(), self.val(i).read())
+    }
+
+    @lang("map.remove")
+    pub fc remove(mut self, key: K): V? {
+        fix i = self.search(key)
+        if i < 0 { return none }
+        // SAFETY: the entry is live
+        fix (_, v) = unsafe { self.take(i) }
+        v
+    }
+
+    @lang("map.clear")
+    @no_overflow
+    pub fc clear(mut self) {
+        fix n = self.end()
+        // Without live entries every cell is 0 already.
+        fix cells_too = self.count > 0
+        self.used = 0
+        self.count = 0
+        // SAFETY: the entries no longer belong to the map
+        unsafe {
+            if cells_too { mem.set(self.index(), 0, cells(self.room).to_usize()) }
+            destroy_entries(self.entries, n)
+        }
+    }
+
+    @lang("map.clone")
+    @no_overflow
+    pub fc clone(self): {K: V} {
+        var m: {K: V} = {}
+        m.trusted = self.trusted
+        m.reserve(self.count)
+        var i = self.seek(0)
+        loop i >= 0 {
+            // SAFETY: entry `i` is live
+            unsafe {
+                fix e = self.at(i)
+                m.add(e.deref().hash, value.copy(e.deref().key), value.copy(e.deref().value))
+            }
+            i = self.seek(i + 1)
+        }
+        m
+    }
+
+    @lang("map.eq")
+    @no_overflow
+    pub fc eq(self, other: {K: V}): bool {
+        if self.count != other.count { return false }
+        var i = self.seek(0)
+        loop i >= 0 {
+            // SAFETY: entry `i` is live, and so is `j` when found
+            unsafe {
+                fix e = self.at(i)
+                fix j = other.lookup_like(self, e)
+                if j < 0 || !value.eq(e.deref().value, other.val(j).deref()) { return false }
+            }
+            i = self.seek(i + 1)
+        }
+        true
+    }
+
+    @lang("map.to_str")
+    pub fc to_str(self): str {
+        var out = text.new_text(0)
+        out.add("\{")
+        var i = self.seek(0)
+        loop i >= 0 {
+            if out.len() > 1 { out.add(", ") }
+            // SAFETY: entry `i` is live
+            unsafe {
+                out.add(value.show(self.key(i).deref()))
+                out.add(": ")
+                out.add(value.show(self.val(i).deref()))
+            }
+            i = self.seek(i + 1)
+        }
+        out.add("}")
+        out.finish()
+    }
+
+    fc drop(mut self) {
+        // SAFETY: the map owns the entries and the block
+        unsafe {
+            defer { block.free_block(self.entries) }
+            destroy_entries(self.entries, self.end())
+        }
+    }
+}
+
+/// Entry numbers have 32 bits.
+const MAX_ROOM: int = 0x6000_0000
+
+@no_overflow
+fc cells(room: int): int { room / 3 * 4 }
+
+@pure
+fc hash_of<K>(trusted: u32, key: K): u64 {
+    var h = if trusted != 0 { Hasher.trusted() } else { Hasher.new() }
+    value.feed(key, mut h)
+    h.finish() | 0x8000_0000_0000_0000
+}
+
+fc table_bytes<K, V>(room: int): usize {
+    room.to_usize() * mem.size_of<Entry<K, V>>() + cells(room).to_usize() * 4
+}
+
+/// A block for `room` entries with an empty index, from the allocator that `old` came
+/// from; null when memory has run out.
+unsafe fc new_table<K, V>(old: *Entry<K, V>, room: int): *Entry<K, V> {
+    fix align = mem.align_of<Entry<K, V>>()
+    fix p = block.new_like(old.cast<u8>(), table_bytes<K, V>(room), align).cast<Entry<K, V>>()
+    if p.is_null() { return p }
+    mem.set(p.offset(room.to_isize()).cast<u32>(), 0, cells(room).to_usize())
+    p
+}
+
+/// Writes entry `i` to the first free cell for its hash.
+@no_overflow
+unsafe fc place(index: *u32, cells: int, hash: u64, i: int) {
+    fix mask = (cells - 1).to_u64()
+    var c = hash & mask
+    loop index.offset(c.to_isize()).read() != 0 { c = (c + 1) & mask }
+    index.offset(c.to_isize()).write((i + 1).to_u32())
+}
+
+/// Removes entry `i`, which must be there under this hash, from the index. A later
+/// entry whose search would now stop at the free cell moves into it, and so on up to
+/// the next free cell; a quarter of them are.
+@no_overflow
+unsafe fc unplace<K, V>(p: *Entry<K, V>, index: *u32, cells: int, hash: u64, i: int) {
+    fix size = cells.to_u64()
+    fix mask = size - 1
+    fix own_cell = (i + 1).to_u32()
+    var free = hash & mask
+    loop index.offset(free.to_isize()).read() != own_cell { free = (free + 1) & mask }
+    var c = free
+    loop {
+        c = (c + 1) & mask
+        fix n = index.offset(c.to_isize()).read()
+        if n == 0 { break }
+        fix home = p.offset((n.to_int() - 1).to_isize()).deref().hash & mask
+        // At least as far from its first cell as from the free one.
+        if ((c + size - home) & mask) >= ((c + size - free) & mask) {
+            index.offset(free.to_isize()).write(n)
+            free = c
+        }
+    }
+    index.offset(free.to_isize()).write(0)
+}
+
+/// Whether an entry with this `hash` is live.
+@pure
+fc is_there(hash: u64): bool { hash >= 0x8000_0000_0000_0000 }
+
+/// Marks entry `i` as removed and joins it with the runs right
+/// before and behind it into one.
+@no_overflow
+unsafe fc bury<K, V>(p: *Entry<K, V>, i: int, used: int) {
+    var from = i
+    var to = i + 1
+    if from > 0 {
+        fix h = p.offset((i - 1).to_isize()).deref().hash
+        if !is_there(h) { from = i - h.to_int() }
+    }
+    if to < used {
+        fix h = p.offset(to.to_isize()).deref().hash
+        if !is_there(h) { to += h.to_int() }
+    }
+    fix n = (to - from).to_u64()
+    p.offset(i.to_isize()).deref().hash = n
+    p.offset(from.to_isize()).deref().hash = n
+    p.offset((to - 1).to_isize()).deref().hash = n
+}
+
+/// The first live entry from number `from` on, or -1. `from` is 0 or right
+/// behind a live entry, so if it is in a run it starts that run, and behind a
+/// run comes a live entry or the end.
+@no_overflow
+unsafe fc next_entry<K, V>(p: *Entry<K, V>, from: int, used: int): int {
+    if from >= used { return -1 }
+    fix h = p.offset(from.to_isize()).deref().hash
+    if is_there(h) { return from }
+    fix to = from + h.to_int()
+    if to < used { to } else { -1 }
+}
+
+/// Drops the keys and values among `n` entries, which don't start in the middle of a
+/// run. If one of them panics, the rest are still dropped.
+@no_overflow
+unsafe fc destroy_entries<K, V>(p: *Entry<K, V>, n: int) {
+    if !value.needs_drop<K>() && !value.needs_drop<V>() { return }
+    var i = 0
+    defer {
+        if i < n { destroy_entries(p.offset(i.to_isize()), n - i) }
+    }
+    loop i < n {
+        fix e = p.offset(i.to_isize())
+        fix h = e.deref().hash
+        if is_there(h) {
+            i += 1
+            value.destroy(e)
+        } else {
+            i += h.to_int()
+        }
+    }
+}
+
+/// A map being consumed: `loop (k, v) in own m` (§18.3).
+type MapDrain<K: Hash, V>: Drop {
+    entries: *Entry<K, V>
+    /// The next entry, or -1.
+    at: int
+    used: int
+    room: int
+
+    @lang("map.drain_more") fc more(self): bool { self.at >= 0 }
+
+    /// The next entry; only if `more`.
+    @lang("map.drain_next")
+    @no_overflow
+    fc next(mut self): (K, V) {
+        // SAFETY: each entry is moved out once
+        unsafe {
+            fix e = self.entries.offset(self.at.to_isize())
+            self.at = next_entry(self.entries, self.at + 1, self.used)
+            (ptr.of(mut e.deref().key).read(), ptr.of(mut e.deref().value).read())
+        }
+    }
+
+    fc drop(mut self) {
+        // SAFETY: whatever wasn't moved out is still there
+        unsafe {
+            defer { block.free_block(self.entries) }
+            if self.at >= 0 {
+                destroy_entries(self.entries.offset(self.at.to_isize()), self.used - self.at)
+            }
+        }
+    }
+}
+
+/// For `lib/`: removes an entry and returns it with the key stored in the map.
+pub fc take_entry<K: Hash, V>(mut m: {K: V}, key: K): (K, V)? {
+    fix i = m.search(key)
+    if i < 0 { return none }
+    // SAFETY: the entry is live
+    unsafe { m.take(i) }
+}
+
+@lang("map.drain")
+fc drain<K: Hash, V>(mut m: {K: V}): MapDrain<K, V> {
+    fix d = MapDrain<K, V>(entries: m.entries, at: m.seek(0), used: m.end(), room: m.room)
+    fix none_left: {K: V} = {}
+    m.entries = none_left.entries
+    m.count = 0
+    m.used = 0
+    m.room = 0
+    d
+}
+
+/// What a set stores instead of values.
+type Nothing {}
+
+@lang("Set")
+type Set<T: Hash> {
+    map: {T: Nothing}
+
+    /// An empty set that allocates from `a`, now and later (§21.2).
+    pub fc in<A: Rooted>(a: A): Set<T> { Set<T>(map: Map<T, Nothing>.in(a)) }
+
+    /// `Map.trusted_keys` for a set.
+    pub fc trusted_keys(): Set<T> { Set<T>(map: Map<T, Nothing>.trusted_keys()) }
+
+    /// The variants that report running out of memory (§21.4).
+    pub fc try_with_capacity(n: int): Set<T> ! OutOfMemory {
+        Set<T>(map: try Map<T, Nothing>.try_with_capacity(n))
+    }
+
+    pub fc try_reserve(mut self, more: int) ! OutOfMemory { self.map.try_reserve(more) }
+
+    pub fc try_add(mut self, own v: T) ! OutOfMemory {
+        try self.map.try_reserve(1)
+        self.add(own v)
+    }
+
+    fc rehome(mut self, to: *Record) { self.map.rehome(to) }
+
+    @lang("set.len") pub fc len(self): int { self.map.count }
+    @lang("set.is_empty") pub fc is_empty(self): bool { self.map.count == 0 }
+    @lang("set.contains") pub fc contains(self, v: T): bool { self.map.contains(v) }
+
+    @lang("set.add")
+    pub fc add(mut self, own v: T) {
+        fix hash = self.map.hash_key(v)
+        if self.map.lookup(hash, v) >= 0 { return }
+        if self.map.end() == self.map.room { self.map.reserve(1) }
+        self.map.add(hash, own v, Nothing())
+    }
+
+    @lang("set.remove")
+    pub fc remove(mut self, v: T): bool {
+        fix i = self.map.search(v)
+        if i < 0 { return false }
+        // SAFETY: the entry is live
+        fix _ = unsafe { self.map.take(i) }
+        true
+    }
+
+    @lang("set.clear") pub fc clear(mut self) { self.map.clear() }
+
+    @lang("set.clone")
+    pub fc clone(self): Set<T> {
+        Set<T>(map: self.map.clone())
+    }
+
+    @lang("set.eq")
+    @no_overflow
+    pub fc eq(self, other: Set<T>): bool {
+        if self.map.count != other.map.count { return false }
+        var i = self.seek(0)
+        loop i >= 0 {
+            // SAFETY: entry `i` is live
+            unsafe {
+                fix e = self.map.at(i)
+                if other.map.lookup_like(self.map, e) < 0 { return false }
+            }
+            i = self.seek(i + 1)
+        }
+        true
+    }
+
+    @lang("set.to_str")
+    pub fc to_str(self): str {
+        var out = text.new_text(0)
+        out.add("\{")
+        var i = self.seek(0)
+        loop i >= 0 {
+            if out.len() > 1 { out.add(", ") }
+            // SAFETY: entry `i` is live
+            unsafe { out.add(value.show(self.at(i).deref())) }
+            i = self.seek(i + 1)
+        }
+        out.add("}")
+        out.finish()
+    }
+
+    @lang("set.seek") fc seek(self, i: int): int { self.map.seek(i) }
+    @lang("set.at") fc at(self, i: int): *T { self.map.key(i) }
+}
+
+/// A set being consumed.
+type SetDrain<T: Hash> {
+    map: MapDrain<T, Nothing>
+
+    @lang("set.drain_more") fc more(self): bool { self.map.more() }
+
+    @lang("set.drain_next")
+    fc next(mut self): T {
+        fix (k, _) = self.map.next()
+        k
+    }
+}
+
+@lang("set.drain")
+fc drain_set<T: Hash>(mut s: Set<T>): SetDrain<T> {
+    SetDrain<T>(map: drain(mut s.map))
+}

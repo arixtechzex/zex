@@ -1,0 +1,241 @@
+// Read access gives no right to write. Port of `rights.rs`.
+//
+// A place goes through a *reading step* when a `&T` or a `shared T` is dereferenced on the way to
+// it. Others may be looking at what is behind such a step, so nothing there is assigned, moved out,
+// dropped or borrowed with `&mut`, and no `&mut` is copied out, alone or inside a value: that would
+// create a second one next to the one already lent.
+//
+// The check looks at one statement at a time and knows nothing about borrows, so it shares no
+// assumption with the borrow check. It runs before inlining, while every function still says what
+// it is and compiler-generated `clone`s are separate functions.
+//
+// Three steps lead back out of read-only territory. A `Cell` exists to be changed while shared. A
+// raw pointer is the business of `unsafe`. And the environment of a closure or a body is passed by
+// `&` but belongs to the call: whatever it holds by `&mut` was lent to it (spec §16).
+
+import app.flow.{rvalue_operands, term_operands}
+import app.ir.{
+    Block,
+    Callee,
+    Func,
+    FuncKind,
+    LocalId,
+    Module,
+    Operand,
+    Place,
+    Proj,
+    Root,
+    Rvalue,
+    Stmt,
+    Terminator,
+    TyId,
+}
+import app.limits.{pay}
+
+const NO_LINE: (int, int) = (-1, -1)
+
+/// One line per error.
+pub fc check(m: Module): [str] {
+    var errs: [str] = []
+    loop (i, f) in m.funcs.enumerate() {
+        m.at(i)
+        pay(f.weight())
+        var r = Rights(m: m, f: f, line: NO_LINE, errs: mut errs)
+        // Visited blocks, and the source line on which the first path leaves each of them.
+        var done = f.blocks.map(fc(_b) { false })
+        var todo: [(int, (int, int))] = []
+        loop b in (0..f.blocks.len()).rev() { todo.push((b, NO_LINE)) }
+        loop {
+            fix (b, line) = todo.pop() else { break }
+            if done.get(b) else true { continue }
+            done[b] = true
+            r.line = line
+            fix end = r.ends_cell(f.blocks[b])
+            fix n = f.blocks[b].stmts.len()
+            loop k in 0..n {
+                // What it produces goes to the call that follows and nowhere else.
+                if !(end && k + 1 == n) { r.stmt(f.blocks[b].stmts[k]) }
+            }
+            r.term(f.blocks[b].term)
+            loop s in f.blocks[b].term.successors() { todo.push((s.n, r.line)) }
+        }
+    }
+    errs
+}
+
+view type Rights {
+    m: Module
+    f: Func
+    line: (int, int)
+    mut errs: [str]
+
+    /// Whether the block ends a borrow of a `Cell`'s contents: `_n = &mut cell`, immediately
+    /// followed by `cell.end_read(_n)` or `cell.end_edit(_n)`. That only changes the `Cell`'s flag,
+    /// which is meant to change while the `Cell` is shared. No other `&mut` of a `Cell` is created
+    /// behind a read-only path.
+    fc ends_cell(self, b: Block): bool {
+        fix last = b.stmts.last() else { return false }
+        fix (to, p) = match last {
+            Assign(to, r) -> match r {
+                Ref(p, true) -> (to, p)
+                _ -> return false
+            }
+            _ -> return false
+        }
+        fix c = match b.term {
+            Call(c) -> c
+            _ -> return false
+        }
+        fix ends = match c.callee {
+            Intrinsic(n, _) -> n == "cell.end_read" || n == "cell.end_edit"
+            _ -> false
+        }
+        if !ends || to.as_local() == none || c.args.len() != 1 { return false }
+        match c.args[0] {
+            Copy(a) if a == to -> {}
+            _ -> return false
+        }
+        fix t = self.m.place_ty(self.f, p) else { return false }
+        match self.m.ty(t) {
+            Cell(_) -> true
+            _ -> false
+        }
+    }
+
+    fc stmt(mut self, s: Stmt) {
+        match s {
+            Line(f, n) -> { self.line = (f, n) }
+            Assign(p, r) -> {
+                loop o in rvalue_operands(r) { self.operand(o) }
+                match r {
+                    Ref(q, true) -> self.write(q, "borrows to change")
+                    // A refcounted copy of the whole value.
+                    Retain(q) -> self.copy(q)
+                    Cast(o, t) -> self.cast(o, t)
+                    // The address of the data, for reading or writing as the local's type says.
+                    DynData(q, _) -> {
+                        fix t = self.ty(p)
+                        fix changes = if t == none {
+                            false
+                        } else {
+                            match self.m.ty(t) {
+                                Ptr(_, true) | Raw(_) -> true
+                                _ -> false
+                            }
+                        }
+                        if changes { self.write(q, "borrows to change") }
+                    }
+                    // These only look at a place, or take the operands handled above.
+                    Ref(_, false) | Use(_) | BinOp(..) | CheckedBinOp(..) | UnOp(..) |
+                            Aggregate(..) | Discriminant(_) | Len(_) | BoxNew(..) | MakeDyn(..) |
+                            DynIs(..) | MakeFn(..) | SharedNew(..) -> {}
+                }
+                self.write(p, "assigns")
+            }
+            Forget(_) | Init(_) -> {}
+        }
+    }
+
+    fc term(mut self, t: Terminator) {
+        loop o in term_operands(t) { self.operand(o) }
+        match t {
+            Call(c) -> self.write(c.dest, "assigns")
+            Drop(d) -> self.write(d.place, "drops")
+            Goto(_) | Branch(..) | Switch(..) | Return | Panic(_) | Resume | Unreachable -> {}
+        }
+    }
+
+    fc operand(mut self, o: Operand) {
+        match o {
+            Copy(p) -> self.copy(p)
+            Move(p) -> self.write(p, "moves out")
+            Const(..) -> {}
+        }
+    }
+
+    fc write(mut self, p: Place, does: str) {
+        fix step = self.reading(p)
+        if step != none { self.err("{does} what is only read, behind {step}") }
+    }
+
+    fc copy(mut self, p: Place) {
+        fix t = self.ty(p) else { return }
+        if !self.m.holds_mut(t) { return }
+        fix step = self.reading(p)
+        if step != none {
+            self.err(
+                "copies the `&mut` in a {self.m.ty_name(t)}, which is only read, behind {step}",
+            )
+        }
+    }
+
+    /// A cast never turns a `&` or a handle into a `&mut`.
+    fc cast(mut self, o: Operand, to: TyId) {
+        fix p: Place = match o {
+            Copy(p) | Move(p) -> p
+            Const(..) -> return
+        }
+        fix t = self.ty(p) else { return }
+        fix reads = match self.m.ty(t) {
+            Ptr(_, false) | Shared(_) -> true
+            _ -> false
+        }
+        fix writes = match self.m.ty(to) {
+            Ptr(_, true) -> true
+            _ -> false
+        }
+        if reads && writes { self.err("makes a {self.m.ty_name(to)} of a {self.m.ty_name(t)}") }
+    }
+
+    /// The type of `p`. The verifier rejects places without a type. If one gets here anyway,
+    /// nothing is known about its rights, and that is an error.
+    fc ty(mut self, p: Place): TyId? {
+        self.m.place_ty(self.f, p) else {
+            self.err("uses a place that has no type ({err.message()})")
+            return none
+        }
+    }
+
+    /// The last reading step on the way to `p`, unless a later step leads out of it again.
+    fc reading(self, p: Place): str? {
+        var step: str? = none
+        var k = 0
+        loop x in p.proj.each() {
+            k += 1
+            if x != Proj.Deref { continue }
+            fix t = self.m.place_ty(self.f, Place(root: p.root, proj: p.proj.first(k - 1))) else {
+                step = "a place that has no type ({err.message()})"
+                break
+            }
+            match self.m.ty(t) {
+                Ptr(_, false) if k == 1 && self.env(p.root) -> {}
+                Ptr(_, false) | Shared(_) -> { step = "a {self.m.ty_name(t)}" }
+                Cell(_) | Raw(_) -> { step = none }
+                // Reading a `&mut` or a box only gives read access to what is in it.
+                Ptr(_, true) | Box(_) -> {}
+                // No other type can be dereferenced.
+                _ -> { step = "a {self.m.ty_name(t)}" }
+            }
+        }
+        step
+    }
+
+    /// The parameter that holds the environment of a closure or a body.
+    fc env(self, r: Root): bool {
+        (self.f.kind == FuncKind.Closure || self.f.kind == FuncKind.Body) &&
+            r == Root.Local(l: LocalId(n: 1))
+    }
+
+    fc err(mut self, what: str) {
+        fix (f, n) = self.line
+        fix file = if f >= 0 { self.m.files.get(f) } else { none }
+        fix at = if file != none {
+            "{file}:{n}"
+        } else if self.f.loc == "" {
+            "code made by the compiler"
+        } else {
+            self.f.loc
+        }
+        self.errs.push("in `{self.f.name}`: {at}: {what}")
+    }
+}

@@ -1,0 +1,74 @@
+// The first thread is idle while every other thread computes tasks of its worker. It has to
+// take the worker back so `main` goes on (§32.1: tasks wait only when all threads compute).
+import std.rt
+import std.sync.{Atomic}
+
+extern "C" { fc zx_steady_ns(): int }
+
+// Set on the first thread only.
+@thread_local
+static var FIRST: bool = false
+
+fc now_ms(): int {
+    // SAFETY: reads a clock
+    unsafe { zx_steady_ns() / 1_000_000 }
+}
+
+type Seen {
+    begun: Atomic<int>
+    computing: Atomic<int>
+    awake: Atomic<bool>
+}
+
+/// Computes until `done()` is true, for 3 s at most; returns whether it became true in time.
+fc computes_until(done: fc(): bool): bool {
+    fix end = now_ms() + 3000
+    loop {
+        if done() { return true }
+        if now_ms() >= end { return false }
+    }
+}
+
+/// Waits for `go`, then computes until `main` is awake. Not on the first thread, though:
+/// `main` would have to wait for it there (possible when the order is shuffled).
+fc busy(seen: shared Seen, go: Channel<bool>): bool {
+    seen.begun.add(1)
+    fix _ = go.recv()
+    seen.computing.add(1)
+    if unsafe { FIRST } { true } else { computes_until(fc() { seen.awake.load() }) }
+}
+
+fc main() ! {
+    unsafe { FIRST = true }
+    // With one worker nothing is lent to a task that only computes; with more than two the
+    // test would need as many computing tasks as there are threads.
+    if rt.workers() != 2 {
+        print("true true true true")
+        return
+    }
+    fix seen = shared Seen(begun: Atomic(0), computing: Atomic(0), awake: Atomic(false))
+    // Occupies the other worker: `main` computes until this has begun, so it begins there.
+    fix (a, no) = (seen.clone(), Channel<bool>(capacity: 1))
+    try no.send(true)
+    fix other = spawn busy(a, no)
+    fix there = computes_until(fc() { seen.computing.load() == 1 })
+    // Everything spawned from here on belongs to the first worker, where `main` rests.
+    fix (go, over) = (Channel<bool>(capacity: 2), Channel<bool>(capacity: 1))
+    fix (b, c, d) = (seen.clone(), seen.clone(), seen.clone())
+    fix (g1, g2, g3, told) = (go.clone(), go.clone(), go.clone(), over.clone())
+    fix one = spawn busy(b, g1)
+    fix two = spawn busy(c, g2)
+    // Holds the first thread until both others compute on the two spare ones.
+    fix last = spawn {
+        loop d.begun.load() < 3 { rt.yield_now() }
+        g3.send(true) else {}
+        g3.send(true) else {}
+        fix all = computes_until(fc() { d.computing.load() == 3 })
+        told.send(all) else {}
+    }
+    fix all = over.recv() else false
+    seen.awake.store(true)
+    last.wait() else {}
+    fix ready = there && all
+    print("{ready} {try other.wait()} {try one.wait()} {try two.wait()}")
+}

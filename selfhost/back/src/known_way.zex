@@ -1,0 +1,200 @@
+// A copy of each function without the paths known not to be taken, for the second borrow
+// check. Port of `known_way.rs`, which explains why this is sound.
+//
+//     P:  …  r = true|false          goto J
+//     J:  (nothing)                  branch r [t, f]
+//     J:  n = not r                  branch n [t, f]     `n` is read there only
+//     J:  n = copy r                 branch n [t, f]     the guard of a `match`
+//
+// The block that stores the constant jumps to the right target directly. The check reads the copy;
+// code is generated from the original function. Only applies to an unnamed `r`, i.e. one that does
+// not come from the source.
+
+import std.mem
+
+import app.elab
+import app.ir.{BlockId, Func, LocalId, Module, Operand, Stmt, Terminator, UnOp}
+import app.limits.{pay}
+import app.places
+
+/// The original function, for `put_back`.
+pub type Before {
+    at: int
+    f: Func
+}
+
+/// Replaces each function that has a path to leave out with its copy.
+pub fc leave_out(mut m: Module): [Before] {
+    var before: [Before] = []
+    loop i in 0..m.funcs.len() {
+        m.at(i)
+        pay(1 + m.funcs[i].blocks.len() / 2)
+        if !has_way(m.funcs[i]) { continue }
+        var f = joined(m.funcs[i])
+        mem.swap(mut f, mut m.funcs[i])
+        before.push(Before(at: i, f: own f))
+    }
+    before
+}
+
+/// Restores the originals; code is generated from those.
+pub fc put_back(mut m: Module, own before: [Before]) {
+    loop b in own before {
+        fix Before(at, f) = own b
+        m.funcs[at] = own f
+    }
+}
+
+fc has_way(f: Func): bool {
+    // How often each local is named. Counted on first use.
+    var named: [int] = []
+    loop b in 0..f.blocks.len() { if way(f, b, mut named) != none { return true } }
+    false
+}
+
+/// The copy, with all such paths left out.
+fc joined(of: Func): Func {
+    var named: [int] = []
+    pay(2 * of.weight())
+    var f = of.clone()
+    loop b in 0..f.blocks.len() {
+        // In `!(a && b)` inside `&&`, one step enables the next. The bound stops a cycle of jumps.
+        loop _step in 0..f.blocks.len() {
+            fix w = way(f, b, mut named) else { break }
+            pay(1)
+            fix line = w.line
+            if line != none { f.blocks[b].stmts.push(line) }
+            f.blocks[b].term = Terminator.Goto(b: w.to)
+        }
+    }
+    // The branch may now have a single predecessor, or none.
+    elab.simplify(mut f)
+    f
+}
+
+type Way: Copy {
+    to: BlockId
+    /// The source line of the branch.
+    line: Stmt?
+}
+
+/// The local and the constant in `r = true|false`.
+fc stored(s: Stmt): (LocalId, bool)? {
+    match s {
+        Assign(p, r) -> {
+            fix l = p.as_local() else { return none }
+            match r {
+                Use(o) -> match o {
+                    Const(c, _) -> match c {
+                        Bool(v) -> (l, v)
+                        _ -> none
+                    }
+                    _ -> none
+                }
+                _ -> none
+            }
+        }
+        _ -> none
+    }
+}
+
+/// The local that an operand copies whole.
+fc copied(o: Operand): LocalId? {
+    match o {
+        Copy(p) -> p.as_local()
+        _ -> none
+    }
+}
+
+/// `n = not r` or `n = copy r`: returns `n`, `r` and whether it is the first form.
+fc taken_on(s: Stmt): (LocalId, LocalId, bool)? {
+    match s {
+        Assign(p, r) -> {
+            fix n = p.as_local() else { return none }
+            match r {
+                UnOp(op, o) if op == UnOp.Not -> {
+                    fix of = copied(o) else { return none }
+                    (n, of, true)
+                }
+                Use(o) -> {
+                    fix of = copied(o) else { return none }
+                    (n, of, false)
+                }
+                _ -> none
+            }
+        }
+        _ -> none
+    }
+}
+
+/// Where block `b` ends up if it jumps to a branch on what it has just stored.
+fc way(f: Func, b: int, mut named: [int]): Way? {
+    fix j: int = match f.blocks[b].term {
+        Goto(j) -> j.n
+        _ -> return none
+    }
+    var i = f.blocks[b].stmts.len() - 1
+    loop i >= 0 && elab.is_line(f.blocks[b].stmts[i]) { i -= 1 }
+    if i < 0 { return none }
+    fix st = stored(f.blocks[b].stmts[i]) else { return none }
+    fix r = st.0
+    var v = st.1
+    if f.locals[r.n].name != none { return none }
+    fix (c, yes, no) = match f.blocks[j].term {
+        Branch(c, yes, no) -> (c, yes, no)
+        _ -> return none
+    }
+    fix on = copied(c) else { return none }
+    var line: Stmt? = none
+    var code: Stmt? = none
+    var count = 0
+    loop s in f.blocks[j].stmts {
+        if elab.is_line(s) {
+            line = s
+        } else {
+            if count == 0 { code = s }
+            count += 1
+        }
+    }
+    if count > 1 { return none }
+    fix only = code
+    if only == none {
+        if on != r { return none }
+    } else {
+        fix t = taken_on(only) else { return none }
+        if t.0 != on || t.1 != r || on == r { return none }
+        // Assigned here, read by the branch, and used nowhere else. `return` reads `_0` without
+        // naming it.
+        if named.is_empty() { count_names(f, mut named) }
+        if on.n == 0 || (named.get(on.n) else 0) != 2 { return none }
+        if t.2 { v = !v }
+    }
+    Way(to: if v { yes } else { no }, line: line)
+}
+
+const MANY: int = 4294967295
+
+/// How often each local is named in a place; a large number if it is named in any other way.
+fc count_names(f: Func, mut n: [int]) {
+    pay(f.weight())
+    loop _l in f.locals { n.push(0) }
+    loop b in f.blocks {
+        var all: [LocalId] = []
+        loop s in b.stmts { loop p in places.stmt_places(s) { places.place_locals(p, mut all) } }
+        loop p in places.term_places(b.term) { places.place_locals(p, mut all) }
+        loop l in all { if n[l.n] < MANY { n[l.n] += 1 } }
+        loop s in b.stmts {
+            match s {
+                Forget(l) | Init(l) -> { n[l.n] = MANY }
+                _ -> {}
+            }
+        }
+        match b.term {
+            Drop(d) -> {
+                fix l = d.flag
+                if l != none { n[l.n] = MANY }
+            }
+            _ -> {}
+        }
+    }
+}

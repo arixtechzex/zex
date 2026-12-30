@@ -1,0 +1,162 @@
+// Spec §37.4 std.http: what is refused, and why. The forms behind request
+// smuggling and header injection, line ends that aren't CRLF, odd bytes.
+// An error is never a panic, and its message never copies the input.
+import std.http
+
+fc show(what: str, r: http.RequestHead) {
+    match r {
+        Done(q, used) -> print("{what}: accepted {q.method} {q.target}, body {q.body.name()}, used {used}")
+        More -> print("{what}: more")
+    }
+}
+
+fc bad(what: str, s: str) { bad_b(what, s.to_bytes()) }
+
+fc bad_b(what: str, b: bytes) {
+    fix r = http.parse_request(b) else {
+        print("{what}: {err.status()} {err.message()}")
+        return
+    }
+    show(what, r)
+}
+
+fc bad_resp(what: str, s: str) {
+    fix r = http.parse_response(s.to_bytes()) else {
+        print("{what}: {err.status()} {err.message()}")
+        return
+    }
+    match r {
+        Done(p, used) -> print("{what}: accepted {p.status}, body {p.body.name()}, used {used}")
+        More -> print("{what}: more")
+    }
+}
+
+/// `a`, the bytes `mid`, then `z`.
+fc joined(a: str, mid: [u8], z: str): bytes {
+    var l: [u8] = []
+    fix ab = a.to_bytes()
+    loop i in 0..ab.len() { l.push(ab[i]) }
+    loop x in mid { l.push(x) }
+    fix zb = z.to_bytes()
+    loop i in 0..zb.len() { l.push(zb[i]) }
+    http.bytes_of(l[..])
+}
+
+fc main() {
+    fix get = "GET / HTTP/1.1\r\nHost: a\r\n"
+    // Content-Length: values that differ, signs, non-digits, too long.
+    bad("CL differ", "{get}Content-Length: 5\r\nContent-Length: 6\r\n\r\n")
+    bad("CL list differ", "{get}Content-Length: 5, 6\r\n\r\n")
+    bad("CL plus", "{get}Content-Length: +5\r\n\r\n")
+    bad("CL minus", "{get}Content-Length: -1\r\n\r\n")
+    bad("CL hex", "{get}Content-Length: 0x5\r\n\r\n")
+    bad("CL space inside", "{get}Content-Length: 1 2\r\n\r\n")
+    bad("CL empty", "{get}Content-Length:\r\n\r\n")
+    bad("CL empty element", "{get}Content-Length: 5,\r\n\r\n")
+    bad("CL 18 digits", "{get}Content-Length: 000000000000000005\r\n\r\n")
+    bad("CL 19 digits", "{get}Content-Length: 0000000000000000005\r\n\r\n")
+    bad("CL 2^63", "{get}Content-Length: 9223372036854775808\r\n\r\n")
+    bad("CL fullwidth digit", "{get}Content-Length: ５\r\n\r\n")
+    // Content-Length with Transfer-Encoding, in either order.
+    bad("CL and TE", "{get}Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n")
+    bad("TE and CL", "{get}Transfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n")
+    // Transfer-Encoding that isn't a single chunked at the end.
+    bad("TE gzip", "{get}Transfer-Encoding: gzip\r\n\r\n")
+    bad("TE chunked, gzip", "{get}Transfer-Encoding: chunked, gzip\r\n\r\n")
+    bad("TE gzip, chunked", "{get}Transfer-Encoding: gzip, chunked\r\n\r\n")
+    bad("TE chunked twice", "{get}Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n")
+    bad("TE chunked list twice", "{get}Transfer-Encoding: chunked, chunked\r\n\r\n")
+    bad("TE empty", "{get}Transfer-Encoding:\r\n\r\n")
+    bad("TE chunked;x", "{get}Transfer-Encoding: chunked;x=1\r\n\r\n")
+    bad("TE xchunked", "{get}Transfer-Encoding: xchunked\r\n\r\n")
+    bad("TE Kelvin sign", "{get}Transfer-Encoding: chun\u{212A}ed\r\n\r\n")
+    bad("TE nbsp", "{get}Transfer-Encoding: chunked\u{A0}\r\n\r\n")
+    bad("TE vertical tab", "{get}Transfer-Encoding: chunked\u{B}\r\n\r\n")
+    bad("TE in 1.0", "GET / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n")
+    bad("TE chunked, empty", "{get}Transfer-Encoding: chunked, \r\n\r\n")
+    bad_resp("response TE gzip", "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n")
+    bad_resp("response CL and TE", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\n")
+    bad_resp("response CL differ", "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n")
+    // Whitespace between a name and its colon; obs-fold; no colon.
+    bad("space before colon", "{get}Transfer-Encoding : chunked\r\n\r\n")
+    bad("tab before colon", "{get}Content-Length\t: 5\r\n\r\n")
+    bad("obs-fold", "{get}X-A: b\r\n c\r\n\r\n")
+    bad("obs-fold tab", "{get}X-A: b\r\n\tc\r\n\r\n")
+    bad("space before first field", "GET / HTTP/1.1\r\n Host: a\r\n\r\n")
+    bad("no colon", "{get}X-A\r\n\r\n")
+    bad("empty name", "{get}: b\r\n\r\n")
+    bad("name with /", "{get}X/A: b\r\n\r\n")
+    bad("name with @", "{get}X@A: b\r\n\r\n")
+    // Line ends that aren't CRLF.
+    bad("LF only, request line", "GET / HTTP/1.1\nHost: a\r\n\r\n")
+    bad("LF only, field", "GET / HTTP/1.1\r\nHost: a\n\r\n")
+    bad("LF only, end", "GET / HTTP/1.1\r\nHost: a\r\n\n")
+    bad("CR only, field", "GET / HTTP/1.1\r\nHost: a\rX: b\r\n\r\n")
+    bad("CR only, end", "GET / HTTP/1.1\r\nHost: a\r\n\r\r\n")
+    bad("CR CR LF", "GET / HTTP/1.1\r\r\nHost: a\r\n\r\n")
+    bad("LF first", "\nGET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    // NUL, CR, LF and controls in a value; bytes that aren't UTF-8.
+    bad("NUL in value", "{get}X-A: b\0c\r\n\r\n")
+    bad("NUL at end of value", "{get}X-A: b\0\r\n\r\n")
+    bad("control 01 in value", "{get}X-A: b\u{1}c\r\n\r\n")
+    bad("DEL in value", "{get}X-A: b\u{7F}c\r\n\r\n")
+    bad("ESC in value", "{get}X-A: \u{1B}[31m\r\n\r\n")
+    bad_b("0xFF in value", joined(get, [88, 58, 32, 0xff], "\r\n\r\n"))
+    bad_b("0x80 in value", joined(get, [88, 58, 32, 0x80, 0x41], "\r\n\r\n"))
+    bad_b("0xC3 cut in value", joined(get, [88, 58, 32, 0xc3], "\r\n\r\n"))
+    bad_b("0xFF in name", joined(get, [88, 0xff, 58, 32, 65], "\r\n\r\n"))
+    bad_b("0xFF in method", joined("G", [0xff], "T / HTTP/1.1\r\nHost: a\r\n\r\n"))
+    bad_b("0xFF in target", joined("GET /", [0xff], " HTTP/1.1\r\nHost: a\r\n\r\n"))
+    bad("NUL in name", "{get}X\0A: b\r\n\r\n")
+    bad("NUL in target", "GET /\0 HTTP/1.1\r\nHost: a\r\n\r\n")
+    bad("NUL first", "\0GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    // Host: missing on 1.1, more than one, not a host.
+    bad("no Host", "GET / HTTP/1.1\r\n\r\n")
+    bad("two Host", "GET / HTTP/1.1\r\nHost: a\r\nhost: a\r\n\r\n")
+    bad("two Host on 1.0", "GET / HTTP/1.0\r\nHost: a\r\nHost: b\r\n\r\n")
+    bad("Host with space", "GET / HTTP/1.1\r\nHost: a b\r\n\r\n")
+    bad("Host with /", "GET / HTTP/1.1\r\nHost: a/b\r\n\r\n")
+    bad("Host with @", "GET / HTTP/1.1\r\nHost: u@a\r\n\r\n")
+    bad("Host port not digits", "GET / HTTP/1.1\r\nHost: a:8x\r\n\r\n")
+    bad("Host two colons", "GET / HTTP/1.1\r\nHost: a:1:2\r\n\r\n")
+    bad("Host [ not closed", "GET / HTTP/1.1\r\nHost: [::1\r\n\r\n")
+    bad("Host utf-8", "GET / HTTP/1.1\r\nHost: ví.example\r\n\r\n")
+    // The request line.
+    bad("empty line only", "\r\n\r\n")
+    bad("two spaces", "GET  / HTTP/1.1\r\nHost: a\r\n\r\n")
+    bad("tab", "GET\t/ HTTP/1.1\r\nHost: a\r\n\r\n")
+    bad("space at end", "GET / HTTP/1.1 \r\nHost: a\r\n\r\n")
+    bad("no version", "GET /\r\nHost: a\r\n\r\n")
+    bad("HTTP/0.9 form", "GET /\r\n\r\n")
+    bad("lower http", "GET / http/1.1\r\nHost: a\r\n\r\n")
+    bad("HTTP/1.2", "GET / HTTP/1.2\r\nHost: a\r\n\r\n")
+    bad("HTTP/2.0", "GET / HTTP/2.0\r\nHost: a\r\n\r\n")
+    bad("HTTP/1.10", "GET / HTTP/1.10\r\nHost: a\r\n\r\n")
+    bad("HTTP/1", "GET / HTTP/1\r\nHost: a\r\n\r\n")
+    bad("target with #", "GET /a#b HTTP/1.1\r\nHost: a\r\n\r\n")
+    bad("target with space-like", "GET /a\"b HTTP/1.1\r\nHost: a\r\n\r\n")
+    bad("target with <", "GET /<script> HTTP/1.1\r\nHost: a\r\n\r\n")
+    bad("target %", "GET /a%2 HTTP/1.1\r\nHost: a\r\n\r\n")
+    bad("target %zz", "GET /a%zz HTTP/1.1\r\nHost: a\r\n\r\n")
+    bad("target relative", "GET a/b HTTP/1.1\r\nHost: a\r\n\r\n")
+    bad("target ://", "GET ://a HTTP/1.1\r\nHost: a\r\n\r\n")
+    bad("CONNECT no port", "CONNECT a.example HTTP/1.1\r\nHost: a\r\n\r\n")
+    bad("CONNECT path", "CONNECT /a HTTP/1.1\r\nHost: a\r\n\r\n")
+    bad("CONNECT empty port", "CONNECT a.example: HTTP/1.1\r\nHost: a\r\n\r\n")
+    bad("method (", "GE(T / HTTP/1.1\r\nHost: a\r\n\r\n")
+    bad("no method", " / HTTP/1.1\r\nHost: a\r\n\r\n")
+    // The status line.
+    bad_resp("status 2 digits", "HTTP/1.1 20 OK\r\n\r\n")
+    bad_resp("status 4 digits", "HTTP/1.1 2000 OK\r\n\r\n")
+    bad_resp("status 099", "HTTP/1.1 099 OK\r\n\r\n")
+    bad_resp("status 600", "HTTP/1.1 600 OK\r\n\r\n")
+    bad_resp("status letters", "HTTP/1.1 2x0 OK\r\n\r\n")
+    bad_resp("no status", "HTTP/1.1\r\n\r\n")
+    bad_resp("NUL in reason", "HTTP/1.1 200 O\0K\r\n\r\n")
+    bad_resp("HTTP/2", "HTTP/2 200 OK\r\n\r\n")
+    bad_resp("HTTP/1.1 only", "HTTP/1.1 \r\n\r\n")
+    bad_resp("leading CRLF", "\r\nHTTP/1.1 200 OK\r\n\r\n")
+    bad_resp("obs-fold", "HTTP/1.1 200 OK\r\nA: b\r\n c\r\n\r\n")
+    // A message is never longer than 64 characters of input, here none.
+    bad("long bad name", "{get}{"x".repeat(200)} : b\r\n\r\n")
+}

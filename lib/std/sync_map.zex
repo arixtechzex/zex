@@ -1,0 +1,137 @@
+// A concurrent map: split into parts, each with its own lock, so that tasks that want
+// different keys rarely wait for each other.
+
+import alloc.block
+import alloc.map
+import core.ptr
+import core.value
+import std.hash.{Hasher}
+import std.mem
+import std.sync.{Mutex}
+
+/// A power of two. More than there are cores, since keys collide by chance.
+const PARTS: int = 64
+
+/// Each operation is atomic for everyone else and works on one key. Values are returned
+/// as copies: for large ones use a `shared V`.
+pub type SyncMap<K: Hash + Send + Clone, V: Send + Clone> {
+    parts: [Mutex<{K: V}>]
+
+    @lang("init")
+    pub fc new(): SyncMap<K, V> {
+        var parts: [Mutex<{K: V}>] = []
+        loop _i in 0..PARTS {
+            fix m: {K: V} = {}
+            parts.push(Mutex(own m))
+        }
+        // The map may outlive the current allocator.
+        // SAFETY: `parts` is in this frame
+        unsafe { value.rehome(ptr.of(mut parts), block.process()) }
+        SyncMap(parts: own parts)
+    }
+
+    /// The value of `key`; `none` if there is none.
+    pub fc get(self, key: K): V? {
+        with m = self.parts[part(key)].lock() { m.get(key) }
+    }
+
+    pub fc contains(self, key: K): bool { self.parts[part(key)].lock().contains(key) }
+
+    pub fc set(self, own key: K, own v: V) {
+        fix i = part(key)
+        var x = own v
+        with m = self.parts[i].lock() {
+            // The old value is dropped after the lock is released: its `drop` may use this map.
+            if m.contains(key) {
+                x = stays(own x)
+                mem.swap(mut m[key], mut x)
+            } else { put(mut m, own key, own x) }
+        }
+    }
+
+    /// Removes the entry and returns its value.
+    pub fc remove(self, key: K): V? {
+        // The key that was in the map is dropped after the lock too, as above.
+        fix old = map.take_entry(mut self.parts[part(key)].lock(), key)
+        fix (_k, v) = own old else return none
+        v
+    }
+
+    /// The value of `key`. If there is none, `make` creates it, called only once however
+    /// many ask at the same time. Like the next two, this holds the lock of the key's
+    /// part while it calls the function, which must not use this map.
+    pub fc get_or_set(self, key: K, make: fc(): V): V {
+        with m = self.parts[part(key)].lock() {
+            m.get(key) else {
+                fix made = make()
+                put(mut m, key.clone(), made.clone())
+                made
+            }
+        }
+    }
+
+    /// Lets `f` change the value of `key` in place, or `start` if there is none.
+    pub fc update(self, key: K, own start: V, f: fc(mut V)) {
+        with m = self.parts[part(key)].lock() {
+            if !m.contains(key) { put(mut m, key.clone(), own start) }
+            // Whatever `f` allocates is for the map.
+            with allocator(mem.heap()) { f(mut m[key]) }
+        }
+    }
+
+    /// Keeps only the entries for which `test` holds, one part after another.
+    pub fc retain(self, test: fc(K, V): bool) {
+        loop p in self.parts {
+            var gone: [K] = []
+            var old: [(K, V)?] = []
+            with m = p.lock() {
+                loop (k, v) in m { if !test(k, v) { gone.push(k.clone()) } }
+                loop k in gone { old.push(map.take_entry(mut m, k)) }
+            }
+        }
+    }
+
+    /// The number of entries. Others may be changing it meanwhile, here and in the next two.
+    pub fc len(self): int {
+        var n = 0
+        loop p in self.parts { n += p.lock().len() }
+        n
+    }
+    pub fc is_empty(self): bool { self.len() == 0 }
+    pub fc clear(self) {
+        loop p in self.parts {
+            var old: {K: V} = {}
+            with m = p.lock() { mem.swap(mut m, mut old) }
+        }
+    }
+
+    /// A copy of all entries, one part after another.
+    pub fc to_map(self): {K: V} {
+        var all: {K: V} = {}
+        loop p in self.parts {
+            with m = p.lock() { loop (k, v) in m { all[k.clone()] = v.clone() } }
+        }
+        all
+    }
+}
+
+/// `v` moved to process memory, whatever the caller's current allocator is.
+fc stays<T>(own v: T): T {
+    var x = own v
+    // SAFETY: `x` is in this frame
+    unsafe { value.rehome(ptr.of(mut x), block.process()) }
+    x
+}
+
+fc put<K: Hash + Send + Clone, V: Send + Clone>(mut m: {K: V}, own key: K, own v: V) {
+    fix (k, x) = (stays(own key), stays(own v))
+    // `m[k] = v` would copy the key.
+    with allocator(mem.heap()) { m.try_set(own k, own x) else panic("out of memory") }
+}
+
+/// Uses the upper bits; the map inside the part uses the lower ones.
+fc part<K>(key: K): int {
+    var h = Hasher()
+    value.feed(key, mut h)
+    (h.finish() >> 40).to_int() % PARTS
+}

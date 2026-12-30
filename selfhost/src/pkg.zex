@@ -1,0 +1,439 @@
+// From a `zex.toml` to the graph of packages it is built from (spec §38.3), for packages given by
+// `path`. Packages from a repository, `zex.lock` and `--locked` are not supported in this version.
+// Port of `resolve` in zex_pkg: `resolve.rs` without `in_git`, `check_path` and `scrub` in
+// `address.rs`, `read_small` in `store.rs`.
+
+import std.text.{StrBuilder}
+
+import app.build.{Tier}
+import app.diag
+import app.diag.{Diagnostic, Diags}
+import app.graph.{Edge, PackageGraph, PackageNode}
+import app.loader
+import app.manifest
+import app.manifest.{Dependency, Manifest}
+import app.paths
+import app.span
+import app.span.{FileId, SourceMap, Span}
+import app.sys
+import app.toml
+
+/// Protects against endless graphs.
+const MAX_PACKAGES: int = 1000
+/// The maximum number of features and dependencies to process, because packages that need each
+/// other can turn on features one at a time.
+const MAX_WORK: int = 500_000
+const MAX_TOML: int = 64 << 10
+
+/// The packages of a build.
+pub type Resolved {
+    pub graph: PackageGraph
+    /// The `zex.toml` of each.
+    pub files: [str]
+}
+
+/// Why there are none.
+pub type Problem: Error {
+    /// Located in `zex.toml`.
+    | At(sm: SourceMap, diags: Diags)
+    | Plain(code: str, msg: str)
+    /// Requires something this version does not support.
+    | Elsewhere
+
+    pub fc message(self): str { "the packages cannot be found" }
+}
+
+type Node {
+    dir: str
+    manifest: Manifest
+    deps: [Edge] = []
+    /// For each of `deps`, where it is requested.
+    spans: [Span] = []
+    /// Features requested by others, in order.
+    asked: [str] = []
+}
+
+type Walk {
+    nodes: [Node]
+    by_id: {(str, int): int}
+    by_dir: {str: int}
+    diags: Diags
+    /// The files that messages refer to, by number. The first is the root's `zex.toml`, which is
+    /// only read for messages.
+    texts: [(str, str)]
+    read: [str]
+    elsewhere: bool = false
+
+    /// Finds all packages. A package may be processed before others request features of it, and
+    /// features can add packages, so a package may be processed several times.
+    fc go(mut self, dev: bool) {
+        // -1: not found, and already reported.
+        var found: {(int, int): int} = {}
+        var seen: Set<int> = Set()
+        seen.add(0)
+        var todo = [0]
+        var at = 0
+        var work = 0
+        loop at < todo.len() {
+            fix i = todo[at]
+            at += 1
+            fix turned = self.nodes[i].manifest.turn_on(self.nodes[i].asked)
+            fix deps = self.nodes[i].manifest.dependencies.clone()
+            work += 10 + deps.len() + turned.features.len()
+            self.nodes[i].manifest.features = turned.features.clone()
+            loop (k, d) in deps.enumerate() {
+                if d.dev && !(i == 0 && dev) || d.optional && !turned.optional.contains(d.name) {
+                    continue
+                }
+                if work > MAX_WORK || self.nodes.len() > MAX_PACKAGES {
+                    self.diags.error(
+                        "E1109",
+                        d.span,
+                        "more than {MAX_PACKAGES} packages, or too many features",
+                    )
+                    return
+                }
+                var to = found.get((i, k)) else -2
+                if to == -2 {
+                    to = self.find(i, d)
+                    if self.elsewhere { return }
+                    if to >= 0 && !self.edge(i, d, to) { to = -1 }
+                    found[(i, k)] = to
+                }
+                if to < 0 { continue }
+                var new = !seen.contains(to)
+                seen.add(to)
+                loop f in d.features {
+                    work += 1
+                    if self.ask(d, to, f) { new = true }
+                }
+                loop (name, f) in turned.of_deps {
+                    if name != d.name { continue }
+                    work += 1
+                    if self.ask(d, to, f) { new = true }
+                }
+                if new && !waits(todo, at, to) { todo.push(to) }
+            }
+        }
+    }
+
+    /// Requests a feature of package `to`. Returns whether it is new.
+    fc ask(mut self, d: Dependency, to: int, f: str): bool {
+        if self.nodes[to].asked.contains(f) { return false }
+        if self.nodes[to].manifest.features.each().any(fc(x) { x.0 == f }) {
+            self.nodes[to].asked.push(f)
+            self.nodes[to].asked.sort()
+            return true
+        }
+        // It may be requested again when the package is processed again.
+        if !self.diags.list.each().any(fc(e) { e.code == "E1118" && e.span == d.span }) {
+            fix e = no_feature(d, f, self.nodes[to].manifest)
+            self.diags.push(own e)
+        }
+        false
+    }
+
+    /// Lets package `i` see package `to`; false if it already sees another one of that name.
+    fc edge(mut self, i: int, d: Dependency, to: int): bool {
+        fix (a, b) = (self.nodes[to].manifest.tier, self.nodes[i].manifest.tier)
+        // Tests may use all of `std`, whatever they test.
+        if rank(a) > rank(b) && !d.dev {
+            self.diags.error(
+                "E1112",
+                d.span,
+                "`{d.name}` is of tier `{a.name()}`, and this package of `{b.name()}`",
+            )
+            return false
+        }
+        var at = -1
+        loop (k, e) in self.nodes[i].deps.enumerate() { if at < 0 && e.name == d.name { at = k } }
+        if at < 0 {
+            self.nodes[i].deps.push(Edge(name: d.name, to: to, dev: d.dev))
+            self.nodes[i].spans.push(d.span)
+        } else if self.nodes[i].deps[at].to == to {
+            if !d.dev { self.nodes[i].deps[at].dev = false }
+        } else {
+            self.diags.error("E1103", d.span, "`{d.name}` is another package in the other table")
+            return false
+        }
+        true
+    }
+
+    /// The package that package `i` requests with `d`; -1 after an error, which was reported.
+    fc find(mut self, i: int, d: Dependency): int {
+        match d.source {
+            Path(p) -> self.in_dir(i, d, p)
+            Git(..) -> {
+                self.elsewhere = true
+                -1
+            }
+        }
+    }
+
+    fc no(mut self, code: str, d: Dependency, msg: str): int {
+        self.diags.error(code, d.span, scrub(msg))
+        -1
+    }
+
+    fc in_dir(mut self, i: int, d: Dependency, p: str): int {
+        fix why = bad_path(p)
+        if why != none { return self.no("E1129", d, why) }
+        fix dir = sys.canonicalize(paths.join(self.nodes[i].dir, p)) else {
+            return self.no("E1116", d, "there is no directory `{p}`")
+        }
+        fix there = self.by_dir.get(dir)
+        if there != none {
+            if self.nodes[there].manifest.name == d.name { return there }
+            return self.other_name(d, self.nodes[there].manifest.name)
+        }
+        fix file = paths.join(dir, "zex.toml")
+        fix text = match read_small(file, MAX_TOML) {
+            Text(t) -> t
+            Nothing -> return self.no("E1116", d, "there is no `zex.toml` in it")
+            Bad(why) -> return self.no("E1116", d, "its `zex.toml` {why}")
+        }
+        self.texts.push((loader.shown_path(file, loader.cwd()), text))
+        fix id = FileId(n: self.texts.len() - 1)
+        fix before = self.diags.list.len()
+        fix m = manifest.read(text, id, mut self.diags)
+        if self.diags.list.len() == before && m.name != d.name { return self.other_name(d, m.name) }
+        if !sys.is_file(paths.join(paths.join(dir, "src"), "lib.zex")) {
+            return self.no("E1116", d, "`{d.name}` has no `src/lib.zex`, so it is no library")
+        }
+        self.links(dir, m)
+        if self.diags.list.len() != before { return -1 }
+        self.read.push(file)
+        fix key = (m.name, m.version.major)
+        fix other = self.by_id.get(key)
+        if other != none {
+            fix from = if other == 0 {
+                "it is the package that is built"
+            } else {
+                "it comes from the directory {sys.shown(self.nodes[other].dir)}"
+            }
+            self.diags.push(
+                diag
+                    .an_error(
+                        "E1103",
+                        d.span,
+                        "version {key.1} of `{key.0}` is in the build already",
+                    )
+                    .with_note(scrub(from))
+                    .with_help("all who need a package have to ask for it at one place"),
+            )
+            return -1
+        }
+        fix n = self.nodes.len()
+        self.by_dir[dir] = n
+        self.by_id[key] = n
+        self.nodes.push(Node(dir: dir, manifest: own m))
+        n
+    }
+
+    fc other_name(mut self, d: Dependency, name: str): int {
+        self.diags.error_help(
+            "E1130",
+            d.name_span,
+            "the package there is `{name}`, not `{d.name}`",
+            "write `{name} = ...`",
+        )
+        -1
+    }
+
+    /// Checks that everything under `[link]` is inside the package.
+    fc links(mut self, dir: str, m: Manifest) {
+        loop f in m.c_sources {
+            fix there = inside(dir, f.text)
+            fix is_file = if there != none { sys.is_file(there) } else { false }
+            if !f.text.ends_with(".c") {
+                self.diags.error("E1003", f.span, "a C source ends in `.c`")
+            } else if !is_file {
+                self.diags.error("E1003", f.span, "there is no such file in the package")
+            }
+        }
+        loop f in m.c_include {
+            fix there = inside(dir, f.text)
+            fix is_dir = if there != none { sys.is_dir(there) } else { false }
+            if !is_dir {
+                self.diags.error("E1003", f.span, "there is no such directory in the package")
+            }
+        }
+    }
+
+    /// Reports packages that need each other.
+    fc no_circles(mut self) {
+        // Removes packages that need none of the remaining ones until nothing changes.
+        var needs = self.nodes.map(fc(n) { n.deps.len() })
+        var users: [[int]] = self.nodes.map(fc(_) { no_ints() })
+        loop (i, n) in self.nodes.enumerate() { loop e in n.deps { users[e.to].push(i) } }
+        var free: [int] = []
+        loop (i, n) in needs.enumerate() { if n == 0 { free.push(i) } }
+        loop {
+            fix i = free.pop() else { break }
+            loop u in users[i] {
+                needs[u] -= 1
+                if needs[u] == 0 { free.push(u) }
+            }
+        }
+        // Every remaining package needs another remaining one.
+        var at = -1
+        loop (i, n) in needs.enumerate() { if at < 0 && n > 0 { at = i } }
+        if at < 0 { return }
+        var way: [(int, Span)] = []
+        loop !way.each().any(fc(w) { w.0 == at }) {
+            var next = -1
+            loop (k, e) in self.nodes[at].deps.enumerate() {
+                if next < 0 && needs[e.to] > 0 { next = k }
+            }
+            if next < 0 { return }
+            way.push((at, self.nodes[at].spans[next]))
+            at = self.nodes[at].deps[next].to
+        }
+        var names: [str] = []
+        var last = way[0].1
+        loop (i, span) in way {
+            if i == at || !names.is_empty() { names.push("`{self.nodes[i].manifest.name}`") }
+            last = span
+        }
+        names.push("`{self.nodes[at].manifest.name}`")
+        fix msg = if names.len() == 2 { "{names[0]} needs itself" } else { names.join(" needs ") }
+        self.diags.error("E1115", last, msg)
+    }
+}
+
+/// The graph of the package in `dir`; `dev` adds what its tests need.
+pub fc resolve(dir: str, root: shared Manifest, dev: bool): Resolved ! Problem {
+    fix full = sys.canonicalize(dir) else {
+        fail Problem.Plain(
+            code: "E1116",
+            msg: scrub("cannot open {sys.shown(dir)}: {err.message()}"),
+        )
+    }
+    fix toml_file = paths.join(full, "zex.toml")
+    var asked: [str] = []
+    loop (f, on) in root.features { if on { asked.push(f) } }
+    asked.sort()
+    var w = Walk(
+        nodes: [Node(dir: full, manifest: root.copied(), asked: own asked)],
+        by_id: {(root.name, root.version.major): 0},
+        by_dir: {full: 0},
+        diags: diag.no_diags(),
+        texts: [(loader.shown_path(toml_file, loader.cwd()), "")],
+        read: [toml_file],
+    )
+    if root.dependencies.each().any(fc(d) { dev || !d.dev }) {
+        w.go(dev)
+        if w.elsewhere { fail Problem.Elsewhere }
+        w.no_circles()
+    }
+    if w.diags.has_errors() {
+        var sm = span.source_map()
+        loop (i, t) in w.texts.enumerate() {
+            fix text = if i == 0 { root_text(toml_file) } else { t.1 }
+            sm.add(t.0, toml.stars(text))
+        }
+        var diags = diag.no_diags()
+        loop d in w.diags.list { diags.push(d.clone()) }
+        fail Problem.At(sm: own sm, diags: own diags)
+    }
+    var all: [PackageNode] = []
+    loop (i, n) in w.nodes.enumerate() {
+        all.push(PackageNode(
+            dir: n.dir,
+            manifest: shared n.manifest.clone(),
+            is_root: i == 0,
+            fetched: false,
+            deps: shared n.deps.clone(),
+        ))
+    }
+    Resolved(graph: PackageGraph(packages: own all), files: w.read.clone())
+}
+
+fc no_ints(): [int] { [] }
+
+/// Whether `x` is in `todo` from index `at` on.
+fc waits(todo: [int], at: int, x: int): bool {
+    loop i in at..todo.len() { if todo[i] == x { return true } }
+    false
+}
+
+fc rank(t: Tier): int {
+    match t {
+        Core -> 0
+        Alloc -> 1
+        Std -> 2
+    }
+}
+
+fc no_feature(d: Dependency, f: str, m: Manifest): Diagnostic {
+    fix names = m.feature_table.map(fc(x) { "`{x.name}`" })
+    fix help = if names.is_empty() {
+        "it has none"
+    } else {
+        "it has {names.each().take(20).to_list().join(", ")}"
+    }
+    diag.an_error("E1118", d.span, "`{d.name}` has no feature `{f}`").with_help(help)
+}
+
+/// Why `path` is not valid in `path = "..."`.
+fc bad_path(path: str): str? {
+    if path.is_empty() || path.len() > 1000 { return "a `path` is the name of a directory" }
+    if path.starts_with("/") || path.chars().any(fc(c) { c == ':' || c == '\\' || is_control(c) }) {
+        return "a `path` starts at this `zex.toml` and has `/` between its parts"
+    }
+    none
+}
+
+fc is_control(c: char): bool {
+    fix n = c.to_int()
+    n < 32 || (n >= 127 && n < 160)
+}
+
+/// The file or directory `f` of the package in `dir`, if it is inside it.
+fc inside(dir: str, f: str): str? {
+    fix full = sys.canonicalize(paths.join(dir, f)) else { return none }
+    if paths.starts_with(full, dir) { full } else { none }
+}
+
+type Small {
+    | Text(t: str)
+    | Nothing
+    | Bad(why: str)
+}
+
+/// The contents of a text file of at most `most` bytes, if there is one.
+fc read_small(p: str, most: int): Small {
+    fix m = sys.metadata(p) else { return Small.Nothing }
+    // Reading a pipe might never end.
+    if !m.is_file() { return Small.Bad(why: "is not a file") }
+    if m.size > most { return Small.Bad(why: "is longer than {most} bytes") }
+    fix t = loader.text_of(p) else {
+        fix why = err.message()
+        return Small.Bad(why: if why == loader.NOT_TEXT {
+            "is not UTF-8"
+        } else {
+            "cannot be read: {why}"
+        })
+    }
+    Small.Text(t: t)
+}
+
+fc root_text(p: str): str { loader.text_of(p) else "" }
+
+/// The text without the part of each address before the `@`, which may be a password, and without
+/// anything that could affect the terminal.
+fc scrub(text: str): str {
+    var out: [str] = []
+    loop l in text.split("\n") {
+        var o = StrBuilder()
+        loop c in l.chars() { if !is_control(c) { o.add_char(c) } }
+        fix clean = o.to_str()
+        fix hide = toml.secret(clean)
+        out.push(if hide != none {
+            "{clean.slice(0, hide.0)}{clean.slice(hide.1 + 1, clean.len())}"
+        } else {
+            clean
+        })
+    }
+    out.join("\n")
+}

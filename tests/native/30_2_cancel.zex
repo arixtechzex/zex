@@ -1,0 +1,168 @@
+// Cancelling a task (§30.2): what it has is cleaned up as by a `return`, at the next
+// place where it waits.
+import std.rt
+import std.sync.{Atomic, Mutex}
+import std.thread
+import std.time
+
+type Loud: Drop {
+    name: str
+    fc drop(mut self) { print("drop {self.name}") }
+}
+
+// Waits until the other task has said that it is as far as `n`.
+fc until(at: shared Atomic<int>, n: int) { loop { if at.load() >= n { break }; time.sleep(1ms) } }
+
+fc deep(n: int, at: shared Atomic<int>): int! {
+    fix _l = Loud(name: "deep {n}")
+    if n == 0 {
+        at.store(1)
+        time.sleep(10000s)
+        return 1
+    }
+    defer { print("defer {n}") }
+    fix x = try deep(n - 1, at)
+    x + 1
+}
+
+fc name_of(e: Error): str {
+    match e as rt.TaskError {
+        none -> "other: {e.message()}"
+        t -> t.message()
+    }
+}
+
+fc main() {
+    fix at = shared Atomic(0)
+
+    // While it sleeps, a few calls deep.
+    fix a = spawn deep(2, at)
+    until(at, 1)
+    a.cancel()
+    print(a.wait() else { print(name_of(err)); -1 })
+
+    // Before it begins, or just after if another worker was quick: what it was given
+    // is dropped all the same.
+    fix l = Loud(name: "given")
+    fix b = spawn { time.sleep(10000s); print(l.name); 1 }
+    b.cancel()
+    b.cancel()
+    print(b.wait() else { print(name_of(err)); -1 })
+
+    // While it holds a lock: the next one gets it.
+    fix m = shared Mutex(1)
+    fix c = spawn {
+        with v = m.lock() {
+            v += 1
+            at.store(2)
+            time.sleep(10000s)
+            v += 1
+        }
+    }
+    until(at, 2)
+    c.cancel()
+    c.wait() else { print(name_of(err)) }
+    with v = m.lock() { print("value {v}") }
+
+    // While it waits for a lock that another one holds.
+    with v = m.lock() {
+        fix d = spawn {
+            fix _l = Loud(name: "waits for the lock")
+            at.store(3)
+            with w = m.lock() { w = 100 }
+        }
+        until(at, 3)
+        d.cancel()
+        d.wait() else { print(name_of(err)) }
+        v += 1
+    }
+    with v = m.lock() { print("value {v}") }
+
+    // While it waits for another task, which goes on.
+    fix seen = shared Atomic(0)
+    fix go = shared Atomic(0)
+    fix e = spawn {
+        fix inner = spawn { until(go, 1); seen.store(7); 3 }
+        at.store(4)
+        inner.wait() else 0
+    }
+    until(at, 4)
+    e.cancel()
+    print(e.wait() else { print(name_of(err)); -1 })
+    go.store(1)
+    until(seen, 7)
+    print("the inner one: {seen.load()}")
+
+    // A task that never waits notices only when it asks.
+    fix f = spawn {
+        var n = 0
+        at.store(5)
+        loop { n += 1; if rt.cancelled() { break } }
+        n > 0
+    }
+    // From another thread: with one worker, nobody else runs meanwhile.
+    fix kept = shared Mutex([own f])
+    fix th = thread.spawn(own fc() {
+        until(at, 5)
+        with k = kept.lock() { loop t in k { t.cancel() } }
+    })
+    th.join() else { print(err.message()) }
+    with k = kept.lock() {
+        fix t = k.remove(0)
+        print(t.wait() else { print(name_of(err)); true })
+    }
+
+    // One that is already done keeps its value.
+    fix g = spawn { 5 }
+    loop { if g.is_done() { break }; time.sleep(1ms) }
+    g.cancel()
+    print(g.wait() else 0)
+
+    // Clean-up may wait as usual.
+    fix tidy = shared Mutex(0)
+    fix i = spawn {
+        defer {
+            time.sleep(2ms)
+            fix w = spawn { time.sleep(1ms); 4 }
+            fix got = w.wait() else 0
+            with v = tidy.lock() { v += got }
+            print("tidied up")
+        }
+        at.store(6)
+        time.sleep(10000s)
+    }
+    until(at, 6)
+    i.cancel()
+    i.wait() else { print(name_of(err)) }
+    with v = tidy.lock() { print(v) }
+
+    // The group it has open goes with it.
+    fix j = spawn {
+        group {
+            spawn {
+                fix _l = Loud(name: "of the group")
+                at.store(7)
+                time.sleep(10000s)
+            }
+            0
+        }
+    }
+    until(at, 7)
+    j.cancel()
+    print(j.wait() else { print(name_of(err)); -1 })
+
+    // Many at once, each in the middle of something.
+    var ts: [rt.Task<int>] = []
+    loop i in 0..200 {
+        ts.push(spawn {
+            var xs = ["{i}", "x", "y"]
+            loop _ in 0..100000000 { xs.push("more"); if xs.len() > 50 { xs.clear() }; rt.yield_now() }
+            0
+        })
+    }
+    time.sleep(1ms)
+    loop t in ts { t.cancel() }
+    var n = 0
+    loop t in own ts { n += t.wait() else 1 }
+    print("{n} cancelled")
+}

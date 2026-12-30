@@ -1,0 +1,465 @@
+// ZIR to C11: produces the files of a program. Port of `lib.rs` in zex_cgen; `Gen`, `Unit` and
+// functions are in `cfunc.zex`, types in `ctypes.zex`.
+//
+// The generator only translates. What is dropped when, which checks run and where a panic goes is
+// already spelled out in the ZIR.
+//
+// `RT_H`, `RT_C` and `OS_C`, the C runtime of every program, are not produced here. Whoever builds
+// the program adds them.
+
+import std.text.{StrBuilder}
+
+import app.cfunc
+import app.cfunc.{Gen, HERE, Unit, c_text, data_const, int_const}
+import app.ctypes.{TypeDefs, field_name, file_of, fnv, fnv32, is_word, last_part, niche}
+import app.ir.{
+    CFuncId,
+    Data,
+    Fields,
+    Func,
+    FuncId,
+    FuncKind,
+    GlobalId,
+    GlueKind,
+    Module,
+    TyId,
+    VtableId,
+}
+import app.limits
+import app.limits.{TooMuch}
+
+pub type Profile {
+    /// One C file per module, so that only what changed is recompiled.
+    | Debug
+    /// The whole program in one C file, so that calls can be inlined.
+    | Release
+}
+
+/// A generated file.
+pub type File: Copy {
+    pub name: str
+    pub text: str
+}
+
+/// The result for a program: its files, or the reasons there are none.
+pub type Made {
+    pub files: [File] = []
+    /// Features the program uses that the backend does not support yet.
+    pub unsupported: [str] = []
+    pub too_much: TooMuch? = none
+}
+
+/// Warnings that generated code triggers on purpose: unused temporaries, checks on constants,
+/// endless recursion in the program.
+///
+/// The data pointer of an empty list is a small non-null address (`lib/alloc/block.zex`). gcc takes
+/// that for an object at address zero and complains about out-of-bounds writes on paths that are
+/// never taken.
+const PRAGMAS: [str; 22] = [
+    "#if defined(__clang__)\n",
+    "#pragma clang diagnostic ignored \"-Wunused\"\n",
+    "#pragma clang diagnostic warning \"-Wunused-label\"\n",
+    "#pragma clang diagnostic ignored \"-Wtautological-compare\"\n",
+    "#pragma clang diagnostic ignored \"-Wself-assign\"\n",
+    "#pragma clang diagnostic ignored \"-Winfinite-recursion\"\n",
+    "#elif defined(__GNUC__)\n",
+    "#pragma GCC diagnostic ignored \"-Wunused-variable\"\n",
+    "#pragma GCC diagnostic ignored \"-Wunused-but-set-variable\"\n",
+    "#pragma GCC diagnostic ignored \"-Wunused-value\"\n",
+    "#pragma GCC diagnostic ignored \"-Wunused-parameter\"\n",
+    "#pragma GCC diagnostic ignored \"-Wtautological-compare\"\n",
+    "#pragma GCC diagnostic ignored \"-Wtype-limits\"\n",
+    "#pragma GCC diagnostic ignored \"-Wuninitialized\"\n",
+    "#pragma GCC diagnostic ignored \"-Wmaybe-uninitialized\"\n",
+    "#pragma GCC diagnostic ignored \"-Warray-bounds\"\n",
+    "#pragma GCC diagnostic ignored \"-Wstringop-overflow\"\n",
+    "#if __GNUC__ >= 12\n",
+    "#pragma GCC diagnostic ignored \"-Wstringop-overread\"\n",
+    "#pragma GCC diagnostic ignored \"-Winfinite-recursion\"\n",
+    "#endif\n",
+    "#endif\n",
+]
+
+/// In a debug build, how many functions without a module of their own may share a file before they
+/// are split over several. A new function causes its file to be recompiled.
+const PART: int = 1000
+
+/// Generates the program.
+pub fc generate(m: shared Module, profile: Profile): Made {
+    var made = Made()
+    fix stopped = limits.within(limits.CODEGEN, m.bytes, fc() { made = files(m, profile) })
+    if stopped != none { return Made(too_much: stopped) }
+    made
+}
+
+/// Whether the function belongs to a module, unlike generic instances and compiler-generated code.
+fc is_own(f: Func): bool { f.kind != FuncKind.Glue && !f.name.contains("<") && f.loc != "" }
+
+/// The units by file name.
+type Units {
+    list: [Unit] = []
+    names: [str] = []
+    at: {str: int} = {}
+
+    fc of(mut self, name: str): int {
+        fix have = self.at.get(name)
+        if have != none { return have }
+        fix i = self.list.len()
+        self.list.push(Unit.new())
+        self.names.push(name)
+        self.at[name] = i
+        i
+    }
+}
+
+fc files(m: shared Module, profile: Profile): Made {
+    fix g = shared Gen.new(m, profile == Profile.Debug)
+    // The file for each function: that of its module, or, for generic instances and
+    // compiler-generated code, a common one (one of several in a large program).
+    var common = 0
+    loop f in m.funcs { if !is_own(f) { common += 1 } }
+    var parts = 1
+    loop parts < common / PART && parts < 64 { parts *= 2 }
+    var units = Units()
+    loop (i, f) in m.funcs.enumerate() {
+        m.at(i)
+        fix file = if profile == Profile.Release {
+            "program"
+        } else if !is_own(f) {
+            if parts == 1 { "program" } else { "common_{fnv(f.name) % parts.to_u64():02}" }
+        } else {
+            fix path = file_of(f.loc)
+            var base = StrBuilder()
+            loop c in last_part(path).chars() { base.add_char(if is_word(c) { c } else { '_' }) }
+            "m_{base.to_str()}_{fnv32(path)}"
+        }
+        fix at = units.of(file)
+        cfunc.function(g, mut units.list[at], FuncId(n: i))
+    }
+    fix at = units.of("program")
+    tables(g, mut units.list[at])
+    c_entries(g, mut units.list[at])
+    entry(g, mut units.list[at])
+    var errors = g.errors.read().clone()
+    if !errors.is_empty() {
+        errors.sort()
+        var once: [str] = []
+        loop e in errors { if once.is_empty() || once[once.len() - 1] != e { once.push(e) } }
+        return Made(unsupported: own once)
+    }
+    var names = units.names.clone()
+    names.sort()
+    var out: [File] = []
+    loop n in names {
+        fix name = "{n}.c"
+        out.push(File(
+            name: name,
+            text: own_lines(file_text(g, units.list[units.at[n]], name), name),
+        ))
+    }
+    Made(files: own out)
+}
+
+fc trim_start(s: str): str {
+    fix b = s.to_bytes()
+    var i = 0
+    loop i < b.len() && (b[i] == 32 || (b[i] >= 9 && b[i] <= 13)) { i += 1 }
+    s.slice(i, s.len())
+}
+
+/// Finishes the `#line` directives of a file. A directive only applies to the line after it, so all
+/// code generated for one source line is joined into one line.
+fc own_lines(text: str, name: str): str {
+    if !text.contains(HERE) { return text }
+    fix here = HERE.slice(0, HERE.len() - 1)
+    var out = StrBuilder.with_capacity(text.len())
+    var lines = 0
+    // Whether this is code from a source line, and whether its output line is still open.
+    var (source, open) = (false, false)
+    loop l in text.lines() {
+        fix says = l.starts_with("#line ")
+        if open && !says {
+            out.add(" ")
+            out.add(trim_start(l))
+            continue
+        }
+        if open {
+            out.add("\n")
+            lines += 1
+        }
+        open = source && !says
+        if l == here { out.add("#line {lines + 2} \"{name}\"") } else { out.add(l) }
+        source = (says && l != here) || open
+        if !open {
+            out.add("\n")
+            lines += 1
+        }
+    }
+    out.to_str()
+}
+
+fc global_decl(g: shared Gen, i: int): str {
+    fix d = g.m.globals[i]
+    fix thread = if d.per_thread { "_Thread_local " } else { "" }
+    fix n = d.align
+    fix align = if n != none { "__attribute__((aligned({n}))) " } else { "" }
+    "{thread}{align}{g.n.tys[d.ty.n]} {g.n.globals[i]}"
+}
+
+/// The declaration of a C function, without the symbol the linker knows. It gets a name of its own
+/// here so that it cannot clash with a declaration in a system header.
+fc c_head(g: shared Gen, c: CFuncId): str {
+    fix (m, n) = (g.m, g.n)
+    var ps: [str] = []
+    loop (i, t) in m.cfuncs[c.n].params.enumerate() { ps.push("{n.tys[t.n]} zp_{i + 1}") }
+    if m.cfuncs[c.n].variadic { ps.push("...") }
+    if ps.is_empty() { ps.push("void") }
+    fix ret = m.cfuncs[c.n].ret
+    fix r = match m.ty(ret) {
+        Never -> "__attribute__((noreturn)) void"
+        Void -> "void"
+        _ -> n.tys[ret.n]
+    }
+    "{r} {n.cfuncs[c.n]}({ps.join(", ")})"
+}
+
+fc c_signature(g: shared Gen, c: CFuncId): str {
+    fix link = g.m.cfuncs[c.n].link
+    fix s = c_head(g, c)
+    if link != none { "{s} ZX_SYMBOL(\"{link}\")" } else { s }
+}
+
+/// The entry points through which C calls Zex. A panic aborts the program there, since C has no way
+/// to propagate it (spec §23).
+fc c_entries(g: shared Gen, mut u: Unit) {
+    fix (m, n) = (g.m, g.n)
+    loop (i, c) in m.cfuncs.enumerate() {
+        fix f = c.body else { continue }
+        fix id = CFuncId(n: i)
+        u.funcs.push(f)
+        u.cfuncs.push(id)
+        var args: [str] = []
+        loop k in 1..m.funcs[f.n].params + 1 {
+            args.push(match m.ty(m.funcs[f.n].locals[k].ty) {
+                Ptr(..) -> "&zp_{k}"
+                _ -> "zp_{k}"
+            })
+        }
+        fix call = "{n.funcs[f.n]}({args.join(", ")});"
+        u.body.add("{c_head(g, id)} \{\n    ZX_FROM_C;\n    ")
+        u.body.add(match m.ty(c.ret) {
+            Void -> "{call}\n    ZX_BACK_TO_C;\n"
+            Never -> "{call}\n    zx_unreachable();\n"
+            _ -> "{n.tys[c.ret.n]} z_r = {call}\n    ZX_BACK_TO_C;\n    return z_r;\n"
+        })
+        u.body.add("}\n\n")
+    }
+}
+
+/// The vtables and the globals.
+fc tables(g: shared Gen, mut u: Unit) {
+    fix (m, n) = (g.m, g.n)
+    loop (i, d) in m.globals.enumerate() {
+        u.tys.push(d.ty)
+        fix v = d.data
+        fix start = if v == none {
+            ""
+        } else if v == Data.Addr(a: 0) {
+            // Like every global without an initializer; C zeroes it.
+            ""
+        } else {
+            " = {data(m, v, d.ty)}"
+        }
+        u.body.add("ZX_DATA {global_decl(g, i)}{start};\n")
+    }
+    loop (i, v) in m.vtables.enumerate() {
+        u.ifaces.push(v.iface)
+        u.funcs.push(v.free)
+        fix mv = m.glue.get((v.ty, GlueKind.Move))
+        if mv != none { u.funcs.push(mv) }
+        u.body.add("const struct {n.ifaces[v.iface.n]} {n.vtables[i]} = \{\n    .zm_base = {g.ends(v.free, mv)},\n")
+        loop (k, f) in v.methods.enumerate() {
+            u.funcs.push(f)
+            u.body.add("    .zm_m{k} = {n.funcs[f.n]},\n")
+        }
+        u.body.add("};\n")
+    }
+}
+
+fc call_of(g: shared Gen, mut u: Unit, f: FuncId?) {
+    if f != none {
+        u.funcs.push(f)
+        u.body.add("    {g.n.funcs[f.n]}();\n")
+    }
+}
+
+/// C's `main`, and the code it runs.
+fc entry(g: shared Gen, mut u: Unit) {
+    fix m = g.m
+    if !m.tests.is_empty() { return test_entry(g, mut u) }
+    u.body.add("static int32_t zx_run(void) \{\n")
+    call_of(g, mut u, m.init)
+    fix start = m.start
+    if start != none {
+        u.funcs.push(start)
+        u.body.add("    return {g.n.funcs[start.n]}();\n")
+    } else {
+        call_of(g, mut u, m.main)
+        u.body.add("    return 0;\n")
+    }
+    u.body.add("}\n\nint main(int z_argc, char **z_argv) \{\n")
+    u.body.add("    return zx_main(z_argc, z_argv, zx_run);\n}\n")
+}
+
+/// C's `main` in a program built for `zex test`.
+fc test_entry(g: shared Gen, mut u: Unit) {
+    fix m = g.m
+    u.body.add("static int32_t zx_run(void) \{\n")
+    call_of(g, mut u, m.init)
+    u.body.add("    return 0;\n}\n\nstatic int32_t zx_keep(void) \{\n")
+    call_of(g, mut u, m.keep)
+    u.body.add("    return 0;\n}\n\nstatic const zx_test zx_tests[] = \{\n")
+    loop t in m.tests {
+        u.funcs.push(t.start)
+        fix skip = t.skip
+        fix why = if skip != none { c_text(skip) } else { "NULL" }
+        fix start = g.n.funcs[t.start.n]
+        u.body.add(
+            "    \{{c_text(t.module)}, {c_text(t.name)}, {c_text(t.loc)}, {why}, {start}},\n",
+        )
+    }
+    u.body.add("};\n\nint main(int z_argc, char **z_argv) \{\n")
+    u.body.add("    static const zx_test_memory z_m = \{zx_test_begin, zx_test_leave, zx_keep, zx_test_end};\n")
+    u.body.add("    return zx_test_main(z_argc, z_argv, zx_run, &z_m, zx_tests);\n}\n")
+}
+
+/// Sorted, without duplicates.
+fc sorted(xs: [int]): [int] {
+    var all = xs.clone()
+    all.sort()
+    var out: [int] = []
+    loop x in all { if out.is_empty() || out[out.len() - 1] != x { out.push(x) } }
+    out
+}
+
+fc file_text(g: shared Gen, u: Unit, name: str): str {
+    fix (m, n) = (g.m, g.n)
+    var td = TypeDefs.new(m, n)
+    loop t in u.tys { td.need(t) }
+    fix funcs = sorted(u.funcs.map(fc(f) { f.n }))
+    loop f in funcs {
+        loop i in 0..m.funcs[f].params + 1 { td.need(m.funcs[f].locals[i].ty) }
+    }
+    fix cs = sorted(u.cfuncs.map(fc(c) { c.n }))
+    loop c in cs {
+        loop t in m.cfuncs[c].params { td.need(t) }
+        td.need(m.cfuncs[c].ret)
+    }
+    fix vts = sorted(u.vtables.map(fc(v) { v.n }))
+    loop i in u.ifaces { td.need_iface(i) }
+    loop v in vts { td.need_iface(m.vtables[v].iface) }
+    fix gs = sorted(u.globals.map(fc(x) { x.n }))
+    loop x in gs { td.need(m.globals[x].ty) }
+    var s = StrBuilder()
+    s.add("/* Generated by zex: {name}. */\n")
+    if !g.debug && m.one_thread() { s.add("#define ZX_ONE_THREAD\n") }
+    loop p in PRAGMAS { s.add(p) }
+    s.add("#include \"zex_rt.h\"\n\n")
+    s.add(td.forward.to_str())
+    s.add(td.defs.to_str())
+    s.add(td.blocks.to_str())
+    s.add("\n")
+    loop f in funcs {
+        // Promises to the C compiler. Only library code may make them, so check the flag again
+        // here.
+        fix lib = m.funcs[f].is_lib()
+        fix fresh = if m.funcs[f].fresh && lib { "ZX_FRESH " } else { "" }
+        fix how = if m.funcs[f].pure && lib {
+            "ZX_PURE "
+        } else {
+            match m.funcs[f].hint {
+                None -> "ZX_SMALL "
+                Inline -> "ZX_HINT "
+                Noinline -> "ZX_APART "
+                Cold -> "ZX_COLD "
+            }
+        }
+        s.add("{fresh}{how}{g.signature(FuncId(n: f))};\n")
+    }
+    loop c in cs { s.add("{c_signature(g, CFuncId(n: c))};\n") }
+    loop v in vts {
+        s.add("extern const struct {n.ifaces[m.vtables[v].iface.n]} {n.vtables[v]};\n")
+    }
+    loop x in gs { s.add("ZX_DATA_OF {global_decl(g, x)};\n") }
+    loop (_name, h) in u.helpers {
+        fix end = h.find(" \{") else h.len()
+        s.add("{h.slice(0, end)};\n")
+    }
+    s.add("\n")
+    loop (_name, h) in u.helpers { s.add(h) }
+    s.add(u.body.to_str())
+    s.to_str()
+}
+
+fc data_fields(m: shared Module, fs: Fields, ds: shared [Data]): str {
+    var all: [str] = []
+    loop i in 0..fs.len().min(ds.len()) {
+        all.push(".{field_name(fs[i], i)} = {data(m, ds[i], fs[i].ty)}")
+    }
+    "\{{all.join(", ")}}"
+}
+
+/// A value as a C initializer.
+fc data(m: shared Module, d: Data, t: TyId): str {
+    match (d, m.ty(t)) {
+        (One(c), _) -> data_const(c)
+        (Many(ds), Array(a, _)) -> "\{\{{ds.map(fc(d) { data(m, d, a) }).join(", ")}}}"
+        // An all-zero value takes no space in the binary.
+        (Repeat(d), _) if d.is_zero() -> "\{0}"
+        (Repeat(d), Array(a, n)) if n > 0 -> "\{\{[0 ... {n - 1}] = {data(m, d.it(), a)}}}"
+        (Fields(ds), Adt(id)) -> match m.adts[id.n].kind {
+            Record(fs) -> data_fields(m, fs, ds)
+            Choice(_) -> "\{0}"
+        }
+        (Fields(ds), Tuple(ts)) -> {
+            var all: [str] = []
+            loop i in 0..ds.len().min(ts.len()) { all.push(".zm_f{i} = {data(m, ds[i], ts[i])}") }
+            "\{{all.join(", ")}}"
+        }
+        (Fields(ds), Range(a)) -> {
+            var all: [str] = []
+            loop (i, n) in ["zm_lo", "zm_hi", "zm_incl"].enumerate() {
+                if i < ds.len() { all.push(".{n} = {data(m, ds[i], a)}") }
+            }
+            "\{{all.join(", ")}}"
+        }
+        (Fields(ds), _) -> {
+            fix fs = m.colls.get(t)
+            if fs != none { data_fields(m, fs, ds) } else { "\{0}" }
+        }
+        (Variant(v, ds), Adt(id)) -> match m.adts[id.n].kind {
+            Choice(vs) if m.is_bare(id) -> {
+                fix (k, number) = m.tag_int(id)
+                if number { int_const(vs[v].value, k) } else { "{v}" }
+            }
+            Choice(_) if ds.is_empty() -> "\{.zm_tag = {v}}"
+            Choice(vs) -> "\{.zm_tag = {v}, .zm_u.zm_v{v} = {data_fields(m, vs[v].fields, ds)}}"
+            Record(_) -> "\{0}"
+        }
+        (Opt(none), Opt(a)) if (niche(m, a) else "-") == "" -> "NULL"
+        (Opt(none), _) -> "\{0}"
+        (Opt(x), Opt(a)) -> {
+            fix inner = data(m, x.it(), a)
+            if niche(m, a) != none { inner } else { "\{.zm_val = {inner}, .zm_some = true}" }
+        }
+        (Addr(0), _) -> "NULL"
+        (Addr(n), _) -> "(void *)(uintptr_t){n}"
+        (Many(_), _) | (Repeat(_), _) | (Variant(..), _) | (Opt(_), _) -> "\{0}"
+    }
+}
+
+test "own lines" {
+    fix text = "a\n#line 7 \"x.zex\"\nb;\n    c;\n{HERE}d\n"
+    assert_eq(own_lines(text, "p.c"), "a\n#line 7 \"x.zex\"\nb; c;\n#line 5 \"p.c\"\nd\n")
+    assert_eq(own_lines("a\nb\n", "p.c"), "a\nb\n")
+}

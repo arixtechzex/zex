@@ -1,0 +1,118 @@
+// A task waiting to read keeps its stack in memory while a `group` is open in it, even once an
+// inner group is over; the stack goes back to the system when all of them are. Asks the
+// system about the page of a variable; 28_pack_pinned_group checks the contents. With
+// ZEX_RT_NOPACK nothing is packed, and this only goes through the same waits.
+// ZEX_TEST_FAKE_STACK=<ms>: for ASan with use-after-return detection. Variables are not on
+// the stack then and the system can't be asked, so it waits that long and asks nothing.
+import core.ptr
+import std.c.{c_int}
+import std.env
+import std.fs
+import std.net
+import std.proc
+import std.sync.{Atomic}
+import std.time
+
+extern "C" {
+    fc mincore(at: *u8, len: usize, pages: *u8): c_int
+    fc getpagesize(): c_int
+}
+
+/// What the system says about the page at `at`.
+fc page(at: int): u8 {
+    var seen: [u8; 4] = [0; 4]
+    unsafe {
+        fix size = getpagesize().to_int()
+        fix p = ptr.from_addr<u8>((at / size * size).to_usize())
+        if mincore(p, 1, ptr.of(mut seen[0])) != 0 { panic("mincore") }
+    }
+    seen[0]
+}
+
+/// The bits of `page` that mean the memory was not given back. Linux: resident (1). macOS:
+/// modified (4) or, after some seconds without use, compressed (0x20); there, memory that was
+/// given back also stays resident for a while.
+fc kept_bits(): u8 {
+    var own_page = 7
+    if page(ptr.of(mut own_page).addr().to_int()) & 4 != 0 { 0x24 } else { 1 }
+}
+
+const NAMES: [str; 6] = ["no group", "one, over", "two, over", "one, open", "the inner one over", "two inner ones over"]
+
+type Seen {
+    at: [Atomic<int>]
+    /// How often a task began to wait.
+    waits: Atomic<int>
+}
+
+fc sum(xs: Slice<int>): int { var t = 0; loop x in xs { t += x }; t }
+
+fc wait(mut c: net.Conn, kind: int, seen: shared Seen) ! {
+    var b: [u8; 64] = [1; 64]
+    seen.at[kind].store(ptr.of(mut b[0]).addr().to_int())
+    seen.waits.add(1)
+    try c.read_exact(mut b[..1])
+}
+
+fc one(own conn: net.Conn, kind: int, seen: shared Seen) ! {
+    var c = own conn
+    fix xs = [1, 2, 3]
+    match kind {
+        0 -> { }
+        1 -> { group { spawn { fix _n = sum(xs[..]) } } }
+        2 -> { group { spawn { fix _n = sum(xs[..]) }; group { spawn { fix _n = sum(xs[..]) } } } }
+        3 -> { group { spawn { fix _n = sum(xs[..]) }; try wait(mut c, kind, seen) } }
+        4 -> { group { group { spawn { fix _n = sum(xs[..]) } }; try wait(mut c, kind, seen) } }
+        _ -> {
+            group {
+                group { group { spawn { fix _n = sum(xs[..]) } } }
+                try wait(mut c, kind, seen)
+            }
+        }
+    }
+    if kind < 3 { try wait(mut c, kind, seen) }
+    // No group is open any more.
+    try wait(mut c, kind, seen)
+}
+
+fc main() ! {
+    try (spawn { }).wait()
+    fix l = try net.listen("unix:{fs.temp_dir()}/zex-over-{proc.id()}.sock")
+    var places: [Atomic<int>] = []
+    loop _ in NAMES { places.push(Atomic(0)) }
+    fix seen = shared Seen(at: own places, waits: Atomic(0))
+    fix kept = kept_bits()
+    fix blind = try int.parse(env.get("ZEX_TEST_FAKE_STACK") else "0")
+    fix looks = blind == 0 && env.get("ZEX_RT_NOPACK") == none
+    var fars: [net.Conn] = []
+    var ts: [Task<void>] = []
+    // The one without a group waits last: once it is packed, a round has seen the others.
+    loop i in 0..NAMES.len() {
+        fix kind = NAMES.len() - 1 - i
+        fix c = try net.connect(l.addr(), timeout: 5s)
+        fars.push(try l.accept())
+        ts.push(spawn one(own c, kind, seen))
+        loop { if seen.waits.load() == i + 1 { break }; time.sleep(100us) }
+    }
+    loop part in 1..=2 {
+        fix go = if part == 1 { 3 } else { NAMES.len() }
+        fix until = time.now_ms() + 60_000
+        time.sleep(1ms * blind)
+        loop {
+            var gone = 0
+            loop k in 0..go { if page(seen.at[k].load()) & kept == 0 { gone += 1 } }
+            if gone == go || !looks || time.now_ms() > until { break }
+            time.sleep(10ms)
+        }
+        loop k in 0..NAMES.len() {
+            fix there = if looks { page(seen.at[k].load()) & kept != 0 } else { k >= go }
+            fix how = if there { "stays" } else { "is put away" }
+            print("{part}: {NAMES[k]}: {how}")
+        }
+        loop i in 0..NAMES.len() {
+            try fars[i].write_all([1.to_u8()][..])
+            if part == 1 { loop { if seen.waits.load() == NAMES.len() + i + 1 { break }; time.sleep(100us) } }
+        }
+    }
+    loop t in own ts { try t.wait() }
+}

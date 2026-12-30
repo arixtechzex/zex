@@ -1,0 +1,938 @@
+// The checked program: the tree of every module plus the tables produced by the checker. Later
+// phases read these and never derive them again.
+//
+// Every value in a table is `Copy`; lists and maps inside are counted handles. So `table.get(k)`
+// costs a few reference counts and returns a value that borrows nothing, and
+// `table[k].field = x` modifies one in place. A list in a handle is never modified: build a new
+// one and store that.
+//
+// `WellKnown`, `CVal` and `KnownConsts` are in `checker.rs` and `consteval.rs` in the Rust
+// compiler. They are here because `Program` contains them, and imports must not be cyclic.
+
+import std.text.{StrBuilder}
+
+import base.wide.{Wide}
+
+import app.ast.{
+    ConstDecl,
+    Field,
+    FnDecl,
+    InterfaceDecl,
+    Item,
+    Mode,
+    Module,
+    NodeId,
+    StaticDecl,
+    TypeDecl,
+    Variant,
+}
+import app.build.{Tier}
+import app.span.{SourceMap, Span}
+import app.types
+import app.types.{CONSTS, DefId, IntK, Ty, TyId, Types, Tys, work}
+
+pub type Defs = shared [DefId]
+pub type Ids = shared [NodeId]
+/// Generic parameters and what they are replaced with.
+pub type Subs = shared [(NodeId, TyId)]
+/// Generic parameters with their bounds.
+pub type Generics = shared [(NodeId, Defs)]
+pub type Mods = shared [ModInfo]
+/// Per module: item index, and what the import refers to.
+pub type Imports = shared [[(int, ModRef?)]]
+
+pub type ModInfo {
+    /// Display name used by `zex test` (`main`, `models.user`, or the file stem).
+    pub name: str
+    pub ast: Module
+    pub is_prelude: bool
+    /// A module of the standard library in `lib/`.
+    pub is_lib: bool
+    /// Path of the source file on disk.
+    pub path: str
+    /// The tier the package declares; `std` if there is nothing to check.
+    pub tier: Tier
+    /// Code only used by tests, which the tier doesn't restrict.
+    pub only_tests: [Span]
+
+    /// Whether this is the library module `name`. A module of the program may have any
+    /// name, even `alloc.list`; only the flag set by the loader says that it is the
+    /// library's.
+    pub fc lib_named(self, name: str): bool { self.is_lib && self.name == name }
+}
+
+/// `item`, `member` and `index` are positions in the lists of the tree.
+pub type DefKind: Copy {
+    | Fn(item: int)
+    /// A method written in a `type` body.
+    | Method(owner: DefId, item: int, member: int)
+    /// A method declared in an `interface` (with or without default body).
+    | IfaceMethod(owner: DefId, item: int, index: int)
+    | Type(item: int)
+    | Interface(item: int)
+    | Const(item: int)
+    /// `static NAME: T = value` (spec §25.2).
+    | Static(item: int)
+    | Variant(owner: DefId, index: int)
+}
+
+pub type Def: Copy {
+    pub name: str
+    pub module: int
+    pub kind: DefKind
+    pub span: Span
+    pub is_pub: bool
+}
+
+pub type FieldInfo: Copy {
+    pub name: str
+    pub ty: TyId
+    pub id: NodeId
+    pub is_pub: bool
+    pub has_default: bool
+    pub has_where: bool
+    /// `mut` or `own` field of a `view type` (spec §19); `Read` otherwise.
+    pub mode: Mode
+}
+
+pub type VariantInfo: Copy {
+    pub name: str
+    pub def: DefId
+    pub fields: (shared [FieldInfo])?
+    pub value: Wide
+}
+
+pub type Shape: Copy {
+    | Record(fs: shared [FieldInfo])
+    | Choice(vs: shared [VariantInfo])
+    /// A C type declared by name only (spec §23).
+    | Opaque
+    /// `type A = B where cond`
+    | Refined(t: TyId)
+    /// Placeholder while resolving or after an error.
+    | Pending
+}
+
+pub type TypeInfo: Copy {
+    pub generics: Ids
+    pub shape: Shape
+    /// Every callable method by name, including interface default methods.
+    pub methods: shared {str: DefId}
+    /// Interfaces implemented, including super-interfaces.
+    pub impls: Defs
+    pub is_copy: bool
+    /// True when some field or the type itself has a `where` condition.
+    pub has_where: bool
+    /// A `view type` (spec §19).
+    pub is_view: bool
+    pub layout: Layout
+
+    /// The first `mut` field of a view, which makes its borrow exclusive.
+    pub fc mut_field(self): FieldInfo? {
+        match self.shape {
+            Record(fs) -> fs.each().find(fc(f) { f.mode == Mode.Mut })
+            Choice(vs) -> {
+                loop v in vs.each() {
+                    fix fs = v.fields
+                    if fs != none { loop f in fs.each() { if f.mode == Mode.Mut { return f } } }
+                }
+                none
+            }
+            Refined(_) | Opaque | Pending -> none
+        }
+    }
+}
+
+/// What `@repr`, `@packed` and `@align` say about a type (spec §25.1).
+pub type Layout: Copy {
+    /// `@repr(c)`: fields in order, with C's padding.
+    pub c: bool = false
+    /// `@repr(u8)`: the integer type of a choice without data.
+    pub int: IntK? = none
+    pub packed: bool = false
+    pub align: int? = none
+}
+
+/// What the checker found out about lending functions and views (spec §18, §19).
+pub type LendTables {
+    /// Calls of lending functions (`: Lend<T>`), by call expression id, with the mode of the
+    /// loan.
+    pub lend_calls: {NodeId: Mode} = {}
+    /// Those that lend a value along with its error (`: Lend<T ! E>`): the error is lent too,
+    /// whereas that of `Lend<T> ! E` is new.
+    pub lent_errors: Set<NodeId>
+    /// `loop x in e` over a user type, by the id of `e`: the method that returns the sequence
+    /// (`each`, `each_mut` or `drain`) and how it takes the value.
+    pub loop_methods: {NodeId: (DefId, Mode)} = {}
+    /// Builtin views created by slicing, `.view()` and `.cursor()`, by expression id: the view
+    /// type.
+    pub views: {NodeId: DefId} = {}
+    /// Operators on user types (spec §26), by the id of the operator expression (the target for a
+    /// compound assignment): the method to call.
+    pub ops: {NodeId: OpCall} = {}
+    /// `a[i]` on a user type (spec §26): a lending call of `at` (or `at_mut` if the
+    /// element is modified), by the id of the index expression. Each is also in
+    /// `lend_calls`.
+    pub index_calls: {NodeId: IndexCall} = {}
+    /// Arguments `"{a} and {b}"` of `Format.put` (spec §37.3): the pieces are written one by one,
+    /// without building a string.
+    pub format_puts: Set<NodeId>
+    /// Generic value parameters (spec §24.2): the type of each, by declaration id.
+    pub value_params: {NodeId: TyId} = {}
+    /// Calls of functions with value parameters (spec §24.2), by call expression id: each value
+    /// parameter of the callee (and of its type) with its argument, a `Val`, a `Param` of the
+    /// caller or a `Poly` over them.
+    pub val_args: {NodeId: Subs} = {}
+    /// Names that are value parameters used as values.
+    pub value_param_uses: Set<NodeId>
+    /// `loop x in own xs` where `xs` is not a `var`: it is moved into the loop.
+    pub moved_loops: Set<NodeId>
+    /// `try x` and `fail v` that convert an error of a non-interface type to `Error` (spec §10), by
+    /// the id of the `try` or `fail` expression: the original type. The value brings along every
+    /// method of `Error`.
+    pub into_error: {NodeId: TyId} = {}
+    /// Expressions whose value is taken without `own`. If the value has to stay where it is, it
+    /// needs `own` or a copy (E0508).
+    pub takes: Set<NodeId>
+    /// Calls checked against a signature, by call expression id: the type arguments found for the
+    /// callee's generics (and those of its type), sorted by parameter id. Used by monomorphization
+    /// (ZIR).
+    pub call_subs: {NodeId: Subs} = {}
+    /// The `Self` type of such a call, if it has one.
+    pub call_self: {NodeId: TyId} = {}
+    /// The mode of each parameter of such a call, in parameter order.
+    pub call_modes: {NodeId: shared [Mode]} = {}
+
+    pub fc new(): LendTables {
+        LendTables(
+            lent_errors: Set(),
+            format_puts: Set(),
+            value_param_uses: Set(),
+            moved_loops: Set(),
+            takes: Set(),
+        )
+    }
+}
+
+/// `a[i]` on a user type: a call of `Index.at` or `IndexMut.at_mut` (spec §26).
+pub type IndexCall: Copy {
+    pub method: DefId
+    /// The `len` method that supplies the open end of `a[k..]`.
+    pub len: DefId?
+    /// The type of `a`.
+    pub base_ty: TyId
+    /// The element type that `at` lends.
+    pub elem: TyId
+}
+
+/// An operator on a user type: a call of a `core.ops` method (spec §26).
+pub type OpCall: Copy {
+    pub method: str
+    /// `a += b` through `AddAssign`: the method modifies the target.
+    pub in_place: bool
+    /// The method being called. Its signature says how it takes the receiver and the
+    /// arguments.
+    pub def: DefId
+}
+
+pub type ParamInfo: Copy {
+    pub name: str
+    pub id: NodeId
+    pub mode: Mode
+    pub ty: TyId
+    pub has_default: bool
+    pub has_where: bool
+}
+
+pub type FnSig: Copy {
+    pub generics: Generics
+    /// The mode if the first parameter is `self`.
+    pub self_mode: Mode?
+    pub params: shared [ParamInfo]
+    pub ret: TyId
+}
+
+pub type IfaceInfo: Copy {
+    pub generics: Ids
+    pub supers: Defs
+    pub methods: shared [(str, DefId)]
+    /// Usable only as a bound (mentions `Self` outside `self`, or has generic methods).
+    pub bound_only: bool
+}
+
+/// The traversal order of `walk_supers`.
+pub type Order {
+    | Listed
+    | LastFirst
+}
+
+/// The one traversal of the interfaces that interfaces extend. Visits each interface reachable
+/// from `start`, directly or indirectly, once: depth first, each before those it extends, in
+/// declaration order (`Order.Listed`) or from the last of each list to the first
+/// (`Order.LastFirst`). `edge` computes what an interface gets from the one extending it (its type
+/// arguments, with the other's substituted); `again` sees what an interface would get if it is
+/// reached again. Everyone who needs the interfaces of a type or an interface has to use this, and
+/// pays for the steps.
+pub fc walk_supers<T: Copy>(
+    info: {DefId: IfaceInfo},
+    order: Order,
+    start: [(DefId, T)],
+    edge: fc(DefId, T, DefId): T,
+    again: fc(DefId, T, T),
+): [(DefId, T)] {
+    var out: [(DefId, T)] = []
+    var at: {DefId: int} = {}
+    // A stack: what is pushed last is visited first.
+    fix listed = order == Order.Listed
+    var todo = start.clone()
+    if listed { todo.reverse() }
+    loop {
+        fix (d, t) = todo.pop() else { break }
+        fix k = at.get(d)
+        if k != none {
+            again(d, out[k].1, t)
+            continue
+        }
+        fix i = info.get(d)
+        if i != none {
+            var next: [(DefId, T)] = []
+            loop s in i.supers.each() { next.push((s, edge(d, t, s))) }
+            if listed { next.reverse() }
+            loop x in next { todo.push(x) }
+        }
+        at[d] = out.len()
+        out.push((d, t))
+    }
+    out
+}
+
+/// `d` and every interface it extends, directly or indirectly (`walk_supers`).
+pub fc all_ifaces(info: {DefId: IfaceInfo}, d: DefId): [DefId] {
+    fix all = walk_supers(info, Order.Listed, [(d, true)], fc(_a, _b, _c) { true }, fc(
+        _a,
+        _b,
+        _c,
+    ) {})
+    all.map(fc(x) { x.0 })
+}
+
+/// What a name or path expression refers to.
+pub type Res: Copy {
+    /// A local binding, by the node id that introduced it.
+    | Local(id: NodeId)
+    /// A `const` in a body, by its declaration. Like a module-level one it is not a place but a new
+    /// value at each use (spec §33.2).
+    | LocalConst(id: NodeId)
+    | Def(d: DefId)
+    | Module(m: ModRef)
+    /// A builtin value such as `math.pi`.
+    | Builtin(name: str)
+}
+
+pub type ModRef: Copy {
+    | User(m: int)
+    | Std(name: str)
+}
+
+pub type CallKind: Copy {
+    /// Free function or static method; no receiver.
+    | Fn(d: DefId)
+    /// User method resolved statically; the callee's base is the receiver.
+    | Method(d: DefId)
+    /// Method selected by the receiver's runtime value (interfaces, generic parameters, builtin
+    /// types, automatic `to_str`/`clone`/`eq`).
+    | Dyn(name: str)
+    /// Builtin free function: `print`, `panic`, `math.sqrt`, ...
+    | BuiltinFn(name: str)
+    | Ctor(d: DefId)
+    | VariantCtor(d: DefId)
+    /// `Age(n)`
+    | RefinedNew(d: DefId)
+    /// `Age.check(n)`, `User.check(...)`
+    | Check(d: DefId)
+    /// `Kind.from_int(n)`
+    | FromInt(d: DefId)
+    /// `Map<K, V>()`, `List<T>()`, `Set<T>()`
+    | CollectionNew
+    /// Calling a value of function type.
+    | Value
+}
+
+pub type ArgSrc: Copy {
+    /// Index into the call's argument list.
+    | Arg(i: int)
+    /// The default expression of the parameter or field with this node id.
+    | Default(id: NodeId)
+}
+
+pub type CallInfo: Copy {
+    pub kind: CallKind
+    /// Arguments in declaration order of the parameters (or fields).
+    pub args: shared [ArgSrc]
+    /// `a?.m()`: the call yields `none` when the receiver is `none`.
+    pub safe: bool
+}
+
+pub type TestInfo: Copy {
+    pub module: int
+    pub item: int
+    pub name: str
+    pub skip: str?
+}
+
+/// Definitions the checker finds by identity.
+pub type WellKnown: Copy {
+    pub display: DefId
+    pub eq: DefId
+    pub ord: DefId
+    pub hash: DefId
+    pub clone: DefId
+    pub copy: DefId
+    pub error: DefId
+    pub invalid: DefId
+    pub drop: DefId
+    pub slice: DefId
+    pub slice_mut: DefId
+    pub cursor: DefId
+    pub str_cursor: DefId
+}
+
+/// How many bytes of a string cost one step.
+pub const TEXT_PER_STEP: int = 8
+
+/// The value of a constant. Strings, tuples and lists are shared, because constants may contain
+/// another constant many times over, on several levels.
+pub type CVal: Copy, Eq {
+    | Int(v: Wide)
+    | Float(v: f64)
+    | Bool(b: bool)
+    | Char(c: char)
+    | Str(s: str)
+    | Dur(v: Wide)
+    | Size(v: Wide)
+    | None
+    | Tuple(vs: shared [CVal])
+    | List(vs: shared [CVal])
+    | Range(lo: Wide, hi: Wide, inclusive: bool)
+    /// A value the compile-time evaluator does not model (records, maps, ...).
+    | Other
+
+    pub fc eq(self, o: CVal): bool {
+        work(1, CONSTS)
+        match (self, o) {
+            (Int(a), Int(b)) | (Dur(a), Dur(b)) | (Size(a), Size(b)) -> a == b
+            (Float(a), Float(b)) -> a == b
+            (Bool(a), Bool(b)) -> a == b
+            (Char(a), Char(b)) -> a == b
+            (Str(a), Str(b)) -> {
+                work(a.len() / TEXT_PER_STEP, CONSTS)
+                a == b
+            }
+            (Tuple(a), Tuple(b)) | (List(a), List(b)) -> a == b
+            (Range(a, b, c), Range(x, y, z)) -> a == x && b == y && c == z
+            (None, None) | (Other, Other) -> true
+            _ -> false
+        }
+    }
+
+    /// Whether the value is entirely known. A value the evaluator does not model is not known to be
+    /// equal to anything.
+    pub fc sure(self): bool {
+        match self {
+            Other -> false
+            Tuple(vs) | List(vs) -> vs.each().all(fc(v) { v.sure() })
+            Int(_) | Float(_) | Bool(_) | Char(_) | Str(_) | Dur(_) | Size(_) | None |
+                    Range(..) -> true
+        }
+    }
+}
+
+/// Constant values that the compiler may substitute for their expressions: entirely known, and the
+/// same as the program would compute.
+pub type KnownConsts {
+    pub globals: {DefId: CVal} = {}
+    pub locals: {NodeId: CVal} = {}
+    /// For expressions in the values of `static`s.
+    pub nodes: {NodeId: CVal} = {}
+}
+
+/// `Mode` of the loader: what `zex run`, `zex check` and `zex test` ask for.
+pub type Task {
+    | Run
+    | Check
+    | Test
+}
+
+/// The loader's result, without the fields only the loader itself uses.
+pub type Loaded {
+    pub sm: shared SourceMap
+    pub modules: Mods
+    /// The modules a program can start in: usually one, every one of a package for `zex check`,
+    /// none for a library.
+    pub roots: [int]
+    pub next_id: int
+    /// Per module: item index, and what the import refers to. `none` if the import could not be
+    /// resolved (already reported).
+    pub imports: Imports
+    /// Modules whose tests run under `zex test`.
+    pub test_modules: [int]
+    /// Per module: whether it belongs to a package other than the one being built.
+    pub theirs: [bool]
+    /// `c_char` is unsigned on the target (spec §23).
+    pub c_char_unsigned: bool
+}
+
+pub type Program {
+    pub sm: shared SourceMap
+    pub modules: Mods
+    pub defs: [Def]
+    pub types: Types
+    pub type_info: {DefId: TypeInfo}
+    pub iface_info: {DefId: IfaceInfo}
+    /// The type arguments with which a type implements an interface, by (type, interface), in terms
+    /// of the type's parameters.
+    pub iface_args: {(DefId, DefId): Tys}
+    pub fn_sigs: {DefId: FnSig}
+    /// Type of every checked expression (after narrowing, before lifting).
+    pub expr_ty: {NodeId: TyId}
+    /// Name and path resolution.
+    pub res: {NodeId: Res}
+    pub calls: {NodeId: CallInfo}
+    /// Variant chosen by a pattern or a field access naming a variant.
+    pub pat_variant: {NodeId: DefId}
+    /// Patterns of a `match` on a value whose type, as written at the pattern, is optional: they
+    /// only match a present value, and they look into that value (spec §13.2). A name in a `fix`,
+    /// or one for a `T` that becomes optional through a type argument, is not included, since it
+    /// binds the whole value. Both the interpreter and the lowering use this set, not the type they
+    /// see after substitution.
+    pub pat_some: Set<NodeId>
+    /// The type each pattern matches; for a `T?` with a value, the `T`. Type arguments are
+    /// substituted: a field of `V<T>` alone would only say `T`.
+    pub pat_ty: {NodeId: TyId}
+    /// `where` conditions whose expression has type `Range` (shorthand for `it in`).
+    pub where_is_range: Set<NodeId>
+    /// Conversions into a refined type whose `where` is checked at run time (expression
+    /// id -> refined type).
+    pub refine_checks: {NodeId: DefId}
+    /// Locals captured by each closure literal (by expression id).
+    pub captures: {NodeId: Ids}
+    pub const_tys: {DefId: TyId}
+    /// Values of the constants that are known at compile time and are the same at run
+    /// time.
+    pub const_vals: KnownConsts
+    /// Type of every local binding (by binding id).
+    pub local_tys: {NodeId: TyId}
+    pub wk: WellKnown
+    /// The `Error` interface type.
+    pub error_ty: TyId
+    pub main: DefId?
+    pub tests: [TestInfo]
+    /// Every interned type that is a copy type (spec §12).
+    pub copy_tys: Set<TyId>
+    /// Method calls whose receiver is `mut self` or `own self` (by call expression id).
+    pub recv_modes: {NodeId: Mode}
+    /// Types of expressions before an implicit conversion (only where one happened).
+    pub raw_tys: {NodeId: TyId}
+    /// Type parameters of view types that are a view somewhere.
+    pub view_params: Set<NodeId>
+    pub lend: LendTables
+    /// -1 if there is none.
+    pub root_module: int
+
+    /// See the function `own_clone`.
+    pub fc own_clone(self, d: DefId): DefId? {
+        own_clone(d, self.type_info, self.fn_sigs, self.defs, self.types)
+    }
+
+    /// The type parameters of the methods of this name in the interfaces of type `d`, each paired
+    /// with that of its own method `m` in the same position. A call through an interface knows the
+    /// former, the body the latter.
+    pub fc params_of_impl(self, d: DefId, m: DefId): [(NodeId, NodeId)] {
+        var out: [(NodeId, NodeId)] = []
+        fix mine = self.generics_of(m)
+        if mine.is_empty() { return out }
+        fix name = self.def(m).name
+        fix ti = self.type_info.get(d) else { return out }
+        loop i in ti.impls.each() {
+            fix info = self.iface_info.get(i) else { continue }
+            loop (n, x) in info.methods.each() {
+                if n != name || x == m { continue }
+                fix theirs = self.generics_of(x)
+                loop k in 0..theirs.len().min(mine.len()) { out.push((theirs[k].0, mine[k].0)) }
+            }
+        }
+        out
+    }
+
+    fc generics_of(self, m: DefId): Generics {
+        fix s = self.fn_sigs.get(m) else { return shared [] }
+        s.generics
+    }
+
+    /// Whether values of type `t` are copied on assignment and passing (spec §12).
+    pub fc is_copy(self, t: TyId): bool { self.copy_tys.contains(t) }
+
+    pub fc def(self, d: DefId): Def { self.defs[d.n] }
+
+    /// The loan covers all of `self`. Where that gets in the way, take the handle
+    /// (`fix mods = self.modules`) and use `mods[module].ast.items[item]`.
+    pub fc item(self, module: int, item: int): Lend<Item> {
+        yield self.modules[module].ast.items[item]
+    }
+
+    pub fc fn_decl(self, d: DefId): shared FnDecl { fn_decl(self.modules, self.def(d)) }
+
+    pub fc type_decl(self, d: DefId): shared TypeDecl { type_decl(self.modules, self.def(d)) }
+
+    pub fc const_decl(self, d: DefId): shared ConstDecl { const_decl(self.modules, self.def(d)) }
+
+    pub fc static_decl(self, d: DefId): shared StaticDecl { static_decl(self.modules, self.def(d)) }
+
+    /// The fields of a record type, in declaration order. See `fields_of`.
+    pub fc record_fields(self, d: DefId): Seq<Field> {
+        loop f in fields_of(self.type_decl(d)) { yield f }
+    }
+
+    /// See `variant_of`.
+    pub fc variant_decl(self, d: DefId): Lend<Variant> {
+        fix (owner, index) = match self.def(d).kind {
+            Variant(owner, index) -> (owner, index)
+            _ -> panic("not a variant")
+        }
+        with v = variant_of(self.type_decl(owner), index) { yield v }
+    }
+
+    pub fc source_text(self, span: Span): str { self.sm.snippet(span) }
+
+    pub fc location(self, span: Span): str { self.sm.location(span) }
+
+    /// The type as shown in messages.
+    pub fc ty_name(self, t: TyId): str { ty_name(self.types, self.defs, t) }
+}
+
+// --------------------------------------------------- from a `Def` to the tree
+
+// Shared by the methods of the same name in `Program` and `Checker`.
+
+pub fc fn_decl(mods: Mods, def: Def): shared FnDecl {
+    match def.kind {
+        Fn(item) -> match mods[def.module].ast.items[item].kind {
+            Fn(f) -> f
+            _ -> panic("no function there")
+        }
+        Method(_, item, member) -> match mods[def.module].ast.items[item].kind {
+            Type(t) -> match t.body {
+                Members(ms) -> match ms[member] {
+                    Method(f) -> f
+                    _ -> panic("no method there")
+                }
+                _ -> panic("no methods there")
+            }
+            _ -> panic("no type there")
+        }
+        IfaceMethod(_, item, index) -> match mods[def.module].ast.items[item].kind {
+            Interface(i) -> i.methods[index]
+            _ -> panic("no interface there")
+        }
+        _ -> panic("not a function")
+    }
+}
+
+pub fc type_decl(mods: Mods, def: Def): shared TypeDecl {
+    match def.kind {
+        Type(item) -> match mods[def.module].ast.items[item].kind {
+            Type(t) -> t
+            _ -> panic("no type there")
+        }
+        _ -> panic("not a type")
+    }
+}
+
+pub fc iface_decl(mods: Mods, def: Def): shared InterfaceDecl {
+    match def.kind {
+        Interface(item) -> match mods[def.module].ast.items[item].kind {
+            Interface(i) -> i
+            _ -> panic("no interface there")
+        }
+        _ -> panic("not an interface")
+    }
+}
+
+pub fc const_decl(mods: Mods, def: Def): shared ConstDecl {
+    match def.kind {
+        Const(item) -> match mods[def.module].ast.items[item].kind {
+            Const(c) -> c
+            _ -> panic("no const there")
+        }
+        _ -> panic("not a const")
+    }
+}
+
+pub fc static_decl(mods: Mods, def: Def): shared StaticDecl {
+    match def.kind {
+        Static(item) -> match mods[def.module].ast.items[item].kind {
+            Static(c) -> c
+            _ -> panic("no static there")
+        }
+        _ -> panic("not a static")
+    }
+}
+
+/// The fields of a record type, in declaration order. The loop only borrows the handle `t`, so it
+/// may call `mut self` methods: `fix t = self.type_decl(d)`, then
+/// `loop f in fields_of(t) { self.check(f) }`.
+pub fc fields_of(t: shared TypeDecl): Seq<Field> {
+    match t.body {
+        Members(ms) -> {
+            loop m in ms {
+                match m {
+                    Field(f) -> { yield f }
+                    _ -> {}
+                }
+            }
+        }
+        _ -> {}
+    }
+}
+
+/// The variant with this index of a choice type. The loan is of the handle `t`.
+pub fc variant_of(t: shared TypeDecl, index: int): Lend<Variant> {
+    fix at = variant_member(t, index)
+    match t.body {
+        // A path that panics counts as one that ends, but an endless loop does not.
+        Members(ms) -> match ms[at] {
+            Variant(v) -> { yield v }
+            _ -> { loop { panic("no variant there") } }
+        }
+        _ -> { loop { panic("no variants there") } }
+    }
+}
+
+/// Where the variant with this index is among the members of a type.
+pub fc variant_member(t: shared TypeDecl, index: int): int {
+    var n = 0
+    match t.body {
+        Members(ms) -> {
+            loop (i, m) in ms.enumerate() {
+                match m {
+                    Variant(_) -> {
+                        if n == index { return i }
+                        n += 1
+                    }
+                    _ -> {}
+                }
+            }
+        }
+        _ -> {}
+    }
+    panic("no variant {index}")
+}
+
+/// The `clone` a type declares itself (`fc clone(self): T`): every copy of its values calls it
+/// (spec §8, §17). A bitwise-copied type (`Copy`) has none.
+pub fc own_clone(
+    d: DefId,
+    infos: {DefId: TypeInfo},
+    sigs: {DefId: FnSig},
+    defs: [Def],
+    types: Types,
+): DefId? {
+    fix ti = try infos.get(d)
+    fix m = try ti.methods.get("clone")
+    fix s = try sigs.get(m)
+    fix same = match defs[m.n].kind {
+        Method(..) -> is_plain_self(d, ti, types, s.ret)
+        // The body that an interface provides for the type.
+        IfaceMethod(..) -> types.get(s.ret) == Ty.SelfTy
+        _ -> false
+    }
+    fix reads = match s.self_mode {
+        Read -> true
+        _ -> false
+    }
+    if !ti.is_copy && reads && s.generics.is_empty() && s.params.is_empty() && same {
+        m
+    } else {
+        none
+    }
+}
+
+/// Whether `r` is the type `d` with its own parameters as arguments, also for `X<str>`.
+fc is_plain_self(d: DefId, ti: TypeInfo, types: Types, r: TyId): bool {
+    fix (of, args) = types.decl_of(r) else { return false }
+    if of != d { return false }
+    loop i in 0..ti.generics.len().min(args.len()) {
+        if types.get(args[i]) != Ty.Param(p: ti.generics[i]) { return false }
+    }
+    true
+}
+
+// ------------------------------------------------------------ names of types
+
+pub fc ty_name(types: Types, defs: [Def], t: TyId): str { name_in(types, defs, t, false) }
+
+/// The same for ZIR, which writes a function type as `fn(A) -> R`: the names of its functions and
+/// types do not follow the language's syntax.
+pub fc zir_ty_name(types: Types, defs: [Def], t: TyId): str { name_in(types, defs, t, true) }
+
+/// Whether the text of `t` ends in a function type (`fc()`, `shared fc()`, `*extern fc()`), so that
+/// a `?` or `!` written after it would belong to the function.
+fc ends_in_fn(types: Types, t: TyId): bool {
+    match types.get(t) {
+        Fn(..) | CFn(..) -> true
+        Shared(a) | Weak(a) | Raw(a) -> ends_in_fn(types, a)
+        _ -> false
+    }
+}
+
+/// What follows the `)` of a function type: `: R`, ` ! E`, ` !`, or nothing.
+fc gives(types: Types, defs: [Def], r: TyId, zir: bool): str {
+    match types.get(r) {
+        Void -> ""
+        _ if zir -> " -> {name_in(types, defs, r, zir)}"
+        Res(a, e) if types.get(a) == Ty.Void -> {
+            fix e = name_in(types, defs, e, zir)
+            if e == "Error" { " !" } else { " ! {e}" }
+        }
+        _ -> ": {name_in(types, defs, r, zir)}"
+    }
+}
+
+fc name_in(types: Types, defs: [Def], t: TyId, zir: bool): str {
+    fix word = if zir { "fn" } else { "fc" }
+    match types.get(t) {
+        Error -> "\{unknown}"
+        Void -> "void"
+        Never -> "never"
+        Bool -> "bool"
+        Char -> "char"
+        Str -> "str"
+        Bytes -> "bytes"
+        Duration -> "Duration"
+        Size -> "Size"
+        F32 -> "f32"
+        F64 -> "f64"
+        Int(k) -> k.name()
+        List(a) -> "List<{name_in(types, defs, a, zir)}>"
+        Set(a) -> "Set<{name_in(types, defs, a, zir)}>"
+        Range(a) -> "Range<{name_in(types, defs, a, zir)}>"
+        Seq(a, m) -> "Seq<{mode_prefix(m)}{name_in(types, defs, a, zir)}>"
+        Lend(a, m) -> "Lend<{mode_prefix(m)}{name_in(types, defs, a, zir)}>"
+        Map(a, b) -> "Map<{name_in(types, defs, a, zir)}, {name_in(types, defs, b, zir)}>"
+        Tuple(ts) -> "({names(types, defs, ts, zir)})"
+        Fn(ps, r) -> {
+            fix ps = ps.map(fc(p) { "{mode_prefix(p.0)}{name_in(types, defs, p.1, zir)}" })
+            "{word}({ps.join(", ")}){gives(types, defs, r, zir)}"
+        }
+        Opt(a) -> {
+            fix n = name_in(types, defs, a, zir)
+            fix closed = match types.get(a) {
+                Fn(..) | CFn(..) | Raw(_) | Res(..) -> true
+                _ -> false
+            }
+            if closed || (!zir && ends_in_fn(types, a)) { "({n})?" } else { "{n}?" }
+        }
+        Res(a, e) -> {
+            fix en = name_in(types, defs, e, zir)
+            // `fc(A)!` is a function that can fail; "a function or an error" is `(fc(A))!`.
+            fix n = name_in(types, defs, a, zir)
+            fix an = if !zir && ends_in_fn(types, a) { "({n})" } else { n }
+            if en != "Error" {
+                "{an} ! {en}"
+            } else if types.get(a) == Ty.Void {
+                "!"
+            } else {
+                "{an}!"
+            }
+        }
+        Adt(d, ts) | Iface(d, ts) -> {
+            fix name = defs[d.n].name
+            if ts.is_empty() { name } else { "{name}<{names(types, defs, ts, zir)}>" }
+        }
+        Param(p) -> types.param_names.get(p) else "T"
+        SelfTy -> "Self"
+        Shared(a) -> "shared {name_in(types, defs, a, zir)}"
+        Weak(a) -> "weak {name_in(types, defs, a, zir)}"
+        Cell(a) -> "Cell<{name_in(types, defs, a, zir)}>"
+        Raw(a) -> "*{name_in(types, defs, a, zir)}"
+        CFn(ps, r) -> "extern {word}({names(types, defs, ps, zir)}){gives(types, defs, r, zir)}"
+        Array(a, l) -> "[{name_in(types, defs, a, zir)}; {name_in(types, defs, l, zir)}]"
+        Val(v) -> v.show()
+        Poly(ms) -> poly_name(types, ms)
+    }
+}
+
+fc names(types: Types, defs: [Def], ts: Tys, zir: bool): str {
+    ts.map(fc(x) { name_in(types, defs, x, zir) }).join(", ")
+}
+
+/// The constant term comes last.
+fc poly_name(types: Types, ms: shared [(Ids, Wide)]): str {
+    var out = StrBuilder()
+    loop last in [false, true] {
+        loop (mono, c) in ms.each() {
+            if mono.is_empty() != last { continue }
+            fix less = c.is_neg()
+            if out.len() > 0 {
+                out.add(if less { " - " } else { " + " })
+            } else if less {
+                out.add("-")
+            }
+            var parts: [str] = []
+            fix n = c.abs()
+            if !n.is(1) || mono.is_empty() { parts.push(n.to_str()) }
+            loop p in mono.each() { parts.push(types.param_names.get(p) else "N") }
+            out.add(parts.join(" * "))
+        }
+    }
+    out.to_str()
+}
+
+fc mode_prefix(m: Mode): str {
+    match m {
+        Mut -> "mut "
+        Own -> "own "
+        Read | Const -> ""
+    }
+}
+
+/// How messages write a function type (`fc`, `: R`, ` ! E`), and how ZIR does.
+test "names of function types" {
+    fix (int, text, void, truth) = (types.INT, types.STR, types.VOID, types.BOOL)
+    var t = Types.new()
+    fix plain = t.intern(Ty.Fn(ps: shared [(Mode.Read, int), (Mode.Mut, text)], r: void))
+    fix gives = t.intern(Ty.Fn(ps: shared [(Mode.Own, int)], r: truth))
+    fix void_or = t.res(void, text)
+    fix int_or = t.res(int, text)
+    fix fails = t.intern(Ty.Fn(ps: shared [], r: void_or))
+    fix both = t.intern(Ty.Fn(ps: shared [], r: int_or))
+    fix fn_or = t.res(gives, text)
+    fix nested = t.intern(Ty.Fn(ps: shared [(Mode.Read, plain)], r: gives))
+    fix opt = t.intern(Ty.Opt(t: gives))
+    fix c = t.intern(Ty.CFn(ps: shared [int], r: int))
+    fix list = t.list(gives)
+    fix handle = t.intern(Ty.Shared(t: gives))
+    fix handle_opt = t.intern(Ty.Opt(t: handle))
+    fix handle_or = t.res(handle, text)
+    fix all = [
+        (plain, "fc(int, mut str)", "fn(int, mut str)"),
+        (gives, "fc(own int): bool", "fn(own int) -> bool"),
+        (fails, "fc() ! str", "fn() -> void ! str"),
+        (both, "fc(): int ! str", "fn() -> int ! str"),
+        (fn_or, "(fc(own int): bool) ! str", "fn(own int) -> bool ! str"),
+        (
+            nested,
+            "fc(fc(int, mut str)): fc(own int): bool",
+            "fn(fn(int, mut str)) -> fn(own int) -> bool"
+        ),
+        (opt, "(fc(own int): bool)?", "(fn(own int) -> bool)?"),
+        (c, "extern fc(int): int", "extern fn(int) -> int"),
+        (list, "List<fc(own int): bool>", "List<fn(own int) -> bool>"),
+        (handle_opt, "(shared fc(own int): bool)?", "shared fn(own int) -> bool?"),
+        (handle_or, "(shared fc(own int): bool) ! str", "shared fn(own int) -> bool ! str"),
+    ]
+    loop (ty, message, zir) in all {
+        assert_eq(ty_name(t, [], ty), message)
+        assert_eq(zir_ty_name(t, [], ty), zir)
+    }
+}

@@ -1,0 +1,443 @@
+// Counters, gauges and histograms, exposed in the Prometheus text
+// format (version 0.0.4) or as OpenMetrics 1.0.0. No sockets, no
+// lock and no clock.
+//
+// Names come from the program and are checked when a metric is created. Label
+// values are often untrusted: an attacker can make up any number of them
+// (paths, user agents), and each new combination is a new series in memory,
+// here and in the server that scrapes it. So a metric has at most
+// `Limits.series` combinations. Anything beyond goes to one extra series in
+// which every label is `_other`, so sums over the metric stay correct. Values
+// that are too long are cut, and `\`, `"` and line ends are escaped, so no
+// value can produce a line of its own.
+//
+// Slots are first come, first served and never freed. Someone who makes up values can take them all
+// until the program ends, and the program's own values measured after that land in `_other` too.
+// Use label values from a set the program knows (the route, not the path).
+// `add(metric, 0.0, values)` at startup reserves a slot for a counter or a gauge; there is no
+// equivalent for a histogram.
+//
+// Numbers can be untrusted too (a field of a request). No sum becomes
+// infinite, but after a single 1e300 numbers below about 1e284 no longer
+// change it. If a client chooses a number, the program has to bound it
+// before measuring it.
+//
+// Invariants:
+// - No two series of a metric have the same label values, and a metric has at most
+//   `Limits.series` of them plus one, `_other`.
+// - A call that fails changes nothing: no number, and no new series.
+// - Each observed number is in exactly one bucket. Buckets are written cumulatively, and the last
+//   one equals `_count`.
+// - Only `write_item` ends a line of output: names can't contain a line end, and in label values
+//   and help texts `\` and line ends are escaped.
+// - `taken` has every name a metric can write, so no two metrics write the same line.
+
+import alloc.text
+
+/// The limits of a registry.
+pub type Limits {
+    /// Most metrics.
+    pub metrics: int = 1_000
+    /// Most label combinations per metric, not counting `_other`. A histogram writes its number of
+    /// bounds plus three lines for each of them, every line with all label values, so lower this
+    /// for histograms with many bounds.
+    pub series: int = 1_000
+    /// Most labels on a metric.
+    pub labels: int = 10
+    /// Longest label value in bytes; a longer one is cut.
+    pub value_bytes: int = 128
+    /// Longest metric or label name in bytes.
+    pub name_bytes: int = 200
+    /// Most bounds in a histogram.
+    pub bounds: int = 50
+}
+
+pub type MetricsError: Error {
+    /// A name that can't be used.
+    | BadName(name: str, what: str)
+    /// Over a limit.
+    | TooMany(what: str)
+    /// Not possible with this metric.
+    | BadUse(what: str)
+
+    fc message(self): str {
+        match self {
+            BadName(name, what) -> "metrics: the name {text.shown(name)} {what}"
+            TooMany(what) -> "metrics: too many {what}"
+            BadUse(what) -> "metrics: {what}"
+        }
+    }
+}
+
+/// The output formats.
+pub type Format {
+    | Prometheus
+    /// The standard reserves names that begin with `_`, and `:` in names. They are not refused
+    /// here: a program that uses this format has to avoid them.
+    | OpenMetrics
+
+    /// The value for `Content-Type`.
+    pub fc content_type(self): str {
+        match self {
+            Prometheus -> "text/plain; version=0.0.4; charset=utf-8"
+            OpenMetrics -> "application/openmetrics-text; version=1.0.0; charset=utf-8"
+        }
+    }
+}
+
+/// A handle to a metric of the registry that created it. Another registry can't tell
+/// that it is foreign: there it refers to whichever metric was created at the same
+/// position, or to none.
+pub type Metric: Copy {
+    at: int
+}
+
+type Kind {
+    | Counter
+    | Gauge
+    | Histogram
+
+    fc name(self): str {
+        match self {
+            Counter -> "counter"
+            Gauge -> "gauge"
+            Histogram -> "histogram"
+        }
+    }
+}
+
+/// The measurements for one combination of label values.
+type Series {
+    values: [str]
+    /// The value, or the sum of the observations.
+    number: f64 = 0.0
+    /// Histograms: whether a number below 0 was observed.
+    negative: bool = false
+    /// Histograms: how many observations fall in each bucket and in no earlier one. The last is for
+    /// those above every bound.
+    buckets: [int]
+}
+
+type Item {
+    name: str
+    help: str
+    kind: Kind
+    labels: [str]
+    bounds: [f64]
+    /// The series for each combination of label values.
+    places: {str: int} = {}
+    series: [Series] = []
+    /// The series for everything over the limit; -1 until there is one.
+    other: int = -1
+    overflow: int = 0
+}
+
+const OTHER: str = "_other"
+
+/// The metrics of a program.
+pub type Registry {
+    lim: Limits
+    items: [Item] = []
+    /// Every name used by a line or a family.
+    taken: {str: bool} = {}
+
+    /// Creates a counter, a number that only grows. Its name must end in `_total`, as OpenMetrics
+    /// requires. Without labels it is written from the start, as 0.
+    pub fc counter(mut self, name: str, help: str, labels: [str] = []): Metric ! MetricsError {
+        if !name.ends_with("_total") || name.len() == 6 { fail MetricsError.BadName(name: name, what: "of a counter does not end in _total") }
+        fix base = name.slice(0, name.len() - 6)
+        try self.make(name, help, Kind.Counter, labels, [], [name, base, "{base}_created"])
+    }
+
+    /// Creates a gauge, a number that goes up and down.
+    pub fc gauge(mut self, name: str, help: str, labels: [str] = []): Metric ! MetricsError {
+        try self.make(name, help, Kind.Gauge, labels, [], [name])
+    }
+
+    /// Creates a histogram: how many observations were at most each of `bounds`, plus their
+    /// count and sum. Bounds must be finite and ascending. The catch-all bucket (`+Inf`) is
+    /// added automatically.
+    pub fc histogram(mut self, name: str, help: str, bounds: [f64], labels: [str] = []): Metric ! MetricsError {
+        if bounds.len() > self.lim.bounds { fail MetricsError.TooMany(what: "bounds: {bounds.len()}, more than {self.lim.bounds}") }
+        loop i in 0..bounds.len() {
+            if !is_finite(bounds[i]) { fail MetricsError.BadUse(what: "a bound that is not finite") }
+            if i > 0 && bounds[i] <= bounds[i - 1] { fail MetricsError.BadUse(what: "bounds that do not go up") }
+        }
+        try self.make(name, help, Kind.Histogram, labels, bounds, [name, "{name}_bucket", "{name}_sum", "{name}_count", "{name}_created"])
+    }
+
+    /// Adds 1 to a counter or gauge. `values` are the label values, in the
+    /// order of the labels.
+    pub fc inc(mut self, metric: Metric, values: [str] = []) ! MetricsError { try self.add(metric, 1.0, values) }
+
+    /// Adds `by` to a counter or gauge. It must be finite and, for a counter, not
+    /// below 0. If the sum would exceed the largest float the call is refused and
+    /// nothing is counted.
+    pub fc add(mut self, metric: Metric, by: f64, values: [str] = []) ! MetricsError {
+        fix i = try self.item(metric)
+        if !is_finite(by) { fail MetricsError.BadUse(what: "add a number that is not finite") }
+        match self.items[i].kind {
+            Counter -> { if by < 0.0 { fail MetricsError.BadUse(what: "make a counter smaller") } }
+            Gauge -> {}
+            Histogram -> { fail MetricsError.BadUse(what: "add to a histogram: it observes") }
+        }
+        fix (s, over) = try self.place(i, values)
+        self.items[i].series[s].number = try sum(self.items[i].series[s].number, by)
+        if over { self.items[i].overflow += 1 }
+    }
+
+    /// Sets a gauge to any number, including NaN and the infinities.
+    pub fc set(mut self, metric: Metric, to: f64, values: [str] = []) ! MetricsError {
+        fix i = try self.item(metric)
+        match self.items[i].kind {
+            Gauge -> {}
+            _ -> { fail MetricsError.BadUse(what: "set a {self.items[i].kind.name()}") }
+        }
+        fix (s, over) = try self.place(i, values)
+        self.items[i].series[s].number = to
+        if over { self.items[i].overflow += 1 }
+    }
+
+    /// Records a finite number in a histogram. If the sum would exceed the largest float
+    /// the call is refused and nothing is counted. Once a number below 0 has been
+    /// observed, OpenMetrics output has no `_sum` and `_count` for the series, since those
+    /// may only grow there. The Prometheus format keeps them, but a falling sum looks like
+    /// a program restart.
+    pub fc observe(mut self, metric: Metric, x: f64, values: [str] = []) ! MetricsError {
+        fix i = try self.item(metric)
+        match self.items[i].kind {
+            Histogram -> {}
+            _ -> { fail MetricsError.BadUse(what: "observe with a {self.items[i].kind.name()}") }
+        }
+        // A single NaN or infinity would stay in the sum forever.
+        if !is_finite(x) { fail MetricsError.BadUse(what: "observe a number that is not finite") }
+        fix (s, over) = try self.place(i, values)
+        self.items[i].series[s].number = try sum(self.items[i].series[s].number, x)
+        if over { self.items[i].overflow += 1 }
+        // Find the first bound that isn't below `x`.
+        var low = 0
+        var high = self.items[i].bounds.len()
+        loop low < high {
+            fix mid = (low + high) / 2
+            if self.items[i].bounds[mid] < x { low = mid + 1 } else { high = mid }
+        }
+        self.items[i].series[s].buckets[low] += 1
+        if x < 0.0 { self.items[i].series[s].negative = true }
+    }
+
+    /// How many measurements were made for label combinations beyond
+    /// `Limits.series`.
+    pub fc overflow(self, metric: Metric): int {
+        if metric.at < 0 || metric.at >= self.items.len() { return 0 }
+        self.items[metric.at].overflow
+    }
+
+    /// Writes all metrics, in the order they were created.
+    pub fc write(self, format: Format = Format.Prometheus): str {
+        fix open = match format {
+            Prometheus -> false
+            OpenMetrics -> true
+        }
+        var out: [str] = []
+        loop i in 0..self.items.len() { self.write_item(i, open, mut out) }
+        if open { out.push("# EOF\n") }
+        out.join("")
+    }
+
+    // ------------------------------------------------------------ inside
+
+    fc item(self, metric: Metric): int ! MetricsError {
+        if metric.at < 0 || metric.at >= self.items.len() { fail MetricsError.BadUse(what: "no such metric") }
+        metric.at
+    }
+
+    fc make(mut self, name: str, help: str, kind: Kind, labels: [str], bounds: [f64], names: [str]): Metric ! MetricsError {
+        if self.items.len() >= self.lim.metrics { fail MetricsError.TooMany(what: "metrics: more than {self.lim.metrics}") }
+        if name.len() > self.lim.name_bytes { fail MetricsError.BadName(name: name, what: "has more than {self.lim.name_bytes} bytes") }
+        if !is_name(name, true) { fail MetricsError.BadName(name: name, what: "is not one of a metric") }
+        if labels.len() > self.lim.labels { fail MetricsError.TooMany(what: "labels: {labels.len()}, more than {self.lim.labels}") }
+        loop i in 0..labels.len() {
+            fix l = labels[i]
+            if l.len() > self.lim.name_bytes { fail MetricsError.BadName(name: l, what: "has more than {self.lim.name_bytes} bytes") }
+            if !is_name(l, false) { fail MetricsError.BadName(name: l, what: "is not one of a label") }
+            if l.starts_with("__") { fail MetricsError.BadName(name: l, what: "is kept for Prometheus") }
+            if l == "le" || l == "quantile" { fail MetricsError.BadName(name: l, what: "is kept for histograms and summaries") }
+            loop j in 0..i { if labels[j] == l { fail MetricsError.BadName(name: l, what: "is there twice") } }
+        }
+        loop n in names { if self.taken.contains(n) { fail MetricsError.BadName(name: name, what: "meets that of another metric in {text.shown(n)}") } }
+        loop n in names { self.taken[n] = true }
+        self.items.push(Item(name: name, help: help, kind: kind, labels: labels.clone(), bounds: bounds.clone()))
+        fix at = self.items.len() - 1
+        if labels.is_empty() { try self.place(at, []) }
+        Metric(at: at)
+    }
+
+    /// The series for these values, created if missing, and whether they are over the limit; the
+    /// caller counts that once it has accepted the number. A new series is never wasted: its sum is
+    /// that number, which is finite.
+    fc place(mut self, i: int, values: [str]): (int, bool) ! MetricsError {
+        fix n = self.items[i].labels.len()
+        if values.len() != n { fail MetricsError.BadUse(what: "{values.len()} values for {n} labels") }
+        var kept: [str] = []
+        loop v in values { kept.push(cut(v, self.lim.value_bytes)) }
+        fix key = key_of(kept)
+        fix p = self.items[i].places.get(key) else -1
+        if p >= 0 { return (p, false) }
+        if n > 0 && self.items[i].places.len() >= self.lim.series {
+            if self.items[i].other >= 0 { return (self.items[i].other, true) }
+            loop k in 0..n { kept[k] = OTHER }
+            // The program may have used `_other` itself.
+            fix q = self.items[i].places.get(key_of(kept)) else self.new_series(i, own kept)
+            self.items[i].other = q
+            return (q, true)
+        }
+        // From here on they are kept for as long as the program runs. Copy them, since each may be
+        // a slice of a much longer string.
+        loop k in 0..n { kept[k] = text.apart(kept[k]) }
+        fix own_key = key_of(kept)
+        fix q = self.new_series(i, own kept)
+        self.items[i].places[own_key] = q
+        (q, false)
+    }
+
+    fc new_series(mut self, i: int, own values: [str]): int {
+        var buckets: [int] = []
+        match self.items[i].kind {
+            Histogram -> { loop _ in 0..self.items[i].bounds.len() + 1 { buckets.push(0) } }
+            _ -> {}
+        }
+        self.items[i].series.push(Series(values: own values, buckets: own buckets))
+        self.items[i].series.len() - 1
+    }
+
+    fc write_item(self, i: int, open: bool, mut out: [str]) {
+        fix it = self.items[i]
+        fix name = it.name
+        var family = name
+        match it.kind {
+            Counter -> { if open { family = name.slice(0, name.len() - 6) } }
+            _ -> {}
+        }
+        // OpenMetrics prefers the type first.
+        if open { out.push("# TYPE {family} {it.kind.name()}\n") }
+        if !it.help.is_empty() { out.push("# HELP {family} {escaped(it.help, open)}\n") }
+        if !open { out.push("# TYPE {family} {it.kind.name()}\n") }
+        loop s in it.series {
+            var parts: [str] = []
+            loop k in 0..it.labels.len() { parts.push("{it.labels[k]}=\"{escaped(s.values[k], true)}\"") }
+            fix labels = parts.join(",")
+            fix set = if labels.is_empty() { "" } else { "\{{labels}}" }
+            match it.kind {
+                Histogram -> {
+                    fix before = if labels.is_empty() { "" } else { "{labels}," }
+                    var count = 0
+                    loop k in 0..s.buckets.len() {
+                        count += s.buckets[k]
+                        fix le = if k == it.bounds.len() { "+Inf" } else { bound(it.bounds[k], open) }
+                        out.push("{name}_bucket\{{before}le=\"{le}\"} {count}\n")
+                    }
+                    // Sums may only grow in OpenMetrics. So leave out the sum, and the
+                    // count that goes with it, if a bound is below 0 or a number below 0
+                    // has been observed.
+                    if !open || !(s.negative || (!it.bounds.is_empty() && it.bounds[0] < 0.0)) {
+                        out.push("{name}_sum{set} {number(s.number)}\n")
+                        out.push("{name}_count{set} {count}\n")
+                    }
+                }
+                _ -> out.push("{name}{set} {number(s.number)}\n")
+            }
+        }
+    }
+}
+
+/// An empty registry.
+pub fc registry(limits: Limits = Limits()): Registry { Registry(lim: limits.clone()) }
+
+fc is_finite(x: f64): bool { x - x == 0.0 }
+
+/// `a + b`; an error if that is infinite and `a` wasn't. A gauge that was set to an infinity or
+/// NaN stays that way.
+fc sum(a: f64, b: f64): f64 ! MetricsError {
+    if is_finite(a) && !is_finite(a + b) { fail MetricsError.BadUse(what: "take a number that makes the sum infinite") }
+    a + b
+}
+
+/// `[a-zA-Z_][a-zA-Z0-9_]*`; metric names may also contain `:`.
+fc is_name(s: str, colon: bool): bool {
+    fix b = s.to_bytes()
+    if b.is_empty() { return false }
+    loop i in 0..b.len() {
+        fix c = b[i].to_int()
+        fix letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || (colon && c == 58)
+        if !letter && (i == 0 || c < 48 || c > 57) { return false }
+    }
+    true
+}
+
+/// At most `most` bytes of `s`, never splitting a character.
+fc cut(s: str, most: int): str {
+    if s.len() <= most { return s }
+    fix b = s.to_bytes()
+    var n = most.max(0)
+    loop n > 0 && b[n].to_int() & 0xC0 == 0x80 { n -= 1 }
+    s.slice(0, n)
+}
+
+/// Joins the values into one string, different for different values.
+fc key_of(values: [str]): str {
+    if values.len() == 1 { return values[0] }
+    var out: [str] = []
+    loop v in values { out.push("{v.len()}:{v}") }
+    out.join("")
+}
+
+/// Escapes `\` and line ends, and `"` if `quotes` is set.
+fc escaped(s: str, quotes: bool): str {
+    fix t = s.replace("\\", "\\\\").replace("\n", "\\n")
+    if quotes { t.replace("\"", "\\\"") } else { t }
+}
+
+/// Formats a number the way Go's `ParseFloat` and OpenMetrics read it.
+fc number(x: f64): str {
+    if x.is_nan() { return "NaN" }
+    if is_finite(x) { return x.to_str() }
+    if x > 0.0 { "+Inf" } else { "-Inf" }
+}
+
+/// Formats a bound for `le`. Servers compare it as text, so it is written like the Prometheus
+/// client libraries do (Go's `%g` with the fewest digits; "canonical numbers" in OpenMetrics): with
+/// an exponent of a sign and at least two digits from 1e+06 up and below 0.0001. In OpenMetrics it
+/// is always a float: `1.0`.
+fc bound(x: f64, open: bool): str {
+    // Also drops the sign of -0.0.
+    if x == 0.0 { return if open { "0.0" } else { "0" } }
+    // The digits of `x` without zeros around them, and how many come before the point.
+    fix s = (if x < 0.0 { -x } else { x }).to_str()
+    fix e = s.find("e") else s.len()
+    fix dot = s.slice(0, e).find(".") else e
+    var digits = s.slice(0, e).replace(".", "")
+    var point = dot
+    fix b = s.to_bytes()
+    var power = 0
+    loop i in e + 1..b.len() {
+        fix c = b[i].to_int()
+        if c >= 48 && c <= 57 { power = power * 10 + c - 48 }
+    }
+    point += if s.contains("e-") { -power } else { power }
+    loop digits.starts_with("0") {
+        digits = digits.slice(1, digits.len())
+        point -= 1
+    }
+    loop digits.ends_with("0") { digits = digits.slice(0, digits.len() - 1) }
+    fix sign = if x < 0.0 { "-" } else { "" }
+    fix n = digits.len()
+    if point < -3 || point > 6 {
+        fix p = point - 1
+        fix two = if p.abs() < 10 { "0" } else { "" }
+        fix rest = if n > 1 { ".{digits.slice(1, n)}" } else { "" }
+        return "{sign}{digits.slice(0, 1)}{rest}e{if p < 0 { "-" } else { "+" }}{two}{p.abs()}"
+    }
+    if point <= 0 { return "{sign}0.{"0".repeat(-point)}{digits}" }
+    if point < n { return "{sign}{digits.slice(0, point)}.{digits.slice(point, n)}" }
+    "{sign}{digits}{"0".repeat(point - n)}{if open { ".0" } else { "" }}"
+}

@@ -1,0 +1,685 @@
+// What zex stores for a user, and how it writes files.
+//
+// `ZEX_HOME` and its directories are only used while nobody else can write to them: each has to be
+// a directory, not a link, owned by the user running zex, without write permission for group or
+// others (`trusted_dir`). Files in there are opened without following links and must have the same
+// owner and permissions (`read_trusted`).
+//
+// Everything zex writes goes through `put`: a new file with an unguessable name in the same
+// directory, opened so that it cannot be an existing one, then renamed. If someone put a link where
+// the file goes, it is replaced and never written through.
+
+import std.text.{StrBuilder}
+
+import app.chars
+import app.diag.{plain}
+import app.paths
+import app.sys
+import app.sys.{File, IoError, Meta}
+
+/// 32 unpredictable bytes.
+pub fc random(): [u8; 32] { sys.random() }
+
+/// `n` random bytes (at most 32) as hex.
+pub fc random_hex(n: int): str {
+    fix b = random()
+    var out = StrBuilder()
+    loop i in 0..n.min(32) { out.add("{b[i]:02x}") }
+    out.to_str()
+}
+
+/// An unguessable name next to `p`: `.<name>.<random>.tmp`.
+pub fc beside(p: str): str {
+    fix name = paths.file_name(p) else ""
+    paths.with_file_name(p, ".{name}.{random_hex(12)}.tmp")
+}
+
+/// Whether a file name has the form produced by `beside`: `.<name>.<24 hex>.tmp`.
+pub fc is_beside(name: str): bool { beside_of(name) != none }
+
+/// The `<name>` in a name produced by `beside`, `.<name>.<24 hex>.tmp`.
+pub fc beside_of(name: str): str? {
+    // `.`, `.tmp`, the dot and the 24 digits; the name may be empty.
+    if !name.starts_with(".") || !name.ends_with(".tmp") || name.len() < 5 { return none }
+    fix inner = name.slice(1, name.len() - 4)
+    fix b = inner.to_bytes()
+    fix dot = b.len() - 25
+    if dot < 0 || b[dot] != 46 { return none }
+    loop i in dot + 1..b.len() {
+        fix digit = (b[i] >= 48 && b[i] <= 57) || (b[i] >= 97 && b[i] <= 102)
+        if !digit { return none }
+    }
+    inner.slice(0, dot)
+}
+
+/// Opens a file that is not a link. `how` is a sum of the constants in `sys`.
+pub fc open_nofollow(p: str, how: int, mode: int = 0o666): File ! IoError {
+    try sys.open(p, how | sys.NO_LINK, mode)
+}
+
+/// Creates a file that did not exist, never through a link, with exactly this mode. It is set
+/// on the open file right away, since the umask could have resulted in more or fewer
+/// permissions.
+pub fc create_new(p: str, mode: int): File ! IoError {
+    fix f = try open_nofollow(p, sys.WRITE | sys.NEW, mode & 0o700)
+    try f.set_mode(mode)
+    f
+}
+
+/// Creates a file that did not exist, never through a link, with the permissions given by `mode`
+/// and the umask. For the user's own files, not for caches.
+pub fc create_new_umask(p: str, mode: int): File ! IoError {
+    try open_nofollow(p, sys.WRITE | sys.NEW, mode)
+}
+
+/// Opens a lock file, creating it if missing, never through a link, with the mode of zex's own
+/// files (`FILE_MODE`, set with `fchmod` on the open file if this user owns it, regardless of the
+/// umask).
+pub fc lock_file(p: str): File ! IoError {
+    // Opened for reading too, because NFSv4 only grants a shared lock on a file that is open for
+    // reading.
+    fix f = try open_nofollow(p, sys.CREATE | sys.READ | sys.WRITE, FILE_MODE)
+    fix m = try f.metadata()
+    if m.mode != FILE_MODE && is_me(m.uid) { try f.set_mode(FILE_MODE) }
+    f
+}
+
+/// Gives a file that a tool wrote for zex (an object of the C compiler, a program of the linker)
+/// exactly this mode, through the open file, since the tool goes by the umask. Only for a file of
+/// this user that is not a link.
+pub fc own_mode(p: str, mode: int) ! IoError {
+    fix f = try open_nofollow(p, sys.READ)
+    fix m = try f.metadata()
+    if !m.is_file() { fail sys.other("`{p}` is not a file") }
+    if !is_me(m.uid) { fail sys.other("`{p}` belongs to another user") }
+    if m.mode == mode { return }
+    try f.set_mode(mode)
+}
+
+/// What zex writes to its caches, under `target/` and `ZEX_HOME`, can only be read and written by
+/// this user.
+pub const FILE_MODE: int = 0o600
+/// For the directories zex creates there.
+pub const DIR_MODE: int = 0o700
+/// For a program linked by zex, which others may run.
+pub const EXE_MODE: int = 0o755
+
+/// Writes a file completely or not at all, even with concurrent writers: a new file next to it,
+/// then a rename. A link at `p` is replaced. The mode is `FILE_MODE`.
+pub fc put(p: str, b: bytes) ! IoError { try put_mode(p, b, FILE_MODE) }
+
+/// `put` with a given mode.
+pub fc put_mode(p: str, b: bytes, mode: int) ! IoError {
+    fix tmp = beside(p)
+    put_new(tmp, b, mode) else { fail undo(tmp, err) }
+    sys.rename(tmp, p) else { fail undo(tmp, err) }
+}
+
+/// The file is closed on return.
+fc put_new(p: str, b: bytes, mode: int) ! IoError {
+    var f = try create_new(p, mode)
+    try f.write_all(b)
+}
+
+fc undo(tmp: str, e: IoError): IoError {
+    sys.remove(tmp) else {}
+    e
+}
+
+/// The user running zex.
+pub fc uid(): int { sys.uid() }
+
+/// A path for use in messages: every character that must not reach a terminal as it is, newlines
+/// included, is replaced by one visible character (`plain`).
+pub fc name(p: str): str { plain(p).replace("\n", "\u{fffd}") }
+
+/// A path as a single word of a POSIX shell command shown in a message: unchanged if it only
+/// has letters, digits and `/ . _ - +`, else in single quotes, where nothing is special,
+/// with `'\''` for each `'`. The name may come from a stranger (a cloned repository), and
+/// the user may paste the command. A relative path starting with `-` is prefixed with `./`
+/// so that it isn't an option. `none` if what is shown would not be the path, because `name`
+/// changes it.
+fc shell_word(p: str): str? {
+    if name(p) != p { return none }
+    fix s = if p.starts_with("-") { "./{p}" } else { p }
+    if s != "" && all_bare(s.to_bytes()) { return s }
+    "'{s.replace("'", "'\\''")}'"
+}
+
+/// Whether a shell takes all of these characters literally.
+fc all_bare(b: bytes): bool {
+    loop i in 0..b.len() {
+        match b[i].to_int() {
+            // `+`, `-`, `.`, `/` and digits; letters; `_`
+            43 | 45..=57 | 65..=90 | 97..=122 | 95 -> {}
+            _ -> { return false }
+        }
+    }
+    true
+}
+
+/// A change of permissions that a message suggests; zex never makes it itself.
+pub type Chmod: Copy {
+    /// `g-w`
+    | Group
+    /// `go-w`
+    | Others
+    /// `+t`
+    | Sticky
+}
+
+/// The command that applies it to all of `dirs`, in backticks, or a description in words if one
+/// of them cannot be a word of a command (`shell_word`). Either can be the subject of a
+/// sentence.
+pub fc chmod(what: Chmod, dirs: [str]): str {
+    fix (mode, act) = match what {
+        Group -> ("g-w", "taking the write permission of the group from")
+        Others -> ("go-w", "taking the write permission of the group and of others from")
+        Sticky -> ("+t", "setting the sticky bit of")
+    }
+    var words: [str] = []
+    loop d in dirs {
+        fix w = shell_word(d) else {
+            fix names = dirs.map(fc(d) { "`{name(d)}`" })
+            return "{act} {names.join(" and ")} (with characters that no command can show)"
+        }
+        words.push(w)
+    }
+    "`chmod {mode} {words.join(" ")}`"
+}
+
+/// Why a directory or file is not used.
+pub type Distrust: Copy {
+    | Link
+    | NotDir
+    | NotFile
+    /// The user owning it.
+    | Owner(uid: int)
+    | Group
+    | Others
+    /// Its properties cannot be determined.
+    | Io(e: IoError)
+
+    /// The reason alone, for after a colon where the path was already named.
+    pub fc message(self): str {
+        match self {
+            Link -> "it is a symbolic link"
+            NotDir -> "it is not a directory"
+            NotFile -> "it is not a file"
+            Owner(u) -> "it belongs to another user (uid {u})"
+            Group -> "its group can write it"
+            Others -> "anybody can write it"
+            Io(e) -> e.message()
+        }
+    }
+
+    /// Why `p` is not used, as a full sentence naming it.
+    pub fc of(self, p: str): str {
+        fix shown = name(p)
+        match self {
+            Link -> "`{shown}` is a symbolic link"
+            NotDir -> "`{shown}` is not a directory"
+            NotFile -> "`{shown}` is not a file"
+            Owner(u) -> "`{shown}` belongs to another user (uid {u})"
+            Group -> "the group of `{shown}` can write to it"
+            Others -> "anybody can write to `{shown}`"
+            Io(e) -> "`{shown}`: {e.message()}"
+        }
+    }
+
+    /// `fix` in the Rust compiler. What the user can do about it, for `p`, which is `home`, inside
+    /// it, or above it. zex never changes permissions.
+    pub fc remedy(self, p: str, home: str): str {
+        fix shown = name(p)
+        fix elsewhere = "set `ZEX_HOME` to a directory of your own, which only you can write"
+        if !paths.starts_with(p, home) {
+            fix away = "set `ZEX_HOME` to a directory of your own in another place"
+            return match self {
+                Group | Others -> {
+                    fix (shut, sticky) = (chmod(Chmod.Others, [p]), chmod(Chmod.Sticky, [p]))
+                    "{shut} or {sticky} makes it usable; or {away}"
+                }
+                _ -> away
+            }
+        }
+        match self {
+            Group | Others -> "{chmod(Chmod.Others, [p])} makes it usable"
+            Owner(_) -> elsewhere
+            Link -> if p == home {
+                "set `ZEX_HOME` to the directory itself, not to a link"
+            } else {
+                "remove the link `{shown}`; zex makes the directory again"
+            }
+            NotDir | NotFile | Io(_) -> "remove `{shown}`; zex makes it again"
+        }
+    }
+
+    /// Whether it means that someone else could have written there, rather than just that the place
+    /// cannot be used.
+    pub fc is_security(self): bool {
+        match self {
+            Io(_) | NotDir | NotFile -> false
+            _ -> true
+        }
+    }
+}
+
+/// `(PathBuf, Distrust)` as an error: which level is not used, and why.
+pub type Refused: Error, Copy {
+    pub at: str
+    pub why: Distrust
+
+    pub fc message(self): str { self.why.of(self.at) }
+}
+
+/// Checks that `m` (obtained without following a link) describes a directory (`dir`)
+/// or regular file whose owner `mine` accepts and that neither group nor others can
+/// write to. Returns `none` if so. The owner check is a parameter so that tests can
+/// use another user.
+///
+/// Only the mode bits are read. On Linux this covers POSIX ACLs: with an ACL, the
+/// group bits of `st_mode` are its mask, which limits every named user and group
+/// entry, so an entry that lets another user write shows up as `g+w`. On macOS an ACL
+/// can let others write without any mode bit. zex does not read ACLs; this is a known
+/// limit.
+pub fc judge(m: Meta, dir: bool, mine: fc(int): bool): Distrust? {
+    if m.is_link() { return Distrust.Link }
+    if dir && !m.is_dir() { return Distrust.NotDir }
+    if !dir && !m.is_file() { return Distrust.NotFile }
+    if !mine(m.uid) { return Distrust.Owner(uid: m.uid) }
+    if m.mode & 0o002 != 0 { return Distrust.Others }
+    if m.mode & 0o020 != 0 { return Distrust.Group }
+    none
+}
+
+/// The user running zex and nobody else.
+pub fc is_me(u: int): bool { uid() == u }
+
+/// Whether zex continues through a component of the path to a directory it writes
+/// in, when that component is a link (`is_link`) created by user `owner` and zex
+/// runs as `me`. Only links of `me` or root are followed (on macOS `/tmp` is root's
+/// link to `private/tmp`). Another user can redirect their own link at any time,
+/// even in a sticky directory like `/tmp`, and even between zex's check and its
+/// write.
+pub fc link_is_followed(is_link: bool, owner: int, me: int): bool {
+    !is_link || owner == me || owner == 0
+}
+
+/// A level that makes the path to a directory unsafe (`chain`).
+pub type Unsafe: Copy {
+    /// The directory, the link, or the entry of a sticky directory that zex would go
+    /// through.
+    pub at: str
+    pub why: Distrust
+    /// Who owned it when it was checked, or -1.
+    pub owner: int
+
+    /// Whether it is a directory of the user that, besides them, only its group can write to, as
+    /// created under `umask 002`.
+    pub fc group_only_mine(self): bool {
+        match self.why {
+            Group -> self.owner >= 0 && is_me(self.owner)
+            _ -> false
+        }
+    }
+}
+
+/// The levels that make the path to directory `p` unsafe, in order; none if it is safe.
+/// Every level from `/` down to `p`, in the order the system resolves them, is checked with
+/// `lstat` and never followed blindly:
+///
+///  - each directory above `p` belongs to the current user or root, and neither group nor
+///    others can write to it, unless it is sticky (`/tmp`); in that case the entry zex goes
+///    through (a directory or a link) must be the user's or root's, since others cannot
+///    rename those but can create and change their own;
+///  - a link is only followed if it is the user's or root's (`link_is_followed`; on macOS
+///    `/tmp` and `/var` are links of root), and then its target is walked in its place (a
+///    `..` after a link goes up from the target), with at most 40 links;
+///  - `p` itself (the target if it is a link) is a directory of the user that neither group
+///    nor others can write to, sticky or not (`judge`).
+///
+/// Below a missing level the rest of the path is walked by name alone, the way zex would
+/// create it (directories, never links). If a `..` leads back to an existing level,
+/// checking resumes there, so in `new/../open/t` the level `open` is checked before
+/// anything is created. The same rule applies to `target/`, `ZEX_TARGET_DIR` and
+/// `ZEX_HOME`, on macOS and Linux. The walk continues after a level that merely has too
+/// many permissions, so that all of them are known (copying an executable into `target/`
+/// depends on whether each is only open to the user's group). It stops at one that it
+/// cannot go through.
+pub fc chain(p: str): [Unsafe] { chain_by(p, uid(), fc(_: str, u: int) { u }) }
+
+/// The first level from `chain`, as an error.
+pub fc chain_first(p: str) ! Refused {
+    fix u = chain(p).first() else { return }
+    fail Refused(at: u.at, why: u.why)
+}
+
+fc io_at(at: str, e: IoError): Unsafe { Unsafe(at: at, why: Distrust.Io(e: e), owner: -1) }
+
+/// A directory on the path; `last` if it is `p`. Returns whether it is sticky.
+fc level(d: str, m: Meta, last: bool, owner: int, me: int, mut bad: [Unsafe]): bool {
+    fix sticky = m.mode & 0o1000 != 0 && !last
+    fix wrong_owner = if last { owner != me } else { owner != me && owner != 0 }
+    fix why: Distrust? = if !m.is_dir() {
+        Distrust.NotDir
+    } else if wrong_owner {
+        Distrust.Owner(uid: owner)
+    } else if !sticky && m.mode & 0o002 != 0 {
+        Distrust.Others
+    } else if !sticky && m.mode & 0o020 != 0 {
+        Distrust.Group
+    } else {
+        none
+    }
+    if why != none { bad.push(Unsafe(at: d, why: why, owner: owner)) }
+    sticky
+}
+
+/// Pushes the components of `p` onto `todo`, the first one last.
+fc push_parts(mut todo: [str], p: str) {
+    var parts = paths.components(p)
+    loop {
+        fix c = parts.pop() else { break }
+        todo.push(c)
+    }
+}
+
+/// `chain` for user `me`, where `owner_of` says who owns each level (for zex the owner from
+/// `lstat`; tests assign some levels to another user).
+pub fc chain_by(p: str, me: int, owner_of: fc(str, int): int): [Unsafe] {
+    var bad: [Unsafe] = []
+    fix start = paths.absolute(p) else { return [io_at(p, err)] }
+    var todo: [str] = []
+    push_parts(mut todo, start)
+    var done = ""
+    var sticky = false
+    var links = 0
+    // How many levels at the end of `done` do not exist.
+    var missing = 0
+    loop {
+        fix part = todo.pop() else { break }
+        if part == "/" {
+            done = "/"
+            fix m = sys.link_metadata(done) else {
+                bad.push(io_at(done, err))
+                break
+            }
+            sticky = level(done, m, todo.is_empty(), owner_of(done, m.uid), me, mut bad)
+        } else if part == ".." {
+            done = paths.parent(done) else done
+            if missing > 1 {
+                missing -= 1
+                continue
+            }
+            missing = 0
+            fix m = sys.link_metadata(done) else {
+                bad.push(io_at(done, err))
+                break
+            }
+            // The last component: where it leads is `p` itself, and is checked as such, not as a
+            // level on the path.
+            if todo.is_empty() {
+                sticky = level(done, m, true, owner_of(done, m.uid), me, mut bad)
+            } else {
+                sticky = m.mode & 0o1000 != 0
+            }
+        } else if part != "." {
+            fix at = paths.join(done, part)
+            if missing > 0 {
+                missing += 1
+                done = at
+                continue
+            }
+            fix m = sys.link_metadata(at) else {
+                if err.not_found() {
+                    missing = 1
+                    done = at
+                    continue
+                }
+                bad.push(io_at(at, err))
+                break
+            }
+            fix owner = owner_of(at, m.uid)
+            // Another user's link, or entry in a sticky directory: they can replace it at any
+            // time.
+            fix ours = owner == me || owner == 0
+            if !ours && (sticky || !link_is_followed(m.is_link(), owner, me)) {
+                bad.push(Unsafe(at: at, why: Distrust.Owner(uid: owner), owner: owner))
+                break
+            }
+            if m.is_link() {
+                links += 1
+                fix to = sys.read_link(at) else {
+                    bad.push(io_at(at, err))
+                    break
+                }
+                if links > 40 {
+                    bad.push(io_at(at, sys.other("more than 40 links on the way")))
+                    break
+                }
+                push_parts(mut todo, to)
+                continue
+            }
+            sticky = level(at, m, todo.is_empty(), owner, me, mut bad)
+            if !m.is_dir() { break }
+            done = at
+        }
+    }
+    bad
+}
+
+/// Creates `dir` and whatever is missing above it. Each directory zex creates gets exactly
+/// `mode`, set once it exists (`fchmod`), regardless of the umask. Existing ones are left
+/// alone.
+pub fc make_dirs(dir: str, mode: int) ! IoError {
+    var missing: [str] = []
+    loop d in paths.ancestors(dir) {
+        if d == "" || is_there(d) { break }
+        missing.push(d)
+    }
+    missing.reverse()
+    loop d in missing {
+        make_dir(d, mode) else {
+            if !err.exists() || !sys.is_dir(d) { fail err }
+        }
+    }
+    // Follows links, like `create_dir_all`.
+    if !sys.is_dir(dir) { fail sys.other("`{dir}` is not a directory") }
+}
+
+/// Creates the missing levels of `dir`, one at a time from the first existing one, and
+/// never through a link. The system resolves the path as written, and `chain` has already
+/// checked the levels that exist, links or not. Each new level is created with `mkdir`,
+/// which does not follow a link in its place, and is then checked with `lstat`: a directory
+/// of the user, not a link, with `mode`. If another process created a level in the
+/// meantime, it must be a directory of the user, not a link, that neither group nor others
+/// can write to.
+pub fc make_levels(dir: str, mode: int) ! IoError {
+    var at = ""
+    loop c in paths.components(dir) {
+        at = paths.join(at, c)
+        if !paths.is_name(c) || is_there(at) { continue }
+        fix made = try made_now(at, mode)
+        fix m = try sys.link_metadata(at)
+        fix fits = if made {
+            m.is_dir() && is_me(m.uid) && m.mode & 0o777 == mode & 0o777
+        } else {
+            judge(m, true, is_me) == none
+        }
+        if !fits { fail sys.other("`{at}` is not a directory of yours that only you can write") }
+    }
+    fix m = try sys.metadata(dir)
+    if !m.is_dir() { fail sys.other("`{dir}` is not a directory") }
+}
+
+/// Whether something exists there, including a dangling link.
+fc is_there(p: str): bool {
+    sys.link_metadata(p) else { return false }
+    true
+}
+
+/// Creates a directory; false if it already existed.
+fc made_now(p: str, mode: int): bool ! IoError {
+    make_dir(p, mode) else {
+        if err.exists() { return false }
+        fail err
+    }
+    true
+}
+
+/// Creates a directory with exactly `mode`; fails if it already
+/// exists.
+pub fc make_dir(d: str, mode: int) ! IoError {
+    try sys.make_dir(d, mode & 0o700)
+    fix f = try open_nofollow(d, sys.READ)
+    fix m = try f.metadata()
+    if !m.is_dir() { fail sys.other("`{d}` is not a directory") }
+    try f.set_mode(mode)
+}
+
+/// Checks that `p` is a directory only the current user can write to: a real directory, not a link,
+/// owned by them, without `g+w` and `o+w`. Returns `none` if so.
+pub fc trusted_dir(p: str): Distrust? {
+    fix m = sys.link_metadata(p) else { return Distrust.Io(e: err) }
+    judge(m, true, is_me)
+}
+
+/// Checks that `p` is a file, not a link, that only the current user can write to: owned by them,
+/// without `g+w` and `o+w` (`judge`). Files zex wrote to a cache are only reused under this
+/// condition. Returns `none` if so.
+pub fc trusted_file(p: str): Distrust? {
+    fix m = sys.link_metadata(p) else { return Distrust.Io(e: err) }
+    judge(m, false, is_me)
+}
+
+/// The bytes of a file in a directory checked with `trusted_dir`. Doesn't follow links, and
+/// requires the same owner and permissions as for the directory.
+pub fc read_trusted(p: str): bytes ! IoError {
+    try read_judged(try open_nofollow(p, sys.READ), is_me)
+}
+
+fc read_judged(own f: File, mine: fc(int): bool): bytes ! IoError {
+    var g = own f
+    fix why = judge(try g.metadata(), false, mine)
+    if why != none { fail sys.other(why.message()) }
+    try g.read_to_end()
+}
+
+/// The directory `name` in `home`, created if missing, provided that the path to `home` is safe
+/// (`chain`) and that `name` in it passes `trusted_dir`. The error says which level does not, and
+/// why.
+pub fc kept_dir(home: str, name: str): str ! Refused {
+    if !paths.is_absolute(home) {
+        fail Refused(at: home, why: Distrust.Io(e: sys.other("it is not a full path")))
+    }
+    fix dir = paths.join(home, name)
+    // Checked before anything is created in it, and again once it
+    // exists.
+    try chain_first(home)
+    make_dirs(home, DIR_MODE) else { fail Refused(at: home, why: Distrust.Io(e: err)) }
+    try chain_first(home)
+    make_dirs(dir, DIR_MODE) else { fail Refused(at: dir, why: Distrust.Io(e: err)) }
+    fix why = trusted_dir(dir)
+    if why != none { fail Refused(at: dir, why: why) }
+    dir
+}
+
+/// How to tell the user where something rejected by `kept_dir` is: just `at` if it is `home` or
+/// inside it, else `home` and `at`.
+pub fc where_kept(at: str, home: str): str {
+    if paths.starts_with(at, home) {
+        "`{name(at)}`"
+    } else {
+        "`{name(home)}`, because of `{name(at)}` above it"
+    }
+}
+
+/// A new directory in `inside` with an unguessable name that only its owner can access. Fails if
+/// it already exists, or if the result is not a directory of this user that nobody else can
+/// access.
+pub fc fresh_dir(inside: str): str ! IoError { try fresh_dir_named(inside, "") }
+
+/// `fresh_dir` with a name made of `prefix` and the random part.
+pub fc fresh_dir_named(inside: str, prefix: str): str ! IoError {
+    fix d = paths.join(inside, "{prefix}{random_hex(16)}")
+    try new_own_dir(d)
+    d
+}
+
+/// A new directory next to `dest` (named by `beside`) for a single call of a tool that writes a
+/// file zex reads or links (the C compiler, the linker). Nobody else can open what the tool writes
+/// there, whatever the umask, and zex only sets the mode and renames the file to `dest` when the
+/// tool is done. Checked with `lstat` after creation: a directory of this user, not a link, that
+/// only they can access.
+pub fc tool_dir(dest: str): str ! IoError {
+    fix d = beside(dest)
+    try new_own_dir(d)
+    d
+}
+
+/// Creates `d`, which must not exist, with `DIR_MODE` and checks it. If it is not a directory of
+/// this user, not a link, that only they can access, it is removed and this fails.
+pub fc new_own_dir(d: str) ! IoError {
+    try make_dir(d, DIR_MODE)
+    fix m = try sys.link_metadata(d)
+    if judge(m, true, is_me) != none || m.mode & 0o077 != 0 {
+        sys.remove_dir(d) else {}
+        fail sys.other("`{d}` is not a directory that only you can use")
+    }
+}
+
+/// A new directory from `fresh_dir` in the system's temporary directory (`TMPDIR`), for when
+/// `ZEX_HOME` cannot be used.
+pub fc fresh_temp(): str ! IoError { try fresh_temp_named("") }
+
+/// A path as an argument for another program. A relative one is prefixed with `./` so that no
+/// program takes it for anything but a path: not for an option (`-x`), and not for a response
+/// file (`@x`, which gcc and clang expand anywhere, even after `-o`). Every path that zex passes
+/// to the C compiler, the linker, `llvm-profdata`, git and the tools of `zex bundle` goes through
+/// this.
+pub fc path_arg(p: str): str {
+    fix up = p == ".." || p.starts_with("../")
+    fix as_it_is = p.starts_with("/") || p == "" || p == "." || p.starts_with("./") || up
+    if as_it_is { p } else { "./{p}" }
+}
+
+/// `fresh_temp` with a name made of `prefix` and the random part.
+pub fc fresh_temp_named(prefix: str): str ! IoError {
+    // Made absolute: with a relative `TMPDIR` like `-t`, the path would look like an option to the
+    // C compiler.
+    fix given = sys.temp_dir()
+    fix base = paths.absolute(given) else given
+    // `TMPDIR` itself may be `/tmp`, root's and sticky, so check what is above it first.
+    fix real = sys.canonicalize(base) else base
+    loop u in chain(base) {
+        if !paths.same(u.at, real) { fail sys.other("`{u.at}`: {u.why.message()}") }
+    }
+    fix fresh = fresh_dir_named(base, prefix) else {
+        fail sys.other("cannot make a directory in `{base}`: {err.message()}")
+    }
+    // The path to it is checked like for every directory zex uses, including a sticky `TMPDIR`
+    // (`/tmp`).
+    chain_first(fresh) else {
+        sys.remove_dir(fresh) else {}
+        fail sys.other("`{err.at}`: {err.why.message()}")
+    }
+    fresh
+}
+
+test "names beside a file" {
+    fix b = beside("a/x.c")
+    assert_eq(paths.parent(b) else "", "a")
+    assert_eq(beside_of(paths.file_name(b) else "") else "none", "x.c")
+    assert(beside_of(".x.tmp") == none && !is_beside("x.0123456789abcdef01234567.tmp"))
+    assert_eq(beside_of("..0123456789abcdef01234567.tmp") else "none", "")
+}
+
+test "a path in a command is one word" {
+    assert_eq(shell_word("/a/b_c-1.2+3") else "none", "/a/b_c-1.2+3")
+    assert_eq(shell_word("/it's") else "none", "'/it'\\''s'")
+    assert_eq(shell_word("-rf") else "none", "./-rf")
+    assert_eq(shell_word("") else "none", "''")
+    assert(shell_word("a\nb") == none)
+    assert_eq(chmod(Chmod.Others, ["a", "b c"]), "`chmod go-w a 'b c'`")
+    assert_eq(path_arg("@x"), "./@x")
+}

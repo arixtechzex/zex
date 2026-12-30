@@ -1,0 +1,1019 @@
+// Interned types.
+//
+// `Ty` is `Copy`: a list in it is a counted handle, so types are read from the table by value and
+// nothing stays borrowed. A finished list of types is a `Tys` everywhere: in types, tables,
+// parameters and results. Build it as a `[TyId]` and finish with `shared own`. Loop over one with
+// `loop x in ts.each()`.
+
+import std.collections.{SortedMap}
+import std.env
+import std.test
+
+import base.lists
+import base.wide.{Wide}
+
+import app.ast.{Mode, NodeId}
+import app.diag
+import app.diag.{Diagnostic}
+import app.span.{FileId, Span}
+
+// ------------------------------------------------------------- limits, steps
+
+// The part of `limits.rs` used by the phases after the parser. It really belongs in `limits.zex`;
+// `app.types` only has it for the time being.
+
+/// The maximum number of parts in a written type (E0439): `(int, List<str>)` has four.
+pub const TYPE_PARTS: int = 4096
+
+/// Steps for analyzing the arms of a single `match`. If they run out, the `match` needs an arm `_`
+/// (E0601).
+pub const MATCH: int = 500_000
+
+/// The maximum size of a value in bytes (E0439).
+pub const VALUE_BYTES: int = 1 << 31
+
+/// The maximum nesting depth of a value's type, and of patterns.
+pub const TYPE_DEPTH: int = 128
+
+/// The maximum number of parts in each type argument of an instance of one of the program's generic
+/// functions or types.
+pub const VALUE_PARTS: int = 200
+
+/// The maximum length of a fixed array (E0439).
+pub const ARRAY_LEN: int = 1 << 60
+
+/// The maximum number of parts in a type argument of a generic instance: `VALUE_PARTS`, or for a
+/// library function or type, what its own types build from two of those.
+pub fc arg_parts(lib: bool): int { if lib { 2 * VALUE_PARTS + 1 } else { VALUE_PARTS } }
+
+/// The steps of a phase: `base`, plus `per_byte` for each token byte in files outside the library
+/// (`SourceMap.code`).
+pub type Budget: Copy {
+    pub base: int
+    pub per_byte: int
+}
+
+/// The budget for type-checking a program.
+pub const CHECK: Budget = Budget(base: 10_000_000, per_byte: 30)
+
+/// The budget for ownership and borrow checking.
+pub const OWNERSHIP: Budget = Budget(base: 10_000_000, per_byte: 60)
+
+/// What exceeded the budget, and what to do about it.
+pub type What: Copy {
+    pub what: str
+    pub help: str
+}
+
+pub const CODE: What = What(
+    what: "the code here is too much work to check",
+    help: "split it into smaller functions, or use fewer names in one place",
+)
+pub const CONSTS: What = What(
+    what: "the value of this constant expression is too much work",
+    help: "make the value smaller, or compute it when the program runs",
+)
+pub const OWN: What = What(
+    what: "the code here is too much work for the check of ownership and borrows",
+    help: "split the function: fewer variables in it, or fewer loops, `defer`s and branches in each other",
+)
+pub const TYPES: What = What(
+    what: "the types here are too much work",
+    help: "write the types with fewer parts, or give parts of them names with `type`",
+)
+pub const INTERFACES: What = What(
+    what: "the interfaces that extend each other here are too much work",
+    help: "extend fewer interfaces, or none that another one extends already",
+)
+
+/// Why a phase was aborted.
+pub type TooMuch: Copy {
+    pub at: Span
+    pub what: str
+    pub help: str
+
+    pub fc diagnostic(self): Diagnostic {
+        diag.an_error("E0439", self.at, self.what).with_help(self.help)
+    }
+}
+
+const NOWHERE: Span = Span(file: FileId(n: 0), lo: 0, hi: 0)
+const ENDLESS_STEPS: int = 9223372036854775807
+const DONE: str = "phase: done"
+const STOPPED: str = "phase: too much"
+
+@thread_local static var LEFT: int = ENDLESS_STEPS
+@thread_local static var AT: Span = NOWHERE
+@thread_local static var WHY: What = CODE
+
+/// Runs a phase with `budget` for a program of `bytes` bytes. Returns `none` if it completed. The
+/// phase leaves its results in what it was given.
+pub fc within(budget: Budget, bytes: int, f: fc()): TooMuch? {
+    fix steps = budget.base + budget.per_byte * bytes
+    // SAFETY: these variables are thread-local
+    fix saved = unsafe { LEFT }
+    unsafe { LEFT = steps }
+    fix end = test.expect_panic(fc() {
+        f()
+        panic(DONE)
+    })
+    fix left = unsafe { LEFT }
+    if env.get("ZEX_WORK") != none { eprint("work: {steps - left.min(steps)} of {steps}") }
+    unsafe { LEFT = saved }
+    if end == DONE { return none }
+    // Any other panic is a bug in the compiler.
+    if end != STOPPED { panic(end) }
+    fix why = unsafe { WHY }
+    TooMuch(at: unsafe { AT }, what: why.what, help: why.help)
+}
+
+/// Sets the location being processed, which is where an exceeded budget is reported. Returns the
+/// previous one.
+pub fc at(span: Span): Span {
+    // SAFETY: thread-local
+    fix was = unsafe { AT }
+    unsafe { AT = span }
+    was
+}
+
+/// The location being processed.
+pub fc here(): Span { unsafe { AT } }
+
+/// Pays for `steps` steps, and aborts the phase if none are left.
+pub fc work(steps: int, what: What) {
+    // SAFETY: thread-local
+    fix left = unsafe { LEFT }
+    if left < steps { stop(what.what, what.help) }
+    unsafe { LEFT = left - steps }
+}
+
+/// Pays for scanning a list of length `n`.
+pub fc scan(n: int) { work(n / 8, CODE) }
+
+/// Aborts the phase with E0439 at the location being processed.
+pub fc stop(what: str, help: str): never {
+    // SAFETY: these are thread-local
+    unsafe {
+        LEFT = 0
+        WHY = What(what: what, help: help)
+    }
+    panic(STOPPED)
+}
+
+// --------------------------------------------------------------------- types
+
+/// Index into `Program.defs`.
+pub type DefId: Copy, Ord {
+    pub n: int
+    pub fc compare(self, o: DefId): int { self.n - o.n }
+}
+
+pub type TyId: Copy, Ord {
+    pub n: int
+    pub fc compare(self, o: TyId): int { self.n - o.n }
+}
+
+/// A finished list of types.
+pub type Tys = shared [TyId]
+
+pub fc no_tys(): Tys { shared [] }
+
+pub type IntK {
+    | Int
+    | I8
+    | I16
+    | I32
+    | I64
+    | U8
+    | U16
+    | U32
+    | U64
+    | Isize
+    | Usize
+
+    pub fc name(self): str {
+        match self {
+            Int -> "int"
+            I8 -> "i8"
+            I16 -> "i16"
+            I32 -> "i32"
+            I64 -> "i64"
+            U8 -> "u8"
+            U16 -> "u16"
+            U32 -> "u32"
+            U64 -> "u64"
+            Isize -> "isize"
+            Usize -> "usize"
+        }
+    }
+
+    pub fc from_name(s: str): IntK? {
+        loop k in ALL { if k.name() == s { return k } }
+        none
+    }
+
+    pub fc min(self): Wide {
+        match self {
+            I8 -> Wide.of(-128)
+            I16 -> Wide.of(-32768)
+            I32 -> Wide.of(-2147483648)
+            Int | I64 | Isize -> Wide.of(-9223372036854775807 - 1)
+            U8 | U16 | U32 | U64 | Usize -> Wide.of(0)
+        }
+    }
+
+    pub fc max(self): Wide {
+        match self {
+            I8 -> Wide.of(127)
+            I16 -> Wide.of(32767)
+            I32 -> Wide.of(2147483647)
+            Int | I64 | Isize -> Wide.of(9223372036854775807)
+            U8 -> Wide.of(255)
+            U16 -> Wide.of(65535)
+            U32 -> Wide.of(4294967295)
+            U64 | Usize -> Wide.of_u64(0xFFFF_FFFF_FFFF_FFFF)
+        }
+    }
+
+    pub fc fits(self, v: Wide): bool { v >= self.min() && v <= self.max() }
+
+    pub fc bits(self): int {
+        match self {
+            I8 | U8 -> 8
+            I16 | U16 -> 16
+            I32 | U32 -> 32
+            Int | I64 | U64 | Isize | Usize -> 64
+        }
+    }
+
+    pub fc signed(self): bool { self.min().is_neg() }
+}
+
+/// Every `IntK`, in declaration order.
+pub const ALL: [IntK; 11] = [
+    IntK.Int,
+    IntK.I8,
+    IntK.I16,
+    IntK.I32,
+    IntK.I64,
+    IntK.U8,
+    IntK.U16,
+    IntK.U32,
+    IntK.U64,
+    IntK.Isize,
+    IntK.Usize,
+]
+
+pub type Ty: Copy {
+    | Error
+    | Void
+    | Never
+    | Bool
+    | Char
+    | Str
+    | Bytes
+    | Duration
+    | Size
+    | F32
+    | F64
+    | Int(k: IntK)
+    | List(t: TyId)
+    | Map(k: TyId, v: TyId)
+    | Set(t: TyId)
+    | Range(t: TyId)
+    /// `Seq<T>`, `Seq<mut T>`, `Seq<own T>` (spec §18.2).
+    | Seq(t: TyId, m: Mode)
+    /// `Lend<T>`, `Lend<mut T>`: only as the declared return type of a lending function; a call of
+    /// one has type `T` (spec §18.1).
+    | Lend(t: TyId, m: Mode)
+    | Tuple(ts: Tys)
+    | Fn(ps: shared [(Mode, TyId)], r: TyId)
+    | Opt(t: TyId)
+    /// `T ! E`; `T!` is `T ! Error`.
+    | Res(t: TyId, e: TyId)
+    /// Record, choice or refined type.
+    | Adt(d: DefId, ts: Tys)
+    | Iface(d: DefId, ts: Tys)
+    /// A generic parameter, by the node id of its declaration.
+    | Param(p: NodeId)
+    /// `Self` inside an interface.
+    | SelfTy
+    /// `shared T` (spec §20.2).
+    | Shared(t: TyId)
+    /// `weak T` (spec §20.3).
+    | Weak(t: TyId)
+    /// `Cell<T>` (spec §20.4).
+    | Cell(t: TyId)
+    /// `[T; N]`: element type and length; the length is a value type (`Val`, `Param` of a value
+    /// parameter, or `Poly`) (spec §24.1).
+    | Array(t: TyId, n: TyId)
+    /// `*T` (spec §22.2).
+    | Raw(t: TyId)
+    /// `extern fc(A, B): R`: the address of a C function (spec §22.2, §23).
+    | CFn(ps: Tys, r: TyId)
+    /// A compile-time value used as a generic argument (spec §24.2).
+    | Val(v: CV)
+    /// A polynomial over value parameters with integer coefficients, in normal form: monomials
+    /// sorted, no zero coefficient, at least one parameter, and not a lone parameter with
+    /// coefficient 1 (spec §24.2).
+    | Poly(ms: shared [(shared [NodeId], Wide)])
+}
+
+/// A compile-time value of a value parameter type (spec §24.2).
+pub type CV: Copy {
+    | Int(v: Wide)
+    | Bool(b: bool)
+    | Char(c: char)
+    | Arr(vs: shared [CV])
+
+    /// How many values it consists of.
+    fc parts(self): int {
+        match self {
+            Arr(vs) -> {
+                var n = 1
+                loop v in vs.each() { n += v.parts() }
+                n
+            }
+            Int(_) | Bool(_) | Char(_) -> 1
+        }
+    }
+
+    pub fc show(self): str {
+        match self {
+            Int(v) -> v.to_str()
+            Bool(b) -> "{b}"
+            Char(c) -> "'{c}'"
+            Arr(vs) -> "[{vs.map(fc(v) { v.show() }).join(", ")}]"
+        }
+    }
+}
+
+/// The parameters of a monomial, sorted, repeated according to their power. Ordered like lists:
+/// element by element, then shorter ones first.
+pub type Mono: Copy, Ord {
+    pub ids: shared [NodeId]
+
+    pub fc compare(self, o: Mono): int {
+        loop i in 0..self.ids.len().min(o.ids.len()) {
+            if self.ids[i].n != o.ids[i].n { return self.ids[i].n - o.ids[i].n }
+        }
+        self.ids.len() - o.ids.len()
+    }
+}
+
+/// A polynomial as a map from monomial to coefficient.
+pub type PolyMap = SortedMap<Mono, Wide>
+
+/// Properties of a type, derived from its parts.
+type Info: Copy {
+    /// The number of parts it is written with, counting repetitions.
+    size: int = 1
+    /// Its nesting depth: 1 for `int`, 3 for `List<int>?`.
+    depth: int = 1
+    /// Whether one of them is the error type, a generic parameter, or `Self`.
+    error: bool = false
+    param: bool = false
+    self_ty: bool = false
+    /// Among the parts relevant to `has_view`: whether one is a view type, and whether one is a
+    /// parameter or `Self`, which may be one.
+    view: bool = false
+    may_view: bool = false
+}
+
+/// A builtin type whose methods are declared in `lib/`.
+pub type Lang: Copy {
+    | Int(k: IntK)
+    | F32
+    | F64
+    | Bool
+    | Duration
+    | Size
+    | Raw
+    | Char
+    | Str
+    | Bytes
+    | List
+    | Map
+    | Set
+
+    pub fc from_name(s: str): Lang? {
+        match s {
+            "raw" -> Lang.Raw
+            "f32" -> Lang.F32
+            "f64" -> Lang.F64
+            "bool" -> Lang.Bool
+            "Duration" -> Lang.Duration
+            "Size" -> Lang.Size
+            "char" -> Lang.Char
+            "str" -> Lang.Str
+            "bytes" -> Lang.Bytes
+            "List" -> Lang.List
+            "Map" -> Lang.Map
+            "Set" -> Lang.Set
+            _ -> {
+                fix k = IntK.from_name(s) else { return none }
+                Lang.Int(k: k)
+            }
+        }
+    }
+}
+
+pub const ERROR: TyId = TyId(n: 0)
+pub const VOID: TyId = TyId(n: 1)
+pub const NEVER: TyId = TyId(n: 2)
+pub const BOOL: TyId = TyId(n: 3)
+pub const CHAR: TyId = TyId(n: 4)
+pub const STR: TyId = TyId(n: 5)
+pub const BYTES: TyId = TyId(n: 6)
+pub const DURATION: TyId = TyId(n: 7)
+pub const SIZE: TyId = TyId(n: 8)
+pub const F32: TyId = TyId(n: 9)
+pub const F64: TyId = TyId(n: 10)
+pub const INT: TyId = TyId(n: 11)
+
+/// What `has_view` asks about: something that is or may be a view.
+pub type Who: Copy {
+    | Type(d: DefId)
+    | Param(p: NodeId)
+    | SelfTy
+}
+
+pub type Types {
+    all: [Ty] = []
+    infos: [Info] = []
+    ids: {Ty: TyId} = {}
+    /// Source names of generic parameters, for messages.
+    pub param_names: {NodeId: str} = {}
+    /// Types declared in `lib/` with `@lang` that have another spelling in source: `Raw<T>` is
+    /// `*T`. Interning the former yields the latter.
+    pub lang: {DefId: Lang} = {}
+    /// All view types.
+    pub views: Set<DefId>
+    /// The types with a condition (`type R = B where ...`), each with its base once that is known
+    /// (`ERROR` before that). See `Types.base`.
+    pub refined: {DefId: TyId} = {}
+    /// How much a long name adds to the size of types that contain it.
+    pub long: {DefId: int} = {}
+
+    pub fc new(): Types {
+        var t = Types(views: Set())
+        t.intern(Ty.Error)
+        t.intern(Ty.Void)
+        t.intern(Ty.Never)
+        t.intern(Ty.Bool)
+        t.intern(Ty.Char)
+        t.intern(Ty.Str)
+        t.intern(Ty.Bytes)
+        t.intern(Ty.Duration)
+        t.intern(Ty.Size)
+        t.intern(Ty.F32)
+        t.intern(Ty.F64)
+        loop k in ALL { t.intern(Ty.Int(k: k)) }
+        t
+    }
+
+    /// The type that stands for `t` in every safety question: a type with a condition is replaced
+    /// by its base, all the way down. (An alias, `type A = B`, is already `B` where it is written.)
+    /// Whether a type is or holds a view, a borrowing closure or a `Cell`, whether it is `Copy`,
+    /// has `Drop` or implements an interface: all of these ask this first, so that a condition
+    /// never hides what a value is.
+    pub fc base(self, of: TyId): TyId {
+        var t = of
+        // A type with a condition never reaches itself (E0302), so this ends. The bound is for
+        // programs where that error has not been reported yet.
+        loop _ in 0..=self.refined.len() {
+            match self.get(t) {
+                Adt(d, _) -> {
+                    fix b = self.refined.get(d) else { return t }
+                    t = b
+                }
+                _ -> return t
+            }
+        }
+        ERROR
+    }
+
+    /// Whether a value of the type is or holds a view (spec §19). This is the one place that
+    /// decides it. `is_view` knows the declarations.
+    pub fc has_view(self, t: TyId, is_view: fc(Who): bool): bool {
+        self.has_view_in(t, is_view, [])
+    }
+
+    /// `open`: the types with a condition already visited. One may contain itself through a field
+    /// of another type (`type E = G<E> where ...`); visiting it again would add nothing to the
+    /// first result.
+    fc has_view_in(self, of: TyId, is_view: fc(Who): bool, before: [DefId]): bool {
+        var t = of
+        // Each part has its own copy, as in Rust.
+        var open = before.clone()
+        loop {
+            fix d = match self.get(t) {
+                Adt(d, _) -> d
+                _ -> break
+            }
+            fix b = self.refined.get(d) else { break }
+            if open.contains(d) { return false }
+            open.push(d)
+            t = b
+        }
+        fix i = self.infos[t.n]
+        if i.view || !i.may_view { return i.view }
+        work(1, TYPES)
+        match self.get(t) {
+            Adt(d, args) -> {
+                if is_view(Who.Type(d: d)) { return true }
+                args.each().any(fc(a) { self.has_view_in(a, is_view, open) })
+            }
+            List(a) | Set(a) | Opt(a) | Array(a, _) | Range(a) | Shared(a) | Weak(a) |
+                    Cell(a) -> self.has_view_in(a, is_view, open)
+            Map(a, b) | Res(a, b) -> self.has_view_in(a, is_view, open) ||
+                self.has_view_in(b, is_view, open)
+            Tuple(ts) -> ts.each().any(fc(a) { self.has_view_in(a, is_view, open) })
+            // What a `Seq` or a `Lend` yields is checked where it is used.
+            Seq(..) | Lend(..) -> false
+            // A closure states itself what it borrows, and no interface value can be made from a
+            // view.
+            Fn(..) | Iface(..) -> false
+            // A type parameter of a function or an ordinary type is never a view (E0727), but one
+            // of a view may be.
+            Param(p) -> is_view(Who.Param(p: p))
+            // In a default method of an interface that a view implements.
+            SelfTy -> is_view(Who.SelfTy)
+            Error | Void | Never | Bool | Char | Str | Bytes | Duration | Size | F32 | F64 |
+                    Int(_) | Raw(_) | CFn(..) | Val(_) | Poly(_) -> false
+        }
+    }
+
+    pub fc intern(mut self, of: Ty): TyId {
+        fix ty = match of {
+            Adt(d, a) -> self.written(d, a)
+            t -> t
+        }
+        fix old = self.ids.get(ty)
+        if old != none { return old }
+        fix id = TyId(n: self.all.len())
+        fix info = self.info(ty)
+        if info.size > TYPE_PARTS {
+            stop(
+                "a type here is written out with more than {TYPE_PARTS} parts",
+                "a type that is in itself twice doubles with each step; make a part of it a `type` with fields",
+            )
+        }
+        work(8 + info.size / 4, TYPES)
+        self.all.push(ty)
+        self.infos.push(info)
+        self.ids[ty] = id
+        id
+    }
+
+    /// The builtin type that a `lib/` type with `@lang` stands for, or the type itself.
+    fc written(self, d: DefId, a: Tys): Ty {
+        fix l = self.lang.get(d) else { return Ty.Adt(d: d, ts: a) }
+        match l {
+            Raw if a.len() == 1 -> Ty.Raw(t: a[0])
+            F32 if a.len() == 0 -> Ty.F32
+            F64 if a.len() == 0 -> Ty.F64
+            Bool if a.len() == 0 -> Ty.Bool
+            Duration if a.len() == 0 -> Ty.Duration
+            Size if a.len() == 0 -> Ty.Size
+            Char if a.len() == 0 -> Ty.Char
+            Str if a.len() == 0 -> Ty.Str
+            Bytes if a.len() == 0 -> Ty.Bytes
+            List if a.len() == 1 -> Ty.List(t: a[0])
+            Map if a.len() == 2 -> Ty.Map(k: a[0], v: a[1])
+            Set if a.len() == 1 -> Ty.Set(t: a[0])
+            Int(k) if a.len() == 0 -> Ty.Int(k: k)
+            _ -> Ty.Adt(d: d, ts: a)
+        }
+    }
+
+    /// The number of parts in a type as written.
+    pub fc size(self, t: TyId): int { self.infos[t.n].size }
+
+    /// The nesting depth of a type.
+    pub fc depth(self, t: TyId): int { self.infos[t.n].depth }
+
+    fc info(self, ty: Ty): Info {
+        var parts: [TyId] = []
+        parts_of(ty, mut parts)
+        var out = Info()
+        loop p in parts {
+            fix i = self.infos[p.n]
+            // Each is at most `TYPE_PARTS`, so the sum cannot overflow.
+            out.size += i.size
+            out.depth = out.depth.max(i.depth + 1)
+            out.error = out.error || i.error
+            out.param = out.param || i.param
+            out.self_ty = out.self_ty || i.self_ty
+            out.view = out.view || i.view
+            out.may_view = out.may_view || i.may_view
+        }
+        match ty {
+            Error -> { out.error = true }
+            Param(_) -> {
+                out.param = true
+                out.may_view = true
+            }
+            SelfTy -> {
+                out.self_ty = true
+                out.may_view = true
+            }
+            Poly(ms) -> {
+                out.param = true
+                out.size = 0
+                loop (vs, _) in ms.each() { out.size += 1 + vs.len() }
+            }
+            Val(v) -> { out.size = 1 + v.parts() / 16 }
+            Adt(d, _) | Iface(d, _) -> {
+                out.size += self.long.get(d) else 0
+                out.view = out.view || self.views.contains(d)
+                // Its base may not be known yet, so leave the answer to `has_view`.
+                out.may_view = out.may_view || self.refined.contains(d)
+            }
+            _ -> {}
+        }
+        // Same cases as in `has_view`.
+        match ty {
+            Seq(..) | Lend(..) | Fn(..) | Iface(..) | Raw(_) | CFn(..) -> {
+                out.view = false
+                out.may_view = false
+            }
+            _ -> {}
+        }
+        out
+    }
+
+    /// The declaration that supplies a type's methods and fields, with its arguments: the type
+    /// itself, or the `@lang` type behind a builtin one.
+    pub fc decl_of(self, t: TyId): (DefId, Tys)? {
+        fix (l, args) = match self.get(t) {
+            Adt(d, a) -> return (d, a)
+            Raw(a) -> (Lang.Raw, shared [a])
+            F32 -> (Lang.F32, no_tys())
+            F64 -> (Lang.F64, no_tys())
+            Bool -> (Lang.Bool, no_tys())
+            Duration -> (Lang.Duration, no_tys())
+            Size -> (Lang.Size, no_tys())
+            Char -> (Lang.Char, no_tys())
+            Str -> (Lang.Str, no_tys())
+            Bytes -> (Lang.Bytes, no_tys())
+            List(a) -> (Lang.List, shared [a])
+            Map(k, v) -> (Lang.Map, shared [k, v])
+            Set(a) -> (Lang.Set, shared [a])
+            Int(k) -> (Lang.Int(k: k), no_tys())
+            _ -> return none
+        }
+        fix d = try self.lang_type(l)
+        (d, args)
+    }
+
+    /// The `lib/` type that declares the methods of a builtin one.
+    pub fc lang_type(self, l: Lang): DefId? {
+        // At most one matches, so the order doesn't matter.
+        loop (d, x) in self.lang { if x == l { return d } }
+        none
+    }
+
+    /// Number of interned types.
+    pub fc len(self): int { self.all.len() }
+
+    pub fc is_empty(self): bool { self.all.is_empty() }
+
+    pub fc get(self, id: TyId): Ty {
+        work(1, TYPES)
+        self.all[id.n]
+    }
+
+    pub fc int(mut self, k: IntK): TyId { self.intern(Ty.Int(k: k)) }
+
+    /// `T?`, flattening `T??` to `T?`.
+    pub fc opt(mut self, t: TyId): TyId {
+        match self.get(t) {
+            Opt(_) | Error -> t
+            _ -> self.intern(Ty.Opt(t: t))
+        }
+    }
+
+    pub fc list(mut self, t: TyId): TyId { self.intern(Ty.List(t: t)) }
+
+    pub fc seq(mut self, t: TyId): TyId { self.intern(Ty.Seq(t: t, m: Mode.Read)) }
+
+    pub fc tuple(mut self, ts: Tys): TyId { self.intern(Ty.Tuple(ts: ts)) }
+
+    pub fc res(mut self, t: TyId, e: TyId): TyId { self.intern(Ty.Res(t: t, e: e)) }
+
+    pub fc is_error(self, t: TyId): bool {
+        match self.get(t) {
+            Error -> true
+            _ -> false
+        }
+    }
+
+    pub fc contains_error(self, t: TyId): bool { self.infos[t.n].error }
+
+    /// Whether the type contains a generic parameter, `Self` or a sum of value parameters. Known
+    /// from when the type was interned, without a traversal.
+    pub fc has_params(self, t: TyId): bool {
+        fix i = self.infos[t.n]
+        i.param || i.self_ty
+    }
+
+    /// The direct parts of `t`.
+    pub fc parts(self, t: TyId, mut out: [TyId]) { parts_of(self.get(t), mut out) }
+
+    pub fc walk(self, t: TyId, f: fc(Ty)) {
+        work(1, TYPES)
+        fix ty = self.get(t)
+        f(ty)
+        match ty {
+            Poly(ms) -> {
+                loop (vs, _) in ms.each() {
+                    loop v in vs.each() { f(Ty.Param(p: v)) }
+                }
+            }
+            _ -> {}
+        }
+        var ts: [TyId] = []
+        self.parts(t, mut ts)
+        loop x in ts { self.walk(x, f) }
+    }
+
+    /// `subst` for each element of a list.
+    fc subst_list(mut self, ts: Tys, map: {NodeId: TyId}, self_ty: TyId?): Tys {
+        var out: [TyId] = []
+        loop x in ts.each() { out.push(self.subst(x, map, self_ty)) }
+        shared own out
+    }
+
+    /// Replaces generic parameters (and `Self`) by the given types.
+    pub fc subst(mut self, t: TyId, map: {NodeId: TyId}, self_ty: TyId?): TyId {
+        fix i = self.infos[t.n]
+        fix changes = (i.param && !map.is_empty()) || (i.self_ty && self_ty != none)
+        if !changes { return t }
+        work(1 + i.size / 8, TYPES)
+        match self.get(t) {
+            Param(p) -> map.get(p) else t
+            SelfTy -> self_ty else t
+            List(a) -> {
+                fix a = self.subst(a, map, self_ty)
+                self.intern(Ty.List(t: a))
+            }
+            Set(a) -> {
+                fix a = self.subst(a, map, self_ty)
+                self.intern(Ty.Set(t: a))
+            }
+            Range(a) -> {
+                fix a = self.subst(a, map, self_ty)
+                self.intern(Ty.Range(t: a))
+            }
+            Seq(a, m) -> {
+                fix a = self.subst(a, map, self_ty)
+                self.intern(Ty.Seq(t: a, m: m))
+            }
+            Lend(a, m) -> {
+                fix a = self.subst(a, map, self_ty)
+                self.intern(Ty.Lend(t: a, m: m))
+            }
+            Opt(a) -> {
+                fix a = self.subst(a, map, self_ty)
+                self.opt(a)
+            }
+            Map(a, b) -> {
+                fix a = self.subst(a, map, self_ty)
+                fix b = self.subst(b, map, self_ty)
+                self.intern(Ty.Map(k: a, v: b))
+            }
+            Res(a, b) -> {
+                fix a = self.subst(a, map, self_ty)
+                fix b = self.subst(b, map, self_ty)
+                self.intern(Ty.Res(t: a, e: b))
+            }
+            Tuple(ts) -> {
+                fix ts = self.subst_list(ts, map, self_ty)
+                self.intern(Ty.Tuple(ts: ts))
+            }
+            Adt(d, ts) -> {
+                fix ts = self.subst_list(ts, map, self_ty)
+                self.intern(Ty.Adt(d: d, ts: ts))
+            }
+            Iface(d, ts) -> {
+                fix ts = self.subst_list(ts, map, self_ty)
+                self.intern(Ty.Iface(d: d, ts: ts))
+            }
+            Fn(ps, r) -> {
+                var out: [(Mode, TyId)] = []
+                loop (m, x) in ps.each() { out.push((m, self.subst(x, map, self_ty))) }
+                fix r = self.subst(r, map, self_ty)
+                self.intern(Ty.Fn(ps: shared own out, r: r))
+            }
+            Shared(a) -> {
+                fix a = self.subst(a, map, self_ty)
+                self.intern(Ty.Shared(t: a))
+            }
+            Weak(a) -> {
+                fix a = self.subst(a, map, self_ty)
+                self.intern(Ty.Weak(t: a))
+            }
+            Cell(a) -> {
+                fix a = self.subst(a, map, self_ty)
+                self.intern(Ty.Cell(t: a))
+            }
+            Raw(a) -> {
+                fix a = self.subst(a, map, self_ty)
+                self.intern(Ty.Raw(t: a))
+            }
+            CFn(ps, r) -> {
+                fix ps = self.subst_list(ps, map, self_ty)
+                fix r = self.subst(r, map, self_ty)
+                self.intern(Ty.CFn(ps: ps, r: r))
+            }
+            Array(a, n) -> {
+                fix a = self.subst(a, map, self_ty)
+                fix n = self.subst(n, map, self_ty)
+                self.intern(Ty.Array(t: a, n: n))
+            }
+            Poly(ms) -> {
+                var acc = no_poly()
+                loop (mono, c) in ms.each() {
+                    var term = poly_of(no_params(), c)
+                    loop p in mono.each() {
+                        fix x = map.get(p)
+                        if x != none {
+                            fix f = self.as_poly(x) else { return t }
+                            term = poly_mul(term, f)
+                        } else {
+                            term = poly_mul(term, poly_of(shared [p], Wide.of(1)))
+                        }
+                    }
+                    poly_add(mut acc, term, Wide.of(1))
+                }
+                self.poly(acc)
+            }
+            _ -> t
+        }
+    }
+
+    /// The polynomial of an integer value type: `Val`, `Param` or `Poly`.
+    pub fc as_poly(self, t: TyId): PolyMap? {
+        match self.get(t) {
+            Val(v) -> match v {
+                Int(n) -> poly_of(no_params(), n)
+                _ -> none
+            }
+            Param(p) -> poly_of(shared [p], Wide.of(1))
+            Poly(ms) -> {
+                var out = no_poly()
+                loop (m, c) in ms.each() { out.set(Mono(ids: m), c) }
+                out
+            }
+            _ -> none
+        }
+    }
+
+    /// Interns a polynomial in normal form.
+    pub fc poly(mut self, m: PolyMap): TyId {
+        var ms: [(shared [NodeId], Wide)] = []
+        loop (k, c) in m { if !c.is_zero() { ms.push((k.ids, c)) } }
+        if ms.is_empty() { return self.val_int(Wide.of(0)) }
+        if ms.len() == 1 {
+            fix (ids, c) = ms[0]
+            if ids.is_empty() { return self.val_int(c) }
+            if ids.len() == 1 && c.is(1) { return self.intern(Ty.Param(p: ids[0])) }
+        }
+        self.intern(Ty.Poly(ms: shared own ms))
+    }
+
+    pub fc val_int(mut self, v: Wide): TyId { self.intern(Ty.Val(v: CV.Int(v: v))) }
+
+    pub fc mentions_param(self, t: TyId, params: [NodeId]): bool {
+        if params.is_empty() || !self.infos[t.n].param { return false }
+        work(params.len() / 8, TYPES)
+        var found = false
+        self.walk(t, fc(ty) {
+            match ty {
+                Param(p) -> { if params.contains(p) { found = true } }
+                _ -> {}
+            }
+        })
+        found
+    }
+
+    pub fc mentions_self(self, t: TyId): bool { self.infos[t.n].self_ty }
+
+    pub fc is_int(self, t: TyId): IntK? {
+        match self.get(t) {
+            Int(k) -> k
+            _ -> none
+        }
+    }
+
+    pub fc is_float(self, t: TyId): bool {
+        match self.get(t) {
+            F32 | F64 -> true
+            _ -> false
+        }
+    }
+
+    pub fc is_numeric(self, t: TyId): bool { self.is_int(t) != none || self.is_float(t) }
+}
+
+/// The direct parts of a type.
+fc parts_of(ty: Ty, mut out: [TyId]) {
+    match ty {
+        List(a) | Set(a) | Range(a) | Seq(a, _) | Lend(a, _) | Shared(a) | Weak(a) | Cell(a) |
+                Raw(a) | Opt(a) -> out.push(a)
+        Map(a, b) | Res(a, b) | Array(a, b) -> {
+            out.push(a)
+            out.push(b)
+        }
+        Tuple(ts) | Adt(_, ts) | Iface(_, ts) -> { loop t in ts.each() { out.push(t) } }
+        Fn(ps, r) -> {
+            loop (_, t) in ps.each() { out.push(t) }
+            out.push(r)
+        }
+        CFn(ps, r) -> {
+            loop t in ps.each() { out.push(t) }
+            out.push(r)
+        }
+        Error | Void | Never | Bool | Char | Str | Bytes | Duration | Size | F32 | F64 | Int(_) |
+                Param(_) | SelfTy | Val(_) | Poly(_) -> {}
+    }
+}
+
+/// The polynomial 0.
+pub fc no_poly(): PolyMap { SortedMap() }
+
+fc no_params(): shared [NodeId] { shared [] }
+
+/// The polynomial `c * ids[0] * ids[1] * ...`.
+fc poly_of(ids: shared [NodeId], c: Wide): PolyMap {
+    var out = no_poly()
+    out.set(Mono(ids: ids), c)
+    out
+}
+
+/// Adds `a * b` to the coefficient of `m`.
+fc poly_put(mut to: PolyMap, m: Mono, a: Wide, b: Wide) {
+    fix old = to.get(m) else Wide.of(0)
+    fix c = a.checked_mul(b) else poly_large()
+    fix sum = old.checked_add(c) else poly_large()
+    to.set(m, sum)
+}
+
+/// `to + n * from`.
+pub fc poly_add(mut to: PolyMap, from: PolyMap, n: Wide) {
+    loop (m, c) in from { poly_put(mut to, m, c, n) }
+}
+
+fc poly_parts(p: PolyMap): int {
+    var n = 0
+    loop (m, _) in p { n += 1 + m.ids.len() }
+    n
+}
+
+pub fc poly_mul(a: PolyMap, b: PolyMap): PolyMap {
+    work(poly_parts(a).saturating_mul(poly_parts(b)), TYPES)
+    var out = no_poly()
+    loop (ma, ca) in a {
+        loop (mb, cb) in b {
+            var m: [NodeId] = []
+            loop p in ma.ids.each() { m.push(p) }
+            loop p in mb.ids.each() { m.push(p) }
+            lists.sort_by_key(mut m, fc(p) { p.n })
+            poly_put(mut out, Mono(ids: shared own m), ca, cb)
+        }
+    }
+    if poly_parts(out) > TYPE_PARTS {
+        stop(
+            "a value argument here multiplies out to more than {TYPE_PARTS} parts",
+            "give the function one more value parameter for a part of it",
+        )
+    }
+    out
+}
+
+fc poly_large(): never {
+    stop(
+        "a number in a value argument here has more than 127 bits",
+        "a length or a size that large cannot be used",
+    )
+}
+
+test "types are interned once, and polynomials have one form" {
+    var t = Types.new()
+    assert_eq(t.int(IntK.Int), INT)
+    fix (a, b) = (NodeId(n: 7), NodeId(n: 3))
+    fix (pa, pb) = (t.intern(Ty.Param(p: a)), t.intern(Ty.Param(p: b)))
+    fix (x, y) = (t.as_poly(pa) else no_poly(), t.as_poly(pb) else no_poly())
+    assert_eq(t.poly(poly_mul(x, y)), t.poly(poly_mul(y, x)))
+    // `a + 2 - a` is 2.
+    var sum = poly_mul(x, poly_of(no_params(), Wide.of(1)))
+    poly_add(mut sum, poly_of(no_params(), Wide.of(2)), Wide.of(1))
+    poly_add(mut sum, x, Wide.of(-1))
+    assert_eq(t.poly(sum), t.val_int(Wide.of(2)))
+    fix list = t.list(pa)
+    var map: {NodeId: TyId} = {}
+    map[a] = INT
+    assert_eq(t.subst(list, map, none), t.list(INT))
+    assert(t.has_params(list) && !t.has_params(INT))
+}

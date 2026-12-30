@@ -1,0 +1,1940 @@
+// Emits functions as C: locals, blocks, statements and terminators. Port of `func.rs` and
+// `intrin.rs` in zex_cgen, plus `Gen` and `Unit` from its `lib.rs`.
+//
+// The cleanup blocks of a function become a second C function that runs when a panic unwinds
+// the frame (`__attribute__((cleanup))`). It receives a struct with the address of every
+// local it uses and `pos`, the cleanup block the frame would start with at that moment, or 0
+// if there is nothing to do. In release builds the cleanup function is
+// inlined into the landing pads, where `pos` is a constant and the locals are ordinary
+// variables.
+//
+// Ownership: `Gen` is shared by everyone and immutable apart from its error list. The `Unit`
+// of the C file being written belongs to the `Fc` while that writes a function; `function`
+// takes it out of its slot and puts it back. ZIR functions are referred to by number and read
+// through the module handle.
+
+import std.collections.{SortedMap}
+import std.mem
+import std.text.{StrBuilder}
+
+import base.say
+import base.wide.{Wide}
+
+import app.ctypes.{Names, field_name, fnv, int_c, int_s, is_word, niche}
+import app.flow
+import app.ir.{
+    AdtId,
+    AggKind,
+    BinOp,
+    Block,
+    BlockId,
+    CFuncId,
+    CallTerm,
+    Callee,
+    Const,
+    DropTerm,
+    Fields,
+    Func,
+    FuncId,
+    FuncKind,
+    GlobalId,
+    GlueKind,
+    IfaceId,
+    IntK,
+    LocalId,
+    Module,
+    Operand,
+    Place,
+    Root,
+    Rvalue,
+    Stmt,
+    Terminator,
+    Ty,
+    TyId,
+    Tys,
+    VtableId,
+}
+import app.limits.{pay}
+
+/// Upper bound on (calls that may panic) x (cleanup blocks) for inlining the cleanup code into
+/// every call. The C compiler creates all the copies before discarding most of them: 300 calls with
+/// 1500 blocks took 30 seconds, versus 1 second with a separate function.
+const LARGE_CLEANUP: int = 4000
+
+/// Placeholder for the `#line` that points back at the generated file.
+pub const HERE: str = "#line @\n"
+
+/// No source line.
+const NO_LINE: (int, int) = (-1, -1)
+
+/// The contents and dependencies of one C file.
+pub type Unit {
+    pub body: StrBuilder
+    pub tys: [TyId] = []
+    pub ifaces: [IfaceId] = []
+    pub funcs: [FuncId] = []
+    pub vtables: [VtableId] = []
+    pub globals: [GlobalId] = []
+    pub cfuncs: [CFuncId] = []
+    /// Per-type functions generated on demand: C name to text.
+    pub helpers: SortedMap<str, str>
+
+    pub fc new(): Unit { Unit(body: StrBuilder(), helpers: SortedMap()) }
+}
+
+pub type Gen {
+    pub m: shared Module
+    pub n: shared Names
+    /// Functions whose address is taken; their first parameter is `void *`.
+    pub by_addr: [bool]
+    /// Debug build: emit `#line` directives.
+    pub debug: bool
+    pub errors: Cell<[str]>
+
+    pub fc new(m: shared Module, debug: bool): Gen {
+        Gen(m: m, n: shared Names.new(m), by_addr: addr_taken(m), debug: debug, errors: Cell([]))
+    }
+
+    pub fc err(self, msg: str) { self.errors.edit().push(msg) }
+
+    /// Whether parameter `i` is a borrow that the C compiler is told about: the target type, and
+    /// whether it is `mut`. Only for user-named functions called by name, since anything called
+    /// through a pointer has to match the pointer's type.
+    pub fc borrow(self, f: FuncId, i: int): (TyId, bool)? {
+        fix m = self.m
+        if m.funcs[f.n].kind != FuncKind.User || self.by_addr[f.n] { return none }
+        match m.ty(m.funcs[f.n].locals[i].ty) {
+            Ptr(a, _) if m.is_empty(a) -> none
+            Ptr(a, true) -> (a, true)
+            Ptr(a, false) if !m.holds_cell(a) -> (a, false)
+            _ -> none
+        }
+    }
+
+    /// Whether parameter `i` is a string passed as three separate words in release builds. C passes
+    /// a struct of that size in memory, which hides from the C compiler that two calls receive the
+    /// same string.
+    pub fc in_words(self, f: FuncId, i: int): bool {
+        fix m = self.m
+        if self.debug || m.funcs[f.n].kind != FuncKind.User || self.by_addr[f.n] { return false }
+        match m.ty(m.funcs[f.n].locals[i].ty) {
+            Str | Bytes -> true
+            _ -> false
+        }
+    }
+
+    /// Whether a copy of a `t` can be dropped in its place: small values whose drop is library code
+    /// that does not care about their address.
+    pub fc ends_as_copy(self, t: TyId): bool { self.of_lib(t) && self.m.layout(t).0 <= 64 }
+
+    fc of_lib(self, t: TyId): bool {
+        match self.m.ty(t) {
+            List(_) | Map(..) | Set(_) | Str | Bytes -> true
+            Opt(a) -> self.of_lib(a)
+            Adt(a) -> self.m.adts[a.n].lib
+            _ -> false
+        }
+    }
+
+    /// The declaration `R name(params)`.
+    pub fc signature(self, f: FuncId): str {
+        fix (m, n) = (self.m, self.n)
+        var ps: [str] = []
+        loop i in 1..m.funcs[f.n].params + 1 {
+            fix t = m.funcs[f.n].locals[i].ty
+            if i == 1 && self.by_addr[f.n] {
+                ps.push("void *zp_1")
+                continue
+            }
+            if self.in_words(f, i) {
+                ps.push("ZX_WORDS(zp_{i})")
+                continue
+            }
+            fix b = self.borrow(f, i)
+            ps.push(if b != none {
+                "{if b.1 { "ZX_MUT" } else { "ZX_REF" }}({n.tys[b.0.n]}, zp_{i})"
+            } else {
+                "{n.tys[t.n]} zp_{i}"
+            })
+        }
+        fix r = m.funcs[f.n].ret_ty()
+        fix ret = match m.ty(r) {
+            Void | Never -> "void"
+            _ -> n.tys[r.n]
+        }
+        "ZX_FN {ret} {n.funcs[f.n]}({if ps.is_empty() { "void" } else { ps.join(", ") }})"
+    }
+
+    /// The first entries of a vtable.
+    pub fc ends(self, free: FuncId, mv: FuncId?): str {
+        "\{.free = {self.n.funcs[free.n]}, .move = {if mv != none { self.n.funcs[mv.n] } else { "NULL" }}}"
+    }
+}
+
+/// The glue that drops the environment of the function value created by `r`, if the value owns it,
+/// and the glue that moves it, if there is any.
+pub fc env_ends(m: shared Module, f: int, r: Rvalue): (FuncId, FuncId?)? {
+    fix env: Operand = match r {
+        MakeFn(_, env, true) -> env
+        _ -> return none
+    }
+    fix t: TyId = match env {
+        Copy(p) | Move(p) -> m.place_ty(m.funcs[f], p) else { return none }
+        Const(_, t) -> t
+    }
+    match m.ty(t) {
+        Box(x) -> {
+            fix free = m.glue.get((x, GlueKind.Free)) else { return none }
+            (free, m.glue.get((x, GlueKind.Move)))
+        }
+        _ -> none
+    }
+}
+
+fc addr_taken(m: shared Module): [bool] {
+    var v = m.funcs.map(fc(_f) { false })
+    loop vt in m.vtables {
+        loop f in vt.methods { v[f.n] = true }
+        v[vt.free.n] = true
+        fix mv = m.glue.get((vt.ty, GlueKind.Move))
+        if mv != none { v[mv.n] = true }
+    }
+    loop (i, f) in m.funcs.enumerate() {
+        loop b in f.blocks {
+            loop s in b.stmts {
+                match s {
+                    Assign(_, r) -> {
+                        fix ends = env_ends(m, i, r)
+                        if ends != none {
+                            v[ends.0.n] = true
+                            fix mv = ends.1
+                            if mv != none { v[mv.n] = true }
+                        }
+                        loop o in flow.rvalue_operands(r) { note(mut v, o) }
+                    }
+                    Forget(_) | Init(_) | Line(..) -> {}
+                }
+            }
+            loop o in flow.term_operands(b.term) { note(mut v, o) }
+        }
+    }
+    v
+}
+
+fc note(mut v: [bool], o: Operand) {
+    match o {
+        Const(c, _) -> match c {
+            Func(f) -> { v[f.n] = true }
+            _ -> {}
+        }
+        Copy(_) | Move(_) -> {}
+    }
+}
+
+/// Whether the place is part of a variable, with no pointer in between.
+fc is_plain(p: Place): bool {
+    p.root_local() != none && p.proj.each().all(fc(x) {
+        match x {
+            Field(_) | Variant(_) -> true
+            Index(_) | ConstIndex(_) | Deref -> false
+        }
+    })
+}
+
+/// Whether `dest` can be written piecemeal while `o` has yet to be read.
+fc apart(dest: Place, o: Operand): bool {
+    match o {
+        Copy(p) | Move(p) -> is_plain(dest) && is_plain(p) && p.root != dest.root
+        Const(..) -> is_plain(dest)
+    }
+}
+
+fc place_locals(p: Place, mut out: [LocalId]) {
+    fix l = p.root_local()
+    if l != none { out.push(l) }
+    loop x in p.proj.each() {
+        match x {
+            Index(l) -> out.push(l)
+            Field(_) | Variant(_) | ConstIndex(_) | Deref -> {}
+        }
+    }
+}
+
+fc operand_locals(o: Operand, mut out: [LocalId]) {
+    match o {
+        Copy(p) | Move(p) -> place_locals(p, mut out)
+        Const(..) -> {}
+    }
+}
+
+/// Every local mentioned in a block.
+fc block_locals(b: Block): [LocalId] {
+    var v: [LocalId] = []
+    loop s in b.stmts {
+        match s {
+            Assign(p, r) -> {
+                place_locals(p, mut v)
+                loop o in flow.rvalue_operands(r) { operand_locals(o, mut v) }
+                loop p in flow.rvalue_places(r) { place_locals(p, mut v) }
+            }
+            Forget(_) | Init(_) | Line(..) -> {}
+        }
+    }
+    loop o in flow.term_operands(b.term) { operand_locals(o, mut v) }
+    match b.term {
+        Call(c) -> place_locals(c.dest, mut v)
+        Drop(d) -> {
+            place_locals(d.place, mut v)
+            fix l = d.flag
+            if l != none { v.push(l) }
+        }
+        Return -> v.push(LocalId(n: 0))
+        _ -> {}
+    }
+    v
+}
+
+/// The source line each block starts on, taken from whichever predecessor is found
+/// first.
+fc block_lines(f: Func): [(int, int)] {
+    var v = f.blocks.map(fc(_b) { NO_LINE })
+    var seen = f.blocks.map(fc(_b) { false })
+    var work = [0]
+    var next = 0
+    seen[0] = true
+    loop next < work.len() {
+        fix b = work[next]
+        next += 1
+        var end = v[b]
+        loop s in f.blocks[b].stmts {
+            match s {
+                Line(file, n) -> { end = (file, n) }
+                Assign(..) | Forget(_) | Init(_) -> {}
+            }
+        }
+        loop s in f.blocks[b].term.successors() {
+            if !seen[s.n] {
+                seen[s.n] = true
+                v[s.n] = end
+                work.push(s.n)
+            }
+        }
+    }
+    v
+}
+
+fc unwind_of(t: Terminator): BlockId? {
+    match t {
+        Call(c) -> c.unwind
+        Drop(d) -> d.unwind
+        Panic(p) -> p.unwind
+        _ -> none
+    }
+}
+
+/// Emits function `id` into `u`.
+pub fc function(g: shared Gen, mut u: Unit, id: FuncId) {
+    var c = Fc.new(g, id)
+    mem.swap(mut u, mut c.u)
+    c.whole()
+    mem.swap(mut u, mut c.u)
+}
+
+/// State for emitting one function.
+///
+/// Invariants from the moment `whole` emits the first line of code:
+///
+///  1. `framed` and `names` have an entry for every local.
+///  2. `pos_in` is empty (no frame, or emitting the cleanup code) or has an entry per block.
+///     `pos_now` is -1 or the value of `zf.z_pos` on every path that leads here, so an assignment
+///     is only skipped when it would be redundant.
+///  3. `jumps` only grows, and only `jump` emits a `goto`. After its last block, `blocks` removes
+///     the labels that are not in `jumps`, so every `goto` has its label.
+///  4. The label positions that `blocks` records are in increasing order in `out`: nothing before
+///     the end of `out` changes while blocks are being emitted.
+type Fc {
+    g: shared Gen
+    m: shared Module
+    n: shared Names
+    u: Unit
+    id: FuncId
+    /// Locals used by the cleanup code, which reaches them through `zf`.
+    framed: [bool] = []
+    /// Whether this is the cleanup function.
+    cleaning: bool = false
+    has_frame: bool = false
+    /// The value of `zf.z_pos` on entry to each block if it is the same on every path, and its
+    /// current value. -1 if unknown.
+    pos_in: [int] = []
+    pos_now: int = -1
+    names: [str] = []
+    out: StrBuilder
+    next_tmp: int = 0
+    /// The source line each block starts on, when emitting `#line`.
+    lines: [(int, int)] = []
+    /// The line the C compiler currently assumes.
+    cur_line: (int, int) = (-1, -1)
+    /// Blocks that are the target of a jump.
+    jumps: Set<int>
+
+    fc new(g: shared Gen, id: FuncId): Fc {
+        Fc(g: g, m: g.m, n: g.n, u: Unit.new(), id: id, out: StrBuilder(), jumps: Set())
+    }
+
+    fc whole(mut self) {
+        fix (m, id) = (self.m, self.id)
+        fix me = id.n
+        pay(2 * m.funcs[me].weight())
+        fix name = self.n.funcs[me]
+        fix n = m.funcs[me].locals.len()
+        fix params = m.funcs[me].params
+        var reach = m.funcs[me].blocks.map(fc(_b) { false })
+        var work = [0]
+        loop {
+            fix b = work.pop() else { break }
+            if reach[b] { continue }
+            reach[b] = true
+            loop s in m.funcs[me].blocks[b].term.successors() { work.push(s.n) }
+        }
+        var framed = m.funcs[me].locals.map(fc(_l) { false })
+        var used = m.funcs[me].locals.map(fc(_l) { false })
+        // Reachable cleanup blocks.
+        var paths = 0
+        loop (i, b) in m.funcs[me].blocks.enumerate() {
+            if !reach[i] { continue }
+            if b.cleanup { paths += 1 }
+            loop l in block_locals(b) {
+                used[l.n] = true
+                if b.cleanup { framed[l.n] = true }
+            }
+        }
+        self.framed = own framed
+        self.has_frame = paths > 0
+        loop (i, l) in m.funcs[me].locals.enumerate() {
+            var id = StrBuilder()
+            loop c in (l.name else "").chars() { if is_word(c) || c == '_' { id.add_char(c) } }
+            self.names.push(if id.len() == 0 { "zl_{i}" } else { "zl_{id.to_str()}_{i}" })
+            self.u.tys.push(l.ty)
+        }
+        fix sig = self.g.signature(id)
+        if self.g.debug { self.lines = block_lines(m.funcs[me]) }
+        fix fr = "zf_{name.slice(5, name.len())}"
+        if self.has_frame { self.clean_up(fr, reach, paths) }
+        self.start_line()
+        self.out.add("{sig} \{\n")
+        loop i in 0..n {
+            fix ty = m.funcs[me].locals[i].ty
+            if self.is_void(ty) || (i > params && !used[i]) { continue }
+            fix t = self.ty(ty)
+            fix sp = if t.ends_with("*") { "" } else { " " }
+            if i >= 1 && i <= params {
+                self.out.add("    {t}{sp}{self.names[i]} = {self.param(i)};\n")
+            } else {
+                self.out.add("    {t}{sp}{self.names[i]};\n")
+            }
+        }
+        if self.has_frame {
+            // One variable per local, so that the C compiler can still split up those whose address
+            // is not taken.
+            self.out.add("    __attribute__((cleanup({fr}_clean))) struct {fr} zf = \{0")
+            loop i in 0..n {
+                if self.framed[i] && !self.is_void(m.funcs[me].locals[i].ty) {
+                    self.out.add(", &{self.names[i]}")
+                }
+            }
+            self.out.add("};\n")
+            self.pos_in = self.positions()
+        }
+        if self.g.debug { self.overlaps() }
+        self.blocks(reach, false)
+        var ends = false
+        loop (i, b) in m.funcs[me].blocks.enumerate() {
+            if reach[i] && b.term == Terminator.Return { ends = true }
+        }
+        // It only panics or never returns.
+        if !ends { self.line("zx_unreachable();") }
+        self.out.add("}\n\n")
+        self.end_lines()
+        self.u.body.add(self.out.to_str())
+    }
+
+    /// Emits the struct for the cleanup function, and the function itself.
+    fc clean_up(mut self, fr: str, reach: [bool], paths: int) {
+        fix m = self.m
+        fix me = self.id.n
+        self.out.add("struct {fr} \{\n    int32_t z_pos;\n")
+        loop (i, l) in m.funcs[me].locals.enumerate() {
+            if self.framed[i] && !self.is_void(l.ty) {
+                self.out.add("    {self.ty(l.ty)} *{self.names[i]};\n")
+            }
+        }
+        self.out.add("};\n")
+        var calls = 0
+        var starts: [int] = []
+        loop (i, b) in m.funcs[me].blocks.enumerate() {
+            if !reach[i] || b.cleanup { continue }
+            fix to = unwind_of(b.term)
+            if to != none {
+                calls += 1
+                if !self.jumps.contains(to.n) {
+                    self.jumps.add(to.n)
+                    starts.push(to.n)
+                }
+            }
+        }
+        starts.sort()
+        fix how = if calls * paths > LARGE_CLEANUP { "ZX_CLEANUP_LARGE" } else { "ZX_CLEANUP" }
+        self.out.add("{how} void {fr}_clean(struct {fr} *zf) \{\n    switch (zf->z_pos) \{\n")
+        loop s in starts { self.out.add("    case {s}:\n        goto zj_{s};\n") }
+        self.out.add("    default:\n        return;\n    }\n")
+        self.cleaning = true
+        self.blocks(reach, true)
+        self.out.add("}\n\n")
+        self.end_lines()
+        self.cleaning = false
+    }
+
+    fc ty(self, t: TyId): str { self.n.tys[t.n] }
+
+    fc line(mut self, s: str) {
+        self.out.add("    ")
+        self.out.add(s)
+        self.out.add("\n")
+    }
+
+    fc tmp(mut self): str {
+        self.next_tmp += 1
+        "zs_{self.next_tmp}"
+    }
+
+    /// A parameter as the value of its local; a read borrow is `const` on the outside.
+    fc param(self, i: int): str {
+        if self.g.in_words(self.id, i) { return "\{zp_{i}_ptr, zp_{i}_len, zp_{i}_block}" }
+        fix b = self.g.borrow(self.id, i)
+        if b != none && !b.1 { return "({self.ty(self.m.funcs[self.id.n].locals[i].ty)})zp_{i}" }
+        "zp_{i}"
+    }
+
+    /// In debug builds, checks what the parameters promise to the C compiler: no `mut` borrow
+    /// overlaps another borrow.
+    fc overlaps(mut self) {
+        fix m = self.m
+        fix me = self.id.n
+        fix n = m.funcs[me].params
+        // 0: not a borrow, 1: read, 2: `mut`.
+        var bs = [0]
+        loop i in 1..n + 1 {
+            fix b = self.g.borrow(self.id, i)
+            bs.push(if b == none { 0 } else if b.1 { 2 } else { 1 })
+        }
+        loop i in 1..n + 1 {
+            loop j in i + 1..n + 1 {
+                if bs[i] == 0 || bs[j] == 0 || bs[i] + bs[j] == 2 { continue }
+                fix name = c_text(m.funcs[me].name)
+                fix loc = c_text(m.funcs[me].loc)
+                fix test = "zx_overlap(zp_{i}, sizeof *zp_{i}, zp_{j}, sizeof *zp_{j})"
+                self.line("if ({test}) \{ zx_panic_overlap({name}, {loc}); }")
+            }
+        }
+    }
+
+    /// Emits a `#line` if the source line changes.
+    fc source_line(mut self, l: (int, int)) {
+        if self.g.debug && self.cur_line != l {
+            self.cur_line = l
+            self.out.add("#line {l.1} {c_text(self.m.files[l.0])}\n")
+        }
+    }
+
+    /// Attributes the head of a function to the line of its declaration.
+    fc start_line(mut self) {
+        fix m = self.m
+        pay(1 + m.files.len() / 8)
+        fix loc = m.funcs[self.id.n].loc
+        fix b = loc.to_bytes()
+        // Positions of the last two colons.
+        var (one, two) = (-1, -1)
+        loop i in 0..b.len() {
+            if b[i] == 58 {
+                one = two
+                two = i
+            }
+        }
+        if one < 0 { return }
+        fix n = int.parse(loc.slice(one + 1, two)) else { return }
+        fix file = loc.slice(0, one)
+        loop (i, f) in m.files.enumerate() {
+            if f == file {
+                self.source_line((i, n))
+                return
+            }
+        }
+    }
+
+    /// Attributes the following code to the generated file.
+    fc end_lines(mut self) {
+        if self.cur_line != NO_LINE {
+            self.cur_line = NO_LINE
+            self.out.add(HERE)
+        }
+    }
+
+    /// Emits the blocks. Only jump targets keep their label, and those are only known at the
+    /// end.
+    fc blocks(mut self, reach: [bool], cleanup: bool) {
+        fix m = self.m
+        fix me = self.id.n
+        // The block, and the range of its label in `out`.
+        var labels: [(int, int, int)] = []
+        var list: [int] = []
+        loop (i, b) in m.funcs[me].blocks.enumerate() {
+            if reach[i] && b.cleanup == cleanup { list.push(i) }
+        }
+        loop (k, b) in list.enumerate() {
+            // -1 if none.
+            fix next = list.get(k + 1) else -1
+            if b != 0 || cleanup {
+                fix at = self.out.len()
+                self.out.add("zj_{b}:;\n")
+                labels.push((b, at, self.out.len()))
+            }
+            self.pos_now = self.pos_in.get(b) else -1
+            if self.g.debug && self.lines[b] != NO_LINE { self.source_line(self.lines[b]) }
+            var len = self.out.len()
+            loop s in m.funcs[me].blocks[b].stmts {
+                pay(1 + (self.out.len() - len).abs() / 8)
+                len = self.out.len()
+                match s {
+                    Assign(p, r) -> self.assign(p, r)
+                    Line(file, n) -> self.source_line((file, n))
+                    Forget(_) | Init(_) -> {}
+                }
+            }
+            self.terminator(b, m.funcs[me].blocks[b].term, next)
+            pay(1 + (self.out.len() - len).abs() / 8)
+        }
+        fix gone = labels.filter(fc(l) { !self.jumps.contains(l.0) })
+        if gone.is_empty() { return }
+        fix all = self.out.to_str()
+        self.out.clear()
+        var at = 0
+        loop (_b, from, to) in gone {
+            self.out.add(all.slice(at, from))
+            at = to
+        }
+        self.out.add(all.slice(at, all.len()))
+    }
+
+    // ------------------------------------------------------------ places
+
+    fc local(self, l: LocalId): str {
+        if self.cleaning { "(*zf->{self.names[l.n]})" } else { self.names[l.n] }
+    }
+
+    fc place_ty(self, p: Place): TyId {
+        fix m = self.m
+        m.place_ty(m.funcs[self.id.n], p) else {
+            self.g.err("internal: in `{m.funcs[self.id.n].name}`: {err.message()}")
+            TyId(n: 0)
+        }
+    }
+
+    /// The C lvalue for a place.
+    fc place(mut self, p: Place): str {
+        fix m = self.m
+        var e = ""
+        var t = TyId(n: 0)
+        match p.root {
+            Local(l) -> {
+                e = self.local(l)
+                t = m.funcs[self.id.n].locals[l.n].ty
+            }
+            Global(g) -> {
+                self.u.globals.push(g)
+                e = self.n.globals[g.n]
+                t = m.globals[g.n].ty
+            }
+        }
+        // Set while `e` is a pointer, so that a field access uses `->`.
+        var ptr = false
+        // -1 if none.
+        var variant = -1
+        loop pr in p.proj.each() {
+            fix dot = if ptr { "->" } else { "." }
+            fix next: TyId = match (pr, m.ty(t)) {
+                (Deref, Ptr(a, _)) | (Deref, Raw(a)) | (Deref, Box(a)) -> {
+                    if ptr { e = "(*{e})" }
+                    ptr = true
+                    t = a
+                    continue
+                }
+                (Deref, Shared(a)) -> {
+                    if ptr { e = "(*{e})" }
+                    e = "{e}->zm_val"
+                    a
+                }
+                (Deref, Cell(a)) -> {
+                    e = "{e}{dot}zm_val"
+                    a
+                }
+                (Variant(v), _) -> {
+                    variant = v
+                    continue
+                }
+                (Field(i), Tuple(ts)) -> {
+                    e = "{e}{dot}zm_f{i}"
+                    ts[i]
+                }
+                (Field(i), Range(a)) -> {
+                    e = "{e}{dot}{if i == 0 { "zm_lo" } else if i == 1 { "zm_hi" } else { "zm_incl" }}"
+                    if i < 2 { a } else { m.ty_map[Ty.Bool] }
+                }
+                (Field(_), Opt(a)) -> {
+                    variant = -1
+                    if niche(m, a) != none {
+                        // Same representation, so `ptr` does not change.
+                        t = a
+                        continue
+                    }
+                    e = "{e}{dot}zm_val"
+                    a
+                }
+                (Field(_), Res(a, b)) -> {
+                    fix err = variant == 1
+                    variant = -1
+                    e = "{e}{dot}zm_u.{if err { "zm_err" } else { "zm_ok" }}"
+                    if err { b } else { a }
+                }
+                (Field(i), Adt(id)) -> {
+                    fix v = variant
+                    variant = -1
+                    match m.adts[id.n].kind {
+                        Choice(vs) if v >= 0 -> {
+                            fix fd = vs[v].fields[i]
+                            e = "{e}{dot}zm_u.zm_v{v}.{field_name(fd, i)}"
+                            fd.ty
+                        }
+                        Record(fs) -> {
+                            e = "{e}{dot}{field_name(fs[i], i)}"
+                            fs[i].ty
+                        }
+                        Choice(_) -> t
+                    }
+                }
+                (Index(l), Array(a, _)) -> {
+                    e = "{e}{dot}zm_a[{self.local(l)}]"
+                    a
+                }
+                (ConstIndex(k), Array(a, _)) -> {
+                    e = "{e}{dot}zm_a[{k}]"
+                    a
+                }
+                (Index(l), List(a)) -> {
+                    e = "{e}{dot}zm_data[{self.local(l)}]"
+                    a
+                }
+                (Index(l), Raw(a)) -> {
+                    e = "{e}[{self.local(l)}]"
+                    a
+                }
+                (ConstIndex(k), Raw(a)) -> {
+                    e = "{e}[{k}]"
+                    a
+                }
+                (Field(i), List(_)) | (Field(i), Map(..)) | (Field(i), Set(_)) -> {
+                    fix fs = m.colls.get(t)
+                    if fs != none {
+                        e = "{e}{dot}{field_name(fs[i], i)}"
+                        fs[i].ty
+                    } else {
+                        t
+                    }
+                }
+                _ -> {
+                    self.g.err("internal: a projection that does not fit")
+                    t
+                }
+            }
+            ptr = false
+            t = next
+        }
+        if ptr { "(*{e})" } else { e }
+    }
+
+    /// The address of a place.
+    fc addr(mut self, p: Place): str {
+        if self.is_void(self.place_ty(p)) { return "&zx_nothing" }
+        fix e = self.place(p)
+        if e.starts_with("(*") && e.ends_with(")") {
+            fix x = e.slice(2, e.len() - 1)
+            // Only if the two belong together.
+            if !x.contains("(") && !x.contains(")") { return x }
+        }
+        "&{e}"
+    }
+
+    // ------------------------------------------------------------ operands
+
+    fc op_ty(self, o: Operand): TyId {
+        match o {
+            Copy(p) | Move(p) -> self.place_ty(p)
+            Const(_, t) -> t
+        }
+    }
+
+    fc is_void(self, t: TyId): bool {
+        match self.m.ty(t) {
+            Void | Never -> true
+            _ -> false
+        }
+    }
+
+    fc op(mut self, o: Operand): str {
+        match o {
+            Copy(p) | Move(p) -> if self.is_void(self.place_ty(p)) {
+                "ZX_VOID"
+            } else {
+                self.place(p)
+            }
+            Const(c, t) -> self.constant(c, t)
+        }
+    }
+
+    fc ops(mut self, os: shared [Operand]): [str] {
+        var out: [str] = []
+        loop o in os.each() { out.push(self.op(o)) }
+        out
+    }
+
+    fc constant(mut self, c: Const, t: TyId): str {
+        match c {
+            Void -> "ZX_VOID"
+            Bool(b) -> if b { "true" } else { "false" }
+            Char(c) -> "{c.to_int()}u"
+            Int(v, k) -> int_const(v, k)
+            Float(v, single) -> float_const(v, single)
+            Str(s) -> str_const(s.to_bytes())
+            Bytes(b) -> str_const(b)
+            Duration(v) | Size(v) -> int_const(Wide.of(v), IntK.I64)
+            CStr(s) -> "({self.ty(t)}){c_text(s)}"
+            CFunc(c) -> {
+                self.u.cfuncs.push(c)
+                "(zx_code){self.n.cfuncs[c.n]}"
+            }
+            Func(f) -> {
+                self.u.funcs.push(f)
+                "(zx_code){self.n.funcs[f.n]}"
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ statements
+
+    /// `dest = e;`, with a compound literal where a struct is assigned.
+    fc set(mut self, dest: Place, e: str) {
+        if self.is_void(self.place_ty(dest)) { return }
+        fix d = self.place(dest)
+        self.line("{d} = {e};")
+    }
+
+    fc assign(mut self, dest: Place, r: Rvalue) {
+        fix m = self.m
+        fix dt = self.place_ty(dest)
+        if self.is_void(dt) { return }
+        match r {
+            Use(o) -> {
+                fix e = self.op(o)
+                self.set(dest, e)
+            }
+            Retain(p) -> {
+                fix e = self.place(p)
+                fix r = self.retain(dt, e)
+                self.set(dest, r)
+            }
+            Ref(p, _) -> {
+                fix e = self.addr(p)
+                self.set(dest, e)
+            }
+            BinOp(op, a, b) -> {
+                fix t = self.op_ty(a)
+                fix x = self.op(a)
+                fix y = self.op(b)
+                self.set(dest, self.bin(op, t, x, y))
+            }
+            CheckedBinOp(op, a, b) -> {
+                fix t = self.op_ty(a)
+                fix x = self.op(a)
+                fix y = self.op(b)
+                fix d = self.place(dest)
+                fix s = match m.ty(t) {
+                    Int(k) -> int_s(k)
+                    _ -> "i64"
+                }
+                fix f = match op {
+                    Add -> "__builtin_add_overflow"
+                    Sub -> "__builtin_sub_overflow"
+                    Mul -> "__builtin_mul_overflow"
+                    Div -> "zx_div_{s}"
+                    Rem -> "zx_rem_{s}"
+                    _ -> "zx_shl_{s}"
+                }
+                self.line("{d}.zm_f1 = {f}({x}, {y}, &{d}.zm_f0);")
+            }
+            UnOp(op, a) -> {
+                fix x = self.op(a)
+                fix e = match op {
+                    Neg -> "-{x}"
+                    Not -> "!{x}"
+                    BitNot -> "({self.ty(dt)})~{x}"
+                }
+                self.set(dest, e)
+            }
+            Cast(a, t) -> {
+                fix x = self.op(a)
+                self.set(dest, "({self.ty(t)}){x}")
+            }
+            Aggregate(k, os) -> {
+                fix vals = self.ops(os)
+                if os.each().all(fc(o) { apart(dest, o) }) {
+                    fix parts = self.parts(dt, k, vals)
+                    // Empty: it has to be written as a literal.
+                    if !parts.is_empty() {
+                        fix d = self.place(dest)
+                        loop (f, v) in parts { self.line("{d}{f} = {v};") }
+                        return
+                    }
+                }
+                self.set(dest, self.aggregate(dt, k, vals))
+            }
+            Discriminant(p) -> {
+                fix t = self.place_ty(p)
+                fix e = self.place(p)
+                fix x = match m.ty(t) {
+                    Opt(a) -> self.is_some(a, e)
+                    Res(..) -> "{e}.zm_failed"
+                    Adt(id) if m.is_bare(id) -> self.variant_of(id, e)
+                    _ -> "{e}.zm_tag"
+                }
+                self.set(dest, x)
+            }
+            Len(p) -> {
+                fix t = self.place_ty(p)
+                fix e = match m.ty(t) {
+                    Array(_, n) -> "{n}"
+                    List(a) -> {
+                        // The largest count that fits in the address space.
+                        fix most = 9223372036854775807 / m.layout(a).0.max(1)
+                        "zx_count({self.place(p)}.zm_count, {most})"
+                    }
+                    _ -> "zx_len({self.place(p)}.len)"
+                }
+                self.set(dest, e)
+            }
+            BoxNew(b, o) -> {
+                fix t = self.op_ty(o)
+                fix block = self.op(b)
+                fix x = self.op(o)
+                fix d = self.place(dest)
+                fix tmp = self.tmp()
+                fix ct = self.ty(t)
+                self.line("_Static_assert(sizeof({ct}) <= {m.layout(t).0.max(1)}, \"block\");")
+                self.line("{ct} *{tmp} = ({ct} *)(void *){block};")
+                self.line("*{tmp} = {x};")
+                self.line("{d} = {tmp};")
+            }
+            SharedNew(b, o) -> {
+                fix t = self.op_ty(o)
+                fix block = self.op(b)
+                fix x = self.op(o)
+                fix d = self.place(dest)
+                fix tmp = self.tmp()
+                fix ct = self.ty(dt)
+                fix size = m.shared_block(t).0
+                self.line("{ct}{tmp} = ({ct})(void *){block};")
+                self.line("_Static_assert(sizeof(*{tmp}) <= {size}, \"block\");")
+                self.line("{tmp}->zm_strong = 1;")
+                self.line("{tmp}->zm_weak = 1;")
+                self.line("{tmp}->zm_val = {x};")
+                self.line("{d} = {tmp};")
+            }
+            MakeDyn(o, v) -> {
+                self.u.vtables.push(v)
+                fix x = self.op(o)
+                self.set(dest, "(zx_dyn)\{.data = {x}, .vt = &{self.n.vtables[v.n]}}")
+            }
+            DynIs(p, v) -> {
+                self.u.vtables.push(v)
+                fix e = self.place(p)
+                self.set(dest, "{e}.vt == &{self.n.vtables[v.n]}")
+            }
+            DynData(p, _) -> {
+                fix e = self.place(p)
+                self.set(dest, "{e}.data")
+            }
+            MakeFn(code, env, owned) -> {
+                fix c = self.op(code)
+                fix e = self.op(env)
+                fix found = env_ends(m, self.id.n, r)
+                var own_env = "NULL"
+                if found != none {
+                    fix (free, mv) = found
+                    self.u.funcs.push(free)
+                    if mv != none { self.u.funcs.push(mv) }
+                    fix ends = self.g.ends(free, mv)
+                    fix tmp = self.tmp()
+                    self.line("static const zx_vt {tmp} = {ends};")
+                    own_env = "&{tmp}"
+                } else if owned {
+                    self.g.err("internal: no glue for the environment of a closure")
+                    return
+                }
+                self.set(dest, "(zx_fn)\{.code = {c}, .env = {e}, .own = {own_env}}")
+            }
+        }
+    }
+
+    /// Tests whether an `a?` holds a value.
+    fc is_some(self, a: TyId, e: str): str {
+        fix n = niche(self.m, a)
+        if n != none { "{e}{n} != NULL" } else { "{e}.zm_some" }
+    }
+
+    /// `some(x)`, or `none` if `x` is missing, of optional type `t`.
+    fc opt(self, t: TyId, x: str?): str {
+        fix a: TyId = match self.m.ty(t) {
+            Opt(a) -> a
+            _ -> return "0"
+        }
+        fix n = niche(self.m, a)
+        if x != none {
+            if n != none { x } else { "({self.ty(t)})\{.zm_val = {x}, .zm_some = true}" }
+        } else {
+            if (n else "-") == "" { "NULL" } else { "({self.ty(t)})\{}" }
+        }
+    }
+
+    fc part_fields(self, pre: str, fs: Fields, vals: [str]): [(str, str)] {
+        var out: [(str, str)] = []
+        loop i in 0..fs.len().min(vals.len()) {
+            out.push(("{pre}.{field_name(fs[i], i)}", vals[i]))
+        }
+        out
+    }
+
+    /// The members of a literal and their values, for assigning them one by one. gcc builds a whole
+    /// literal in memory, zeroing what it does not name, and reads it back in different chunks than
+    /// it wrote. Empty if a literal is required.
+    fc parts(self, t: TyId, k: AggKind, vals: [str]): [(str, str)] {
+        fix m = self.m
+        var out: [(str, str)] = []
+        match k {
+            Tuple -> { loop (i, v) in vals.enumerate() { out.push((".zm_f{i}", v)) } }
+            Adt(id, v) -> return self.adt_parts(id, v, vals)
+            Adt(id, none) -> return self.adt_parts(id, 0, vals)
+            Opt -> {
+                match m.ty(t) {
+                    Opt(a) if niche(m, a) == none -> {}
+                    _ -> return []
+                }
+                loop v in vals { out.push((".zm_val", v)) }
+                out.push((".zm_some", if vals.is_empty() { "false" } else { "true" }))
+            }
+            Res(err) -> {
+                if !vals.is_empty() {
+                    out.push((".zm_u.{if err { "zm_err" } else { "zm_ok" }}", vals[0]))
+                }
+                out.push((".zm_failed", if err { "true" } else { "false" }))
+            }
+            Range -> {
+                loop (i, f) in [".zm_lo", ".zm_hi", ".zm_incl"].enumerate() {
+                    if i < vals.len() { out.push((f, vals[i])) }
+                }
+            }
+            Array | Coll -> {}
+        }
+        out
+    }
+
+    fc adt_parts(self, id: AdtId, v: int, vals: [str]): [(str, str)] {
+        match self.m.adts[id.n].kind {
+            Record(fs) -> self.part_fields("", fs, vals)
+            Choice(_) if self.m.is_bare(id) -> []
+            Choice(vs) -> {
+                var out = [(".zm_tag", "{v}")]
+                loop p in self.part_fields(".zm_u.zm_v{v}", vs[v].fields, vals) { out.push(p) }
+                out
+            }
+        }
+    }
+
+    fc literal(self, fs: Fields, vals: [str]): str {
+        self.part_fields("", fs, vals).map(fc(p) { "{p.0} = {p.1}" }).join(", ")
+    }
+
+    fc aggregate(self, t: TyId, k: AggKind, vals: [str]): str {
+        fix m = self.m
+        fix ct = self.ty(t)
+        match k {
+            Tuple -> {
+                var fs: [str] = []
+                loop (i, v) in vals.enumerate() { fs.push(".zm_f{i} = {v}") }
+                "({ct})\{{fs.join(", ")}}"
+            }
+            Adt(id, v) -> self.adt_literal(ct, id, v, true, vals)
+            Adt(id, none) -> self.adt_literal(ct, id, 0, false, vals)
+            Opt -> self.opt(t, vals.get(0))
+            Res(err) -> {
+                fix n = if err { "zm_err" } else { "zm_ok" }
+                "({ct})\{.zm_u.{n} = {vals.get(0) else "ZX_VOID"}, .zm_failed = {err}}"
+            }
+            Range -> "({ct})\{.zm_lo = {vals[0]}, .zm_hi = {vals[1]}, .zm_incl = {vals[2]}}"
+            Array -> "({ct})\{.zm_a = \{{vals.join(", ")}}}"
+            Coll -> {
+                fix fs = m.colls.get(t)
+                if fs != none { "({ct})\{{self.literal(fs, vals)}}" } else { "0" }
+            }
+        }
+    }
+
+    /// `said`: the ZIR names the variant explicitly.
+    fc adt_literal(self, ct: str, id: AdtId, v: int, said: bool, vals: [str]): str {
+        fix m = self.m
+        match m.adts[id.n].kind {
+            Record(fs) -> "({ct})\{{self.literal(fs, vals)}}"
+            Choice(vs) if said && m.is_bare(id) -> {
+                fix (k, number) = m.tag_int(id)
+                if number { int_const(vs[v].value, k) } else { "{v}" }
+            }
+            Choice(vs) -> {
+                fix fs = vs[v].fields
+                if fs.is_empty() {
+                    "({ct})\{.zm_tag = {v}}"
+                } else {
+                    "({ct})\{.zm_tag = {v}, .zm_u.zm_v{v} = \{{self.literal(fs, vals)}}}"
+                }
+            }
+        }
+    }
+
+    fc bin(self, op: BinOp, t: TyId, x: str, y: str): str {
+        fix ct = self.ty(t)
+        fix c = match op {
+            Add -> "+"
+            Sub -> "-"
+            Mul -> "*"
+            Div -> "/"
+            Rem -> return match self.m.ty(t) {
+                F32 -> "fmodf({x}, {y})"
+                F64 -> "fmod({x}, {y})"
+                _ -> "({ct})({x} % {y})"
+            }
+            BitAnd -> "&"
+            BitOr -> "|"
+            BitXor -> "^"
+            Shl -> "<<"
+            Shr -> return match self.m.ty(t) {
+                Int(k) -> "zx_shr_{int_s(k)}({x}, {y})"
+                _ -> "({x} >> {y})"
+            }
+            Eq -> "=="
+            Ne -> "!="
+            Lt -> "<"
+            Le -> "<="
+            Gt -> ">"
+            Ge -> ">="
+        }
+        if op.is_cmp() { return "{x} {c} {y}" }
+        match self.m.ty(t) {
+            // Narrow types are computed as `int` and truncated.
+            Int(k) if k.bits() < 32 -> "({ct})({x} {c} {y})"
+            _ -> "{x} {c} {y}"
+        }
+    }
+
+    // ------------------------------------------------------------ control
+
+    /// Jumps to a block unless it comes next anyway.
+    fc goto_block(mut self, b: BlockId, next: int) {
+        if next != b.n {
+            fix j = self.jump(b)
+            self.line(j)
+        }
+    }
+
+    fc jump(mut self, b: BlockId): str {
+        self.jumps.add(b.n)
+        "goto zj_{b.n};"
+    }
+
+    /// Where cleanup starts if `t` panics, -1 if it cannot.
+    fc pos_of(self, t: Terminator): int {
+        match t {
+            Return -> 0
+            Call(_) | Drop(_) | Panic(_) if self.m.can_panic(self.m.funcs[self.id.n], t) -> {
+                fix b = unwind_of(t)
+                if b != none { b.n } else { 0 }
+            }
+            _ -> -1
+        }
+    }
+
+    /// The value of `zf.z_pos` on entry to each block, -1 if unknown.
+    fc positions(self): [int] {
+        fix m = self.m
+        fix me = self.id.n
+        // -2: block not reached yet.
+        var at = m.funcs[me].blocks.map(fc(_b) { -2 })
+        at[0] = 0
+        var work = [0]
+        loop {
+            fix b = work.pop() else { break }
+            fix t = m.funcs[me].blocks[b].term
+            fix here = at[b].max(-1)
+            fix n = self.pos_of(t)
+            var after = n
+            if n < 0 {
+                after = here
+            } else if n != here {
+                match t {
+                    // Only runs if the flag is set.
+                    Drop(d) if d.flag != none -> { after = -1 }
+                    _ -> {}
+                }
+            }
+            loop s in t.successors() {
+                fix old = at[s.n]
+                fix new = if old == -2 || old == after { after } else { -1 }
+                if !m.funcs[me].blocks[s.n].cleanup && old != new {
+                    at[s.n] = new
+                    work.push(s.n)
+                }
+            }
+        }
+        at.map(fc(x) { x.max(-1) })
+    }
+
+    /// Records where cleanup starts if the next operation panics.
+    fc pos(mut self, t: Terminator) {
+        if !self.has_frame || self.cleaning { return }
+        fix b = self.pos_of(t)
+        if b >= 0 && self.pos_now != b {
+            self.line("zf.z_pos = {b};")
+            self.pos_now = b
+        }
+    }
+
+    fc terminator(mut self, b: int, t: Terminator, next: int) {
+        match t {
+            Goto(b) -> self.goto_block(b, next)
+            Branch(c, a, b) -> {
+                fix e = self.op(c)
+                fix hint = self.hint(a, b, e)
+                if next == a.n {
+                    fix j = self.jump(b)
+                    self.line("if (!{hint}) {j}")
+                } else {
+                    fix j = self.jump(a)
+                    self.line("if ({hint}) {j}")
+                    self.goto_block(b, next)
+                }
+            }
+            Switch(v, cases, other) -> {
+                fix e = self.op(v)
+                fix t = self.op_ty(v)
+                fix ways = self.failure(b, v, cases, other)
+                if ways != none {
+                    fix j = self.jump(ways.1)
+                    self.line("if (ZX_UNLIKELY({e})) {j}")
+                    self.goto_block(ways.0, next)
+                    return
+                }
+                fix k = match self.m.ty(t) {
+                    Int(k) -> k
+                    _ -> IntK.I64
+                }
+                self.line("switch ({e}) \{")
+                loop (n, b) in cases.each() {
+                    fix j = self.jump(b)
+                    self.line("case {int_const(n, k)}: {j}")
+                }
+                fix j = self.jump(other)
+                self.line("default: {j}")
+                self.line("}")
+            }
+            Call(c) -> {
+                self.pos(t)
+                self.call(c)
+                fix target = c.target
+                if target != none {
+                    self.goto_block(target, next)
+                } else {
+                    self.line("zx_unreachable();")
+                }
+            }
+            Drop(d) -> self.drop_term(t, d, next)
+            Return -> {
+                self.pos(t)
+                if self.is_void(self.m.funcs[self.id.n].ret_ty()) {
+                    self.line("return;")
+                } else {
+                    self.line("return {self.local(LocalId(n: 0))};")
+                }
+            }
+            Panic(p) -> {
+                self.pos(t)
+                fix l = c_text(p.loc)
+                // Bare constants, not wrapped in a struct, so that small functions with such calls
+                // stay small enough for the C compiler to inline.
+                match p.msg {
+                    Const(c, _) -> match c {
+                        Str("integer overflow") -> {
+                            self.line("zx_panic_overflow({l});")
+                            return
+                        }
+                        Str(s) if !s.contains("\0") -> {
+                            self.line("zx_panic_at({c_text(s)}, {l});")
+                            return
+                        }
+                        _ -> {}
+                    }
+                    Copy(_) | Move(_) -> {}
+                }
+                fix e = self.op(p.msg)
+                self.line("zx_panic({e}, {l});")
+            }
+            Resume -> self.line("return;")
+            // Not a promise to the C compiler: if a `match` check ever misses a value, the program
+            // reports it and stops here.
+            Unreachable -> self.line("zx_unreachable();")
+        }
+    }
+
+    fc drop_term(mut self, t: Terminator, d: DropTerm, next: int) {
+        fix flag = d.flag
+        if flag != none {
+            fix n = self.local(flag)
+            self.line("if ({n}) \{")
+            self.line("{n} = false;")
+        }
+        self.pos(t)
+        fix ty = self.place_ty(d.place)
+        fix e = self.place(d.place)
+        fix a = self.addr(d.place)
+        if d.place.proj.is_empty() && !self.g.debug && self.g.ends_as_copy(ty) {
+            // Pass the address of a temporary rather than of the variable, so that the variable can
+            // live in a register.
+            self.line("\{ {self.ty(ty)} z_t = {e};")
+            self.drop_value(ty, "z_t", "&z_t")
+            self.line("}")
+        } else {
+            self.drop_value(ty, e, a)
+        }
+        if flag != none { self.line("}") }
+        self.goto_block(d.target, next)
+    }
+
+    /// The two branches of a test for a failed `T!`. Failure is marked unlikely; otherwise, after a
+    /// few such tests, gcc treats everything that follows as cold.
+    fc failure(
+        self,
+        b: int,
+        v: Operand,
+        cases: shared [(Wide, BlockId)],
+        other: BlockId,
+    ): (BlockId, BlockId)? {
+        fix p: Place = match v {
+            Copy(p) | Move(p) -> p
+            Const(..) -> return none
+        }
+        fix l = p.as_local() else { return none }
+        fix root = Root.Local(l: l)
+        var tested: Place? = none
+        loop s in self.m.funcs[self.id.n].blocks[b].stmts {
+            match s {
+                Assign(d, r) if d.root == root -> match r {
+                    Discriminant(p) -> { tested = p }
+                    _ -> { tested = none }
+                }
+                _ -> {}
+            }
+        }
+        fix of = tested else { return none }
+        match self.m.ty(self.place_ty(of)) {
+            Res(..) -> {}
+            _ -> return none
+        }
+        if cases.len() == 0 || cases.len() > 2 { return none }
+        fix (n, first) = cases[0]
+        if cases.len() == 1 {
+            if n.is(0) { return (first, other) }
+            if n.is(1) { return (other, first) }
+            return none
+        }
+        fix (k, second) = cases[1]
+        if n.is(0) && k.is(1) { return (first, second) }
+        if n.is(1) && k.is(0) { return (second, first) }
+        none
+    }
+
+    /// Whether the block only leads to a panic.
+    fc cold(self, x: BlockId): bool {
+        match self.m.funcs[self.id.n].blocks[x.n].term {
+            Panic(_) -> true
+            Call(c) -> match c.callee {
+                Intrinsic(n, _) -> n.starts_with("panic.")
+                _ -> false
+            }
+            _ -> false
+        }
+    }
+
+    /// Marks a branch to a panicking block as unlikely.
+    fc hint(self, a: BlockId, b: BlockId, e: str): str {
+        match (self.cold(a), self.cold(b)) {
+            (true, false) -> "ZX_UNLIKELY({e})"
+            (false, true) -> "ZX_LIKELY({e})"
+            _ -> "({e})"
+        }
+    }
+
+    /// The C return type of a call that produces a `t`.
+    fc ret(self, t: TyId): str { if self.is_void(t) { "void" } else { self.ty(t) } }
+
+    fc call(mut self, c: CallTerm) {
+        fix m = self.m
+        fix dt = self.place_ty(c.dest)
+        fix e: str = match c.callee {
+            Intrinsic(name, tys) -> {
+                self.intrinsic(name, tys, c.args, c.dest)
+                return
+            }
+            Func(f) -> {
+                self.u.funcs.push(f)
+                var xs: [str] = []
+                loop (i, o) in c.args.enumerate() {
+                    fix words = self.g.in_words(f, i + 1)
+                    fix x = self.op(o)
+                    if !words {
+                        xs.push(x)
+                        continue
+                    }
+                    match o {
+                        Const(..) -> {
+                            fix t = self.tmp()
+                            self.line("zx_str {t} = {x};")
+                            xs.push("ZX_GIVE({t})")
+                        }
+                        Copy(_) | Move(_) -> xs.push("ZX_GIVE({x})")
+                    }
+                }
+                "{self.n.funcs[f.n]}({xs.join(", ")})"
+            }
+            C(f) -> {
+                self.u.cfuncs.push(f)
+                "{self.n.cfuncs[f.n]}({self.ops(c.args).join(", ")})"
+            }
+            CValue -> {
+                fix xs = self.ops(c.args)
+                var ps: [str] = []
+                loop i in 1..c.args.len() {
+                    fix t = self.op_ty(c.args[i])
+                    self.u.tys.push(t)
+                    ps.push(self.ty(t))
+                }
+                if ps.is_empty() { ps.push("void") }
+                "(({self.ret(dt)} (*)({ps.join(", ")})){xs[0]})({xs.slice(1, xs.len()).join(", ")})"
+            }
+            Known(f) -> {
+                self.u.funcs.push(f)
+                var xs = self.ops(c.args)
+                xs[0] = "({self.ty(m.funcs[f.n].locals[1].ty)})({xs[0]})->env"
+                "{self.n.funcs[f.n]}({xs.join(", ")})"
+            }
+            Value -> {
+                var xs = self.ops(c.args)
+                var ps = ["void *"]
+                loop i in 1..c.args.len() {
+                    fix t = self.op_ty(c.args[i])
+                    ps.push(self.ty(t))
+                    self.u.tys.push(t)
+                }
+                fix fv = self.tmp()
+                self.line("zx_fn *{fv} = {xs[0]};")
+                xs[0] = "{fv}->env"
+                "(({self.ret(dt)} (*)({ps.join(", ")})){fv}->code)({xs.join(", ")})"
+            }
+            Virtual(i, k) -> {
+                self.u.ifaces.push(i)
+                var xs = self.ops(c.args)
+                fix dv = self.tmp()
+                match m.ty(self.op_ty(c.args[0])) {
+                    // The interface value itself; the method consumes its data.
+                    Dyn(_) -> {
+                        fix v = self.tmp()
+                        self.line("zx_dyn {v} = {xs[0]}, *{dv} = &{v};")
+                    }
+                    _ -> self.line("zx_dyn *{dv} = {xs[0]};")
+                }
+                xs[0] = "{dv}->data"
+                "((const struct {self.n.ifaces[i.n]} *){dv}->vt)->zm_m{k}({xs.join(", ")})"
+            }
+        }
+        if self.is_void(dt) { self.line("{e};") } else { self.set(c.dest, e) }
+    }
+
+    // ------------------------------------------------------------ drop and retain
+
+    /// Drops the value `e`, whose address is `a`.
+    fc drop_value(mut self, t: TyId, e: str, a: str) {
+        fix m = self.m
+        match m.ty(t) {
+            Str | Bytes -> self.line("zx_str_drop({e});")
+            Box(x) -> {
+                fix f = m.glue.get((x, GlueKind.Free)) else {
+                    self.g.err("internal: no glue that frees a `{m.ty_name(t)}`")
+                    return
+                }
+                self.u.funcs.push(f)
+                self.line("{self.n.funcs[f.n]}({e});")
+            }
+            Dyn(_) -> self.line("zx_dyn_drop({e});")
+            Fn(..) -> self.line("zx_fn_drop({e});")
+            _ -> {
+                fix f = m.glue.get((t, GlueKind.Drop)) else {
+                    if m.needs_drop(t) { self.g.err("internal: no drop glue for `{m.ty_name(t)}`") }
+                    return
+                }
+                self.u.funcs.push(f)
+                self.line("{self.n.funcs[f.n]}({a});")
+            }
+        }
+    }
+
+    /// The index of the variant held by `e`, for a choice without fields. With `@repr`, the
+    /// variant's declared number is stored instead.
+    fc variant_of(mut self, a: AdtId, e: str): str {
+        fix (k, number) = self.m.tag_int(a)
+        if !number { return e }
+        match self.m.adts[a.n].kind {
+            Record(_) -> e
+            Choice(vs) -> {
+                if vs.enumerate().all(fc(x) { x.1.value.is(x.0) }) { return e }
+                fix name = "zn_{a.n}_{int_s(k)}"
+                if !self.u.helpers.contains(name) {
+                    var s = StrBuilder()
+                    s.add("static int64_t {name}({int_c(k)} z_v) \{\n    switch (z_v) \{\n")
+                    loop (i, v) in vs.enumerate() {
+                        s.add("    case {int_const(v.value, k)}: return {i};\n")
+                    }
+                    s.add("    default: return -1;\n    }\n}\n\n")
+                    self.u.helpers.set(name, s.to_str())
+                }
+                "{name}({e})"
+            }
+        }
+    }
+
+    /// The value with its reference counts bumped.
+    fc retain(mut self, t: TyId, e: str): str {
+        match self.m.ty(t) {
+            Str | Bytes -> "zx_str_retain({e})"
+            _ if !self.m.needs_drop(t) -> e
+            _ -> {
+                fix f = self.retainer(t)
+                "{f}({e})"
+            }
+        }
+    }
+
+    fc retain_part(mut self, t: TyId, e: str) {
+        if self.m.needs_drop(t) {
+            fix r = self.retain(t, e)
+            self.line("{e} = {r};")
+        }
+    }
+
+    /// A C function that bumps the counts inside a value.
+    fc retainer(mut self, t: TyId): str {
+        fix m = self.m
+        fix ct = self.ty(t)
+        fix name = "zx_retain_{fnv(self.n.keys[t.n]):016x}"
+        if self.u.helpers.contains(name) { return name }
+        self.u.helpers.set(name, "")
+        self.u.tys.push(t)
+        var saved = StrBuilder()
+        mem.swap(mut saved, mut self.out)
+        self.out.add("static {ct} {name}({ct} z_v) \{\n")
+        match m.ty(t) {
+            Shared(_) -> self.line("zx_count_add(&z_v->zm_strong);")
+            Weak(_) -> self.line("zx_count_add(&z_v->zm_weak);")
+            Tuple(ts) -> { loop (i, x) in ts.enumerate() { self.retain_part(x, "z_v.zm_f{i}") } }
+            Opt(a) -> {
+                self.line("if ({self.is_some(a, "z_v")}) \{")
+                self.retain_part(a, if niche(m, a) != none { "z_v" } else { "z_v.zm_val" })
+                self.line("}")
+            }
+            Res(a, b) -> {
+                self.line("if (z_v.zm_failed) \{")
+                self.retain_part(b, "z_v.zm_u.zm_err")
+                self.line("} else \{")
+                self.retain_part(a, "z_v.zm_u.zm_ok")
+                self.line("}")
+            }
+            Range(a) -> {
+                self.retain_part(a, "z_v.zm_lo")
+                self.retain_part(a, "z_v.zm_hi")
+            }
+            Array(a, n) -> {
+                self.line("for (int64_t z_i = 0; z_i < {n}; z_i++) \{")
+                self.retain_part(a, "z_v.zm_a[z_i]")
+                self.line("}")
+            }
+            Adt(id) -> match m.adts[id.n].kind {
+                Record(fs) -> {
+                    loop (i, f) in fs.enumerate() {
+                        self.retain_part(f.ty, "z_v.{field_name(f, i)}")
+                    }
+                }
+                Choice(vs) -> {
+                    self.line("switch (z_v.zm_tag) \{")
+                    loop (k, v) in vs.enumerate() {
+                        self.line("case {k}:")
+                        loop (i, f) in v.fields.enumerate() {
+                            self.retain_part(f.ty, "z_v.zm_u.zm_v{k}.{field_name(f, i)}")
+                        }
+                        self.line("break;")
+                    }
+                    self.line("}")
+                }
+            }
+            _ -> self.g.err("unsupported: copying `{m.ty_name(t)}`")
+        }
+        self.line("return z_v;")
+        self.out.add("}\n\n")
+        mem.swap(mut saved, mut self.out)
+        self.u.helpers.set(name, saved.to_str())
+        name
+    }
+
+    // ------------------------------------------------------------ runtime operations
+
+    fc intrinsic(mut self, name: str, tys: Tys, args: shared [Operand], dest: Place) {
+        fix e = self.intrinsic_expr(name, tys, args, dest) else {
+            self.g.err("unsupported: the runtime operation `{name}`")
+            return
+        }
+        if e == "" { return }
+        if self.is_void(self.place_ty(dest)) { self.line("{e};") } else { self.set(dest, e) }
+    }
+
+    /// Whether the value is a `*c_char`.
+    fc is_c_str(self, o: Operand): bool {
+        match self.m.ty(self.op_ty(o)) {
+            Raw(a) -> match self.m.ty(a) {
+                Int(k) -> k == IntK.I8
+                _ -> false
+            }
+            _ -> false
+        }
+    }
+
+    /// An argument of an operation other than the memory ones.
+    fc shown(mut self, o: Operand): str {
+        match o {
+            Const(c, _) -> match c {
+                // The location of a panic: a string for the runtime.
+                CStr(s) -> return c_text(s)
+                _ -> {}
+            }
+            Copy(_) | Move(_) -> {}
+        }
+        fix e = self.op(o)
+        if self.is_c_str(o) { "(const char *){e}" } else { e }
+    }
+
+    /// The integer type of `t`.
+    fc int_of(self, t: TyId?): IntK? {
+        if t == none { return none }
+        match self.m.ty(t) {
+            Int(k) -> k
+            _ -> none
+        }
+    }
+
+    /// The operation as an expression. Empty if it was emitted as statements that fill `dest`;
+    /// `none` if there is no such operation.
+    fc intrinsic_expr(mut self, name: str, tys: Tys, args: shared [Operand], dest: Place): str? {
+        fix dot = name.find(".") else { return none }
+        fix group = name.slice(0, dot)
+        fix op = name.slice(dot + 1, name.len())
+        fix memory = group == "mem" || group == "ptr"
+        var xs: [str] = []
+        loop o in args.each() { xs.push(if memory { self.op(o) } else { self.shown(o) }) }
+        fix x = xs.get(0) else ""
+        fix y = xs.get(1) else ""
+        fix all = xs.join(", ")
+        fix t0 = tys.get(0)
+        fix dt = self.place_ty(dest)
+        match group {
+            "test" -> match op {
+                "failed" -> "zx_test_failed({x})"
+                "catch" -> "zx_catch({x})"
+                _ -> none
+            }
+            "io" -> match op {
+                "print" -> "zx_print({x})"
+                "eprint" -> "zx_eprint({x})"
+                _ -> none
+            }
+            "mem" | "ptr" -> {
+                fix t = t0 else { return none }
+                self.memory(op, self.ty(t), xs, args, dest)
+            }
+            "time" -> match op {
+                "now_ms" -> "zx_now_ms()"
+                "sleep" -> "zx_sleep({x})"
+                _ -> none
+            }
+            "value" if op == "move" -> {
+                fix t = t0 else { return none }
+                match self.m.ty(t) {
+                    Dyn(_) -> "zx_dyn_move({all})"
+                    _ -> "zx_fn_move({all})"
+                }
+            }
+            "count" -> "zx_count_{op}({all})"
+            "cell" -> match op {
+                "new" -> "({self.ty(dt)})\{.zm_val = {x}}"
+                "check_read" | "begin_read" | "check_edit" |
+                        "begin_edit" -> "zx_cell_{op}(&{x}->zm_lent, {y})"
+                "end_read" -> "{x}->zm_lent -= 1"
+                "end_edit" -> "{x}->zm_lent = 0"
+                _ -> none
+            }
+            "panic" -> if op == "at" { "zx_panic({all})" } else { "zx_panic_{op}({all})" }
+            "str" -> match op {
+                "ptr" -> "(uint8_t *){x}.ptr"
+                "block" -> "(uint8_t *){x}.block"
+                "eq" -> "zx_str_eq({all})"
+                "len" -> "zx_len({x}.len)"
+                _ -> none
+            }
+            "bytes" -> match op {
+                "ptr" -> "(uint8_t *){x}.ptr"
+                "len" -> "zx_len({x}.len)"
+                _ -> none
+            }
+            "hash" -> match op {
+                "mix" -> "zx_hash_mix({all})"
+                "key" -> "zx_hash_key[{x}]"
+                "bits" -> "(uint64_t){x}"
+                _ -> none
+            }
+            "bits" -> match op {
+                "rotate" -> {
+                    fix k = self.int_of(t0) else { return none }
+                    fix (w, m) = (k.bits(), k.bits() - 1)
+                    fix v = "(uint{w.max(32)}_t){x}"
+                    "(uint{w}_t)({v} << ({y} & {m}) | {v} >> (({w} - ({y} & {m})) & {m}))"
+                }
+                "ones" -> "__builtin_popcountll({x})"
+                "leading" -> "{x} ? __builtin_clzll({x}) : 64"
+                "trailing" -> "{x} ? __builtin_ctzll({x}) : 64"
+                _ -> none
+            }
+            "int" -> {
+                fix k = self.int_of(t0) else { return none }
+                fix s = int_s(k)
+                match op {
+                    "abs" | "min" | "max" | "pow" -> "zx_{op}_{s}({all})"
+                    "saturating_add" -> "zx_satadd_{s}({all})"
+                    "saturating_sub" -> "zx_satsub_{s}({all})"
+                    "saturating_mul" -> "zx_satmul_{s}({all})"
+                    "to_char" -> {
+                        fix there = self.opt(dt, "(uint32_t){x}")
+                        "zx_is_char(zx_wide_{s}({x})) ? {there} : {self.opt(dt, none)}"
+                    }
+                    _ -> none
+                }
+            }
+            "float" -> {
+                fix t = t0 else { return none }
+                fix f = match self.m.ty(t) {
+                    F32 -> "f"
+                    _ -> ""
+                }
+                match op {
+                    "to_int" -> "zx_f64_to_int({all})"
+                    "to_f32" -> "(float){x}"
+                    "to_f64" -> "(double){x}"
+                    "abs" -> "fabs{f}({x})"
+                    "sqrt" | "floor" | "ceil" | "round" -> "{op}{f}({x})"
+                    "min" | "max" -> "f{op}{f}({all})"
+                    "is_nan" -> "isnan({x})"
+                    _ -> none
+                }
+            }
+            "math" -> match op {
+                "sqrt" | "sin" | "cos" | "tan" | "log10" | "exp" | "pow" -> "{op}({all})"
+                "ln" -> "log({x})"
+                _ -> none
+            }
+            "duration" -> match op {
+                "to_ns" -> x
+                "to_us" -> "{x} / 1000"
+                "to_ms" -> "{x} / 1000000"
+                "to_s" -> "{x} / 1000000000"
+                _ -> none
+            }
+            "size" -> match op {
+                "to_bytes" -> x
+                "to_kb" -> "{x} / 1024"
+                "to_mb" -> "{x} / 1048576"
+                _ -> none
+            }
+            "char" -> if op == "to_int" { "(int64_t){x}" } else { none }
+            "range" -> {
+                fix t = t0 else { return none }
+                fix a: TyId = match self.m.ty(t) {
+                    Range(a) -> a
+                    _ -> return none
+                }
+                match op {
+                    "is_empty" -> "({x}.zm_incl ? {x}.zm_lo > {x}.zm_hi : {x}.zm_lo >= {x}.zm_hi)"
+                    "contains" -> "({y} >= {x}.zm_lo && ({x}.zm_incl ? {y} <= {x}.zm_hi : {y} < {x}.zm_hi))"
+                    "len" -> {
+                        fix k = self.int_of(a) else { return none }
+                        fix w = "zx_wide_{int_s(k)}"
+                        "zx_range_len({w}({x}.zm_lo), {w}({x}.zm_hi), {x}.zm_incl, {y})"
+                    }
+                    _ -> none
+                }
+            }
+            _ -> none
+        }
+    }
+
+    /// `mem.*` and `ptr.*` for values of the C type `ct`.
+    fc memory(mut self, op: str, ct: str, xs: [str], args: shared [Operand], dest: Place): str? {
+        fix x = xs.get(0) else ""
+        fix y = xs.get(1) else ""
+        fix all = xs.join(", ")
+        match op {
+            "within" -> "{x} + {y}"
+            // Well defined for any offset, unlike pointer arithmetic in C.
+            "offset" -> "({ct} *)((uintptr_t){x} + (uintptr_t){y} * sizeof({ct}))"
+            "read_volatile" -> "*(volatile {ct} *){x}"
+            "write_volatile" -> "*(volatile {ct} *){x} = {y}"
+            // A single value goes through registers. The two places may overlap, and for that gcc
+            // would call `memmove`.
+            "copy" -> if is_one(args.get(2)) {
+                "zx_copy_one({x}, {y}, sizeof({ct}))"
+            } else {
+                "zx_mem_copy({all}, sizeof({ct}))"
+            }
+            "set" -> "zx_mem_set({all}, sizeof({ct}))"
+            "transmute" -> {
+                fix d = self.place(dest)
+                fix tmp = self.tmp()
+                self.line("{ct} {tmp} = {x};")
+                self.line("memcpy(&{d}, &{tmp}, sizeof({tmp}));")
+                ""
+            }
+            "zeroed" -> {
+                fix d = self.place(dest)
+                self.line("memset(&{d}, 0, sizeof({ct}));")
+                ""
+            }
+            _ -> none
+        }
+    }
+}
+
+fc is_one(o: Operand?): bool {
+    if o == none { return false }
+    match o {
+        Const(c, _) -> match c {
+            Int(v, _) -> v.is(1)
+            _ -> false
+        }
+        Copy(_) | Move(_) -> false
+    }
+}
+
+// ------------------------------------------------------------ constants
+
+/// A constant as an initializer for a global.
+pub fc data_const(c: Const): str {
+    match c {
+        Bool(b) -> if b { "true" } else { "false" }
+        Char(c) -> "{c.to_int()}u"
+        Int(v, k) -> int_const(v, k)
+        Float(v, single) -> float_const(v, single)
+        Duration(v) | Size(v) -> int_const(Wide.of(v), IntK.I64)
+        Str(s) -> "\{(const uint8_t *){c_text(s)}, {s.len()}, NULL}"
+        Void | Bytes(_) | Func(_) | CFunc(_) | CStr(_) -> "\{0}"
+    }
+}
+
+pub fc int_const(v: Wide, k: IntK): str {
+    fix n = v.to_str()
+    match (k.signed(), k.bits()) {
+        (true, 64) -> if n == "-9223372036854775808" {
+            "INT64_MIN"
+        } else if v.is_neg() {
+            "(-INT64_C({v.neg().to_str()}))"
+        } else {
+            "INT64_C({n})"
+        }
+        (false, 64) -> "UINT64_C({n})"
+        (true, 32) -> if v.is(-2147483648) { "INT32_MIN" } else { "({n})" }
+        (false, 32) -> "{n}u"
+        _ -> "(({int_c(k)})({n}))"
+    }
+}
+
+fc float_const(v: f64, single: bool): str {
+    if v.is_nan() { return "NAN" }
+    if v - v != 0.0 { return if v > 0.0 { "INFINITY" } else { "(-INFINITY)" } }
+    if single { "({say.float_exp32(v.to_f32())}f)" } else { "({say.float_exp(v)})" }
+}
+
+/// A C string literal for the string.
+pub fc c_text(s: str): str { c_string(s.to_bytes()) }
+
+/// A C string literal for the bytes.
+pub fc c_string(b: bytes): str {
+    var s = StrBuilder.with_capacity(b.len() + 2)
+    s.add_char('"')
+    loop i in 0..b.len() {
+        fix c = b[i].to_int()
+        match c {
+            34 -> s.add("\\\"")
+            92 -> s.add("\\\\")
+            10 -> s.add("\\n")
+            // `?` could start a trigraph.
+            _ -> if c >= 32 && c <= 126 && c != 63 {
+                s.add_char(c.to_char() else ' ')
+            } else {
+                s.add("\\{c / 64}{c / 8 % 8}{c % 8}")
+            }
+        }
+    }
+    s.add_char('"')
+    s.to_str()
+}
+
+fc str_const(b: bytes): str { "ZX_STR({c_string(b)}, {b.len()})" }
+
+test "constants" {
+    assert_eq(int_const(Wide.of(-5), IntK.Int), "(-INT64_C(5))")
+    assert_eq(int_const(Wide.of(-9223372036854775807 - 1), IntK.I64), "INT64_MIN")
+    assert_eq(
+        int_const(Wide.of_u64(18446744073709551615), IntK.U64),
+        "UINT64_C(18446744073709551615)",
+    )
+    assert_eq(int_const(Wide.of(-2147483648), IntK.I32), "INT32_MIN")
+    assert_eq(int_const(Wide.of(7), IntK.U8), "((uint8_t)(7))")
+    assert_eq(c_text("a\"b?\n\0é"), "\"a\\\"b\\077\\n\\000\\303\\251\"")
+    assert_eq((float_const(1.5, false), float_const(-0.1, true)), ("(1.5e0)", "(-1e-1f)"))
+}

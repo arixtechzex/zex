@@ -1,0 +1,140 @@
+// After a read that got less than it asked for, the runtime may wait right away at the next
+// read of a TCP connection (37_5_short_reads_tasks). Not once urgent data has come: a read
+// stops at its mark with more behind it, and no event announces that. A Unix socket never
+// waits right away, since a read there may stop with more to read (a message that carries
+// files). The client that sends urgent data is C, since `std.net` can't, and has its own
+// thread, since its calls block.
+import std.c.{c_int}
+import std.fs
+import std.net
+import std.proc
+import std.thread
+import std.time
+
+extern "C" {
+    fc socket(family: c_int, kind: c_int, protocol: c_int): c_int
+    fc setsockopt(socket: c_int, level: c_int, name: c_int, value: *c_int, n: u32): c_int
+    fc connect(socket: c_int, at: *u8, n: u32): c_int
+    fc send(socket: c_int, from: *u8, n: usize, flags: c_int): int
+    fc recv(socket: c_int, to: *u8, n: usize, flags: c_int): int
+    fc close(socket: c_int): c_int
+}
+
+/// AF_INET, SOCK_STREAM, IPPROTO_TCP, TCP_NODELAY and MSG_OOB: the same on Linux and macOS.
+const INET: c_int = 2
+const STREAM: c_int = 1
+const TCP: c_int = 6
+const NO_DELAY: c_int = 1
+const URGENT: c_int = 1
+
+/// The first two bytes of a `sockaddr_in`: macOS has its length before the family.
+@if(build.os == "macos")
+fc family(): [u8; 2] { [16, 2] }
+
+@if(build.os != "macos")
+fc family(): [u8; 2] { [2, 0] }
+
+fc urgent_server(own l: net.Listener) ! {
+    var c = try l.accept()
+    c.set_read_timeout(5s)
+    var b: [u8; 64] = [0; 64]
+    // A short read, so that the next one could wait right away.
+    fix first = try c.read(mut b[..])
+    try c.write_all(b[0..1])
+    // By now "a", the urgent byte and "b" are here: the first read stops at the mark.
+    time.sleep(50ms)
+    var got = 0
+    var sum = 0
+    loop got < 2 {
+        fix n = try c.read(mut b[..])
+        if n == 0 { break }
+        loop i in 0..n { sum += b[i].to_int() }
+        got += n
+    }
+    try c.write_all(b[0..1])
+    print("urgent: {first} then {got} bytes ({sum})")
+}
+
+fc put(s: c_int, byte: u8, flags: c_int) ! {
+    fix one: [u8; 1] = [byte]
+    // SAFETY: the array has one byte
+    fix n = unsafe { send(s, one.ptr(), 1, flags) }
+    if n != 1 { fail error("send gave {n}") }
+}
+
+fc answer(s: c_int) ! {
+    var one: [u8; 1] = [0]
+    // SAFETY: the array has one place
+    fix n = unsafe { recv(s, one.ptr(), 1, 0) }
+    if n != 1 { fail error("no answer: {n}") }
+}
+
+fc client(port: int) ! {
+    fix f = family()
+    fix at: [u8; 16] = [f[0], f[1], (port / 256).to_u8(), (port % 256).to_u8(), 127, 0, 0, 1,
+                        0, 0, 0, 0, 0, 0, 0, 0]
+    var on: [c_int; 1] = [1]
+    // SAFETY: the address has 16 bytes, the option 4
+    fix s = unsafe { socket(INET, STREAM, 0) }
+    if s < 0 { fail error("no socket") }
+    unsafe { setsockopt(s, TCP, NO_DELAY, on.ptr(), 4) }
+    if unsafe { connect(s, at.ptr(), 16) } != 0 { fail error("cannot connect") }
+    try put(s, 104, 0)
+    try answer(s)
+    try put(s, 97, 0)
+    try put(s, 88, URGENT)
+    try put(s, 98, 0)
+    try answer(s)
+    // SAFETY: the socket is open, and nothing else closes it
+    unsafe { close(s) }
+}
+
+fc urgent() ! {
+    fix l = try net.listen("127.0.0.1:0")
+    fix addr = l.addr()
+    fix port = try int.parse(addr.slice(10, addr.len()))
+    fix t = spawn { urgent_server(own l) else { print("the server failed: {err.message()}") } }
+    fix th = thread.spawn(own fc() ! { client(port) })
+    try t.wait()
+    try th.join()
+}
+
+fc unix_server(own l: net.Listener) ! {
+    var c = try l.accept()
+    c.set_read_timeout(5s)
+    var b: [u8; 64] = [0; 64]
+    var got = 0
+    loop _ in 0..100 {
+        got += try c.read(mut b[..])
+        try c.write_all(b[0..1])
+    }
+    fix a = try c.read(mut b[..])
+    try c.write_all(b[0..1])
+    fix later = try c.read(mut b[..])
+    fix end = try c.read(mut b[..])
+    print("unix: ping-pong {got} bytes, {a} then {later} then {end}")
+}
+
+fc unix() ! {
+    fix path = "{fs.temp_dir()}/zex-urgent-{proc.id()}.sock"
+    fix l = try net.listen("unix:{path}")
+    fix t = spawn { unix_server(own l) else { print("the server failed: {err.message()}") } }
+    var c = try net.connect("unix:{path}", timeout: 5s)
+    c.set_read_timeout(5s)
+    var one: [u8; 1] = [0]
+    loop _ in 0..100 {
+        try c.write_str("ping")
+        try c.read_exact(mut one[..])
+    }
+    try c.write_str("one")
+    try c.read_exact(mut one[..])
+    time.sleep(20ms)
+    try c.write_str("three")
+    try c.close()
+    try t.wait()
+}
+
+fc main() ! {
+    try urgent()
+    try unix()
+}

@@ -1,0 +1,67 @@
+// The caller of `std.par` runs parts itself, and may wait to read from a connection in one
+// of them (§37.7). Meanwhile the call's other tasks use what is in its frames: the list of
+// parts, the function, and what that borrows. With one worker there are no others.
+import std.net
+import std.par
+import std.rt
+import std.sync.{Atomic}
+import std.time
+
+fc sum(xs: Slice<int>): int { var t = 0; loop x in xs { t += x }; t }
+
+/// Answers each byte with its double, after a moment.
+fc serve(own l: net.Listener) ! {
+    loop {
+        var c = try l.accept()
+        spawn {
+            var b: [u8; 1] = [0]
+            c.read_exact(mut b[..]) else { return_nothing() }
+            time.sleep(300us)
+            b[0] = b[0] * 2
+            c.write_all(b[..]) else { }
+        }
+    }
+}
+
+fc return_nothing() { }
+
+fc ask(addr: str, x: int): int! {
+    var c = try net.connect(addr, timeout: 5s)
+    var b: [u8; 1] = [x.to_u8()]
+    try c.write_all(b[..])
+    try c.read_exact(mut b[..])
+    b[0].to_int()
+}
+
+fc caller(addr: str) {
+    fix me = rt.task_id()
+    fix mine = shared Atomic(0)
+    var table: [int; 64] = [2; 64]
+    table[9] = 5
+    var xs: [int] = []
+    loop i in 0..60 { xs.push(i) }
+    fix ys = par.map(xs, fc(x) {
+        if rt.task_id() == me { mine.add(1) }
+        fix before = sum(table[..])
+        fix n = ask(addr, x) else { print(err.message()); -1000 }
+        // A task coming back from its wait finds the others in the middle of theirs.
+        n + sum(table[..]) - before + table[9]
+    })
+    var bad = 0
+    loop i in 0..60 { if ys[i] != 2 * i + 5 { bad += 1 } }
+    par.each(mut xs.chunks_mut(4), fc(mut part) {
+        fix n = ask(addr, part.len()) else -1000
+        loop x in mut part { x = x * n + table[9] }
+    })
+    loop i in 0..60 { if xs[i] != i * 8 + 5 { bad += 1 } }
+    print("par: bad {bad}, the caller took part {mine.load() > 0}")
+}
+
+fc main() ! {
+    fix l = try net.listen("127.0.0.1:0")
+    fix addr = l.addr()
+    fix s = spawn serve(own l)
+    try (spawn caller(addr)).wait()
+    s.cancel()
+    s.wait() else { print(err.message()) }
+}

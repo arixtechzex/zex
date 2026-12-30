@@ -1,0 +1,595 @@
+// The router of `std.http` (spec §37.6, `app.get("/users/:id", ...)`,
+// `app.group`, 404 and 405), without I/O. `add` takes a method and a pattern
+// and returns the route's number; `find` takes a request's method and path and
+// says which route it is. Handlers stay with the caller, in a list indexed by
+// the same numbers.
+//
+// Patterns: `/users/:id` has a parameter that takes one segment, `/files/*rest` one that
+// takes the rest of the path. Other segments are literal text, compared exactly and
+// case-sensitively. A pattern can also be bound to a host: `""` for any host,
+// `api.example.com`, `:tenant.example.com` (exactly one label) or `*sub.example.com`
+// (one or more labels).
+//
+// The path selects the pattern, then the method selects the route. Which pattern wins depends
+// neither on the order of `add` calls nor on the method:
+//
+// 1. The host: its exact name, then `:name`, then `*name` (longest known end
+//    first), then the patterns for any host. The first of these that has a pattern
+//    matching the path is used.
+// 2. Within a host, segment by segment from the left: text, then
+//    `:name`, then `*name`.
+//
+// So `admin.example.com` also serves the patterns added without a host whenever none of its own
+// matches the path. If something may be served by one host only, or must not be served by one, name
+// the host in each of its patterns.
+//
+// And with `GET /users/me` and `DELETE /users/:id`, a `DELETE /users/me`
+// gets 405 with `Allow: GET, HEAD, OPTIONS`; it never reaches `/users/:id`
+// with the id `me`.
+//
+// The path is split at each `/` BEFORE percent-decoding, so `%2F` never creates a segment.
+// `%2F` and `%5C` (a `\`) in a path are refused (400) unless `Limits.encoded_slash` is set.
+// `.` and `..` segments, also written as `%2e`, are always refused and never resolved,
+// because a proxy in front may have checked a different path than the one they resolve to. An
+// empty segment (`/a//b`) matches nothing, not even `*rest`. A trailing slash counts: `/a/`
+// is not `/a`, and there is no redirect. `/files/*rest` matches `/files/` (with an empty
+// rest) but not `/files`.
+//
+// `find` is linear in the path plus at most one visit to each pattern node: nothing is
+// ever tried twice.
+//
+// Invariants:
+// - Every node except the roots hangs on exactly one edge, so a search visits it at most once,
+//   and the way to it is the shape of its patterns: text, `:name` or `*name` for each segment.
+// - No two routes share method, host and shape. A failed `add` changes nothing.
+// - The path alone selects the pattern, and the method only a route of that pattern. So a request
+//   never falls through to a less specific pattern because of its method.
+// - A path is split before decoding, and decoded once. Without `encoded_slash` no single-segment
+//   parameter contains `/` or `\`. No segment is ever `.` or `..`, and no inner one is empty.
+// - Neither `Allow` nor any error text contains anything from the request.
+
+import alloc.text
+import std.url
+
+/// The method of a route that accepts every method (`app.any`).
+pub const ANY: str = "*"
+
+/// Limits on patterns and paths.
+pub type Limits {
+    /// Longest pattern in bytes; also the limit for a host pattern.
+    pub pattern_bytes: int = 1024
+    /// Most routes.
+    pub routes: int = 10000
+    /// Longest request path in bytes; anything longer is `Bad` with 414.
+    pub path_bytes: int = 8192
+    /// Most segments in a pattern, and in a request path (414).
+    pub segments: int = 64
+    /// Whether a path segment may contain an encoded slash (`%2F`) or
+    /// backslash (`%5C`). A parameter can then contain `../..`: never join it
+    /// to a file name.
+    pub encoded_slash: bool = false
+}
+
+/// Why a pattern was rejected or a request-target could not be split.
+pub type RouteError: Error {
+    /// The pattern, its host or its method is invalid.
+    | Bad(pattern: str, what: str)
+    /// Another route has the same method, host and shape (parameter names don't count);
+    /// `route` is its number.
+    | Duplicate(method: str, pattern: str, route: int)
+    /// A limit in `Limits` was exceeded.
+    | TooBig(what: str)
+    /// A request-target without a path (400).
+    | Target(what: str)
+
+    fc message(self): str {
+        match self {
+            Bad(pattern, what) -> "router: {what} in {text.shown(pattern)}"
+            Duplicate(method, pattern, route) -> "router: {text.shown(method)} {text.shown(pattern)} is the same as route {route}"
+            TooBig(what) -> "router: too big: {what}"
+            Target(what) -> "router: {what}"
+        }
+    }
+}
+
+/// A parameter of the matched route, decoded.
+pub type Param {
+    pub name: str
+    pub value: str
+}
+
+/// Result of `find`.
+pub type Found {
+    /// Route number `id`, as returned by `add`, with the host parameter first
+    /// and then those of the path, in pattern order. A HEAD request goes to the
+    /// GET route if the pattern has none for HEAD; the response is then sent
+    /// without its content.
+    | Route(id: int, params: [Param])
+    /// No pattern matches the path: 404.
+    | NotFound
+    /// The pattern matched but doesn't have the method: 405, with its methods in `allow` as the
+    /// value for `Allow` (RFC 9110 §15.5.6). A method no route knows ends up here too, although
+    /// §9.1 would prefer 501.
+    | WrongMethod(allow: str)
+    /// An OPTIONS request the pattern has no route for: 204, with `allow` as the value for `Allow`
+    /// (RFC 9110 §9.3.7).
+    | Options(allow: str)
+    /// The path was refused; answer with this status, 400 or 414.
+    | Bad(status: int, what: str)
+}
+
+/// A request-target taken apart.
+pub type Target {
+    /// As received, percent-encoded; `*` for `OPTIONS *`.
+    pub path: str
+    /// Without the `?`; `none` if there is no `?`.
+    pub query: str? = none
+}
+
+/// The routes of a server.
+pub type Router {
+    lim: Limits
+    nodes: [Node] = []
+    /// A number for each distinct text segment of the patterns.
+    words: {str: int} = {}
+    /// Root node per host key: `""` any, `=name`, `:end`, `*end`.
+    hosts: {str: int} = {}
+    routes: [Places] = []
+    /// Every method that has a route.
+    methods: [str] = []
+
+    /// Adds a route and returns its number: 0 for the first, then 1, 2...
+    /// `method` is a token without lower-case letters, or `ANY`. Each segment of
+    /// a pattern is `:name`, `*name` (last segment only) or text. Text is
+    /// written plainly, not percent-encoded (`/café`), and can't contain `%`,
+    /// `?`, `#`, `\`, `*` or a control character. A name consists of letters,
+    /// digits and `_`, doesn't start with a digit, and occurs once per route.
+    /// CONNECT is refused: its target is a host and port, not a path, and
+    /// answering it opens a tunnel.
+    pub fc add(mut self, method: str, pattern: str, host: str = ""): int ! RouteError {
+        if self.routes.len() >= self.lim.routes { fail RouteError.TooBig(what: "more than {self.lim.routes} routes") }
+        if !good_method(method) { fail RouteError.Bad(pattern: method, what: "a method that is not capital letters, digits and token marks") }
+        if method == "CONNECT" { fail RouteError.Bad(pattern: method, what: "a method whose target is not a path") }
+        fix segs = try read_pattern(pattern, self.lim)
+        fix at = try read_host(host, self.lim)
+        var params: [Place] = []
+        if at.name != "" { params.push(Place(name: at.name, seg: -1, rest: false)) }
+        loop (i, s) in segs.enumerate() {
+            if s.kind == TEXT { continue }
+            loop p in params {
+                if p.name == s.text { fail RouteError.Bad(pattern: pattern, what: "the parameter name {text.shown(s.text)} twice") }
+            }
+            params.push(Place(name: s.text, seg: i, rest: s.kind == REST))
+        }
+        // Walk to the pattern's node, creating what is missing.
+        var node = self.hosts.get(at.key) else -1
+        if node < 0 {
+            node = self.new_node()
+            self.hosts[at.key] = node
+        }
+        loop s in segs { node = self.child(node, s) }
+        loop e in self.nodes[node].ends {
+            if e.method == method { fail RouteError.Duplicate(method: method, pattern: pattern, route: e.route) }
+        }
+        fix id = self.routes.len()
+        self.nodes[node].ends.push(End(method: method, route: id))
+        self.routes.push(Places(list: own params))
+        if !self.methods.contains(method) { self.methods.push(method) }
+        id
+    }
+
+    /// The number of routes.
+    pub fc len(self): int { self.routes.len() }
+
+    /// Finds the route of a request. `path` is the path of the request-target as
+    /// received, percent-encoded and without the query (`split`), or `*`. `host`
+    /// is the host from `http.Request.authority()`, `""` if there is none. Never
+    /// pass the Host header: an absolute-form target overrides it, and it may
+    /// include a port (such a string matches no host pattern). A single trailing
+    /// dot is ignored.
+    pub fc find(self, method: str, path: str, host: str = ""): Found {
+        if path == "*" {
+            if method != "OPTIONS" { return Found.Bad(status: 400, what: "a path * with a method other than OPTIONS") }
+            return Found.Options(allow: allow_of(self.methods))
+        }
+        fix p = read_path(path, self.lim)
+        if p.status != 0 { return Found.Bad(status: p.status, what: p.what) }
+        if p.hole { return Found.NotFound }
+        // Segment numbers; each segment is looked up once.
+        var ids: [int] = []
+        loop s in p.segs { ids.push(self.words.get(s) else -1) }
+        fix labels = host_labels(host)
+        loop k in host_keys(labels) {
+            fix root = self.hosts.get(k.key) else continue
+            fix node = self.walk(root, ids, p.segs, 0)
+            if node < 0 { continue }
+            fix ends = self.nodes[node].ends
+            fix id = pick(ends, method)
+            if id >= 0 { return Found.Route(id: id, params: self.values(id, p.segs, labels, k.free)) }
+            var have: [str] = []
+            loop e in ends { have.push(e.method) }
+            if method == "OPTIONS" { return Found.Options(allow: allow_of(have)) }
+            return Found.WrongMethod(allow: allow_of(have))
+        }
+        Found.NotFound
+    }
+
+    fc new_node(mut self): int {
+        self.nodes.push(Node())
+        self.nodes.len() - 1
+    }
+
+    /// The child of `node` for segment `s`, created if missing.
+    fc child(mut self, node: int, s: Seg): int {
+        if s.kind == PARAM {
+            if self.nodes[node].param < 0 {
+                fix n = self.new_node()
+                self.nodes[node].param = n
+            }
+            return self.nodes[node].param
+        }
+        if s.kind == REST {
+            if self.nodes[node].rest < 0 {
+                fix n = self.new_node()
+                self.nodes[node].rest = n
+            }
+            return self.nodes[node].rest
+        }
+        var w = self.words.get(s.text) else -1
+        if w < 0 {
+            w = self.words.len()
+            self.words[s.text] = w
+        }
+        fix old = self.nodes[node].kids.get(w) else -1
+        if old >= 0 { return old }
+        fix n = self.new_node()
+        self.nodes[node].kids[w] = n
+        n
+    }
+
+    /// The node of the first pattern under `node` that matches the segments from `i`
+    /// on, or -1. Every node can be reached in only one way, so a whole search visits
+    /// it at most once.
+    fc walk(self, node: int, ids: [int], segs: [str], i: int): int {
+        fix at = self.nodes[node]
+        if i == ids.len() { return if at.ends.is_empty() { -1 } else { node } }
+        if ids[i] >= 0 {
+            fix kid = at.kids.get(ids[i]) else -1
+            if kid >= 0 {
+                fix n = self.walk(kid, ids, segs, i + 1)
+                if n >= 0 { return n }
+            }
+        }
+        if at.param >= 0 && segs[i] != "" {
+            fix n = self.walk(at.param, ids, segs, i + 1)
+            if n >= 0 { return n }
+        }
+        if at.rest >= 0 && !self.nodes[at.rest].ends.is_empty() { return at.rest }
+        -1
+    }
+
+    /// The parameters of route `id`; the first `free` labels of the host are the value of
+    /// the host parameter.
+    fc values(self, id: int, segs: [str], labels: [str], free: int): [Param] {
+        var out: [Param] = []
+        loop p in self.routes[id].list {
+            fix v = if p.seg < 0 { labels.slice(0, free).join(".") } else if p.rest { segs.slice(p.seg, segs.len()).join("/") } else { segs[p.seg] }
+            out.push(Param(name: p.name, value: v))
+        }
+        out
+    }
+}
+
+/// An empty router.
+pub fc new(limits: Limits = Limits()): Router { Router(lim: limits.clone()) }
+
+/// The pattern of a route inside a group (`app.group("/api", ...)`): prefix
+/// and pattern concatenated as they are, so `/api` and `/` give `/api/`, while
+/// `/api` and `""` give `/api`. A prefix starts with `/`, doesn't end with
+/// one, and has no `*name`; an empty prefix changes nothing. For nested
+/// groups, join twice.
+pub fc join(prefix: str, pattern: str): str ! RouteError {
+    if prefix == "" { return pattern }
+    if !prefix.starts_with("/") { fail RouteError.Bad(pattern: prefix, what: "a prefix that does not start with /") }
+    if prefix.ends_with("/") { fail RouteError.Bad(pattern: prefix, what: "a prefix that ends with /") }
+    if prefix.contains("*") { fail RouteError.Bad(pattern: prefix, what: "a * in a prefix") }
+    if pattern != "" && !pattern.starts_with("/") { fail RouteError.Bad(pattern: pattern, what: "no / at the start") }
+    "{prefix}{pattern}"
+}
+
+/// Splits a request-target accepted by `http.parse_request` into path and query:
+/// `/path?query`, `http://host/path?query` or `*`. An absolute form without a path gets the
+/// path `/`. Fails on `host:port` (CONNECT has no path), a scheme other than http and https,
+/// user information, and a `#`.
+pub fc split(target: str): Target ! RouteError {
+    if target == "*" { return Target(path: "*") }
+    if target.contains("#") { fail RouteError.Target(what: "a # in a request-target") }
+    if target.starts_with("/") {
+        fix q = target.find("?") else return Target(path: target)
+        return Target(path: target.slice(0, q), query: target.slice(q + 1, target.len()))
+    }
+    fix u = url.parse(target, url.Limits(bytes: target.len())) else fail RouteError.Target(what: "a request-target that is not a URL")
+    if (u.scheme != "http" && u.scheme != "https") || !u.authority || u.host == "" { fail RouteError.Target(what: "a request-target that is not a path or an http URL") }
+    if u.userinfo != none { fail RouteError.Target(what: "user information in a request-target") }
+    Target(path: if u.path == "" { "/" } else { u.path }, query: u.query)
+}
+
+// ------------------------------------------------------------ inside
+
+/// Segment kinds.
+const TEXT: int = 0
+const PARAM: int = 1
+const REST: int = 2
+
+/// Most labels in a host pattern, and most bytes in a host.
+const HOST_LABELS: int = 10
+const HOST_BYTES: int = 253
+/// Longest parameter name in bytes; also the limit for a method.
+const NAME_BYTES: int = 64
+
+/// A pattern segment: its text, or the name of its parameter.
+type Seg {
+    kind: int
+    text: str
+}
+
+/// A method and its route, at the end of a pattern.
+type End {
+    method: str
+    route: int
+}
+
+/// A node of the pattern tree; -1 means none.
+type Node {
+    /// Child nodes by text number.
+    kids: {int: int} = {}
+    param: int = -1
+    rest: int = -1
+    ends: [End] = []
+}
+
+/// Where a parameter takes its value from: a segment, or the host (-1).
+type Place {
+    name: str
+    seg: int
+    rest: bool
+}
+
+/// The parameters of a route.
+type Places {
+    list: [Place]
+}
+
+/// A host pattern: its key in `Router.hosts` and its parameter's name.
+type HostPattern {
+    key: str
+    name: str = ""
+}
+
+/// A key that a host matches, and how many labels go to the parameter.
+type HostKey {
+    key: str
+    free: int = 0
+}
+
+/// A request path: its decoded segments, or why it is refused.
+type Path {
+    segs: [str] = []
+    /// Has an empty segment other than the last.
+    hole: bool = false
+    status: int = 0
+    what: str = ""
+}
+
+fc is_digit(c: int): bool { c >= 48 && c <= 57 }
+
+fc is_small(c: int): bool { c >= 97 && c <= 122 }
+
+fc is_capital(c: int): bool { c >= 65 && c <= 90 }
+
+/// A token (RFC 9110 §5.6.2) without lower-case letters: methods are case-sensitive, so `get` is a
+/// mistake. Accepts `*`, which is `ANY`.
+fc good_method(m: str): bool {
+    fix b = m.to_bytes()
+    if b.len() == 0 || b.len() > NAME_BYTES { return false }
+    loop i in 0..b.len() {
+        fix c = b[i].to_int()
+        fix mark = c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 || c == 42 || c == 43 || c == 45 || c == 46 || c == 94 || c == 95 || c == 96 || c == 124 || c == 126
+        if !is_capital(c) && !is_digit(c) && !mark { return false }
+    }
+    true
+}
+
+/// Parameter names: letters, digits and `_`, not starting with a digit.
+fc good_name(s: str): bool {
+    fix b = s.to_bytes()
+    if b.len() == 0 || b.len() > NAME_BYTES || is_digit(b[0].to_int()) { return false }
+    loop i in 0..b.len() {
+        fix c = b[i].to_int()
+        if !is_small(c) && !is_capital(c) && !is_digit(c) && c != 95 { return false }
+    }
+    true
+}
+
+/// Parses and validates a pattern.
+fc read_pattern(p: str, lim: Limits): [Seg] ! RouteError {
+    if p.len() > lim.pattern_bytes { fail RouteError.TooBig(what: "a pattern of more than {lim.pattern_bytes} bytes") }
+    if !p.starts_with("/") { fail RouteError.Bad(pattern: p, what: "no / at the start") }
+    fix b = p.to_bytes()
+    fix n = b.len()
+    loop i in 0..n {
+        fix c = b[i].to_int()
+        if c < 32 || c == 127 { fail RouteError.Bad(pattern: p, what: "a control character") }
+        if c == 37 { fail RouteError.Bad(pattern: p, what: "a % (write the character itself)") }
+        if c == 63 || c == 35 || c == 92 { fail RouteError.Bad(pattern: p, what: "a ?, # or \\") }
+    }
+    var out: [Seg] = []
+    var i = 1
+    loop i <= n {
+        var j = i
+        loop j < n && b[j].to_int() != 47 { j += 1 }
+        fix s = p.slice(i, j)
+        if out.len() >= lim.segments { fail RouteError.TooBig(what: "a pattern of more than {lim.segments} segments") }
+        if s == "" && j < n { fail RouteError.Bad(pattern: p, what: "an empty segment") }
+        if s == "." || s == ".." { fail RouteError.Bad(pattern: p, what: "a . or .. segment") }
+        if s.starts_with(":") || s.starts_with("*") {
+            fix name = s.slice(1, s.len())
+            if !good_name(name) { fail RouteError.Bad(pattern: p, what: "a parameter whose name is not letters, digits and _") }
+            fix rest = s.starts_with("*")
+            if rest && j < n { fail RouteError.Bad(pattern: p, what: "a *name that is not the last segment") }
+            out.push(Seg(kind: if rest { REST } else { PARAM }, text: name))
+        } else {
+            if s.contains("*") { fail RouteError.Bad(pattern: p, what: "a * inside a segment") }
+            out.push(Seg(kind: TEXT, text: s))
+        }
+        i = j + 1
+    }
+    out
+}
+
+/// Whether `s` is a lower-case host label: letters, digits,
+/// `-` and `_`.
+fc good_label(s: str): bool {
+    fix b = s.to_bytes()
+    if b.len() == 0 || b.len() > 63 { return false }
+    loop i in 0..b.len() {
+        fix c = b[i].to_int()
+        if !is_small(c) && !is_digit(c) && c != 45 && c != 95 { return false }
+    }
+    true
+}
+
+/// Parses and validates a host pattern.
+fc read_host(h: str, lim: Limits): HostPattern ! RouteError {
+    if h == "" { return HostPattern(key: "") }
+    if h.len() > HOST_BYTES || h.len() > lim.pattern_bytes { fail RouteError.TooBig(what: "a host pattern of more than {HOST_BYTES.min(lim.pattern_bytes)} bytes") }
+    fix labels = h.split(".").to_list()
+    if labels.len() > HOST_LABELS { fail RouteError.TooBig(what: "a host pattern of more than {HOST_LABELS} labels") }
+    fix first = labels[0]
+    fix one = first.starts_with(":")
+    fix wild = one || first.starts_with("*")
+    loop (i, l) in labels.enumerate() {
+        if i == 0 && wild { continue }
+        if !good_label(lower(l)) { fail RouteError.Bad(pattern: h, what: "a label that is not letters, digits, - and _ (a host pattern has no port)") }
+    }
+    if !wild { return HostPattern(key: "={lower(h)}") }
+    fix name = first.slice(1, first.len())
+    if !good_name(name) { fail RouteError.Bad(pattern: h, what: "a parameter whose name is not letters, digits and _") }
+    if labels.len() == 1 { fail RouteError.Bad(pattern: h, what: "only a parameter") }
+    fix end = lower(labels.slice(1, labels.len()).join("."))
+    HostPattern(key: if one { ":{end}" } else { "*{end}" }, name: name)
+}
+
+/// Lower-cases `A` to `Z` and leaves everything else alone (the Kelvin sign does
+/// not become `k`).
+fc lower(s: str): str {
+    var parts: [str] = []
+    var same = true
+    loop c in s.chars() {
+        if is_capital(c.to_int()) {
+            same = false
+            parts.push(c.to_lower().to_str())
+        } else {
+            parts.push(c.to_str())
+        }
+    }
+    if same { return s }
+    parts.join("")
+}
+
+/// The labels of a request's host, lower case, without a single trailing dot. Empty if the
+/// host isn't a sequence of labels, such as an IPv6 address; only the patterns for any host
+/// are then considered.
+fc host_labels(h: str): [str] {
+    if h == "" || h.len() > HOST_BYTES + 1 { return [] }
+    var name = lower(h)
+    if name.ends_with(".") { name = name.slice(0, name.len() - 1) }
+    fix labels = name.split(".").to_list()
+    loop l in labels {
+        if !good_label(l) { return [] }
+    }
+    labels
+}
+
+/// The keys of `Router.hosts` that a host matches, best first.
+fc host_keys(labels: [str]): [HostKey] {
+    var out: [HostKey] = []
+    fix n = labels.len()
+    if n > 0 && n <= HOST_LABELS { out.push(HostKey(key: "={labels.join(".")}")) }
+    if n > 1 && n <= HOST_LABELS { out.push(HostKey(key: ":{labels.slice(1, n).join(".")}", free: 1)) }
+    // No pattern ends in more than HOST_LABELS - 1 labels.
+    var from = if n > HOST_LABELS { n - HOST_LABELS + 1 } else { 1 }
+    loop from < n {
+        out.push(HostKey(key: "*{labels.slice(from, n).join(".")}", free: from))
+        from += 1
+    }
+    out.push(HostKey(key: ""))
+    out
+}
+
+/// Splits a request path and decodes each segment.
+fc read_path(path: str, lim: Limits): Path {
+    if path.len() > lim.path_bytes { return refused(414, "a path of more than {lim.path_bytes} bytes") }
+    if !path.starts_with("/") { return refused(400, "a path that does not start with /") }
+    fix b = path.to_bytes()
+    fix n = b.len()
+    var segs: [str] = []
+    var hole = false
+    var i = 1
+    loop i <= n {
+        var j = i
+        var coded = false
+        loop j < n {
+            fix c = b[j].to_int()
+            if c == 47 { break }
+            if c == 37 { coded = true }
+            if c < 32 || c == 127 { return refused(400, "a control character in a path") }
+            if c == 63 || c == 35 { return refused(400, "a ? or # in a path") }
+            if c == 92 && !lim.encoded_slash { return refused(400, "a \\ in a path") }
+            j += 1
+        }
+        if segs.len() >= lim.segments { return refused(414, "a path of more than {lim.segments} segments") }
+        var s = path.slice(i, j)
+        if coded {
+            s = url.decode(s, url.Limits(bytes: lim.path_bytes)) else return refused(400, "a path whose percent-encoding is broken, or is not UTF-8, or holds a control character")
+            if !lim.encoded_slash && (s.contains("/") || s.contains("\\")) { return refused(400, "an encoded / or \\ in a path") }
+        }
+        if s == "." || s == ".." { return refused(400, "a . or .. segment in a path") }
+        if s == "" && j < n { hole = true }
+        segs.push(s)
+        i = j + 1
+    }
+    Path(segs: own segs, hole: hole)
+}
+
+fc refused(status: int, what: str): Path { Path(status: status, what: what) }
+
+/// Picks the route for `method` among those of one pattern, or -1: the method itself, then GET
+/// for HEAD, then `ANY`.
+fc pick(ends: [End], method: str): int {
+    var get = -1
+    var any = -1
+    loop e in ends {
+        if e.method == ANY {
+            any = e.route
+        } else if e.method == method {
+            return e.route
+        } else if e.method == "GET" {
+            get = e.route
+        }
+    }
+    if method == "HEAD" && get >= 0 { return get }
+    any
+}
+
+/// The Allow value for these methods, in alphabetical order. GET implies HEAD, and OPTIONS is
+/// always included because it is always answered.
+fc allow_of(methods: [str]): str {
+    var all: [str] = ["OPTIONS"]
+    loop m in methods {
+        if m != ANY && !all.contains(m) { all.push(m) }
+        if m == "GET" && !all.contains("HEAD") { all.push("HEAD") }
+    }
+    all.sort()
+    all.join(", ")
+}

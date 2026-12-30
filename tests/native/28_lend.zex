@@ -1,0 +1,202 @@
+// A task that computes for long must not hold up the other tasks of its worker: a spare
+// thread takes the worker over. With one worker there is no spare thread, and only what
+// doesn't depend on that is checked.
+import std.rt
+import std.sync.{Atomic}
+import std.thread
+import std.time
+
+extern "C" {
+    fc zx_steady_ns(): int
+    fc zx_task_dump()
+}
+
+fc now_ms(): int {
+    // SAFETY: reads a clock
+    unsafe { zx_steady_ns() / 1_000_000 }
+}
+
+// Computes for about `ms` milliseconds without a point where it could stop.
+fc spin(ms: int): int {
+    fix end = now_ms() + ms
+    var x = 1
+    loop {
+        if now_ms() >= end { break }
+        x = (x * 31 + 7) % 1_000_003
+    }
+    x
+}
+
+// Sleeps in short steps for `ms` and stores the time of each step in `beat`. Returns the
+// longest step it saw, in milliseconds.
+fc steps(ms: int, began: shared Atomic<int>, beat: shared Atomic<int>): int {
+    beat.store(now_ms())
+    began.store(1)
+    fix end = now_ms() + ms
+    var most = 0
+    var at = now_ms()
+    loop {
+        if at >= end { break }
+        time.sleep(2ms)
+        fix now = now_ms()
+        beat.store(now)
+        if now - at > most { most = now - at }
+        at = now
+    }
+    beat.store(0)
+    most
+}
+
+// What the watching thread reports about itself: whether it ran while a step was long.
+type Eye {
+    // The try `main` is in: 1, 2, ...
+    turn: shared Atomic<int>
+    // Longest time between two of its looks in a try: turn * 1_000_000 + ms.
+    gap: shared Atomic<int>
+    // When it last looked, in ms. 0 while it dumps the runtime's state: that may wait for
+    // the runtime and says nothing about the machine.
+    last: shared Atomic<int>
+}
+
+// A plain thread, not a task. It looks every 10 ms, sleeping in the OS and not in the
+// runtime, and records in `eye` how late it was itself. When `beat` is set and hasn't moved
+// for more than 150 ms, it dumps the runtime's state to stderr, once: a stall is what this
+// test is about, and looking at it afterwards tells little.
+fc watch(beat: shared Atomic<int>, done: shared Atomic<int>, phase: shared Atomic<int>, eye: Eye) {
+    var told = 0
+    var turn = 0
+    var most = 0
+    var at = now_ms()
+    loop {
+        if done.load() == 1 { break }
+        fix b = beat.load()
+        fix late = now_ms() - b
+        // With one worker the others do wait, and that isn't what we're looking for.
+        if rt.workers() > 1 && b != 0 && late > 150 && told != b {
+            told = b
+            eye.last.store(0)
+            eprint("phase {phase.load()}: no step for {late} ms")
+            // SAFETY: only reads and prints
+            unsafe { zx_task_dump() }
+            at = now_ms()
+        }
+        eye.last.store(at)
+        thread.sleep(10ms)
+        fix now = now_ms()
+        fix t = eye.turn.load()
+        if t != turn { turn = t; most = 0 }
+        if now - at > most { most = now - at }
+        eye.gap.store(t * 1_000_000 + most)
+        at = now
+    }
+}
+
+// The longest time in this try that the watching thread didn't look, up to now: it may
+// still be asleep when `main` asks.
+fc unseen(eye: Eye): int {
+    fix last = eye.last.load()
+    fix since = if last == 0 { 0 } else { now_ms() - last }
+    fix v = eye.gap.load()
+    fix gap = if v / 1_000_000 == eye.turn.load() { v % 1_000_000 } else { 0 }
+    if gap > since { gap } else { since }
+}
+
+// Whether the longest step of a phase is under 200 ms. A longer one fails if the watching
+// thread ran all the while. If that thread stood still for 100 ms or more itself, the
+// machine did too: the phase runs again, at most 3 times, and each time is reported as late.
+// Below 0: the phase's task did not end as it should.
+fc judged(name: str, eye: Eye, phase: fc(): int): bool {
+    var tries = 0
+    loop {
+        eye.turn.add(1)
+        fix most = phase()
+        if most < 0 { return false }
+        if rt.workers() == 1 || most < 200 { return true }
+        fix gap = unseen(eye)
+        eprint("{name}: a step of {most} ms, the watching thread did not look for {gap} ms")
+        if gap < 100 || tries == 3 { return false }
+        eprint("late: step {most} ms")
+        tries += 1
+    }
+}
+
+// Spawns a long computation, which begins on this task's own worker, then sleeps in short
+// steps: it must keep going while the other computes.
+fc beside(beat: shared Atomic<int>): int {
+    fix long = spawn spin(600)
+    fix began = shared Atomic(0)
+    fix most = steps(400, began, beat)
+    fix _ = long.wait() else 0
+    most
+}
+
+// The caller computes for long while a task of its worker sleeps in short steps.
+fc under_main(beat: shared Atomic<int>): int {
+    fix began = shared Atomic(0)
+    fix t = spawn steps(400, began, beat)
+    loop { if began.load() == 1 { break }; time.sleep(1ms) }
+    fix _ = spin(600)
+    t.wait() else -1
+}
+
+// Computes, then waits on a channel: if cancelled meanwhile, it leaves.
+fc late_reader(ch: Channel<int>): int {
+    fix _ = spin(50)
+    ch.recv() else -1
+}
+
+fc main()! {
+    fix beat = shared Atomic(0)
+    fix done = shared Atomic(0)
+    fix phase = shared Atomic(1)
+    fix eye = Eye(turn: shared Atomic(0), gap: shared Atomic(0), last: shared Atomic(now_ms()))
+    fix (b2, d2, p2, e2) = (beat, done, phase, eye.clone())
+    fix watcher = thread.spawn(own fc() { watch(b2, d2, p2, e2) })
+
+    // 1. Beside a long computation on the same worker.
+    fix a = judged("beside", eye, fc() { (spawn beside(beat)).wait() else -1 })
+    print(a)
+
+    // 2. `main` computes for long while a task sleeps in short steps.
+    phase.store(2)
+    fix b = judged("main", eye, fc() { under_main(beat) })
+    print(b)
+    done.store(1)
+    try watcher.join()
+
+    // 3. One more long computation than there are workers: all end.
+    var ts: [rt.Task<int>] = []
+    loop _ in 0..rt.workers() + 1 { ts.push(spawn spin(100)) }
+    var ended = 0
+    loop c in own ts { fix _ = try c.wait(); ended += 1 }
+    print(ended == rt.workers() + 1)
+
+    // 4. `main` is ready while its thread runs another task that computes.
+    fix other = spawn spin(300)
+    time.sleep(5ms)
+    fix _ = try other.wait()
+    print(true)
+
+    // 5. Cancelled between computing and waiting.
+    fix ch = Channel<int>()
+    var rs: [rt.Task<int>] = []
+    loop _ in 0..8 { rs.push(spawn late_reader(ch)) }
+    time.sleep(20ms)
+    loop r in rs { r.cancel() }
+    loop r in own rs { r.wait() else 0 }
+    print(true)
+
+    // 6. The program ends while a task computes away from its worker.
+    fix _ = spawn spin(150)
+    fix _ = spawn spin(150)
+    time.sleep(10ms)
+
+    // 7. `main` computes while a task of its worker sleeps in short steps: the worker is
+    // lent out, and `main` ends away from it while tasks still sleep and compute. The end
+    // waits for them.
+    fix began7 = shared Atomic(0)
+    fix _ = spawn steps(400, began7, shared Atomic(0))
+    loop { if began7.load() == 1 { break }; time.sleep(1ms) }
+    loop _ in 0..rt.workers() + 1 { fix _ = spawn spin(150) }
+    fix _ = spin(60)
+}

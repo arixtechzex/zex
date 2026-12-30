@@ -1,0 +1,3158 @@
+// Parser (spec Appendix A).
+//
+// Newlines: the lexer emits every `Newline`, and the parser keeps a stack of modes. Inside `(`, `[`
+// and a `Map` literal newlines are ignored; inside a block they end statements. Rule 2 of spec §1.2
+// is applied in `Parser.bump`: right after a token that needs a continuation, newlines are skipped.
+// Rule 3 is a lookahead in `Parser.idx`: a significant newline followed by `.`, `?.` or `else` is
+// skipped.
+//
+// The functions have the same names and order as in `parser.rs`. Node ids are assigned in the order
+// of the calls to `id`, so that order must match as well. Functions return a node that is not
+// `shared` yet; whoever puts it into another one wraps it.
+
+import std.mem
+import std.text.{StrBuilder}
+
+import app.annots
+import app.annots.{On, Who}
+import app.ast.{Annotation, Arg, Arm, AssignOp, BinOp, BindName, Block, ClosureParam, ConstDecl}
+import app.ast.{Expr, ExprKind, Field, FnDecl, FnQual, GenericParam, Ident, ImplRef, Import}
+import app.ast.{ImportKind, InterfaceDecl, Item, ItemKind, LoopKind, Member, Mode, Module, NodeId}
+import app.ast.{Param, PatKind, Pattern, RetType, StaticDecl, Stmt, StmtKind, StrPart, SubPat}
+import app.ast.{TestDecl, TypeArg, TypeBody, TypeDecl, TypeExpr, TypeExprKind, UnOp, UseMode}
+import app.ast.{Value, Variant}
+import app.build
+import app.build.{BuildCfg}
+import app.chars
+import app.diag
+import app.diag.{Diags}
+import app.extras.{ExternBlock, Extras, Paren}
+import app.lexer
+import app.limits
+import app.span.{FileId, Span}
+import app.token.{FormatSpec, Kw, StrPiece, Tok, Token}
+
+/// Lexes and parses one file.
+pub fc parse_module(src: str, file: FileId, mut next_id: int, mut diags: Diags): Module {
+    parse_module_with(src, file, mut next_id, mut diags, BuildCfg())
+}
+
+/// Parses a module for a build: declarations whose `@if` is false are left out, and `const if`
+/// keeps only the chosen branch (spec §25.3).
+pub fc parse_module_with(
+    src: str,
+    file: FileId,
+    mut next_id: int,
+    mut diags: Diags,
+    cfg: BuildCfg,
+): Module {
+    var extras = Extras()
+    parse_all(src, file, mut next_id, mut diags, cfg, false, mut extras)
+}
+
+/// The same, but also records what the tree doesn't contain.
+pub fc parse_module_extras(
+    src: str,
+    file: FileId,
+    mut next_id: int,
+    mut diags: Diags,
+    cfg: BuildCfg,
+    mut extras: Extras,
+): Module {
+    parse_all(src, file, mut next_id, mut diags, cfg, true, mut extras)
+}
+
+fc parse_all(
+    src: str,
+    file: FileId,
+    mut next_id: int,
+    mut diags: Diags,
+    cfg: BuildCfg,
+    want: bool,
+    mut extras: Extras,
+): Module {
+    fix before = diags.list.len()
+    var toks = lexer.lex_all(src, file, mut diags, want, mut extras.comments)
+    fix code = lexer.code_bytes(toks)
+    fix lex_failed = diags.error_after(before)
+    if old_words(toks, mut diags) { toks = renewed(toks) }
+    fix lexed = diags.list.len()
+    var p = new_parser(own toks, src, file, true)
+    p.cfg = cfg
+    p.keep_all = want && extras.keep_all
+    p.want = want
+    p.next_id = next_id
+    mem.swap(mut p.diags, mut diags)
+    mem.swap(mut p.extras, mut extras)
+    var m = p.module()
+    m.code = code
+    next_id = p.next_id
+    mem.swap(mut p.diags, mut diags)
+    mem.swap(mut p.extras, mut extras)
+    // Syntax errors after a lexical error are almost always caused by it.
+    if lex_failed { diags.truncate(lexed) }
+    m
+}
+
+/// Reports each `fn` (E0216) and `let` (E0217) once; `renewed` then turns them into `fc` /
+/// `fix`, so that one old keyword gives one error. Interpolations are tokens inside a
+/// string token, and are visited with a stack instead of recursion. Returns whether there
+/// were any.
+fc old_words(toks: [Token], mut diags: Diags): bool {
+    var found = false
+    var stack: [shared [Token]] = []
+    loop t in toks { old_word(t, mut stack, mut diags, mut found) }
+    loop {
+        fix list = stack.pop() else { break }
+        loop i in 0..list.len() { old_word(list[i], mut stack, mut diags, mut found) }
+    }
+    found
+}
+
+fc old_word(t: Token, mut stack: [shared [Token]], mut diags: Diags, mut found: bool) {
+    match t.tok {
+        Kw(Fn) -> {
+            found = true
+            diags.error_help("E0216", t.span, "`fn` is now written `fc`", "write `fc`")
+        }
+        Kw(Let) -> {
+            found = true
+            diags.error_help(
+                "E0217",
+                t.span,
+                "`let` is now written `fix`",
+                "write `fix`; `var` stays as it is",
+            )
+        }
+        Str(pieces) -> {
+            loop i in 0..pieces.len() {
+                match pieces[i] {
+                    Interp(tokens, _, _) -> stack.push(tokens)
+                    Text(_) -> {}
+                }
+            }
+        }
+        _ -> {}
+    }
+}
+
+/// The tokens with `fc` and `fix` in place of `fn` and `let`. Strings nest at most
+/// `limits.TEXT_IN_TEXT` deep.
+fc renewed(toks: [Token]): [Token] {
+    var out: [Token] = []
+    loop t in toks { out.push(renew(t)) }
+    out
+}
+
+fc renew(t: Token): Token {
+    match t.tok {
+        Kw(Fn) -> Token(tok: Tok.Kw(k: Kw.Fc), span: t.span)
+        Kw(Let) -> Token(tok: Tok.Kw(k: Kw.Fix), span: t.span)
+        Str(pieces) -> {
+            var out: [StrPiece] = []
+            loop i in 0..pieces.len() {
+                fix p = pieces[i]
+                out.push(match p {
+                    Text(_) -> p
+                    Interp(tokens, none, span) -> {
+                        StrPiece.Interp(
+                            tokens: shared own renewed_list(tokens),
+                            format: none,
+                            span: span,
+                        )
+                    }
+                    Interp(tokens, f, span) -> {
+                        StrPiece.Interp(
+                            tokens: shared own renewed_list(tokens),
+                            format: f,
+                            span: span,
+                        )
+                    }
+                })
+            }
+            Token(tok: Tok.Str(pieces: shared own out), span: t.span)
+        }
+        _ -> t
+    }
+}
+
+fc renewed_list(toks: shared [Token]): [Token] {
+    var out: [Token] = []
+    loop i in 0..toks.len() { out.push(renew(toks[i])) }
+    out
+}
+
+fc is_fc(t: Tok): bool {
+    match t {
+        Kw(Fn) | Kw(Fc) -> true
+        _ -> false
+    }
+}
+
+fc is_ident(t: Tok): bool {
+    match t {
+        Ident(_) -> true
+        _ -> false
+    }
+}
+
+fc is_range(t: Tok): bool {
+    match t {
+        DotDot | DotDotEq -> true
+        _ -> false
+    }
+}
+
+/// What a function may tell the optimizer (spec Appendix D).
+fc is_hint(name: str): bool {
+    match name {
+        "inline" | "noinline" | "cold" -> true
+        _ -> false
+    }
+}
+
+/// The error itself is in the diagnostics.
+type Stop: Error {
+    fc message(self): str { "syntax error" }
+}
+
+/// `last_err_idx` before the first error.
+const NO_PLACE: int = -1
+/// `last_err_idx` after an error that ends parsing: no further errors.
+const EVERYWHERE: int = -2
+
+type Undo: Copy {
+    idx: int
+    orig: Token
+}
+
+type Checkpoint {
+    pos: int
+    undo_len: int
+    diags_len: int
+    modes: [bool]
+    no_struct: bool
+    last_end: int
+    last_err_idx: int
+    eof_reported: bool
+    depth: int
+    parens: int
+}
+
+type OpKind: Copy {
+    | Bin(op: BinOp)
+    | Range(inclusive: bool)
+    | Else
+}
+
+fc bin(op: BinOp, level: int): (OpKind, int)? { (OpKind.Bin(op: op), level) }
+
+fc binop_info(t: Tok): (OpKind, int)? {
+    match t {
+        OrOr -> bin(BinOp.Or, 1)
+        AndAnd -> bin(BinOp.And, 2)
+        EqEq -> bin(BinOp.Eq, 3)
+        Ne -> bin(BinOp.Ne, 3)
+        Lt -> bin(BinOp.Lt, 3)
+        Le -> bin(BinOp.Le, 3)
+        Gt -> bin(BinOp.Gt, 3)
+        Ge -> bin(BinOp.Ge, 3)
+        Kw(In) -> bin(BinOp.In, 3)
+        NotIn -> bin(BinOp.NotIn, 3)
+        Kw(Else) -> (OpKind.Else, 4)
+        DotDot -> (OpKind.Range(inclusive: false), 5)
+        DotDotEq -> (OpKind.Range(inclusive: true), 5)
+        Pipe -> bin(BinOp.BitOr, 6)
+        Caret -> bin(BinOp.BitXor, 7)
+        Amp -> bin(BinOp.BitAnd, 8)
+        Shl -> bin(BinOp.Shl, 9)
+        Shr -> bin(BinOp.Shr, 9)
+        Plus -> bin(BinOp.Add, 10)
+        Minus -> bin(BinOp.Sub, 10)
+        Star -> bin(BinOp.Mul, 11)
+        Slash -> bin(BinOp.Div, 11)
+        Percent -> bin(BinOp.Rem, 11)
+        _ -> none
+    }
+}
+
+fc assign_op(t: Tok): AssignOp? {
+    match t {
+        Assign -> AssignOp.Assign
+        PlusEq -> AssignOp.Add
+        MinusEq -> AssignOp.Sub
+        StarEq -> AssignOp.Mul
+        SlashEq -> AssignOp.Div
+        PercentEq -> AssignOp.Rem
+        AmpEq -> AssignOp.BitAnd
+        PipeEq -> AssignOp.BitOr
+        CaretEq -> AssignOp.BitXor
+        ShlEq -> AssignOp.Shl
+        ShrEq -> AssignOp.Shr
+        _ -> none
+    }
+}
+
+/// Rule 2 of spec §1.2: after these tokens a newline does not end the statement. `>` and `>>` are
+/// handled by the binary-operator loop only.
+fc continues(t: Tok): bool {
+    match t {
+        Comma | Assign | Arrow | FatArrow | Dot | QDot | LParen | LBracket | LBrace | Colon -> true
+        OrOr | AndAnd | EqEq | Ne | Lt | Le | Ge | NotIn | DotDot | DotDotEq -> true
+        Pipe | Caret | Amp | Shl | Plus | Minus | Star | Slash | Percent -> true
+        Kw(Else) | Kw(In) -> true
+        PlusEq | MinusEq | StarEq | SlashEq | PercentEq -> true
+        AmpEq | PipeEq | CaretEq | ShlEq | ShrEq -> true
+        _ -> false
+    }
+}
+
+/// Tokens that can start a type on the same line (used after `!` in `T ! E`).
+fc starts_type(t: Tok): bool {
+    match t {
+        Ident(_) | LParen | LBracket | Star -> true
+        Kw(Fn) | Kw(Fc) | Kw(Shared) | Kw(Weak) | Kw(Extern) -> true
+        _ -> false
+    }
+}
+
+fc new_parser(own toks: [Token], src: str, file: FileId, significant: bool): Parser {
+    Parser(toks: own toks, src: src, file: file, modes: [significant], diags: diag.no_diags())
+}
+
+/// The condition in `@if(..)`, if it has one.
+fc condition_of(a: Annotation): (shared Expr)? {
+    fix args = a.args else return none
+    if args.len() != 1 || args[0].name != none || args[0].value.mode != UseMode.Plain {
+        return none
+    }
+    args[0].value.expr
+}
+
+fc is_if(a: Annotation): bool { a.path.len() == 1 && a.path[0].name == "if" }
+
+fc joined(path: [Ident]): str {
+    var s = StrBuilder()
+    loop p in path {
+        if s.len() > 0 { s.add(".") }
+        s.add(p.name)
+    }
+    s.to_str()
+}
+
+fc has(anns: [Annotation], name: str): bool {
+    loop a in anns {
+        if a.is(name) { return true }
+    }
+    false
+}
+
+/// The type `name<args>` whose only segment is at `at`.
+fc path_type(name: str, at: Span, own args: [TypeArg]): TypeExprKind {
+    TypeExprKind.Path(segs: [Ident(name: name, span: at)], args: own args)
+}
+
+/// Whether the type is a function with a return type.
+fc is_fn_with_ret(t: TypeExpr): bool {
+    match t.kind {
+        Fn(_, _, none) -> false
+        Fn(_, _, _) -> true
+        _ -> false
+    }
+}
+
+fc value_of(mode: UseMode, at: Span, own e: Expr): Value {
+    Value(mode: mode, mode_span: if mode == UseMode.Plain { none } else { at }, expr: shared own e)
+}
+
+/// A `T` does not convert to a `T? ! E` by itself.
+fc some_ret(own r: RetType): RetType? { r }
+
+fc some_expr(own e: Expr): (shared Expr)? { shared own e }
+
+const MUT_ONLY: str = "`mut` is only allowed in a call argument, after `fix` and after `in`"
+
+type Parser {
+    toks: [Token]
+    pos: int = 0
+    src: str
+    file: FileId
+    next_id: int = 0
+    diags: Diags
+    /// `true`: newlines are significant.
+    modes: [bool]
+    /// In the condition of `if`, `loop`, `match`: `{` ends the expression.
+    no_struct: bool = false
+    /// Raw token index where a jump (`return`, `fail`, `break`, `continue`) is
+    /// allowed; -1: nowhere.
+    jump_ok: int = -1
+    depth: int = 0
+    /// How many nested `else if`s are being read (`limits.CHAIN`).
+    elses: int = 0
+    undo: [Undo] = []
+    /// How many tokens were read more than once (`limits.READ_AGAIN`).
+    again: int = 0
+    /// The depth of the deepest expression read so far within the current one
+    /// (`limits.CHAIN`).
+    tall: int = 0
+    last_end: int = 0
+    last_err_idx: int = NO_PLACE
+    eof_reported: bool = false
+    /// The build for which `@if` and `const if` are evaluated.
+    cfg: BuildCfg = BuildCfg()
+    /// The type being read follows the `:` of a signature and starts with `{`.
+    sig_map: bool = false
+    /// In the guard of a match arm: the depth of `modes` at its start, else -1.
+    guard_top: int = -1
+    /// In the type of a cast at the top level of a guard: the depth of `modes` there, else -1. A
+    /// `->` after a function type at that depth belongs to the arm.
+    guard_cast: int = -1
+    /// `Extras.keep_all`
+    keep_all: bool = false
+    /// Whether `extras` are wanted.
+    want: bool = false
+    extras: Extras = Extras()
+
+    // ------------------------------------------------------------ tokens
+
+    fc id(mut self): NodeId {
+        fix i = self.next_id
+        self.next_id += 1
+        NodeId(n: i)
+    }
+
+    fc significant(self): bool { self.modes.last() else true }
+
+    /// Index of the current token after skipping insignificant newlines.
+    fc idx(self): int { self.skip_from(self.pos) }
+
+    /// The first token at or after raw index `from` that is not an insignificant newline (rules 1
+    /// and 3 of spec §1.2).
+    fc skip_from(self, from: int): int {
+        var i = from
+        fix last = self.toks.len() - 1
+        loop i < last && self.toks[i].tok == Tok.Newline {
+            if !self.significant() {
+                i += 1
+                continue
+            }
+            match self.toks[i + 1].tok {
+                Dot | QDot | Kw(Else) -> { i += 1 }
+                _ -> break
+            }
+        }
+        i
+    }
+
+    fc peek(self): Tok { self.toks[self.idx()].tok }
+
+    fc peek_span(self): Span { self.toks[self.idx()].span }
+
+    /// The token after the current one, as `peek` sees it after `bump`: insignificant newlines
+    /// are skipped here too (spec §1.2). So inside `(...)`, `own` + newline + `fc` reads as
+    /// `own fc`, just as it does on one line.
+    ///
+    /// Newlines after the current token are skipped according to the current mode. That is
+    /// only the next token's mode if the current one closes nothing, so this must not be
+    /// called at `)`, `]` or `}`: after a `)` in a block it would skip a newline that ends the
+    /// statement.
+    fc peek2(self): Tok {
+        fix i = self.idx()
+        fix t = self.toks[i].tok
+        if t == Tok.Eof { return Tok.Eof }
+        var j = i + 1
+        if continues(t) {
+            loop j < self.toks.len() - 1 && self.toks[j].tok == Tok.Newline { j += 1 }
+        }
+        fix k = self.skip_from(j)
+        if k < self.toks.len() { self.toks[k].tok } else { Tok.Eof }
+    }
+
+    /// The raw token at the current raw position (no newline skipping).
+    fc raw(self): Tok { self.toks[self.pos].tok }
+
+    fc at(self, t: Tok): bool { self.peek() == t }
+
+    fc at_kw(self, k: Kw): bool {
+        match self.peek() {
+            Kw(x) -> x == k
+            _ -> false
+        }
+    }
+
+    fc bump(mut self): Token {
+        fix i = self.idx()
+        fix t = self.toks[i]
+        if t.tok != Tok.Eof {
+            self.pos = i + 1
+            self.last_end = t.span.hi
+        } else {
+            self.pos = i
+        }
+        if continues(t.tok) { self.skip_newlines() }
+        t
+    }
+
+    fc skip_newlines(mut self) {
+        loop self.toks[self.pos].tok == Tok.Newline { self.pos += 1 }
+    }
+
+    fc eat(mut self, t: Tok): bool {
+        if !self.at(t) { return false }
+        self.bump()
+        true
+    }
+
+    fc eat_kw(mut self, k: Kw): bool {
+        if !self.at_kw(k) { return false }
+        self.bump()
+        true
+    }
+
+    /// Expects `fc`.
+    fc expect_fc(mut self): Token ! Stop {
+        if is_fc(self.peek()) { return self.bump() }
+        self.unexpected("`fc`")
+        fail Stop()
+    }
+
+    /// Span from `lo` to the end of the last consumed token.
+    fc sp(self, lo: Span): Span { Span(file: self.file, lo: lo.lo, hi: self.last_end.max(lo.lo)) }
+
+    /// Pops modes until `n` are left.
+    fc modes_to(mut self, n: int) {
+        loop self.modes.len() > n { self.modes.pop() }
+    }
+
+    // ------------------------------------------------------------ errors
+
+    /// E0201 at the current token, at most once per token position.
+    fc unexpected(mut self, expected: str) {
+        fix i = self.idx()
+        if self.last_err_idx == i { return }
+        fix t = self.toks[i]
+        if t.tok == Tok.Eof {
+            if self.eof_reported { return }
+            self.eof_reported = true
+            self.last_err_idx = i
+            fix open = self.unclosed_opener(i)
+            if open != none {
+                self.error("E0202", open.0, "this `{open.1}` is never closed")
+                return
+            }
+        }
+        self.last_err_idx = i
+        self.error("E0201", t.span, "expected {expected}, found {t.tok.describe()}")
+    }
+
+    /// The innermost delimiter before `end` that is never closed.
+    fc unclosed_opener(self, end: int): (Span, str)? {
+        var stack: [(Span, str)] = []
+        loop i in 0..end {
+            fix t = self.toks[i]
+            match t.tok {
+                LParen -> stack.push((t.span, "("))
+                LBracket -> stack.push((t.span, "["))
+                LBrace -> stack.push((t.span, "\{"))
+                RParen | RBracket | RBrace -> { stack.pop() }
+                _ -> {}
+            }
+        }
+        stack.pop()
+    }
+
+    fc error(mut self, code: str, span: Span, label: str) { self.diags.error(code, span, label) }
+
+    fc expect(mut self, t: Tok): Token ! Stop {
+        if self.at(t) { return self.bump() }
+        self.unexpected("`{t.punct()}`")
+        fail Stop()
+    }
+
+    /// Expects a closing delimiter; at end of file reports E0202 at the opener.
+    fc expect_close(mut self, t: Tok, open: Span): Token ! Stop {
+        // Newlines right before a closing delimiter never matter.
+        self.skip_newlines()
+        if self.at(t) { return self.bump() }
+        if self.at(Tok.Eof) {
+            if !self.eof_reported {
+                self.eof_reported = true
+                self.last_err_idx = self.idx()
+                fix text = match t {
+                    RParen -> "("
+                    RBracket -> "["
+                    _ -> "\{"
+                }
+                self.error("E0202", open, "this `{text}` is never closed")
+            }
+        } else {
+            self.unexpected("`{t.punct()}`")
+        }
+        fail Stop()
+    }
+
+    fc ident(mut self): Ident ! Stop {
+        match self.peek() {
+            Ident(name) -> {
+                fix t = self.bump()
+                Ident(name: name, span: t.span)
+            }
+            _ -> {
+                self.unexpected("identifier")
+                fail Stop()
+            }
+        }
+    }
+
+    fc enter(mut self) ! Stop {
+        if self.depth >= limits.NESTING { fail self.too_deep("nesting is too deep here") }
+        self.depth += 1
+    }
+
+    fc too_deep(mut self, what: str): Stop {
+        fix span = self.peek_span()
+        if self.last_err_idx != EVERYWHERE {
+            self.last_err_idx = EVERYWHERE
+            self.error("E0210", span, what)
+        }
+        Stop()
+    }
+
+    fc leave(mut self) { self.depth -= 1 }
+
+    fc checkpoint(self): Checkpoint {
+        Checkpoint(
+            pos: self.pos,
+            undo_len: self.undo.len(),
+            diags_len: self.diags.list.len(),
+            modes: self.modes.clone(),
+            no_struct: self.no_struct,
+            last_end: self.last_end,
+            last_err_idx: self.last_err_idx,
+            eof_reported: self.eof_reported,
+            depth: self.depth,
+            parens: self.extras.parens.len(),
+        )
+    }
+
+    fc restore(mut self, mut cp: Checkpoint) {
+        loop self.undo.len() > cp.undo_len {
+            fix u = self.undo.pop() else { break }
+            self.toks[u.idx] = u.orig
+        }
+        // Rereading doubles with every level of nesting.
+        self.again += self.pos - cp.pos
+        self.pos = cp.pos
+        self.diags.truncate(cp.diags_len)
+        mem.swap(mut self.modes, mut cp.modes)
+        self.no_struct = cp.no_struct
+        self.last_end = cp.last_end
+        self.last_err_idx = cp.last_err_idx
+        self.eof_reported = cp.eof_reported
+        self.depth = cp.depth
+        loop self.extras.parens.len() > cp.parens { self.extras.parens.pop() }
+    }
+
+    /// Expects `>` closing a generic list; splits `>>`, `>=` and `>>=`.
+    fc expect_gt(mut self) ! Stop {
+        fix i = self.idx()
+        fix t = self.toks[i]
+        fix rest = match t.tok {
+            Gt -> {
+                self.pos = i + 1
+                self.last_end = t.span.hi
+                return
+            }
+            Shr -> Tok.Gt
+            Ge -> Tok.Assign
+            ShrEq -> Tok.Ge
+            _ -> {
+                self.unexpected("`>`")
+                fail Stop()
+            }
+        }
+        // Its first `>` is consumed, the rest remains.
+        self.toks[i] = Token(
+            tok: rest,
+            span: Span(file: self.file, lo: t.span.lo + 1, hi: t.span.hi),
+        )
+        self.undo.push(Undo(idx: i, orig: t))
+        self.pos = i
+        self.last_end = t.span.lo + 1
+    }
+
+    /// Skips to the end of the current statement or declaration. `base` is the
+    /// mode-stack height of the enclosing block.
+    fc recover(mut self, base: int) {
+        var depth = (self.modes.len() - base).max(0)
+        self.modes_to(base)
+        self.no_struct = false
+        loop {
+            match self.toks[self.pos].tok {
+                Eof -> return
+                LParen | LBracket | LBrace -> { depth += 1 }
+                RParen | RBracket -> {
+                    if depth > 0 { depth -= 1 }
+                }
+                RBrace -> {
+                    if depth == 0 { return }
+                    depth -= 1
+                }
+                Newline | Semi if depth == 0 -> return
+                _ -> {}
+            }
+            self.pos += 1
+        }
+    }
+
+    /// Skips newlines and `;` between statements.
+    fc skip_separators(mut self) {
+        loop {
+            if self.raw() == Tok.Newline {
+                self.pos += 1
+            } else if self.at(Tok.Semi) {
+                self.bump()
+            } else {
+                break
+            }
+        }
+    }
+
+    /// After a statement: a newline, `;`, `}` or end of file must follow.
+    fc stmt_end(mut self, base: int) {
+        match self.peek() {
+            Newline | Semi | RBrace | Eof -> {}
+            _ -> {
+                self.found("E0209", "end of statement")
+                self.recover(base)
+            }
+        }
+    }
+
+    /// An error with its own code at the current token, at most once per token position.
+    fc found(mut self, code: str, expected: str) {
+        fix i = self.idx()
+        if self.last_err_idx == i { return }
+        self.last_err_idx = i
+        fix t = self.toks[i]
+        self.error(code, t.span, "expected {expected}, found {t.tok.describe()}")
+    }
+
+    // ------------------------------------------------------------ module
+
+    fc module(mut self): Module {
+        var items: [Item] = []
+        fix base = self.modes.len()
+        loop {
+            self.skip_separators()
+            match self.peek() {
+                Eof -> break
+                RBrace | RParen | RBracket -> {
+                    self.unexpected("a declaration")
+                    self.bump()
+                    continue
+                }
+                _ -> {}
+            }
+            // A stray `}` stops recovery; consume it on the next round.
+            var its = self.item() else {
+                self.recover(base)
+                continue
+            }
+            its.reverse()
+            loop {
+                fix it = its.pop() else { break }
+                fix what: str? = match it.kind {
+                    Fn(_) | Type(_) | Import(_) | Static(_) -> none
+                    Const(_) -> "a `const`"
+                    Interface(_) -> "an interface"
+                    Test(_) -> "a test"
+                    _ -> "this declaration"
+                }
+                if self.if_holds(it.annotations, what) { items.push(own it) }
+            }
+            self.stmt_end(base)
+        }
+        Module(file: self.file, items: own items, code: 0)
+    }
+
+    fc annotations(mut self): [Annotation] ! Stop {
+        var out: [Annotation] = []
+        loop self.at(Tok.At) {
+            fix lo = self.bump().span
+            fix first = if self.at_kw(Kw.If) {
+                Ident(name: "if", span: self.bump().span)
+            } else {
+                try self.ident()
+            }
+            var path = [first]
+            loop self.at(Tok.Dot) && is_ident(self.peek2()) {
+                self.bump()
+                path.push(try self.ident())
+            }
+            fix args: [Arg]? = if self.at(Tok.LParen) { try self.call_args() } else { none }
+            fix id = self.id()
+            out.push(Annotation(id: id, path: own path, args: own args, span: self.sp(lo)))
+            self.skip_newlines()
+        }
+        out
+    }
+
+    /// Checks each annotation against the table in `annots`: E0744
+    /// if only `lib/` may use it, or if it has no meaning here,
+    /// W0001 if it has no effect. `what` names the place `on` in
+    /// messages.
+    fc warn_annotations(mut self, anns: [Annotation], what: str, on: On) {
+        loop i in 0..anns.len() {
+            fix at = anns[i].span
+            fix name = joined(anns[i].path)
+            if name == "if" { continue }
+            fix row = annots.row(name)
+            if row == none || anns[i].path.len() != 1 {
+                self.diags.warning(
+                    "W0001",
+                    at,
+                    "annotation `@{name}` is not known, and has no effect",
+                )
+                continue
+            }
+            if row.who == Who.Lib && !self.cfg.lib {
+                self.diags.error_help(
+                    "E0744",
+                    at,
+                    "only the library in `lib/` may write `@{name}`",
+                    "the compiler would take it on trust, without a check: leave it out",
+                )
+                continue
+            }
+            if !row.now {
+                self.diags.warning(
+                    "W0001",
+                    at,
+                    "annotation `@{name}` has no effect in this version",
+                )
+                continue
+            }
+            if !row.on.contains(on) {
+                self.error("E0744", at, "`@{name}` cannot stand before {what}")
+                continue
+            }
+            if is_hint(name) && anns[i].args != none {
+                self.error("E0744", at, "`@{name}` takes no arguments")
+            }
+            if name == "inline" && (has(anns, "noinline") || has(anns, "cold")) {
+                self.error("E0744", at, "`@inline` is the opposite of `@noinline` and `@cold`")
+            }
+            loop k in 0..i {
+                if anns[k].is(name) {
+                    self.error("E0744", at, "`@{name}` is written twice")
+                    break
+                }
+            }
+        }
+    }
+
+    /// Whether the `@if` conditions in `anns` hold (spec §25.3). `what` names a declaration that
+    /// does not allow `@if` (E0437), which is then kept.
+    fc if_holds(mut self, anns: [Annotation], what: str?): bool {
+        if self.keep_all { return true }
+        var keep = true
+        loop a in anns {
+            if !is_if(a) { continue }
+            if what != none {
+                self.error("E0437", a.span, "`@if` cannot stand before {what}")
+                continue
+            }
+            fix cond = condition_of(a) else {
+                self.diags.error_help(
+                    "E0437",
+                    a.span,
+                    "`@if` takes one condition",
+                    "write `@if(build.os == \"linux\")`",
+                )
+                continue
+            }
+            fix holds = build.eval_cond(cond, self.cfg) else {
+                self.diags.error_help("E0437", err.span, err.what, err.help)
+                continue
+            }
+            if !holds { keep = false }
+        }
+        keep
+    }
+
+    fc item(mut self): [Item] ! Stop {
+        fix lo = self.peek_span()
+        fix annotations = try self.annotations()
+        fix pub_span = self.peek_span()
+        fix is_pub = self.eat_kw(Kw.Pub)
+        fix t = self.peek()
+        // Only keywords and names look at the token after them; `peek2` must not be used at a
+        // closing bracket.
+        fix t2 = match t {
+            Kw(_) | Ident(_) -> self.peek2()
+            _ -> Tok.Eof
+        }
+        fix here = self.peek_span()
+        fix lang = self.cfg.lib && has(annotations, "lang")
+        fix kind = match t {
+            Kw(Import) -> ItemKind.Import(d: try self.import_decl())
+            Kw(Const) -> match t2 {
+                Kw(Fn) | Kw(Fc) -> {
+                    self.error("E0904", here, "`const fc` is not supported in this version")
+                    fail Stop()
+                }
+                Ident(s) if s == "assert" -> {
+                    self.error("E0904", here, "`const assert` is not supported in this version")
+                    fail Stop()
+                }
+                _ -> ItemKind.Const(d: shared own try self.const_decl())
+            }
+            Kw(Fn) | Kw(Fc) -> {
+                var f = try self.fn_decl([], is_pub, FnQual.Plain, !lang)
+                f.annotations = annotations.clone()
+                ItemKind.Fn(d: shared own f)
+            }
+            Kw(Type) -> ItemKind.Type(d: shared own try self.type_decl())
+            Kw(Interface) -> ItemKind.Interface(d: shared own try self.interface_decl())
+            Kw(Unsafe) if t2 == Tok.Kw(k: Kw.Interface) -> {
+                self.unsafe_kw(false)
+                var i = try self.interface_decl()
+                i.is_unsafe = true
+                ItemKind.Interface(d: shared own i)
+            }
+            Ident(s) if s == "test" && is_str(t2) -> {
+                if is_pub { self.error("E0201", pub_span, "`pub` is not allowed before `test`") }
+                ItemKind.Test(d: shared own try self.test_decl())
+            }
+            Ident(s) if s == "view" && t2 == Tok.Kw(k: Kw.Type) -> {
+                self.bump()
+                var d = try self.type_decl()
+                d.is_view = true
+                ItemKind.Type(d: shared own d)
+            }
+            Ident(s) if s == "annotation" && is_ident(t2) -> {
+                self.error(
+                    "E0902",
+                    here,
+                    "annotation declarations are not supported in this version",
+                )
+                fail Stop()
+            }
+            Kw(Unsafe) if is_fc(t2) -> {
+                self.unsafe_kw(false)
+                var f = try self.fn_decl([], is_pub, FnQual.Unsafe, !lang)
+                f.annotations = annotations.clone()
+                ItemKind.Fn(d: shared own f)
+            }
+            Kw(Extern) -> return self.extern_decl(lo, own annotations, is_pub)
+            Kw(Static) -> ItemKind.Static(d: shared own try self.static_decl())
+            Kw(k) if k.is_future() -> {
+                self.future_kw(k)
+                fail Stop()
+            }
+            _ -> {
+                fix i = self.idx()
+                if self.last_err_idx != i {
+                    self.last_err_idx = i
+                    fix x = self.toks[i]
+                    self.diags.error_help(
+                        "E0206",
+                        x.span,
+                        "expected a declaration, found {x.tok.describe()}",
+                        "statements belong inside a function; the program starts at `fc main()`",
+                    )
+                }
+                fail Stop()
+            }
+        }
+        fix (what, on) = match kind {
+            Test(_) -> ("a test", On.Test)
+            Type(_) -> ("a type", On.Type)
+            Static(_) -> ("a `static`", On.Static)
+            Fn(_) -> ("a Zex function", On.Fn)
+            Const(_) -> ("a `const`", On.Const)
+            Interface(_) -> ("an interface", On.Interface)
+            Import(_) -> ("an import", On.Import)
+            _ -> ("this declaration", On.Other)
+        }
+        self.warn_annotations(annotations, what, on)
+        fix id = self.id()
+        fix span = self.sp(lo)
+        [Item(id: id, annotations: own annotations, is_pub: is_pub, kind: own kind, span: span)]
+    }
+
+    /// The interpreter does not run code for raw memory and C.
+    fc native_only(mut self, at: Span, what: str) {
+        if self.cfg.interp && !self.cfg.lib {
+            self.error(
+                "E0909",
+                at,
+                "the interpreter has no raw memory and no C: {what} needs a native program",
+            )
+        }
+    }
+
+    /// The `unsafe` keyword before a block, a function or an interface.
+    fc unsafe_kw(mut self, block: bool) {
+        fix lo = self.bump().span
+        self.native_only(lo, "`unsafe`")
+        if self.cfg.deny_unsafe {
+            self.error("E0746", lo, "this package sets `unsafe = \"deny\"` in zex.toml")
+        } else if block && self.cfg.strict && !self.safety_comment(lo) {
+            self.diags.warning(
+                "W0004",
+                lo,
+                "this `unsafe` block has no `// SAFETY:` comment",
+            )
+        }
+    }
+
+    /// Whether a comment that starts with a safety mark is on the line of `at` or on the comment
+    /// lines right above the statement (spec §22.1).
+    fc safety_comment(self, at: Span): bool {
+        fix b = self.src.to_bytes()
+        var start = line_start(b, at.lo)
+        var end = at.lo
+        loop end < b.len() && b[end] != 10 { end += 1 }
+        fix line = self.src.slice(start, end)
+        if line.contains("// SAFETY:") || line.contains("// AN TOÀN VÌ:") { return true }
+        loop start > 0 {
+            fix above = line_start(b, start - 1)
+            fix l = chars.trim_start(self.src.slice(above, start - 1))
+            if !l.starts_with("//") { return false }
+            if l.starts_with("// SAFETY:") || l.starts_with("// AN TOÀN VÌ:") { return true }
+            start = above
+        }
+        false
+    }
+
+    /// `extern "C" { ... }`, `extern "C" fc f(...)` and `extern "C" fc f(...) { ... }` (spec §23).
+    /// Every declaration becomes an item of the module.
+    fc extern_decl(mut self, lo: Span, own annotations: [Annotation], is_pub: bool): [Item] ! Stop {
+        fix at = self.bump().span
+        self.native_only(at, "`extern`")
+        fix abi = self.peek_span()
+        match self.peek() {
+            Str(ps) -> {
+                self.bump()
+                if !is_text(ps, "C") {
+                    self.error("E0743", abi, "the only calling convention is `\"C\"`")
+                }
+            }
+            _ -> {
+                self.error("E0743", abi, "expected `extern \"C\"`")
+                fail Stop()
+            }
+        }
+        if !self.at(Tok.LBrace) {
+            return [try self.extern_fn(lo, own annotations, is_pub, true)]
+        }
+        var items: [Item] = []
+        self.warn_annotations(annotations, "an `extern` block", On.ExternBlock)
+        if is_pub {
+            self.error(
+                "E0201",
+                lo,
+                "`pub` is written before the declarations inside an `extern` block",
+            )
+        }
+        fix open = self.bump().span
+        self.modes.push(true)
+        fix base = self.modes.len()
+        loop {
+            self.skip_separators()
+            if self.at(Tok.RBrace) || self.at(Tok.Eof) { break }
+            fix it = self.extern_item(annotations) else {
+                self.recover(base)
+                continue
+            }
+            items.push(own it)
+            self.stmt_end(base)
+        }
+        self.modes_to(base - 1)
+        try self.expect_close(Tok.RBrace, open)
+        fix outer = annotations.len()
+        fix span = self.sp(lo)
+        if items.is_empty() {
+            // An empty block still links its library.
+            fix id = self.id()
+            items.push(Item(
+                id: id,
+                annotations: own annotations,
+                is_pub: false,
+                kind: ItemKind.Link,
+                span: span,
+            ))
+        }
+        if self.want {
+            var ids: [NodeId] = []
+            loop it in items { ids.push(it.id) }
+            self.extras.externs.push(ExternBlock(
+                span: span,
+                open: open,
+                items: own ids,
+                annotations: outer,
+            ))
+        }
+        items
+    }
+
+    /// One declaration of an `extern` block; `outer` are the block's annotations.
+    fc extern_item(mut self, outer: [Annotation]): Item ! Stop {
+        fix lo = self.peek_span()
+        fix annotations = try self.annotations()
+        fix is_pub = self.eat_kw(Kw.Pub)
+        var it = if self.eat_kw(Kw.Type) {
+            self.warn_annotations(annotations, "a C type", On.CType)
+            fix name = try self.ident()
+            fix id = self.id()
+            fix d = TypeDecl(
+                name: name,
+                generics: [],
+                is_view: false,
+                impls: [],
+                body: TypeBody.Opaque,
+            )
+            Item(
+                id: id,
+                annotations: own annotations,
+                is_pub: is_pub,
+                kind: ItemKind.Type(d: shared own d),
+                span: self.sp(lo),
+            )
+        } else {
+            try self.extern_fn(lo, own annotations, is_pub, false)
+        }
+        loop a in outer { it.annotations.push(a.clone()) }
+        it
+    }
+
+    /// `fc f(...): T` with the C calling convention; a body is only allowed outside a block.
+    fc extern_fn(
+        mut self,
+        lo: Span,
+        own annotations: [Annotation],
+        is_pub: bool,
+        body: bool,
+    ): Item ! Stop {
+        var f = try self.fn_decl(annotations.clone(), is_pub, FnQual.Plain, false)
+        f.is_extern = true
+        fix has_body = f.body != none
+        if has_body && !body {
+            self.error(
+                "E0743",
+                f.name.span,
+                "a function in an `extern` block has no body; write `extern \"C\" fc` outside a block",
+            )
+        }
+        fix on = if has_body { On.ExternBody } else { On.ExternFn }
+        self.warn_annotations(annotations, "this `extern` function", on)
+        fix id = self.id()
+        Item(
+            id: id,
+            annotations: own annotations,
+            is_pub: is_pub,
+            kind: ItemKind.Fn(d: shared own f),
+            span: self.sp(lo),
+        )
+    }
+
+    fc future_kw(mut self, k: Kw) {
+        fix span = self.peek_span()
+        self.error("E0901", span, "`{k.as_str()}` is not supported in this version")
+    }
+
+    fc import_decl(mut self): Import ! Stop {
+        self.bump()
+        var path = [try self.ident()]
+        loop self.at(Tok.Dot) {
+            self.bump()
+            if self.at(Tok.LBrace) {
+                fix open = self.bump().span
+                self.modes.push(true)
+                var names: [Ident] = []
+                loop !self.at(Tok.RBrace) {
+                    names.push(try self.ident())
+                    if !self.eat(Tok.Comma) { break }
+                }
+                self.modes.pop()
+                try self.expect_close(Tok.RBrace, open)
+                return Import(path: own path, kind: ImportKind.Names(names: own names))
+            }
+            path.push(try self.ident())
+        }
+        fix kind = if self.eat_kw(Kw.As) {
+            ImportKind.Alias(name: try self.ident())
+        } else {
+            ImportKind.Plain
+        }
+        Import(path: own path, kind: own kind)
+    }
+
+    fc const_decl(mut self): ConstDecl ! Stop {
+        self.bump()
+        fix name = try self.ident()
+        fix ty: TypeExpr? = if self.eat(Tok.Colon) { try self.ty() } else { none }
+        try self.expect(Tok.Assign)
+        fix value = try self.expr()
+        fix id = self.id()
+        ConstDecl(id: id, name: name, ty: own ty, value: shared own value)
+    }
+
+    /// `static [var] NAME: T = value` (spec §25.2).
+    fc static_decl(mut self): StaticDecl ! Stop {
+        self.bump()
+        fix is_var = self.eat_kw(Kw.Var)
+        fix name = try self.ident()
+        try self.expect(Tok.Colon)
+        fix ty = try self.ty()
+        try self.expect(Tok.Assign)
+        fix value = try self.expr()
+        fix id = self.id()
+        StaticDecl(id: id, is_var: is_var, name: name, ty: own ty, value: shared own value)
+    }
+
+    fc test_decl(mut self): TestDecl ! Stop {
+        self.bump()
+        fix t = self.bump()
+        fix name = match t.tok {
+            Str(pieces) -> self.only_text(
+                pieces,
+                "E0213",
+                "a test name cannot contain interpolation",
+            )
+            _ -> ""
+        }
+        fix body = try self.block()
+        TestDecl(name: name, name_span: t.span, body: shared own body)
+    }
+
+    /// The text of a string that must not have interpolations.
+    fc only_text(mut self, pieces: shared [StrPiece], code: str, what: str): str {
+        var s = StrBuilder()
+        loop i in 0..pieces.len() {
+            match pieces[i] {
+                Text(t) -> s.add(t)
+                Interp(_, _, span) -> self.error(code, span, what)
+            }
+        }
+        s.to_str()
+    }
+
+    fc generic_params(mut self): [GenericParam] ! Stop {
+        var out: [GenericParam] = []
+        if !self.at(Tok.Lt) { return out }
+        self.bump()
+        loop {
+            fix lo = self.peek_span()
+            fix is_const = self.eat_kw(Kw.Const)
+            fix name = try self.ident()
+            var bounds: [TypeExpr] = []
+            var const_ty: TypeExpr? = none
+            if self.eat(Tok.Colon) {
+                if is_const {
+                    const_ty = try self.ty()
+                } else {
+                    bounds.push(try self.ty())
+                    loop self.eat(Tok.Plus) { bounds.push(try self.ty()) }
+                }
+            }
+            fix id = self.id()
+            out.push(GenericParam(
+                id: id,
+                name: name,
+                bounds: own bounds,
+                is_const: is_const,
+                const_ty: own const_ty,
+                span: self.sp(lo),
+            ))
+            if !self.eat(Tok.Comma) { break }
+        }
+        try self.expect_gt()
+        out
+    }
+
+    /// `fc NAME [generics] ( params ) [: ret | ! E | !] [block]`.
+    fc fn_decl(
+        mut self,
+        own annotations: [Annotation],
+        is_pub: bool,
+        qual: FnQual,
+        body_required: bool,
+    ): FnDecl ! Stop {
+        fix lo = (try self.expect_fc()).span
+        // `List<T>.in(a)` (spec §21.2).
+        fix name = if self.cfg.lib && self.at_kw(Kw.In) {
+            Ident(name: "in", span: self.bump().span)
+        } else {
+            try self.ident()
+        }
+        fix generics = try self.generic_params()
+        fix open = (try self.expect(Tok.LParen)).span
+        self.modes.push(false)
+        fix saved_ns = self.no_struct
+        self.no_struct = false
+        var params: [Param] = []
+        var variadic = false
+        loop !self.at(Tok.RParen) {
+            if self.eat(Tok.Ellipsis) {
+                variadic = true
+                break
+            }
+            params.push(try self.param())
+            if !self.eat(Tok.Comma) { break }
+        }
+        self.modes.pop()
+        self.no_struct = saved_ns
+        try self.expect_close(Tok.RParen, open)
+        fix ret = try self.sig_ret()
+        var body: (shared Block)? = none
+        if self.at(Tok.LBrace) {
+            body = shared own try self.block()
+        } else if body_required && !self.at(Tok.Newline) {
+            self.unexpected("`\{`")
+            fail Stop()
+        }
+        fix id = self.id()
+        FnDecl(
+            id: id,
+            qual: qual,
+            is_pub: is_pub,
+            annotations: own annotations,
+            name: name,
+            generics: own generics,
+            params: own params,
+            ret: own ret,
+            body: body,
+            variadic: variadic,
+            is_extern: false,
+            span: self.sp(lo),
+        )
+    }
+
+    /// The return part of a signature, after the `)` of a function, a closure or a
+    /// function type: `: T` (where `T` may be `T!` or `T ! E`), `! E`, `!`, or nothing.
+    /// The old spelling was `-> T`, `-> ! E`, `-> !`; that `->` is E0219 and is still
+    /// parsed.
+    fc sig_ret(mut self): RetType? ! Stop {
+        match self.peek() {
+            Colon -> {
+                self.bump()
+                // A `{` here is a map type, or the body after a missing type. `sig_map` lets the
+                // map type tell them apart.
+                self.sig_map = self.at(Tok.LBrace)
+                fix t = self.ty() else {
+                    self.sig_map = false
+                    fail err
+                }
+                self.sig_map = false
+                some_ret(RetType.Type(ty: own t))
+            }
+            Bang -> some_ret(try self.ret_type())
+            Arrow -> {
+                fix arrow = self.bump().span
+                fix help = if self.guard_cast == self.modes.len() {
+                    // `_ if f as fc() -> 1`: the arm's `->` follows the cast. This
+                    // stays an error instead of guessing; the cast needs
+                    // parentheses.
+                    "in a guard, write the cast to a function type in parentheses: `_ if (f as fc()) -> 1`"
+                } else if self.at(Tok.Bang) {
+                    "write `! E` (or `!`) right after `)`, without `->`: `fc f() ! E`"
+                } else {
+                    "write `: T` right after `)`: `fc f(): int`"
+                }
+                self.diags.error_help(
+                    "E0219",
+                    arrow,
+                    "`->` no longer stands before what a function gives back",
+                    help,
+                )
+                some_ret(try self.ret_type())
+            }
+            _ -> none
+        }
+    }
+
+    /// After `!` (or the old `->`): `!` alone, `! E`, or a type.
+    fc ret_type(mut self): RetType ! Stop {
+        if !self.at(Tok.Bang) { return RetType.Type(ty: try self.ty()) }
+        fix bang = self.bump().span
+        // `! E` (an error type on the same line) is `: void ! E`; a `{` after `!` always opens the
+        // body.
+        if !starts_type(self.raw()) { return RetType.Bang(span: bang) }
+        fix e = try self.err_type()
+        fix ok = TypeExpr(id: self.id(), kind: path_type("void", bang, []), span: bang)
+        fix span = self.sp(bang)
+        fix id = self.id()
+        RetType.Type(ty: TypeExpr(
+            id: id,
+            kind: TypeExprKind.Result(ok: own ok, err: own e),
+            span: span,
+        ))
+    }
+
+    fc param(mut self): Param ! Stop {
+        fix lo = self.peek_span()
+        fix annotations = try self.annotations()
+        loop a in annotations {
+            if is_if(a) { self.error("E0437", a.span, "`@if` cannot stand before a parameter") }
+        }
+        self.warn_annotations(annotations, "a parameter", On.Param)
+        fix mode_span = self.peek_span()
+        fix mode = match self.peek() {
+            Kw(Mut) -> {
+                self.bump()
+                Mode.Mut
+            }
+            Kw(Own) -> {
+                self.bump()
+                Mode.Own
+            }
+            Kw(Const) -> {
+                self.error(
+                    "E0904",
+                    mode_span,
+                    "`const` parameters are not supported in this version",
+                )
+                self.bump()
+                Mode.Const
+            }
+            _ -> Mode.Read
+        }
+        fix marked: Span? = if mode == Mode.Read { none } else { mode_span }
+        fix id = self.id()
+        if self.at_kw(Kw.SelfValue) {
+            fix t = self.bump()
+            if mode == Mode.Const { self.error("E0201", mode_span, "`self` cannot be `const`") }
+            return Param(
+                id: id,
+                annotations: own annotations,
+                mode: mode,
+                mode_span: marked,
+                is_self: true,
+                name: Ident(name: "self", span: t.span),
+                ty: none,
+                where_clause: none,
+                default: none,
+                span: self.sp(lo),
+            )
+        }
+        fix name = try self.ident()
+        try self.expect(Tok.Colon)
+        fix ty = try self.ty()
+        fix where_clause = try self.expr_after(Tok.Kw(k: Kw.Where))
+        fix default = try self.expr_after(Tok.Assign)
+        Param(
+            id: id,
+            annotations: own annotations,
+            mode: mode,
+            mode_span: marked,
+            is_self: false,
+            name: name,
+            ty: own ty,
+            where_clause: where_clause,
+            default: default,
+            span: self.sp(lo),
+        )
+    }
+
+    /// The expression after `t`, if `t` is next.
+    fc expr_after(mut self, t: Tok): (shared Expr)? ! Stop {
+        if !self.eat(t) { return none }
+        fix e = try self.expr()
+        some_expr(own e)
+    }
+
+    fc type_decl(mut self): TypeDecl ! Stop {
+        self.bump()
+        fix name = try self.ident()
+        fix generics = try self.generic_params()
+        if self.eat(Tok.Assign) {
+            fix ty = try self.ty()
+            fix where_clause = try self.expr_after(Tok.Kw(k: Kw.Where))
+            return TypeDecl(
+                name: name,
+                generics: own generics,
+                is_view: false,
+                impls: [],
+                body: TypeBody.Alias(ty: own ty, where_clause: where_clause),
+            )
+        }
+        var impls: [ImplRef] = []
+        if self.eat(Tok.Colon) {
+            loop {
+                fix is_unsafe = self.at_kw(Kw.Unsafe)
+                if is_unsafe { self.unsafe_kw(false) }
+                fix ty = try self.ty()
+                impls.push(ImplRef(is_unsafe: is_unsafe, ty: own ty))
+                if !self.eat(Tok.Comma) { break }
+            }
+        }
+        fix members = try self.members()
+        TypeDecl(
+            name: name,
+            generics: own generics,
+            is_view: false,
+            impls: own impls,
+            body: TypeBody.Members(members: own members),
+        )
+    }
+
+    fc members(mut self): [Member] ! Stop {
+        fix open = (try self.expect(Tok.LBrace)).span
+        self.modes.push(true)
+        fix base = self.modes.len()
+        var members: [Member] = []
+        var has_field = false
+        var has_variant = false
+        loop {
+            self.skip_separators()
+            if self.at(Tok.RBrace) || self.at(Tok.Eof) { break }
+            fix m = self.member() else {
+                self.recover(base)
+                continue
+            }
+            var is_variant = false
+            fix keep = match m {
+                Field(f) -> {
+                    if has_variant { self.mixed(f.span) }
+                    has_field = true
+                    self.if_holds(f.annotations, none)
+                }
+                Variant(v) -> {
+                    if has_field { self.mixed(v.span) }
+                    has_variant = true
+                    is_variant = true
+                    self.if_holds(v.annotations, "a variant")
+                }
+                Method(f) -> self.if_holds(f.annotations, none)
+            }
+            if keep { members.push(own m) }
+            if !(is_variant && self.at(Tok.Pipe)) { self.stmt_end(base) }
+        }
+        self.modes_to(base - 1)
+        try self.expect_close(Tok.RBrace, open)
+        members
+    }
+
+    fc mixed(mut self, at: Span) {
+        if self.diags.said("E0205") { return }
+        self.error("E0205", at, "a type holds either fields or variants, not both")
+    }
+
+    fc member(mut self): Member ! Stop {
+        fix lo = self.peek_span()
+        fix annotations = try self.annotations()
+        fix method = match self.peek() {
+            Kw(Fn) | Kw(Fc) -> true
+            Kw(Pub) | Kw(Unsafe) -> {
+                fix next = self.peek2()
+                is_fc(next) || next == Tok.Kw(k: Kw.Unsafe)
+            }
+            _ -> false
+        }
+        fix on = if method {
+            On.Method
+        } else if self.at(Tok.Pipe) {
+            On.Variant
+        } else {
+            On.Field
+        }
+        self.warn_annotations(annotations, "a member of a type", on)
+        if self.at(Tok.Pipe) {
+            self.bump()
+            fix name = try self.ident()
+            fix fields: [Field]? = if self.at(Tok.LParen) {
+                try self.variant_fields()
+            } else {
+                none
+            }
+            fix value = try self.expr_after(Tok.Assign)
+            fix id = self.id()
+            return Member.Variant(d: Variant(
+                id: id,
+                annotations: own annotations,
+                name: name,
+                fields: own fields,
+                value: value,
+                span: self.sp(lo),
+            ))
+        }
+        fix is_pub = self.eat_kw(Kw.Pub)
+        fix lang = self.cfg.lib && has(annotations, "lang")
+        match self.peek() {
+            Kw(Fn) | Kw(Fc) -> {
+                fix f = try self.fn_decl(own annotations, is_pub, FnQual.Plain, !lang)
+                Member.Method(d: shared own f)
+            }
+            Kw(Const) if is_fc(self.peek2()) -> {
+                fix at = self.peek_span()
+                self.error("E0904", at, "`const fc` is not supported in this version")
+                fail Stop()
+            }
+            Kw(Unsafe) if is_fc(self.peek2()) -> {
+                self.unsafe_kw(false)
+                fix f = try self.fn_decl(own annotations, is_pub, FnQual.Unsafe, !lang)
+                Member.Method(d: shared own f)
+            }
+            Ident(_) -> Member.Field(d: try self.field(own annotations, is_pub, lo))
+            Kw(k) if (k == Kw.Mut || k == Kw.Own) && is_ident(self.peek2()) -> {
+                self.bump()
+                var f = try self.field(own annotations, is_pub, lo)
+                f.mode = if k == Kw.Mut { Mode.Mut } else { Mode.Own }
+                Member.Field(d: own f)
+            }
+            _ -> {
+                self.unexpected("a field, a variant `| Name` or `fc`")
+                fail Stop()
+            }
+        }
+    }
+
+    /// `(name: T, ...)` after the name of a variant.
+    fc variant_fields(mut self): [Field] ! Stop {
+        fix open = self.bump().span
+        self.modes.push(false)
+        var fields: [Field] = []
+        loop !self.at(Tok.RParen) {
+            fix lo = self.peek_span()
+            fix anns = try self.annotations()
+            self.warn_annotations(anns, "a field", On.Field)
+            self.if_holds(anns, "a field of a variant")
+            fix is_pub = self.eat_kw(Kw.Pub)
+            fields.push(try self.field(own anns, is_pub, lo))
+            if !self.eat(Tok.Comma) { break }
+        }
+        self.modes.pop()
+        try self.expect_close(Tok.RParen, open)
+        fields
+    }
+
+    fc field(mut self, own annotations: [Annotation], is_pub: bool, lo: Span): Field ! Stop {
+        fix name = try self.ident()
+        try self.expect(Tok.Colon)
+        fix ty = try self.ty()
+        fix where_clause = try self.expr_after(Tok.Kw(k: Kw.Where))
+        fix default = try self.expr_after(Tok.Assign)
+        fix id = self.id()
+        Field(
+            id: id,
+            annotations: own annotations,
+            is_pub: is_pub,
+            mode: Mode.Read,
+            name: name,
+            ty: own ty,
+            where_clause: where_clause,
+            default: default,
+            span: self.sp(lo),
+        )
+    }
+
+    fc interface_decl(mut self): InterfaceDecl ! Stop {
+        self.bump()
+        fix name = try self.ident()
+        fix generics = try self.generic_params()
+        var supers: [TypeExpr] = []
+        if self.eat(Tok.Colon) {
+            loop {
+                supers.push(try self.ty())
+                if !self.eat(Tok.Comma) { break }
+            }
+        }
+        fix open = (try self.expect(Tok.LBrace)).span
+        self.modes.push(true)
+        fix base = self.modes.len()
+        var methods: [shared FnDecl] = []
+        loop {
+            self.skip_separators()
+            if self.at(Tok.RBrace) || self.at(Tok.Eof) { break }
+            fix f = self.interface_method() else {
+                self.recover(base)
+                continue
+            }
+            if self.if_holds(f.annotations, none) { methods.push(shared own f) }
+            self.stmt_end(base)
+        }
+        self.modes_to(base - 1)
+        try self.expect_close(Tok.RBrace, open)
+        InterfaceDecl(
+            is_unsafe: false,
+            name: name,
+            generics: own generics,
+            supers: own supers,
+            methods: own methods,
+        )
+    }
+
+    fc interface_method(mut self): FnDecl ! Stop {
+        fix anns = try self.annotations()
+        self.warn_annotations(anns, "a method of an interface", On.IfaceMethod)
+        var qual = FnQual.Plain
+        if self.at_kw(Kw.Unsafe) && is_fc(self.peek2()) {
+            self.unsafe_kw(false)
+            qual = FnQual.Unsafe
+        }
+        if !is_fc(self.peek()) {
+            self.unexpected("`fc`")
+            fail Stop()
+        }
+        self.fn_decl(own anns, false, qual, false)
+    }
+
+    // ------------------------------------------------------------ types
+
+    fc ty(mut self): TypeExpr ! Stop {
+        try self.enter()
+        fix r = self.ty_inner()
+        self.leave()
+        r
+    }
+
+    fc ty_inner(mut self): TypeExpr ! Stop {
+        fix lo = self.peek_span()
+        fix ok = try self.opt_type()
+        if !self.at(Tok.Bang) { return ok }
+        self.bump()
+        fix e: TypeExpr? = if starts_type(self.raw()) { try self.err_type() } else { none }
+        fix id = self.id()
+        TypeExpr(id: id, kind: TypeExprKind.Result(ok: own ok, err: own e), span: self.sp(lo))
+    }
+
+    /// The type after `*`, `shared` or `weak`, one level deeper (`limits.NESTING`).
+    fc inner_base(mut self): TypeExpr ! Stop {
+        try self.enter()
+        fix r = self.base_type()
+        self.leave()
+        r
+    }
+
+    /// The error type after the `!` of `T ! E` or of a signature, one level deeper, because
+    /// `fc() ! fc() ! ...` could otherwise nest without limit.
+    fc err_type(mut self): TypeExpr ! Stop {
+        try self.enter()
+        fix r = self.opt_type()
+        self.leave()
+        r
+    }
+
+    fc opt_type(mut self): TypeExpr ! Stop {
+        fix lo = self.peek_span()
+        fix base = try self.base_type()
+        if !self.at(Tok.Question) { return base }
+        self.bump()
+        loop self.at(Tok.Question) {
+            fix s = self.bump().span
+            self.error("E0211", s, "an optional type cannot be optional again")
+        }
+        fix id = self.id()
+        TypeExpr(id: id, kind: TypeExprKind.Optional(ty: own base), span: self.sp(lo))
+    }
+
+    fc base_type(mut self): TypeExpr ! Stop {
+        fix lo = self.peek_span()
+        fix kind = match self.peek() {
+            Ident(_) -> {
+                var segs = [try self.ident()]
+                loop self.at(Tok.Dot) && is_ident(self.peek2()) {
+                    self.bump()
+                    segs.push(try self.ident())
+                }
+                var args: [TypeArg] = []
+                if self.at(Tok.Lt) {
+                    self.bump()
+                    args = try self.type_args()
+                    try self.expect_gt()
+                }
+                TypeExprKind.Path(segs: own segs, args: own args)
+            }
+            LParen -> {
+                fix open = self.bump().span
+                self.modes.push(false)
+                var elems: [TypeExpr] = []
+                var comma = false
+                loop !self.at(Tok.RParen) {
+                    elems.push(try self.ty())
+                    if !self.eat(Tok.Comma) { break }
+                    comma = true
+                }
+                self.modes.pop()
+                try self.expect_close(Tok.RParen, open)
+                // `(T)` groups: it is `T` itself, with its own node, id and span, so `(fc(int))!`
+                // is what used to be `fn(int)!`.
+                if elems.len() == 1 && !comma { return elems.remove(0) }
+                if elems.len() < 2 {
+                    fix at = self.sp(lo)
+                    self.error("E0201", at, "a tuple type needs at least two element types")
+                }
+                TypeExprKind.Tuple(elems: own elems)
+            }
+            LBracket -> {
+                fix open = self.bump().span
+                self.modes.push(false)
+                fix elem = try self.ty()
+                if !self.at(Tok.Semi) {
+                    // `[T]` is `List<T>`; `[T; N]` is an array.
+                    self.modes.pop()
+                    try self.expect_close(Tok.RBracket, open)
+                    path_type("List", self.sp(lo), [TypeArg.Type(mode: Mode.Read, ty: own elem)])
+                } else {
+                    try self.expect(Tok.Semi)
+                    fix len = try self.expr()
+                    self.modes.pop()
+                    try self.expect_close(Tok.RBracket, open)
+                    TypeExprKind.Array(elem: own elem, len: shared own len)
+                }
+            }
+            LBrace -> {
+                // `{K: V}` is `Map<K, V>`, only where a type is expected.
+                fix sig = self.sig_map
+                self.sig_map = false
+                fix open = self.bump().span
+                self.modes.push(false)
+                if sig && !(starts_type(self.peek()) || self.at(Tok.LBrace)) {
+                    self.no_type_after_colon(open)
+                    fail Stop()
+                }
+                fix key = try self.ty()
+                if !self.at(Tok.Colon) {
+                    if sig && !is_fn_with_ret(key) {
+                        self.no_type_after_colon(open)
+                    } else {
+                        self.map_key_end(key)
+                    }
+                    fail Stop()
+                }
+                self.bump()
+                fix value = try self.ty()
+                self.modes.pop()
+                try self.expect_close(Tok.RBrace, open)
+                fix args = [
+                    TypeArg.Type(mode: Mode.Read, ty: own key),
+                    TypeArg.Type(mode: Mode.Read, ty: own value),
+                ]
+                path_type("Map", self.sp(lo), own args)
+            }
+            Star -> {
+                self.bump()
+                TypeExprKind.Pointer(ty: try self.inner_base())
+            }
+            Kw(Shared) -> {
+                self.bump()
+                TypeExprKind.Shared(ty: try self.inner_base())
+            }
+            Kw(Weak) -> {
+                self.bump()
+                TypeExprKind.Weak(ty: try self.inner_base())
+            }
+            Kw(Extern) | Kw(Fn) | Kw(Fc) -> {
+                fix is_extern = self.eat_kw(Kw.Extern)
+                try self.expect_fc()
+                fix open = (try self.expect(Tok.LParen)).span
+                self.modes.push(false)
+                var params: [(Mode, TypeExpr)] = []
+                loop !self.at(Tok.RParen) {
+                    fix mode = self.pass_mode()
+                    params.push((mode, try self.ty()))
+                    if !self.eat(Tok.Comma) { break }
+                }
+                self.modes.pop()
+                try self.expect_close(Tok.RParen, open)
+                fix ret = try self.sig_ret()
+                TypeExprKind.Fn(is_extern: is_extern, params: own params, ret: own ret)
+            }
+            _ -> {
+                self.unexpected("a type")
+                fail Stop()
+            }
+        }
+        fix id = self.id()
+        TypeExpr(id: id, kind: own kind, span: self.sp(lo))
+    }
+
+    /// `mut`, `own` or nothing before a parameter.
+    fc pass_mode(mut self): Mode {
+        if self.eat_kw(Kw.Mut) {
+            Mode.Mut
+        } else if self.eat_kw(Kw.Own) {
+            Mode.Own
+        } else {
+            Mode.Read
+        }
+    }
+
+    /// After the `:` of a signature, a `{` that doesn't start a map type, because no type follows
+    /// or there is no `:` after the key. It is the body, and the type is missing. Any other broken
+    /// map type has its own error.
+    fc no_type_after_colon(mut self, open: Span) {
+        self.last_err_idx = self.idx()
+        self.diags.error_help(
+            "E0201",
+            open,
+            "expected a type after the `:` of a signature, found `\{`",
+            "write the type it gives back (`: int`, `: \{str: int}`); for no value, leave out the `:`",
+        )
+    }
+
+    /// `{K: V}` whose key isn't followed by `:`. A function type takes the `: T` after it as its
+    /// return type, so a map with such a key has to use the long form.
+    fc map_key_end(mut self, key: TypeExpr) {
+        if !is_fn_with_ret(key) {
+            self.unexpected("`:`")
+            return
+        }
+        fix i = self.idx()
+        if self.last_err_idx == i { return }
+        self.last_err_idx = i
+        fix t = self.toks[i]
+        self.diags.error_help(
+            "E0201",
+            t.span,
+            "expected `:` after the key type, found {t.tok.describe()}",
+            "a function type takes the `: T` after it as what it gives back; write a map with a function key in the long form: `Map<fc(int), str>`",
+        )
+    }
+
+    /// The list inside `<...>`, without the brackets. `<` pushes no newline mode, so a `->` in it
+    /// would appear to be at the depth of a cast in a guard. It doesn't belong to the arm, and
+    /// E0219 has its usual help text.
+    fc type_args(mut self): [TypeArg] ! Stop {
+        fix outer = self.guard_cast
+        self.guard_cast = -1
+        fix r = self.type_args_list()
+        self.guard_cast = outer
+        r
+    }
+
+    fc type_args_list(mut self): [TypeArg] ! Stop {
+        var out: [TypeArg] = []
+        loop {
+            fix mode = self.pass_mode()
+            // `N + 1` (spec §24.2): operators that bind less tightly than `+` don't start with `>`.
+            fix sum = is_ident(self.peek()) && match self.peek2() {
+                Plus | Minus | Star -> true
+                _ -> false
+            }
+            // A value has no passing mode, and a type is expected in a type argument, so `{K: V}`
+            // is a type there.
+            fix is_type = starts_type(self.peek()) || self.at(Tok.LBrace)
+            if mode != Mode.Read || (is_type && !sum) {
+                out.push(TypeArg.Type(mode: mode, ty: try self.ty()))
+            } else {
+                fix e = try self.expr_bp(10)
+                out.push(TypeArg.Expr(expr: shared own e))
+            }
+            if !self.eat(Tok.Comma) { break }
+        }
+        out
+    }
+
+    // ------------------------------------------------------------ blocks and statements
+
+    fc block(mut self): Block ! Stop {
+        try self.enter()
+        fix r = self.block_inner()
+        self.leave()
+        r
+    }
+
+    fc block_inner(mut self): Block ! Stop {
+        fix open = (try self.expect(Tok.LBrace)).span
+        self.modes.push(true)
+        fix saved_ns = self.no_struct
+        self.no_struct = false
+        fix base = self.modes.len()
+        var stmts: [shared Stmt] = []
+        loop {
+            self.skip_separators()
+            if self.at(Tok.RBrace) || self.at(Tok.Eof) { break }
+            fix lo = self.peek_span()
+            fix s = self.stmt() else {
+                self.recover(base)
+                fix id = self.id()
+                stmts.push(shared Stmt(id: id, kind: StmtKind.Error, span: self.sp(lo)))
+                continue
+            }
+            stmts.push(shared own s)
+            self.stmt_end(base)
+        }
+        self.modes_to(base - 1)
+        self.no_struct = saved_ns
+        try self.expect_close(Tok.RBrace, open)
+        fix id = self.id()
+        Block(id: id, stmts: own stmts, span: self.sp(open))
+    }
+
+    fc block_expr(mut self): Expr ! Stop {
+        fix b = try self.block()
+        fix id = self.id()
+        fix span = b.span
+        Expr(id: id, kind: ExprKind.Block(block: shared own b), span: span)
+    }
+
+    fc stmt(mut self): Stmt ! Stop {
+        self.jump_ok = self.idx()
+        fix lo = self.peek_span()
+        fix t = self.peek()
+        // Only keywords and names look at the token after them; `peek2` must not be used at a
+        // closing bracket.
+        fix t2 = match t {
+            Kw(_) | Ident(_) -> self.peek2()
+            _ -> Tok.Eof
+        }
+        fix kind = match t {
+            Kw(Let) | Kw(Fix) | Kw(Var) -> try self.let_stmt()
+            Kw(Const) -> match t2 {
+                Kw(Fn) | Kw(Fc) -> {
+                    self.error("E0904", lo, "`const fc` is not supported in this version")
+                    fail Stop()
+                }
+                Kw(Loop) -> {
+                    self.error("E0904", lo, "`const loop` is not supported in this version")
+                    fail Stop()
+                }
+                Ident(s) if s == "assert" -> {
+                    self.error("E0904", lo, "`const assert` is not supported in this version")
+                    fail Stop()
+                }
+                Kw(If) -> StmtKind.Expr(expr: shared own try self.expr())
+                _ -> StmtKind.Const(d: shared own try self.const_decl())
+            }
+            Kw(Defer) -> {
+                self.bump()
+                fix e = if self.at(Tok.LBrace) { try self.block_expr() } else { try self.expr() }
+                StmtKind.Defer(expr: shared own e)
+            }
+            Kw(Loop) -> try self.loop_stmt(none)
+            Ident(_) if t2 == Tok.Colon && self.label_follows() -> {
+                fix label = try self.ident()
+                self.bump()
+                try self.loop_stmt(label)
+            }
+            LBrace -> StmtKind.Expr(expr: shared own try self.block_expr())
+            Kw(Yield) -> {
+                self.bump()
+                match self.peek() {
+                    Newline | RBrace | Semi | Eof -> StmtKind.Yield(value: none)
+                    _ -> StmtKind.Yield(value: try self.value())
+                }
+            }
+            Kw(k) if k.is_future() -> {
+                self.future_kw(k)
+                fail Stop()
+            }
+            _ -> try self.expr_stmt(lo)
+        }
+        fix id = self.id()
+        Stmt(id: id, kind: own kind, span: self.sp(lo))
+    }
+
+    /// An expression, or an assignment to one.
+    fc expr_stmt(mut self, lo: Span): StmtKind ! Stop {
+        fix e = try self.expr()
+        fix op = assign_op(self.peek()) else { return StmtKind.Expr(expr: shared own e) }
+        self.bump()
+        fix is_place = match e.kind {
+            Name(_) | SelfValue | Field(..) | Index(..) | DotIndex(..) | Error -> true
+            _ -> false
+        }
+        if !is_place {
+            self.error("E0207", e.span, "only a variable, a field or an element can be assigned")
+        }
+        fix value = try self.value()
+        if value.mode == UseMode.Mut {
+            self.error("E0212", value.mode_span else lo, "`mut` is not allowed in an assignment")
+        }
+        StmtKind.Assign(op: op, place: shared own e, value: own value)
+    }
+
+    /// At `IDENT :` — is the next real token `loop`?
+    fc label_follows(self): bool {
+        var i = self.idx() + 2
+        loop i < self.toks.len() && self.toks[i].tok == Tok.Newline { i += 1 }
+        i < self.toks.len() && self.toks[i].tok == Tok.Kw(k: Kw.Loop)
+    }
+
+    fc let_stmt(mut self): StmtKind ! Stop {
+        fix is_var = self.bump().tok == Tok.Kw(k: Kw.Var)
+        fix pat = try self.pattern()
+        fix ty: TypeExpr? = if self.eat(Tok.Colon) { try self.ty() } else { none }
+        try self.expect(Tok.Assign)
+        fix value = try self.value()
+        if value.mode == UseMode.Mut && is_var {
+            fix name = match pat.kind {
+                Name(n) -> n.name
+                _ -> "b"
+            }
+            self.diags.error_help(
+                "E0212",
+                value.mode_span else pat.span,
+                "`mut` is not allowed after `var`",
+                "write `fix {name} = mut ...`; a borrow cannot be assigned again",
+            )
+        }
+        StmtKind.Let(is_var: is_var, pat: own pat, ty: own ty, value: own value)
+    }
+
+    fc loop_stmt(mut self, label: Ident?): StmtKind ! Stop {
+        self.bump()
+        fix kind = if self.at(Tok.LBrace) { LoopKind.Infinite } else { try self.loop_head() }
+        fix body = try self.block()
+        StmtKind.Loop(label: label, kind: own kind, body: shared own body)
+    }
+
+    /// `x in e`, `(a, b) in e` or a condition.
+    fc loop_head(mut self): LoopKind ! Stop {
+        var cp = self.checkpoint()
+        fix (binding, tuple) = self.loop_binding() else {
+            self.restore(mut cp)
+            fix cond = try self.cond_expr()
+            return LoopKind.While(cond: shared own cond)
+        }
+        self.bump()
+        var mode = UseMode.Plain
+        if self.eat_kw(Kw.Mut) {
+            mode = UseMode.Mut
+        } else if self.at_kw(Kw.Own) && !is_fc(self.peek2()) {
+            self.bump()
+            mode = UseMode.Own
+        }
+        fix iter = try self.cond_expr()
+        LoopKind.For(binding: own binding, tuple: tuple, mode: mode, iter: shared own iter)
+    }
+
+    /// The names before an `in`.
+    fc loop_binding(mut self): ([BindName], bool)? {
+        fix found = self.try_binding() else return none
+        if self.at_kw(Kw.In) { found } else { none }
+    }
+
+    /// `IDENT` or `( IDENT { , IDENT } )`, without reporting errors.
+    fc try_binding(mut self): ([BindName], bool)? {
+        match self.peek() {
+            Ident(name) -> {
+                fix t = self.bump()
+                fix id = self.id()
+                ([BindName(id: id, name: Ident(name: name, span: t.span))], false)
+            }
+            LParen -> {
+                self.bump()
+                self.modes.push(false)
+                var names: [BindName] = []
+                loop {
+                    fix name = match self.peek() {
+                        Ident(n) -> n
+                        _ -> return none
+                    }
+                    fix t = self.bump()
+                    fix id = self.id()
+                    names.push(BindName(id: id, name: Ident(name: name, span: t.span)))
+                    if !self.eat(Tok.Comma) { break }
+                }
+                self.skip_newlines()
+                self.modes.pop()
+                if !self.eat(Tok.RParen) { return none }
+                (own names, true)
+            }
+            _ -> none
+        }
+    }
+
+    // ------------------------------------------------------------ expressions
+
+    fc expr(mut self): Expr ! Stop { self.expr_bp(1) }
+
+    /// An expression where `{` ends it (condition of `if`, `loop`, `match`).
+    fc cond_expr(mut self): Expr ! Stop {
+        fix saved = self.no_struct
+        self.no_struct = true
+        // A condition pushes no newline mode, so a cast in it is not at the top level of an
+        // enclosing guard.
+        fix guard = self.guard_top
+        self.guard_top = -1
+        fix r = self.expr()
+        self.guard_top = guard
+        self.no_struct = saved
+        r
+    }
+
+    fc value(mut self): Value ! Stop {
+        fix lo = self.peek_span()
+        fix (mode, e) = try self.bare_value()
+        value_of(mode, lo, own e)
+    }
+
+    /// The parts of a `Value`: `paren` modifies the expression before it is `shared`.
+    fc bare_value(mut self): (UseMode, Expr) ! Stop {
+        var mode = UseMode.Plain
+        if self.at_kw(Kw.Mut) {
+            self.bump()
+            mode = UseMode.Mut
+        } else if self.at_kw(Kw.Own) && !is_fc(self.peek2()) {
+            self.bump()
+            mode = UseMode.Own
+        }
+        fix e = try self.expr()
+        (mode, own e)
+    }
+
+    /// A value where `mut` is not allowed (list, tuple, map, index).
+    fc plain_value(mut self): Value ! Stop {
+        fix v = try self.value()
+        self.no_mut(v)
+        v
+    }
+
+    fc no_mut(mut self, v: Value) {
+        if v.mode == UseMode.Mut { self.error("E0212", v.mode_span else v.expr.span, MUT_ONLY) }
+    }
+
+    fc mk(mut self, own kind: ExprKind, lo: Span): Expr {
+        fix id = self.id()
+        Expr(id: id, kind: own kind, span: self.sp(lo))
+    }
+
+    fc expr_bp(mut self, min: int): Expr ! Stop {
+        try self.enter()
+        fix tall = self.tall
+        self.tall = 0
+        fix r = self.expr_bp_inner(min)
+        self.tall = tall.max(self.tall + 1)
+        self.leave()
+        r
+    }
+
+    /// The expression being read gets wrapped in another one: `a + b` becomes part of
+    /// `a + b + c`.
+    fc grows(mut self, at: Span) ! Stop {
+        self.tall += 1
+        if self.tall > limits.CHAIN { fail self.too_long(at) }
+    }
+
+    /// One more `else if`, which adds a level to the tree and a recursive call. `const_at` is the
+    /// position of the `const` in a `const if`.
+    fc else_if(mut self, const_at: Span?): Expr ! Stop {
+        fix at = self.peek_span()
+        if self.elses >= limits.CHAIN { fail self.too_long(at) }
+        self.elses += 1
+        fix e = self.next_if(const_at) else {
+            self.elses -= 1
+            fail err
+        }
+        self.elses -= 1
+        try self.grows(at)
+        e
+    }
+
+    fc next_if(mut self, const_at: Span?): Expr ! Stop {
+        if const_at != none { self.const_if_expr(const_at) } else { self.if_expr() }
+    }
+
+    fc too_long(mut self, at: Span): Stop {
+        if self.last_err_idx != EVERYWHERE {
+            self.last_err_idx = EVERYWHERE
+            self.diags.error_help(
+                "E0210",
+                at,
+                "this expression goes on for more than {limits.CHAIN} operators, calls or fields",
+                "give a part of it a name with `fix`, or use a list and a loop",
+            )
+        }
+        Stop()
+    }
+
+    fc expr_bp_inner(mut self, min: int): Expr ! Stop {
+        fix lo = self.peek_span()
+        // The level of the last operator if it cannot be chained, or -1.
+        var last_nonassoc = -1
+        // A range without a start: `..b`, `..=b`, `..` (spec §4; the checker only allows it inside
+        // index brackets).
+        var lhs = if min <= 5 && is_range(self.peek()) {
+            fix inclusive = self.bump().tok == Tok.DotDotEq
+            fix hi = try self.range_end(inclusive, 6)
+            last_nonassoc = 5
+            self.mk(ExprKind.Range(lo: none, hi: hi, inclusive: inclusive), lo)
+        } else {
+            try self.unary()
+        }
+        loop {
+            fix (kind, lvl) = binop_info(self.peek()) else { break }
+            if lvl < min { break }
+            fix op_tok = self.bump()
+            try self.grows(op_tok.span)
+            if lvl == last_nonassoc {
+                self.error("E0203", op_tok.span, "comparison and range operators cannot be chained")
+            }
+            match op_tok.tok {
+                Gt | Shr -> self.skip_newlines()
+                _ -> {}
+            }
+            match kind {
+                Bin(op) -> {
+                    fix rhs = try self.expr_bp(lvl + 1)
+                    lhs = self.mk(
+                        ExprKind.Binary(op: op, lhs: shared own lhs, rhs: shared own rhs),
+                        lo,
+                    )
+                }
+                Range(inclusive) -> {
+                    fix hi = try self.range_end(inclusive, lvl + 1)
+                    lhs = self.mk(
+                        ExprKind.Range(lo: shared own lhs, hi: hi, inclusive: inclusive),
+                        lo,
+                    )
+                }
+                Else -> {
+                    self.jump_ok = self.idx()
+                    fix rhs = if self.at(Tok.LBrace) {
+                        try self.block_expr()
+                    } else {
+                        try self.expr_bp(lvl + 1)
+                    }
+                    lhs = self.mk(ExprKind.Else(lhs: shared own lhs, rhs: shared own rhs), lo)
+                }
+            }
+            last_nonassoc = if lvl == 3 || lvl == 5 { lvl } else { -1 }
+        }
+        lhs
+    }
+
+    /// The end of a range. `a..` may omit it, but only before `]` (spec §4).
+    fc range_end(mut self, inclusive: bool, min: int): (shared Expr)? ! Stop {
+        if !inclusive && self.at(Tok.RBracket) { return none }
+        fix e = try self.expr_bp(min)
+        some_expr(own e)
+    }
+
+    fc unary(mut self): Expr ! Stop {
+        try self.enter()
+        fix r = self.unary_inner()
+        self.leave()
+        r
+    }
+
+    fc unary_inner(mut self): Expr ! Stop {
+        fix lo = self.peek_span()
+        fix op = match self.peek() {
+            Minus -> UnOp.Neg
+            Bang -> UnOp.Not
+            Tilde -> UnOp.BitNot
+            Kw(Try) -> {
+                self.bump()
+                fix e = try self.unary()
+                return self.mk(ExprKind.Try(expr: shared own e), lo)
+            }
+            Kw(Shared) -> {
+                self.bump()
+                // `shared own n` (spec §20.2); `own fc` starts a closure.
+                var own_span: Span? = none
+                if self.at_kw(Kw.Own) && !is_fc(self.peek2()) {
+                    own_span = self.peek_span()
+                    self.bump()
+                }
+                fix e = try self.unary()
+                return self.mk(ExprKind.Shared(own_span: own_span, expr: shared own e), lo)
+            }
+            _ -> return self.postfix()
+        }
+        self.bump()
+        fix e = try self.unary()
+        self.mk(ExprKind.Unary(op: op, expr: shared own e), lo)
+    }
+
+    fc postfix(mut self): Expr ! Stop {
+        fix lo = self.peek_span()
+        var e = try self.primary()
+        loop {
+            fix t = self.peek()
+            match t {
+                LParen | LBracket | Dot | QDot | Lt | Kw(As) -> {
+                    fix at = self.peek_span()
+                    try self.grows(at)
+                }
+                _ -> {}
+            }
+            match t {
+                LParen -> {
+                    fix args = try self.call_args()
+                    e = self.mk(ExprKind.Call(callee: shared own e, args: own args), lo)
+                }
+                LBracket -> {
+                    fix open = self.bump().span
+                    self.modes.push(false)
+                    fix saved = self.no_struct
+                    self.no_struct = false
+                    fix index = try self.plain_value()
+                    self.modes.pop()
+                    self.no_struct = saved
+                    try self.expect_close(Tok.RBracket, open)
+                    e = self.mk(ExprKind.Index(base: shared own e, index: own index), lo)
+                }
+                Dot -> {
+                    self.bump()
+                    match self.peek() {
+                        Ident(name) -> {
+                            fix at = self.bump().span
+                            e = self.member_of(own e, name, at, lo)
+                        }
+                        // A keyword can name a member after `.` (`test.fail`).
+                        Kw(k) -> {
+                            fix at = self.bump().span
+                            e = self.member_of(own e, k.as_str(), at, lo)
+                        }
+                        Int(_) -> {
+                            fix at = self.bump().span
+                            fix text = self.src.slice(at.lo, at.hi)
+                            if !all_digits(text) {
+                                self.error("E0201", at, "a tuple field is a plain number")
+                            }
+                            e = self.member_of(own e, text, at, lo)
+                        }
+                        LBracket -> {
+                            fix open = self.bump().span
+                            self.modes.push(false)
+                            fix first = try self.expr()
+                            var args: [shared Expr] = [shared own first]
+                            if self.eat(Tok.Comma) {
+                                fix second = try self.expr()
+                                args.push(shared own second)
+                            }
+                            self.modes.pop()
+                            try self.expect_close(Tok.RBracket, open)
+                            fix at = self.sp(open)
+                            self.error("E0908", at, "`x.[a, b]` is not supported in this version")
+                            e = self.mk(ExprKind.DotIndex(base: shared own e, args: own args), lo)
+                        }
+                        _ -> {
+                            self.unexpected("a field or method name")
+                            fail Stop()
+                        }
+                    }
+                }
+                QDot -> {
+                    self.bump()
+                    fix name = try self.ident()
+                    e = self.mk(ExprKind.SafeField(base: shared own e, name: name), lo)
+                }
+                Kw(As) -> {
+                    self.bump()
+                    fix depth = self.modes.len()
+                    fix outer = self.guard_cast
+                    self.guard_cast = if self.guard_top == depth { depth } else { -1 }
+                    fix ty = self.ty() else {
+                        self.guard_cast = outer
+                        fail err
+                    }
+                    self.guard_cast = outer
+                    e = self.mk(ExprKind.As(expr: shared own e, ty: own ty), lo)
+                }
+                Lt -> {
+                    fix named = match e.kind {
+                        Name(_) | Field(..) | SafeField(..) -> true
+                        _ -> false
+                    }
+                    if !named { break }
+                    fix args = self.try_generic_args() else { break }
+                    e = self.mk(ExprKind.Generic(base: shared own e, args: own args), lo)
+                }
+                _ -> break
+            }
+        }
+        e
+    }
+
+    fc member_of(mut self, own base: Expr, name: str, at: Span, lo: Span): Expr {
+        fix id = Ident(name: name, span: at)
+        self.mk(ExprKind.Field(base: shared own base, name: id), lo)
+    }
+
+    /// `name<...>` followed by `(` or `.` (spec §4, "Generic calls").
+    fc try_generic_args(mut self): [TypeArg]? {
+        if self.again > limits.READ_AGAIN {
+            // The rest of the file is not parsed.
+            if self.last_err_idx != EVERYWHERE {
+                fix at = self.peek_span()
+                self.diags.error_help(
+                    "E0439",
+                    at,
+                    "it is too much work to tell the `<` of a type argument from a comparison here",
+                    "name the parts of the comparisons that are in each other with `fix`",
+                )
+            }
+            self.last_err_idx = EVERYWHERE
+            self.eof_reported = true
+            self.pos = self.toks.len() - 1
+            return none
+        }
+        var cp = self.checkpoint()
+        self.bump()
+        fix args = self.closed_type_args() else {
+            self.restore(mut cp)
+            return none
+        }
+        args
+    }
+
+    /// `T, ...>` followed by a `(` or `.`.
+    fc closed_type_args(mut self): [TypeArg] ! Stop {
+        fix args = try self.type_args()
+        try self.expect_gt()
+        match self.peek() {
+            LParen | Dot -> {}
+            _ -> fail Stop()
+        }
+        args
+    }
+
+    fc call_args(mut self): [Arg] ! Stop {
+        fix open = (try self.expect(Tok.LParen)).span
+        self.modes.push(false)
+        fix saved = self.no_struct
+        self.no_struct = false
+        var args: [Arg] = []
+        var seen_named = false
+        loop !self.at(Tok.RParen) {
+            fix lo = self.peek_span()
+            fix name = try self.name_before(Tok.Colon)
+            fix value = try self.value()
+            fix span = self.sp(lo)
+            if name != none {
+                seen_named = true
+            } else if seen_named {
+                self.error("E0204", span, "positional arguments must come before named arguments")
+            }
+            args.push(Arg(name: name, value: own value, span: span))
+            if !self.eat(Tok.Comma) { break }
+        }
+        self.modes.pop()
+        self.no_struct = saved
+        try self.expect_close(Tok.RParen, open)
+        args
+    }
+
+    /// `name t`, if that comes next.
+    fc name_before(mut self, t: Tok): Ident? ! Stop {
+        if !is_ident(self.peek()) || self.peek2() != t { return none }
+        fix n = try self.ident()
+        self.bump()
+        fix found: Ident? = n
+        found
+    }
+
+    fc primary(mut self): Expr ! Stop {
+        fix lo = self.peek_span()
+        fix t = self.peek()
+        fix kind = match t {
+            Int(v) -> {
+                self.bump()
+                ExprKind.Int(v: v)
+            }
+            Float(v) -> {
+                self.bump()
+                ExprKind.Float(v: v)
+            }
+            Duration(v) -> {
+                self.bump()
+                ExprKind.Duration(v: v)
+            }
+            Size(v) -> {
+                self.bump()
+                ExprKind.Size(v: v)
+            }
+            Char(c) -> {
+                self.bump()
+                ExprKind.Char(c: c)
+            }
+            Str(pieces) -> {
+                self.bump()
+                ExprKind.Str(parts: self.str_parts(pieces))
+            }
+            CStr(s) -> {
+                self.bump()
+                ExprKind.CStr(text: s)
+            }
+            Kw(True) -> {
+                self.bump()
+                ExprKind.Bool(b: true)
+            }
+            Kw(False) -> {
+                self.bump()
+                ExprKind.Bool(b: false)
+            }
+            Kw(None) -> {
+                self.bump()
+                ExprKind.None
+            }
+            Kw(SelfValue) -> {
+                self.bump()
+                ExprKind.SelfValue
+            }
+            Ident(s) if (s == "group" || s == "select") && !self.no_struct &&
+                self.peek2() == Tok.LBrace -> {
+                self.error("E0902", lo, "`{s}` is not supported in this version")
+                fail Stop()
+            }
+            Ident(name) -> {
+                fix at = self.bump().span
+                ExprKind.Name(id: Ident(name: name, span: at))
+            }
+            LParen -> return self.paren()
+            LBracket -> return self.list()
+            LBrace -> {
+                if self.no_struct {
+                    self.unexpected("an expression")
+                    fail Stop()
+                }
+                return self.map_lit()
+            }
+            Kw(If) -> return self.if_expr()
+            Kw(Unsafe) -> {
+                self.unsafe_kw(true)
+                ExprKind.Unsafe(block: shared own try self.block())
+            }
+            Kw(With) -> return self.with_expr()
+            Kw(Match) -> return self.match_expr()
+            Kw(Fn) | Kw(Fc) -> return self.closure()
+            Kw(Own) if is_fc(self.peek2()) -> return self.closure()
+            Kw(Return) | Kw(Fail) | Kw(Break) | Kw(Continue) -> return self.jump()
+            Kw(Const) if self.peek2() == Tok.Kw(k: Kw.If) -> {
+                self.bump()
+                return self.const_if_expr(lo)
+            }
+            Kw(Mut) | Kw(Own) -> {
+                self.error(
+                    "E0212",
+                    lo,
+                    "`mut`/`own` marks an argument or a `fix` value, not an operand",
+                )
+                fail Stop()
+            }
+            Kw(k) if k.is_future() -> {
+                self.future_kw(k)
+                fail Stop()
+            }
+            _ -> {
+                self.unexpected("an expression")
+                fail Stop()
+            }
+        }
+        self.mk(own kind, lo)
+    }
+
+    fc str_parts(mut self, pieces: shared [StrPiece]): [StrPart] {
+        var out: [StrPart] = []
+        loop i in 0..pieces.len() {
+            match pieces[i] {
+                Text(s) -> out.push(StrPart.Text(text: s))
+                Interp(tokens, none, span) -> {
+                    fix e = self.interpolated(tokens, span)
+                    out.push(StrPart.Interp(expr: shared own e, format: none, span: span))
+                }
+                Interp(tokens, format, span) -> {
+                    fix e = self.interpolated(tokens, span)
+                    out.push(StrPart.Interp(expr: shared own e, format: format, span: span))
+                }
+            }
+        }
+        out
+    }
+
+    /// The expression of an interpolation, read by a separate parser that borrows the
+    /// diagnostics.
+    fc interpolated(mut self, tokens: shared [Token], span: Span): Expr {
+        var toks: [Token] = []
+        loop i in 0..tokens.len() { toks.push(tokens[i]) }
+        var sub = new_parser(own toks, self.src, self.file, false)
+        mem.swap(mut sub.diags, mut self.diags)
+        sub.next_id = self.next_id
+        sub.depth = self.depth
+        sub.again = self.again
+        sub.elses = self.elses
+        sub.cfg = self.cfg
+        sub.keep_all = self.keep_all
+        fix e = sub.whole_expr() else Expr(id: sub.id(), kind: ExprKind.Error, span: span)
+        self.again = sub.again
+        self.tall = self.tall.max(sub.tall)
+        self.next_id = sub.next_id
+        mem.swap(mut sub.diags, mut self.diags)
+        e
+    }
+
+    /// A single expression with nothing after it.
+    fc whole_expr(mut self): Expr ! Stop {
+        fix e = try self.expr()
+        if !self.at(Tok.Eof) { self.unexpected("`}` closing the interpolation") }
+        e
+    }
+
+    fc paren(mut self): Expr ! Stop {
+        fix open = self.bump().span
+        self.modes.push(false)
+        fix saved = self.no_struct
+        self.no_struct = false
+        if self.at(Tok.RParen) {
+            self.unexpected("an expression")
+            fail Stop()
+        }
+        fix lo = self.peek_span()
+        var (mode, e) = try self.bare_value()
+        if !self.at(Tok.Comma) {
+            if mode != UseMode.Plain {
+                self.error("E0212", lo, "`mut`/`own` is not allowed inside parentheses")
+            }
+            self.modes.pop()
+            self.no_struct = saved
+            try self.expect_close(Tok.RParen, open)
+            fix inner = e.span
+            e.span = self.sp(open)
+            if self.want { self.extras.parens.push(Paren(expr: e.id, span: e.span, inner: inner)) }
+            return e
+        }
+        var vals = [value_of(mode, lo, own e)]
+        loop self.eat(Tok.Comma) {
+            if self.at(Tok.RParen) {
+                self.unexpected("an expression")
+                fail Stop()
+            }
+            vals.push(try self.value())
+        }
+        loop v in vals { self.no_mut(v) }
+        self.modes.pop()
+        self.no_struct = saved
+        try self.expect_close(Tok.RParen, open)
+        self.mk(ExprKind.Tuple(vals: own vals), open)
+    }
+
+    fc list(mut self): Expr ! Stop {
+        fix open = self.bump().span
+        self.modes.push(false)
+        fix saved = self.no_struct
+        self.no_struct = false
+        var vals: [Value] = []
+        if !self.at(Tok.RBracket) {
+            fix first = try self.plain_value()
+            if self.at(Tok.Semi) {
+                self.bump()
+                fix count = try self.expr()
+                self.modes.pop()
+                self.no_struct = saved
+                try self.expect_close(Tok.RBracket, open)
+                return self.mk(ExprKind.RepeatList(elem: first.expr, count: shared own count), open)
+            }
+            vals.push(own first)
+            loop self.eat(Tok.Comma) {
+                if self.at(Tok.RBracket) { break }
+                vals.push(try self.plain_value())
+            }
+        }
+        self.modes.pop()
+        self.no_struct = saved
+        try self.expect_close(Tok.RBracket, open)
+        self.mk(ExprKind.List(vals: own vals), open)
+    }
+
+    fc map_lit(mut self): Expr ! Stop {
+        fix open = self.bump().span
+        // Rule 1 of spec §1.2 only covers `(...)` and `[...]`; inside `{...}` rules 2 and 3 apply.
+        self.modes.push(true)
+        fix saved = self.no_struct
+        self.no_struct = false
+        var entries: [(shared Expr, Value)] = []
+        loop !self.at(Tok.RBrace) {
+            fix k = try self.expr()
+            try self.expect(Tok.Colon)
+            fix v = try self.plain_value()
+            entries.push((shared own k, own v))
+            if !self.eat(Tok.Comma) { break }
+        }
+        self.modes.pop()
+        self.no_struct = saved
+        try self.expect_close(Tok.RBrace, open)
+        self.mk(ExprKind.Map(entries: own entries), open)
+    }
+
+    /// `with [IDENT =] expr block` (spec §18.1).
+    fc with_expr(mut self): Expr ! Stop {
+        fix lo = self.bump().span
+        fix name = try self.name_before(Tok.Assign)
+        fix e = try self.cond_expr()
+        fix body = try self.block()
+        self.mk(ExprKind.With(name: name, expr: shared own e, body: shared own body), lo)
+    }
+
+    fc if_expr(mut self): Expr ! Stop {
+        fix lo = self.bump().span
+        fix cond = try self.cond_expr()
+        fix then = try self.block()
+        fix els = try self.else_part(false)
+        fix after: (shared Expr)? = if els != none { shared own els } else { none }
+        self.mk(ExprKind.If(cond: shared own cond, then: shared own then, els: after), lo)
+    }
+
+    /// What follows the block of an `if` or `const if`.
+    fc else_part(mut self, is_const: bool): Expr? ! Stop {
+        if !self.eat_kw(Kw.Else) { return none }
+        if self.at_kw(Kw.If) {
+            fix at: Span? = if is_const { self.peek_span() } else { none }
+            fix e: Expr? = try self.else_if(at)
+            return e
+        }
+        if self.at(Tok.LBrace) {
+            fix e: Expr? = try self.block_expr()
+            return e
+        }
+        self.unexpected("`if` or `\{` after `else`")
+        fail Stop()
+    }
+
+    /// `const if COND { ... } else ...` (spec §25.3); `lo` is the span of `const`.
+    fc const_if_expr(mut self, lo: Span): Expr ! Stop {
+        self.bump()
+        fix c = try self.cond_expr()
+        fix cond = shared own c
+        fix then = try self.block()
+        fix els = try self.else_part(true)
+        if !self.keep_all {
+            // The branch is chosen here: the other one is parsed but never checked.
+            var known = true
+            fix holds = build.eval_cond(cond, self.cfg) else {
+                self.diags.error_help("E0437", err.span, err.what, err.help)
+                known = false
+                false
+            }
+            if holds { return self.mk(ExprKind.Block(block: shared own then), lo) }
+            if known {
+                if els != none { return els }
+                fix id = self.id()
+                fix empty = Block(id: id, stmts: [], span: then.span)
+                return self.mk(ExprKind.Block(block: shared own empty), lo)
+            }
+        }
+        fix after: (shared Expr)? = if els != none { shared own els } else { none }
+        self.mk(ExprKind.ConstIf(cond: cond, then: shared own then, els: after), lo)
+    }
+
+    fc match_expr(mut self): Expr ! Stop {
+        fix lo = self.bump().span
+        fix mode = if self.eat_kw(Kw.Mut) {
+            UseMode.Mut
+        } else if self.eat_kw(Kw.Own) {
+            UseMode.Own
+        } else {
+            UseMode.Plain
+        }
+        fix scrutinee = try self.cond_expr()
+        fix open = (try self.expect(Tok.LBrace)).span
+        self.modes.push(true)
+        fix saved = self.no_struct
+        self.no_struct = false
+        fix base = self.modes.len()
+        var arms: [Arm] = []
+        loop {
+            loop {
+                if self.raw() == Tok.Newline {
+                    self.pos += 1
+                } else if self.at(Tok.Comma) || self.at(Tok.Semi) {
+                    self.bump()
+                } else {
+                    break
+                }
+            }
+            if self.at(Tok.RBrace) || self.at(Tok.Eof) { break }
+            fix a = self.arm() else {
+                self.recover(base)
+                continue
+            }
+            arms.push(own a)
+            if !self.at(Tok.Comma) { self.stmt_end(base) }
+        }
+        self.modes_to(base - 1)
+        self.no_struct = saved
+        try self.expect_close(Tok.RBrace, open)
+        self.mk(ExprKind.Match(mode: mode, scrutinee: shared own scrutinee, arms: own arms), lo)
+    }
+
+    fc arm(mut self): Arm ! Stop {
+        fix lo = self.peek_span()
+        var pats = [try self.pattern()]
+        loop self.eat(Tok.Pipe) { pats.push(try self.pattern()) }
+        var guard: (shared Expr)? = none
+        if self.eat_kw(Kw.If) {
+            fix outer = self.guard_top
+            self.guard_top = self.modes.len()
+            fix g = self.expr() else {
+                self.guard_top = outer
+                fail err
+            }
+            self.guard_top = outer
+            guard = shared own g
+        }
+        match self.peek() {
+            Arrow -> { self.bump() }
+            FatArrow -> {
+                fix t = self.bump()
+                self.diags.error_help(
+                    "E0218",
+                    t.span,
+                    "`=>` is now written `->` in a match arm",
+                    "write `->`: `0 -> \"zero\"`",
+                )
+            }
+            _ -> {
+                self.unexpected("`->`")
+                fail Stop()
+            }
+        }
+        self.jump_ok = self.idx()
+        fix body = if self.at(Tok.LBrace) { try self.block_expr() } else { try self.expr() }
+        fix id = self.id()
+        Arm(id: id, pats: own pats, guard: guard, body: shared own body, span: self.sp(lo))
+    }
+
+    fc closure(mut self): Expr ! Stop {
+        fix lo = self.peek_span()
+        fix is_own = self.eat_kw(Kw.Own)
+        try self.expect_fc()
+        fix open = (try self.expect(Tok.LParen)).span
+        self.modes.push(false)
+        var params: [ClosureParam] = []
+        loop !self.at(Tok.RParen) {
+            fix mode = self.pass_mode()
+            fix name = try self.ident()
+            fix ty: TypeExpr? = if self.eat(Tok.Colon) { try self.ty() } else { none }
+            fix id = self.id()
+            params.push(ClosureParam(id: id, mode: mode, name: name, ty: own ty))
+            if !self.eat(Tok.Comma) { break }
+        }
+        self.modes.pop()
+        try self.expect_close(Tok.RParen, open)
+        fix ret = try self.sig_ret()
+        fix body = try self.block()
+        self.mk(
+            ExprKind.Closure(
+                is_own: is_own,
+                params: own params,
+                ret: own ret,
+                body: shared own body,
+            ),
+            lo,
+        )
+    }
+
+    fc jump(mut self): Expr ! Stop {
+        fix allowed = self.idx() == self.jump_ok
+        fix t = self.bump()
+        fix lo = t.span
+        fix word = match t.tok {
+            Kw(k) -> k
+            _ -> Kw.Return
+        }
+        fix kind = match word {
+            Return -> match self.peek() {
+                Newline | RBrace | Semi | RParen | RBracket | Comma | Eof -> ExprKind.Return(
+                    expr: none,
+                )
+                _ -> {
+                    fix e = try self.expr()
+                    ExprKind.Return(expr: shared own e)
+                }
+            }
+            Fail -> {
+                fix e = try self.expr()
+                ExprKind.Fail(expr: shared own e)
+            }
+            _ -> {
+                fix label: Ident? = match self.raw() {
+                    Ident(name) -> Ident(name: name, span: self.bump().span)
+                    _ -> none
+                }
+                if word == Kw.Break {
+                    ExprKind.Break(label: label)
+                } else {
+                    ExprKind.Continue(label: label)
+                }
+            }
+        }
+        if !allowed {
+            self.error(
+                "E0201",
+                lo,
+                "`{word.as_str()}` can only start a statement, follow `else` or form a match arm",
+            )
+        }
+        self.mk(own kind, lo)
+    }
+
+    // ------------------------------------------------------------ patterns
+
+    fc pattern(mut self): Pattern ! Stop {
+        try self.enter()
+        fix r = self.pattern_inner()
+        self.leave()
+        r
+    }
+
+    fc mkpat(mut self, own kind: PatKind, lo: Span): Pattern {
+        fix id = self.id()
+        Pattern(id: id, kind: own kind, span: self.sp(lo))
+    }
+
+    fc lit_pattern_expr(mut self): Expr ! Stop {
+        fix lo = self.peek_span()
+        fix kind = match self.peek() {
+            Int(v) -> ExprKind.Int(v: v)
+            Float(v) -> ExprKind.Float(v: v)
+            Duration(v) -> ExprKind.Duration(v: v)
+            Size(v) -> ExprKind.Size(v: v)
+            Char(c) -> ExprKind.Char(c: c)
+            Kw(True) -> ExprKind.Bool(b: true)
+            Kw(False) -> ExprKind.Bool(b: false)
+            Str(pieces) -> {
+                fix s = self.only_text(
+                    pieces,
+                    "E0208",
+                    "a string pattern cannot contain interpolation",
+                )
+                ExprKind.Str(parts: [StrPart.Text(text: s)])
+            }
+            Minus -> {
+                self.error(
+                    "E0208",
+                    lo,
+                    "literal patterns cannot be negative; use a guard `x if x < 0`",
+                )
+                fail Stop()
+            }
+            _ -> {
+                self.unexpected("a literal")
+                fail Stop()
+            }
+        }
+        self.bump()
+        self.mk(own kind, lo)
+    }
+
+    fc pattern_inner(mut self): Pattern ! Stop {
+        fix lo = self.peek_span()
+        match self.peek() {
+            Ident(s) if s == "_" -> {
+                self.bump()
+                self.mkpat(PatKind.Wild, lo)
+            }
+            Int(_) | Float(_) | Duration(_) | Size(_) | Char(_) | Str(_) | Minus | Kw(True) |
+                    Kw(False) -> {
+                fix e = try self.lit_pattern_expr()
+                if is_range(self.peek()) {
+                    fix inclusive = self.bump().tok == Tok.DotDotEq
+                    fix hi = try self.lit_pattern_expr()
+                    return self.mkpat(
+                        PatKind.Range(lo: shared own e, hi: shared own hi, inclusive: inclusive),
+                        lo,
+                    )
+                }
+                self.mkpat(PatKind.Lit(expr: shared own e), lo)
+            }
+            Kw(None) -> {
+                self.bump()
+                self.mkpat(PatKind.None, lo)
+            }
+            Ident(_) -> {
+                var path = [try self.ident()]
+                loop self.at(Tok.Dot) && is_ident(self.peek2()) {
+                    self.bump()
+                    path.push(try self.ident())
+                }
+                if self.at(Tok.LParen) { return self.ctor_pattern(own path, lo) }
+                fix last = path[path.len() - 1]
+                if path.len() > 1 {
+                    fix span = self.sp(lo)
+                    self.diags.error_help(
+                        "E0208",
+                        span,
+                        "`{joined(path)}` is not a pattern",
+                        "write the variant bare: `{last.name}`",
+                    )
+                    return self.mkpat(PatKind.Error, lo)
+                }
+                self.mkpat(PatKind.Name(id: last), lo)
+            }
+            LParen -> {
+                fix open = self.bump().span
+                self.modes.push(false)
+                var elems: [Pattern] = []
+                loop !self.at(Tok.RParen) {
+                    elems.push(try self.pattern())
+                    if !self.eat(Tok.Comma) { break }
+                }
+                self.modes.pop()
+                try self.expect_close(Tok.RParen, open)
+                if elems.len() < 2 {
+                    fix at = self.sp(open)
+                    self.error("E0208", at, "a tuple pattern needs at least two elements")
+                    return self.mkpat(PatKind.Error, lo)
+                }
+                self.mkpat(PatKind.Tuple(elems: own elems), lo)
+            }
+            _ -> {
+                self.found("E0208", "a pattern")
+                fail Stop()
+            }
+        }
+    }
+
+    fc ctor_pattern(mut self, own path: [Ident], lo: Span): Pattern ! Stop {
+        fix open = self.bump().span
+        self.modes.push(false)
+        var subs: [SubPat] = []
+        var rest = false
+        loop !self.at(Tok.RParen) {
+            if self.at(Tok.DotDot) {
+                self.bump()
+                rest = true
+                if !self.at(Tok.RParen) {
+                    fix at = self.peek_span()
+                    self.error("E0208", at, "`..` must come last")
+                    fail Stop()
+                }
+                break
+            }
+            fix name = try self.name_before(Tok.Colon)
+            fix pat = try self.pattern()
+            subs.push(SubPat(name: name, pat: own pat))
+            if !self.eat(Tok.Comma) { break }
+        }
+        self.modes.pop()
+        try self.expect_close(Tok.RParen, open)
+        self.mkpat(PatKind.Ctor(path: own path, subs: own subs, rest: rest), lo)
+    }
+}
+
+fc is_str(t: Tok): bool {
+    match t {
+        Str(_) -> true
+        _ -> false
+    }
+}
+
+/// Whether a string is exactly `s`, without interpolations.
+fc is_text(pieces: shared [StrPiece], s: str): bool {
+    pieces.len() == 1 && match pieces[0] {
+        Text(t) -> t == s
+        _ -> false
+    }
+}
+
+fc all_digits(s: str): bool {
+    fix b = s.to_bytes()
+    loop i in 0..b.len() {
+        if b[i] < 48 || b[i] > 57 { return false }
+    }
+    true
+}
+
+/// The start of the line that contains position `at`.
+fc line_start(b: bytes, at: int): int {
+    var i = at
+    loop i > 0 && b[i - 1] != 10 { i -= 1 }
+    i
+}

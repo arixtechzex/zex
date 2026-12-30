@@ -1,0 +1,322 @@
+// What tasks and threads have in common: a body that runs on its own, and the result
+// it leaves for whoever waits (spec §28, §32.2).
+//
+// The runtime (runtime/zex_wait.c) knows the job: when it is done, and whether it
+// panicked. Body and result live in a `Slot` with two owners, the body and the
+// program's handle; whichever goes last frees it. The handle touches the result only
+// after the runtime has said that the job is done, and the body touches nothing
+// after that, so the two never overlap.
+
+import alloc.block
+import alloc.text
+import core.count.{lose}
+import core.mem
+import core.ptr
+import core.value
+import std.c.{c_char, c_int}
+
+extern "C" {
+    fc zx_job_wait(job: *u8): c_int
+    fc zx_job_is_done(job: *u8): bool
+    fc zx_job_id(job: *u8): int
+    fc zx_job_message(job: *u8, len: *int): *c_char
+    fc zx_job_cancel(job: *u8)
+    fc zx_job_leave(job: *u8)
+}
+
+/// Called before and after anything that can suspend. A task that was cancelled or is
+/// out of time leaves from here, the way a panic does.
+@lang("task.point") pub fc point()
+/// Continues whatever a boundary stopped that wasn't meant for it.
+@lang("task.resume") pub fc resume()
+
+/// How a task or thread ended that has no result.
+pub type TaskError: Error {
+    | Panicked(message: str)
+    | Cancelled
+
+    pub fc message(self): str {
+        match self {
+            Panicked(m) -> "the task panicked: {m}"
+            Cancelled -> "the task was cancelled"
+        }
+    }
+}
+
+/// Can write a copy of its `T` to the `T?` at `to`.
+pub interface Gives { fc give(self, to: *u8) }
+
+/// A value of a `TaskLocal` (`lib/std/rt/local.zex`).
+type One {
+    /// The number of the `TaskLocal` it belongs to.
+    id: int
+    value: Gives
+}
+
+/// The values that apply at some point, one per `TaskLocal`.
+pub type Kept: unsafe Send {
+    all: [shared One]
+
+    /// The values of `up`, with a new one for `id`. The old one is left out, so a task that
+    /// starts the next one inside a `run`, and so on forever, doesn't accumulate them.
+    @lang("init")
+    pub fc new(up: (shared Kept)?, id: int, own value: Gives): Kept {
+        var all = [shared One(id: id, value: own value)]
+        if up != none { loop x in up.all { if x.id != id { all.push(x) } } }
+        Kept(all: own all)
+    }
+
+    /// Writes the value of `id` to the slot, if there is one.
+    pub fc copy_to(self, id: int, p: *u8) {
+        loop x in self.all { if x.id == id { x.value.give(p) } }
+    }
+}
+
+/// Points to a `(shared Kept)?` in a frame of the running task or in its slot; null means none.
+@lang("ctx.kept") static var KEPT: *u8 = ptr.null<u8>()
+
+/// The values that apply here.
+pub fc kept(): (shared Kept)? {
+    // SAFETY: whoever set it resets it before that memory is gone
+    unsafe {
+        if KEPT.is_null() { return none }
+        KEPT.cast<(shared Kept)?>().deref()
+    }
+}
+
+/// Makes the values at `p` apply from here on. Returns the previous pointer.
+pub unsafe fc keep(p: *u8): *u8 {
+    fix was = KEPT
+    KEPT = p
+    was
+}
+
+type Slot<R> {
+    owners: int
+    has_body: bool
+    has_result: bool
+    /// The body is the closure of a `spawn`, which consumes the variables it captured.
+    once: bool
+    body: fc(): R
+    /// Receives the result when no handle will, for a `spawn` that is
+    /// a statement of a `group`.
+    then: (fc(own R))?
+    /// The `TaskLocal` values that applied where the job was created.
+    kept: (shared Kept)?
+    result: R
+}
+
+/// One of the two owners.
+type Part<R>: unsafe Send, Drop {
+    // A `Slot<R>`. Only the body can hold a borrow, and it is dropped before the job is
+    // done (`Mine`). So the type doesn't mention that there is a function.
+    at: *u8
+
+    fc slot(self): *Slot<R> { self.at.cast<Slot<R>>() }
+
+    fc drop(mut self) {
+        fix s = self.slot()
+        // SAFETY: the slot lives until its last owner goes, and
+        // that one has it to itself
+        unsafe {
+            if lose(ptr.of(mut s.deref().owners)) {
+                defer { block.free_block(s) }
+                if s.deref().has_body { value.destroy(ptr.of(mut s.deref().body)) }
+                value.destroy(ptr.of(mut s.deref().then))
+                value.destroy(ptr.of(mut s.deref().kept))
+                if s.deref().has_result { value.destroy(ptr.of(mut s.deref().result)) }
+            }
+        }
+    }
+}
+
+/// The body's half of the job. The runtime drops the body before the job is done, even if
+/// the job never started. That also drops whatever the slot has from its creator, which
+/// may be a view captured by a task of a `group`, while the handle may outlive the group.
+type Mine<R>: unsafe Send, Drop {
+    part: Part<R>
+
+    fc slot(self): *Slot<R> { self.part.slot() }
+
+    fc drop(mut self) {
+        fix s = self.slot()
+        // SAFETY: the handle doesn't touch these before the job is done
+        unsafe {
+            if s.deref().has_body {
+                s.deref().has_body = false
+                // Either a job that never started, in a context of its own; or no context could be
+                // made, and this is still the one of whoever tried.
+                if block.current().is_null() { block.begin_context() }
+                value.destroy(ptr.of(mut s.deref().body))
+            }
+            value.destroy(ptr.of(mut s.deref().then))
+            ptr.of(mut s.deref().then).write(none)
+        }
+    }
+}
+
+fc call<R>(f: fc(): R): R { f() }
+
+/// Runs the job's body.
+fc run<R>(p: Mine<R>) {
+    block.begin_context()
+    fix s = p.slot()
+    // SAFETY: the other owner doesn't touch these before the job is done
+    unsafe {
+        keep(ptr.of(mut s.deref().kept).cast<u8>())
+        defer { fix _was = keep(ptr.null<u8>()) }
+        s.deref().has_body = false
+        if s.deref().once {
+            fix r = call(s.deref().body)
+            leave(s, own r)
+        } else {
+            fix f = ptr.of(mut s.deref().body).read()
+            fix r = f()
+            leave(s, own r)
+        }
+    }
+}
+
+/// The same for a body that returns a `B` (`new_as`).
+fc run_as<B, R>(p: Mine<R>, to: fc(own B): R) {
+    block.begin_context()
+    fix s = p.slot()
+    // SAFETY: as in `run`
+    unsafe {
+        keep(ptr.of(mut s.deref().kept).cast<u8>())
+        defer { fix _was = keep(ptr.null<u8>()) }
+        s.deref().has_body = false
+        fix r = call(ptr.of(mut s.deref().body).cast<fc(): B>().deref())
+        leave(s, to(own r))
+    }
+}
+
+unsafe fc leave<R>(s: *Slot<R>, own r: R) {
+    if s.deref().then != none {
+        call_with(s.deref().then, own r)
+        return
+    }
+    ptr.of(mut s.deref().result).write(own r)
+    s.deref().has_result = true
+}
+
+fc call_with<R>(f: (fc(own R))?, own r: R) { if f != none { f(own r) } }
+
+/// The handle of a job that produces an `R`.
+pub type Job<R>: unsafe Send, Drop {
+    job: *u8
+    part: Part<R>
+
+    /// Waits for the job to end. Returns why there is no result, or `none` if there is one,
+    /// which the caller may then take, once.
+    pub fc failure(self): TaskError? {
+        // SAFETY: the job lives until `zx_job_leave`
+        unsafe {
+            loop {
+                point()
+                match zx_job_wait(self.job) {
+                    0 -> return none
+                    1 -> break
+                    2 -> return TaskError.Cancelled
+                    _ -> { }
+                }
+            }
+            var n = 0
+            fix p = zx_job_message(self.job, ptr.of(mut n))
+            var t = text.new_text(n)
+            t.add_bytes(p.cast<u8>(), n)
+            TaskError.Panicked(message: t.finish())
+        }
+    }
+
+    /// Takes the result out of a job that has one.
+    pub unsafe fc take(self): R {
+        fix s = self.part.slot()
+        s.deref().has_result = false
+        ptr.of(mut s.deref().result).read()
+    }
+
+    // SAFETY: the job lives until `zx_job_leave`
+    pub fc is_done(self): bool { unsafe { zx_job_is_done(self.job) } }
+    /// For the runtime. The handle must outlive the use of it.
+    pub fc raw(self): *u8 { self.job }
+    pub fc id(self): int { unsafe { zx_job_id(self.job) } }
+    pub fc cancel(self) { unsafe { zx_job_cancel(self.job) } }
+
+    fc drop(mut self) {
+        // SAFETY: a handle is dropped once, and that is now
+        unsafe { zx_job_leave(self.job) }
+    }
+}
+
+/// A job that hasn't been started yet.
+pub type Start<R> {
+    // The bits of a function value that runs the body. The runtime owns them
+    // from the moment it gets them.
+    bits: [usize; 3]
+    part: Part<R>
+
+    /// What `zx_task_start` and `zx_thread_start` take ownership of.
+    pub fc at(mut self): *u8 { ptr.of(mut self.bits).cast<u8>() }
+
+    /// `job` is what the runtime returned for `at()`; null means it couldn't start another.
+    pub unsafe fc done(own self, job: *u8): Job<R>? {
+        var s = own self
+        if job.is_null() {
+            value.destroy(s.at().cast<fc()>())
+            return none
+        }
+        match own s {
+            Start(_, mine) -> Job(job: job, part: own mine)
+        }
+    }
+}
+
+/// A job that runs `f`. `once`: it is the closure of a `spawn`. If there is a `then`,
+/// it gets the result instead of the handle.
+pub fc new<R>(own f: fc(): R, once: bool, own then: (fc(own R))?): Start<R> {
+    // SAFETY: `begin` gets the new slot, and the body has its own half of it
+    unsafe {
+        fix s = slot_for(own f, once, own then)
+        fix theirs = Mine<R>(part: Part<R>(at: s.cast<u8>()))
+        begin(s, own fc() { run(theirs) })
+    }
+}
+
+/// The same for an `f` that returns a `B`, which `to` turns into the result.
+pub fc new_as<B, R>(own f: fc(): B, own to: fc(own B): R, own then: (fc(own R))?): Start<R> {
+    // SAFETY: as in `new`. Dropping the body doesn't depend on its result type, and
+    // `run_as` calls it with its real one
+    unsafe {
+        var bits: [usize; 3] = [0; 3]
+        ptr.of(mut bits).cast<fc(): B>().write(own f)
+        fix s = slot_for(ptr.of(mut bits).cast<fc(): R>().read(), true, own then)
+        fix theirs = Mine<R>(part: Part<R>(at: s.cast<u8>()))
+        begin(s, own fc() { run_as<B, R>(theirs, to) })
+    }
+}
+
+/// A slot holding `f`, with its count set for the two owners.
+unsafe fc slot_for<R>(own f: fc(): R, once: bool, own then: (fc(own R))?): *Slot<R> {
+    fix home = block.process()
+    fix s = block.from(home, mem.size_of<Slot<R>>(), mem.align_of<Slot<R>>()).cast<Slot<R>>()
+    ptr.of(mut s.deref().owners).write(2)
+    ptr.of(mut s.deref().has_body).write(true)
+    ptr.of(mut s.deref().has_result).write(false)
+    ptr.of(mut s.deref().once).write(once)
+    ptr.of(mut s.deref().body).write(own f)
+    // The job may outlive the current allocator.
+    value.rehome(ptr.of(mut s.deref().body), home)
+    ptr.of(mut s.deref().then).write(own then)
+    value.rehome(ptr.of(mut s.deref().then), home)
+    ptr.of(mut s.deref().kept).write(kept())
+    s
+}
+
+unsafe fc begin<R>(s: *Slot<R>, own f: fc()): Start<R> {
+    var body = own f
+    value.rehome(ptr.of(mut body), block.process())
+    var bits: [usize; 3] = [0; 3]
+    ptr.of(mut bits).cast<fc()>().write(own body)
+    Start(bits: bits, part: Part<R>(at: s.cast<u8>()))
+}

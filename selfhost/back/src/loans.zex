@@ -1,0 +1,849 @@
+// Data structures of the second borrow check and the queries that need
+// nothing else. Covers the types of `borrow.rs`, `borrow/parts.rs` and `borrow/runs.rs`.
+//
+// The check is split into modules, each using only the ones before it:
+//
+//   loans      data structures
+//   asks       what a type may hold, lead to and be changed through
+//   form       a function as the check sees it, and what a body does to captured variables
+//   runs       which bodies a call may run, and how often
+//   track      which local holds which loan at a program point, and the resulting errors
+//   items      what a step assumes about a place
+//   borrow     the walk over one function, and over all of them
+//   rooms      owners that a region may take
+//
+// Rust keeps its sets in pages shared between copies; here they are plain lists of words. The
+// results are the same, but very long functions cost a different amount.
+
+import app.ir.{Func, FuncId, LocalId, Operand, Place, Proj, Projs, Root, Rvalue, Stmt, TyId}
+import app.limits.{pay}
+
+/// What one step of a place goes through.
+pub type Way {
+    /// Part of the value itself.
+    | In
+    /// Memory the value owns: a list element, a box, a `shared`.
+    | Own
+    /// `&T`
+    | Read
+    /// `&mut T`
+    | Mut
+    /// `*T`: whatever is behind it is not tracked.
+    | Raw
+    /// The contents of a `Cell`, which has its own run-time check.
+    | Cell
+}
+
+pub type Ways = shared [Way]
+
+/// Block and statement index; the terminator comes after the last statement.
+pub type At = (int, int)
+
+/// A parameter: stands for everything the caller lent through it.
+pub const PARAM: int = 1073741824
+
+/// "No loan", where a loan number is expected.
+pub const NO_LOAN: int = -1
+
+/// An index that is not a tracked local.
+pub const SOME: LocalId = LocalId(n: 4294967295)
+
+pub type Facts: Copy {
+    /// Contains a `&T` or a sequence.
+    pub refs: bool = false
+    /// Contains a function or interface value, so anything may be behind it.
+    pub any: bool = false
+    /// Contains a function value that is not inside an interface value. It may be a borrowing
+    /// closure, and its type does not tell.
+    pub fun: bool = false
+    /// Contains an interface value, which may hold a borrowing closure: `MakeDyn` only refuses
+    /// borrows the value's type names and the local loans it brings (`kept_for_good`), not those
+    /// that came in through a parameter of function type.
+    pub dynv: bool = false
+    /// Its `drop` runs user code that can see a borrow in it.
+    pub drop_looks: bool = false
+    pub owned: bool = false
+    /// A `Cell` that owns something is part of the value itself.
+    pub cell: bool = false
+}
+
+/// What a body does to a captured variable.
+pub type Cap: Copy {
+    pub used: bool = false
+    /// Modified, moved out or lent mutably.
+    pub changed: bool = false
+    /// May receive a value that holds borrows.
+    pub filled: bool = false
+    /// Its own memory is borrowed in a way that may outlive a call, so the borrow may end up
+    /// wherever the body stores things.
+    pub lent: bool = false
+    /// It is read out, or what it points to is borrowed: whatever it holds may end up where the
+    /// body stores things.
+    pub flows: bool = false
+    /// A place in it or behind it is passed to code that may store its own data there: a call
+    /// of a function value (a body lending it to the one it runs) or a use that is not
+    /// tracked.
+    pub handed: bool = false
+
+    pub fc or(self, c: Cap): Cap {
+        Cap(
+            used: self.used || c.used,
+            changed: self.changed || c.changed,
+            filled: self.filled || c.filled,
+            lent: self.lent || c.lent,
+            flows: self.flows || c.flows,
+            handed: self.handed || c.handed,
+        )
+    }
+}
+
+/// Where code that is given a value of a type can store something (`asks.opens`).
+pub type Opens {
+    /// The types of the places behind a `&mut` or in a `Cell`. An opaque type (a `*T`, code) stands
+    /// for itself.
+    pub kept: [TyId]
+    /// There is a `Cell` in it or behind it, or something opaque.
+    pub cell: bool
+    /// The `shared` types that contain a `Cell`; `any_shared` if unknown.
+    pub shareds: [TyId]
+    pub any_shared: bool
+}
+
+/// A set of types in insertion order.
+pub type Types {
+    pub list: [TyId] = []
+    seen: Set<TyId>
+
+    pub fc new(): Types { Types(seen: Set()) }
+
+    pub fc of(t: TyId): Types {
+        var out = Types.new()
+        out.add(t)
+        out
+    }
+
+    pub fc has(self, t: TyId): bool { self.seen.contains(t) }
+
+    pub fc add(mut self, t: TyId): bool {
+        if self.seen.contains(t) { return false }
+        self.seen.add(t)
+        self.list.push(t)
+        true
+    }
+}
+
+/// A worklist over types that visits each once, most recently found first.
+pub type Walk {
+    todo: [TyId]
+    seen: Set<TyId>
+
+    pub fc from(t: TyId): Walk {
+        var w = Walk(todo: [], seen: Set())
+        w.add(t)
+        w
+    }
+
+    pub fc next(mut self): TyId? { self.todo.pop() }
+
+    pub fc add(mut self, t: TyId) {
+        if self.seen.contains(t) { return }
+        self.seen.add(t)
+        self.todo.push(t)
+    }
+
+    pub fc add_all(mut self, ts: [TyId]) { loop t in ts { self.add(t) } }
+}
+
+/// How often something is called before a function returns.
+pub type Count: Copy {
+    /// At most once.
+    pub once: bool
+    /// At least once, barring errors and panics.
+    pub sure: bool
+
+    pub fc both(self, o: Count): Count {
+        Count(once: self.once && o.once, sure: self.sure && o.sure)
+    }
+}
+
+pub const NOBODY_KNOWS: Count = Count(once: false, sure: false)
+pub const ONE: Count = Count(once: true, sure: true)
+
+/// A body that a call may run.
+pub type Run: Copy {
+    pub body: FuncId
+    pub env: LocalId
+    pub count: Count
+    /// The call is of the body itself and returns its exit code.
+    pub here: bool
+}
+
+/// What a step assumes about a place.
+pub type What: Copy {
+    /// The place currently is this variant.
+    | Variant(v: int)
+    /// The place is a list element, `_3.0[_4]`, whose index was checked against the length. A check
+    /// of a different index says nothing about this one.
+    | Len
+    /// The place is a list with the index of a local, `_3.0[_5]`, and that local holds the list's
+    /// length: comparing an index with it is a bounds check.
+    | Counted
+    /// The value in the place was moved out or dropped.
+    | Taken
+}
+
+/// What a body assumes about a captured variable on entry.
+pub type Need: Copy {
+    /// Index of the variable.
+    pub outer: int
+    pub proj: Projs
+    pub what: What
+    /// Where it is used, and its name there.
+    pub at: At
+    pub name: str
+}
+
+/// Something wrong in a function, and where.
+pub type Again: Copy {
+    pub at: At
+    pub text: str
+}
+
+/// What the code around a body needs to know about it.
+pub type Sum {
+    /// The bodies the call at the end of a block may run.
+    pub runs: {int: shared [Run]} = {}
+    /// What it assumes about captured variables on entry.
+    pub needs: [Need] = []
+    /// Why it must not run a second time, and where.
+    pub again: Again? = none
+}
+
+/// An error at a step.
+pub type Wrong: Copy, Ord {
+    pub at: At
+    pub text: str
+    /// No error found, but the check hit its limit.
+    pub large: bool
+    /// File and line of `at`.
+    pub line: (int, int)
+    /// `text` without the location.
+    pub said: str
+
+    /// By location, then by message.
+    pub fc compare(self, o: Wrong): int {
+        if self.at.0 != o.at.0 { return self.at.0 - o.at.0 }
+        if self.at.1 != o.at.1 { return self.at.1 - o.at.1 }
+        fix t = self.text.compare(o.text)
+        if t != 0 { return t }
+        if self.large != o.large { return if o.large { -1 } else { 1 } }
+        if self.line.0 != o.line.0 { return self.line.0 - o.line.0 }
+        if self.line.1 != o.line.1 { return self.line.1 - o.line.1 }
+        self.said.compare(o.said)
+    }
+}
+
+// ------------------------------------------------------------------ loans
+
+pub type Kind {
+    | Read
+    | Mut
+    /// A copy of the bytes of a value owned by something else: valid until the owner is
+    /// dropped.
+    | Bytes
+}
+
+pub type Loan: Copy {
+    pub place: Place
+    pub ways: Ways
+    pub ty: TyId
+    pub kind: Kind
+    /// The place stays where it is even if the values along the way are modified.
+    pub still: bool
+    /// Two-phase borrow: it takes effect at the first use of the pointer. Until then it is an
+    /// argument waiting for the others to be evaluated.
+    pub waits: bool = false
+    /// For an array behind a list header: the loan to use when the header is lent
+    /// mutably.
+    pub twin: int = NO_LOAN
+    /// For each `Cell` on the path, the block whose call borrowed its contents; -1 if none.
+    pub guards: shared [int]
+    pub at: At
+
+    /// Whether the place is part of the root itself.
+    pub fc inside(self): bool { all_in(self.ways) }
+}
+
+/// What a step does to a place.
+pub type Acc {
+    | Look
+    | Lend
+    | LendMut
+    | Write
+    | Move
+    | Drop
+
+    pub fc verb(self): str {
+        match self {
+            Look -> "reads"
+            Lend -> "lends"
+            LendMut -> "lends (to change)"
+            Write -> "changes"
+            Move -> "moves"
+            Drop -> "drops"
+        }
+    }
+
+    /// Whether the place may have a different value afterwards, or none.
+    pub fc changes(self): bool {
+        match self {
+            LendMut | Write | Move | Drop -> true
+            Look | Lend -> false
+        }
+    }
+}
+
+/// A place with what its steps go through.
+pub type Spot: Copy {
+    pub place: Place
+    pub ways: Ways
+}
+
+/// One value a step takes, or one place it looks at.
+pub type Op {
+    pub place: Place
+    pub ways: Ways
+    pub acc: Acc
+    /// The loans it creates.
+    pub new: [int] = []
+    /// Where the `&mut`s in a copied local lead, if that local is not used afterwards. No loan is
+    /// created then, but it is still an error if what they lead to is lent out through the old
+    /// place, since nothing looks there again.
+    pub on: [Spot] = []
+    /// What the place holds ends up in the result.
+    pub flows: bool
+    /// The type of the value.
+    pub ty: TyId
+    pub raw: bool
+}
+
+/// A value ended by a `drop`.
+pub type Dropped: Copy {
+    pub place: Place
+    pub ways: Ways
+    pub looks: bool
+}
+
+/// The place a step writes to.
+pub type Dest: Copy {
+    pub place: Place
+    pub ways: Ways
+    pub ty: TyId
+}
+
+/// One statement or terminator.
+pub type Step {
+    pub ops: [Op] = []
+    pub dest: Dest? = none
+    /// The result is a bitwise copy and depends on whatever the original does.
+    pub bytes: bool = false
+    /// The result of a call only holds what its type allows.
+    pub call: bool = false
+    /// The call runs a function value whose body is not visible here, so it may move anything it
+    /// reaches into anything it modifies.
+    pub fn_value: bool = false
+    /// Whether the type of the result can hold a borrow at all.
+    pub holds: bool = false
+    pub drops: Dropped? = none
+    pub ends: LocalId? = none
+    pub ret: bool = false
+    /// Arguments that do not end up in the result but exist during the call.
+    pub term: bool = false
+    pub raw_head: bool = false
+    /// The result shares memory with what it was made from.
+    pub is_view: bool = false
+    /// Creates an `own fc` or an owned interface value: nothing that goes into it may hold a
+    /// borrow, whatever its type says.
+    pub keeps: bool = false
+    /// Creates a function or interface value: what goes in is what the value borrows
+    /// (`Track.fn_loans`).
+    pub makes_fn: bool = false
+    /// A call whose body is not checked for what it stores. It may keep what it is given wherever
+    /// its arguments lead (`hold.rs`).
+    pub open: bool = false
+    /// Creates a `shared`, i.e. fills memory that will have more than one owner, where no borrow
+    /// may stay (`Track.made_for_others`).
+    pub shares: bool = false
+}
+
+// ------------------------------------------------------------- the function
+
+/// How a local gets its value.
+pub type Def: Copy {
+    | None
+    | One(r: Rvalue)
+    | Many
+}
+
+/// Which locals are derived from which, and the function values created with each environment.
+pub type Graph {
+    pub into: {LocalId: [LocalId]} = {}
+    pub made: {LocalId: [LocalId]} = {}
+}
+
+/// The function values created with an environment, and the locals derived from them.
+pub type Made {
+    pub ks: [LocalId]
+    pub from: Set<LocalId>
+}
+
+/// What the check records about a function's closures (`form.closures_made_here`).
+pub type Closures {
+    /// Locals that always hold either a borrowing closure created here or a named
+    /// function.
+    pub locals: Set<LocalId>
+    /// The environments of such closures: tuples of pointers.
+    pub envs: Set<LocalId>
+}
+
+/// A block that starts (`on`) or ends a borrow of a `Cell`'s contents, or one that asserts that the
+/// cell is not borrowed (mutably, if not `on`) and panics otherwise.
+pub type CellAt: Copy {
+    pub on: bool
+    pub cell: Place
+}
+
+/// A function with the pointers the compiler introduced for outlined code resolved to what they
+/// point to. For analysis only.
+pub type Form {
+    pub f: Func
+    /// First local that stands for a captured variable.
+    pub outer: int
+    /// Environments of bodies: what each body does to the variables in it.
+    pub envs: {LocalId: [(LocalId, Cap)]} = {}
+    /// In a closure: its caller may still have the previous result.
+    pub kept: LocalId? = none
+    /// Pointers created only for such an environment, with what is done through them.
+    pub env_ptrs: {LocalId: Cap} = {}
+    /// Those whose environment is no longer used because the body was inlined.
+    pub idle_ptrs: Set<LocalId>
+    /// The slots of owners that a region modifies, with the pointer to each. For each slot
+    /// `carry.rs` keeps a `bool` that says whether it holds a value.
+    pub rooms: {LocalId: LocalId} = {}
+    /// Closures that borrow what they use.
+    pub lent_fns: Set<LocalId>
+    pub closures: Closures
+    /// Pointers that only say where an array begins.
+    pub elems: {LocalId: bool} = {}
+    /// `&mut` pointers that are only read through, i.e. as good as `&`.
+    pub quiet: Set<LocalId>
+    pub cells: {int: CellAt} = {}
+    /// Blocks that start a mutable borrow of a cell's contents.
+    pub edits: Set<int>
+    pub checks: {int: CellAt} = {}
+    /// Pointers to a cell that only identify whose borrow ends.
+    pub ends: Set<LocalId>
+    /// How each local gets its value, matching the current `f`.
+    pub d: [Def]
+    /// The bodies that receive an environment.
+    pub bodies: {LocalId: [FuncId]} = {}
+    /// Where the pointers in `env_ptrs` lead.
+    pub to: {LocalId: Place} = {}
+    /// The environments of `Seq` values.
+    pub seqs: Set<LocalId>
+    /// Captured variables a closure only reads, going by its own type.
+    pub fixed: Set<LocalId>
+    /// Pointers into a table returned by a library function. They borrow the table and nothing
+    /// else.
+    pub entries: Set<LocalId>
+    /// Values made from such a pointer.
+    pub views: Set<LocalId>
+    /// Blocks that pass a body an environment that cannot be identified here.
+    pub lost: [int] = []
+    /// The source line at the start of each block.
+    pub lines: [(int, int)]
+    /// Memoizes `runs` per call and the environments it receives, since the check visits a block
+    /// many times.
+    pub runs_of: Cell<{(int, shared [LocalId]): shared [Run]}>
+    pub made_of: Cell<{LocalId: shared Made}>
+    pub graph: Cell<(shared Graph)?>
+}
+
+/// The last line mentioned by the first `n` statements.
+pub fc last_line(stmts: [Stmt], n: int): (int, int)? {
+    var i = n
+    loop i > 0 {
+        i -= 1
+        match stmts[i] {
+            Line(f, l) -> return (f, l)
+            _ -> {}
+        }
+    }
+    none
+}
+
+pub fc line_at(form: shared Form, at: At): (int, int) {
+    last_line(form.f.blocks[at.0].stmts, at.1) else form.lines[at.0]
+}
+
+/// `p` with pointers and pointer copies along the way resolved, as far as each local has a single
+/// value. Makes two paths to the same `Cell` comparable.
+pub fc through(form: shared Form, of: Place): Place {
+    var p = of
+    loop _i in 0..form.d.len() + 1 {
+        pay(1 + p.proj.len() / 8)
+        fix l = p.root_local() else { break }
+        fix r = match form.d[l.n] {
+            One(r) -> r
+            _ -> break
+        }
+        fix step = p.proj.get(0)
+        fix (q, skip) = match (r, step) {
+            (Use(o), _) -> match o {
+                Copy(q) -> (q, 0)
+                _ -> break
+            }
+            (Ref(q, _), Deref) -> (q, 1)
+            (Aggregate(Tuple, ops), Field(i)) -> {
+                fix o = ops.get(i) else { break }
+                match o {
+                    Copy(q) -> (q, 1)
+                    _ -> break
+                }
+            }
+            _ -> break
+        }
+        p = Place(root: q.root, proj: joined(q.proj, p.proj, skip))
+    }
+    p
+}
+
+// ------------------------------------------------------------------- sets
+
+/// A small sorted set.
+pub type Ids {
+    pub v: [int] = []
+
+    /// The position of `x`, or where it would go.
+    fc find(self, x: int): int {
+        var lo = 0
+        var hi = self.v.len()
+        loop lo < hi {
+            fix mid = (lo + hi) / 2
+            if self.v[mid] < x { lo = mid + 1 } else { hi = mid }
+        }
+        lo
+    }
+
+    pub fc is_empty(self): bool { self.v.is_empty() }
+
+    pub fc has(self, x: int): bool {
+        fix i = self.find(x)
+        i < self.v.len() && self.v[i] == x
+    }
+
+    pub fc add(mut self, x: int): bool {
+        fix n = self.v.len()
+        if n == 0 || self.v[n - 1] < x {
+            self.v.push(x)
+            return true
+        }
+        fix i = self.find(x)
+        if self.v[i] == x { return false }
+        pay((n - i) / 64)
+        self.v.insert(i, x)
+        true
+    }
+
+    pub fc remove(mut self, x: int) {
+        fix i = self.find(x)
+        if i < self.v.len() && self.v[i] == x { self.v.remove(i) }
+    }
+
+    /// Merges `o` in. Returns whether anything was added.
+    pub fc join(mut self, o: Ids): bool {
+        if o.v.is_empty() { return false }
+        if self.v.is_empty() {
+            self.v = o.v.clone()
+            return true
+        }
+        pay((self.v.len() + o.v.len()) / 8)
+        // Usually there is nothing to add.
+        var news = 0
+        var i = 0
+        loop x in o.v {
+            loop i < self.v.len() && self.v[i] < x { i += 1 }
+            if i >= self.v.len() || self.v[i] != x { news += 1 }
+        }
+        if news == 0 { return false }
+        var out: [int] = []
+        i = 0
+        loop x in o.v {
+            loop i < self.v.len() && self.v[i] < x {
+                out.push(self.v[i])
+                i += 1
+            }
+            if i < self.v.len() && self.v[i] == x { i += 1 }
+            out.push(x)
+        }
+        loop i < self.v.len() {
+            out.push(self.v[i])
+            i += 1
+        }
+        self.v = own out
+        true
+    }
+
+    pub fc keep(mut self, f: fc(int): bool) {
+        if self.v.each().all(f) { return }
+        self.v = self.v.filter(f)
+    }
+}
+
+/// A bit set over small numbers, grown on demand.
+pub type Bits {
+    pub w: [u64] = []
+
+    pub fc has(self, i: int): bool {
+        if i / 64 >= self.w.len() { return false }
+        ((self.w[i / 64] >> (i % 64).to_u64()) & 1) == 1
+    }
+
+    pub fc add(mut self, i: int) {
+        loop self.w.len() <= i / 64 { self.w.push(0) }
+        fix one: u64 = 1
+        self.w[i / 64] = self.w[i / 64] | (one << (i % 64).to_u64())
+    }
+
+    pub fc remove(mut self, i: int) {
+        if i / 64 >= self.w.len() { return }
+        fix one: u64 = 1
+        self.w[i / 64] = self.w[i / 64] & ~(one << (i % 64).to_u64())
+    }
+
+    /// Merges `o` in. Returns whether anything was added.
+    pub fc join(mut self, o: Bits): bool {
+        pay(1 + o.w.len() / 16)
+        loop self.w.len() < o.w.len() { self.w.push(0) }
+        var new = false
+        loop i in 0..o.w.len() {
+            fix x = self.w[i] | o.w[i]
+            if x != self.w[i] {
+                self.w[i] = x
+                new = true
+            }
+        }
+        new
+    }
+
+    /// The members in increasing order.
+    pub fc ids(self): [int] {
+        pay(1 + self.w.len() / 16)
+        var out: [int] = []
+        loop (i, w) in self.w.enumerate() {
+            if w == 0 { continue }
+            loop k in 0..64 { if ((w >> k.to_u64()) & 1) == 1 { out.push(i * 64 + k) } }
+        }
+        out
+    }
+}
+
+/// Which local holds what at a program point, and which loans are active.
+pub type State {
+    /// Keyed by tracked local.
+    pub held: {int: Ids} = {}
+    pub begun: Ids = Ids()
+    /// Borrows of cell contents that have not ended yet.
+    pub cells: [int] = []
+    /// What `items` can no longer assume.
+    pub unsure: Bits = Bits()
+    /// Sequences already walked, identified by their environment or by the parameter or captured
+    /// variable they live in.
+    pub walked: Ids = Ids()
+
+    /// Size of a copy.
+    pub fc size(self): int {
+        var n = 1 + (self.begun.v.len() + self.cells.len()) / 8
+        loop (_k, s) in self.held { n += 2 + s.v.len() / 8 }
+        n
+    }
+
+    /// A copy, charged to the budget.
+    pub fc copy(self): State {
+        pay(self.size())
+        self.clone()
+    }
+
+    /// Adds `s` to what local `n` holds. Returns whether anything was added.
+    pub fc hold(mut self, n: int, s: Ids): bool {
+        if self.held.contains(n) { return self.held[n].join(s) }
+        self.held[n] = s.clone()
+        !s.is_empty()
+    }
+}
+
+// ----------------------------------------------------------------- places
+
+pub fc key(r: Root): int {
+    match r {
+        Local(l) -> l.n
+        Global(g) -> PARAM + g.n
+    }
+}
+
+/// Whether two steps lead to disjoint parts, whatever follows them.
+fc apart_step(a: Proj, b: Proj): bool {
+    match (a, b) {
+        (Field(i), Field(j)) -> i != j
+        (Variant(i), Variant(j)) -> i != j
+        (ConstIndex(i), ConstIndex(j)) -> i != j
+        _ -> false
+    }
+}
+
+/// Whether two places may overlap in memory.
+pub fc overlap(a: Projs, b: Projs): bool {
+    loop i in 0..a.len().min(b.len()) {
+        fix x = a.get(i) else { break }
+        fix y = b.get(i) else { break }
+        if apart_step(x, y) { return false }
+    }
+    true
+}
+
+/// The steps from index `n` on.
+pub fc rest(p: Projs, n: int): Projs {
+    if n == 0 { return p }
+    var out: [Proj] = []
+    var i = 0
+    loop x in p.each() {
+        if i >= n { out.push(x) }
+        i += 1
+    }
+    Projs.of(own out)
+}
+
+/// The steps of `a` followed by those of `b` from index `n` on.
+pub fc joined(a: Projs, b: Projs, n: int): Projs {
+    if b.len() <= n { return a }
+    var out: [Proj] = []
+    loop x in a.each() { out.push(x) }
+    var i = 0
+    loop x in b.each() {
+        if i >= n { out.push(x) }
+        i += 1
+    }
+    Projs.of(own out)
+}
+
+pub fc starts_with(p: Projs, q: Projs): bool { q.len() <= p.len() && p.first(q.len()) == q }
+
+pub fc has_deref(p: Projs): bool { p.each().any(fc(x) { x == Proj.Deref }) }
+
+pub fc all_in(w: Ways): bool { w.each().all(fc(x) { x == Way.In }) }
+
+/// Whether the place is in the value or in memory it owns.
+pub fc all_own(w: Ways): bool { w.each().all(fc(x) { x == Way.In || x == Way.Own }) }
+
+/// Whether step `i` is a `Deref`.
+pub fc derefs(p: Projs, i: int): bool {
+    fix x = p.get(i)
+    x != none && x == Proj.Deref
+}
+
+/// Whether the place is exactly local `l`.
+pub fc is_whole(p: Place, l: LocalId): bool {
+    fix q = p.as_local()
+    q != none && q == l
+}
+
+/// The place an operand reads from.
+pub fc place_of(o: Operand): Place? {
+    match o {
+        Copy(p) | Move(p) -> p
+        Const(..) -> none
+    }
+}
+
+/// The local being copied, if it is copied whole.
+pub fc copied(o: Operand): LocalId? {
+    match o {
+        Copy(p) -> p.as_local()
+        Move(_) | Const(..) -> none
+    }
+}
+
+/// The local an operand takes whole.
+pub fc whole(o: Operand): LocalId? {
+    match o {
+        Copy(p) | Move(p) -> p.as_local()
+        Const(..) -> none
+    }
+}
+
+fc root(o: Operand): Root? {
+    fix p = place_of(o) else { return none }
+    p.root
+}
+
+/// For each operand, whether another one uses the same local or global.
+pub fc taken_twice(os: [Operand]): [bool] {
+    fix rs = os.map(fc(o) { root(o) })
+    var out: [bool] = []
+    loop (i, r) in rs.enumerate() {
+        var twice = false
+        if r != none {
+            loop (k, q) in rs.enumerate() { if k != i && q != none && q == r { twice = true } }
+        }
+        out.push(twice)
+    }
+    out
+}
+
+/// Whether doing `acc` to `p` breaks loan `l`. `mine` are the `guards` of `p`.
+pub fc conflict(acc: Acc, p: Place, w: Ways, mine: shared [int], l: Loan, begun: bool): bool {
+    if !overlap(p.proj, l.place.proj) { return false }
+    fix kills = acc == Acc.Move || acc == Acc.Drop
+    fix (n, k) = (p.proj.len(), l.place.proj.len())
+    // `p` is the lent place or part of it.
+    fix inside = n >= k
+    var left: [Way] = []
+    if inside {
+        loop i in k..w.len() { left.push(w[i]) }
+    } else {
+        loop i in n..l.ways.len() { left.push(l.ways[i]) }
+    }
+    if left.contains(Way.Read) || left.contains(Way.Raw) { return false }
+    // Two borrows of a cell's contents are checked at run time. Within one of them the contents are
+    // a place like any other.
+    var cells = 0
+    loop i in 0..n.min(k) { if w[i] == Way.Cell { cells += 1 } }
+    loop i in 0..cells.min(mine.len()).min(l.guards.len()) {
+        fix (a, b) = (mine[i], l.guards[i])
+        if a >= 0 && b >= 0 && a != b { return false }
+    }
+    fix cell = left.contains(Way.Cell)
+    if !inside && cell && (acc == Acc.Look || acc == Acc.Lend) { return false }
+    if l.kind == Kind.Bytes {
+        // Valid until the owner of the bytes goes away.
+        fix owned = left.each().all(fc(x) { x == Way.In || x == Way.Own })
+        return owned && (kills || acc == Acc.LendMut)
+    }
+    fix by_mut = left.contains(Way.Mut)
+    if !begun && l.waits {
+        // Only the location is known, and that has to stay true.
+        return match acc {
+            Look | Lend -> false
+            Write | LendMut -> !l.still && !inside
+            Move | Drop -> !inside && !by_mut || left.is_empty()
+        }
+    }
+    fix in_cell = inside && cell && l.kind == Kind.Read
+    match acc {
+        // Over before anything else happens.
+        Look -> false
+        Lend -> l.kind == Kind.Mut
+        Write | Drop -> !in_cell && (inside || !by_mut)
+        LendMut | Move -> !in_cell
+    }
+}

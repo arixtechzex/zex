@@ -1,0 +1,68 @@
+// A signal that the program listens to arrives while a task has used nearly all of its stack:
+// that must not end the program (§37.5). The test finds the depth by running itself: the
+// deepest one that works without a signal has to work with one.
+import std.c.{c_int}
+import std.env
+import std.proc
+import std.proc.{Signal}
+import std.sync.{Atomic}
+import std.thread
+
+extern "C" {
+    fc pthread_self(): int
+    fc pthread_kill(t: int, sig: c_int): c_int
+}
+
+type Gates { thread: Atomic<int>; there: Atomic<bool>; heard: Atomic<bool> }
+
+/// Calls nothing at the bottom: a C function runs on the thread's stack.
+fc deep(n: int, g: shared Gates): int {
+    if n == 0 {
+        g.there.store(true)
+        loop !g.heard.load() { }
+        return 0
+    }
+    deep(n - 1, g) + n % 2
+}
+
+fc well(n: int, tells: bool): bool! {
+    var c = proc.Command(try env.exe_path())
+    c.args([if tells { "signal" } else { "quiet" }, "{n}"])
+    (try c.run()).code == 0
+}
+
+fc main() ! {
+    fix a = env.args()
+    if a.len() == 2 {
+        fix heard = proc.signals([Signal.Terminate])
+        fix n = try a[1].to_int()
+        fix g = shared Gates(thread: Atomic(0), there: Atomic(false), heard: Atomic(false))
+        fix h = g.clone()
+        fix t = spawn {
+            // SAFETY: only asks which thread this is
+            h.thread.store(unsafe { pthread_self() })
+            deep(n, h)
+        }
+        // `main` may have to wait for that task's thread, so a separate thread does this.
+        fix tells = a[0] == "signal"
+        fix _w = thread.spawn(own fc() {
+            loop !g.there.load() { thread.sleep(1ms) }
+            // SAFETY: that thread is there, and the signal has a handler
+            if tells { fix _e = unsafe { pthread_kill(g.thread.load(), 15) } }
+            thread.sleep(20ms)
+            g.heard.store(true)
+        })
+        fix _r = try t.wait()
+        if tells { fix _s = heard.recv() }
+        return
+    }
+    var good = 1
+    var bad = 1 << 22
+    loop bad - good > 1 {
+        fix n = (good + bad) / 2
+        if try well(n, false) { good = n } else { bad = n }
+    }
+    print("found: {good > 100}")
+    print("with room left: {try well(good / 2, true)}")
+    print("without: {try well(good, true)}")
+}

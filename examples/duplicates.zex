@@ -1,0 +1,149 @@
+// Finds files with the same content in one or more directories:
+//
+//   zex run duplicates.zex -- ~/Pictures ~/Downloads
+//
+// Each group is listed with the bytes that keeping only one of its files would save. The
+// program never deletes anything. It compares sizes first, then a hash of the first 64 KiB,
+// and finally every byte, so files in one group are always equal.
+// Two names for one file (hard links) count as two files.
+//
+// The exit code is 1 if something could not be read. `zex run --interp` cannot open files
+// as bytes, so it cannot run this program, but it can run the tests.
+import std.env
+import std.fs
+import std.hash
+import std.proc
+
+/// How many bytes are read at once. The hash covers the first piece of a file.
+const PIECE = 65_536
+
+type Group {
+    size: int
+    paths: [str]
+
+    /// The bytes saved by keeping only one of the files.
+    fc extra(self): int { self.size * (self.paths.len() - 1) }
+}
+
+/// Groups the paths that have the same key and drops groups of one. If a path has no key,
+/// the reason goes to `bad`.
+fc by_key<K: Hash + Clone>(paths: [str], key: fc(str): K!, mut bad: [str]): [[str]] {
+    var groups: {K: [str]} = {}
+    loop path in paths {
+        fix k = key(path) else {
+            bad.push(err.message())
+            continue
+        }
+        if k in groups { groups[k].push(path) } else { groups[k] = [path] }
+    }
+    groups.values().filter(fc(g) { g.len() > 1 }).to_list()
+}
+
+/// Reads until `into` is full or the file ends.
+fc fill(mut file: fs.File, mut into: SliceMut<u8>): int! {
+    var n = 0
+    loop n < into.len() {
+        var rest = into.slice(n, into.len())
+        fix got = try file.read(mut rest)
+        if got == 0 { break }
+        n += got
+    }
+    n
+}
+
+fc hash_of(path: str): u64! {
+    var file = try fs.open(path)
+    var piece: [u8; PIECE] = [0; PIECE]
+    fix n = try fill(mut file, mut piece[..])
+    hash.fnv1a(piece[..n])
+}
+
+fc same(a: str, b: str): bool! {
+    var (left, right) = (try fs.open(a), try fs.open(b))
+    var (x, y): ([u8; PIECE], [u8; PIECE]) = ([0; PIECE], [0; PIECE])
+    loop {
+        fix n = try fill(mut left, mut x[..])
+        if n != (try fill(mut right, mut y[..])) || x != y { return false }
+        if n < PIECE { return true }
+    }
+}
+
+/// Splits paths that may have the same content into groups that really do.
+fc by_content(paths: [str], mut bad: [str]): [[str]] {
+    var groups: [[str]] = []
+    each: loop path in paths {
+        loop i in 0..groups.len() {
+            fix is_same = same(groups[i][0], path) else {
+                bad.push(err.message())
+                continue each
+            }
+            if is_same {
+                groups[i].push(path)
+                continue each
+            }
+        }
+        groups.push([path])
+    }
+    groups.filter(fc(g) { g.len() > 1 })
+}
+
+fc files(dirs: [str], mut bad: [str]): Set<str> {
+    // A set, because a directory may be given twice or lie inside another one.
+    var out = Set<str>()
+    loop dir in dirs {
+        fix root = fs.absolute(dir) else {
+            bad.push(err.message())
+            continue
+        }
+        loop entry in fs.walk(root) {
+            fix e = own entry else {
+                bad.push(err.message())
+                continue
+            }
+            if e.kind == fs.Kind.File { out.add(e.path) }
+        }
+    }
+    out
+}
+
+/// Replaces control characters: a file name must not send commands to the terminal.
+fc plain(s: str): str {
+    s.chars().map(fc(c) { if c < ' ' || c == '\u{7f}' { "?" } else { c.to_str() } }).join("")
+}
+
+fc main() {
+    fix dirs = env.args()
+    if dirs.is_empty() || dirs.each().any(fc(d) { d.starts_with("-") }) {
+        eprint("usage: duplicates <directory>...")
+        proc.exit(2)
+    }
+    var bad: [str] = []
+    fix found = files(dirs, mut bad)
+    var all: [str] = []
+    loop path in found { all.push(path) }
+    var groups: [Group] = []
+    loop with_size in by_key(all, fc(p): int! { (try fs.info(p)).size }, mut bad) {
+        loop alike in by_key(with_size, hash_of, mut bad) {
+            loop paths in by_content(alike, mut bad) {
+                fix size = (fs.info(paths[0]) else continue).size
+                if size > 0 { groups.push(Group(size: size, paths: paths.clone())) }
+            }
+        }
+    }
+    groups.sort_by(fc(a, b) { b.extra() - a.extra() })
+    loop g in groups {
+        print("{g.extra()} bytes to save, {g.paths.len()} files of {g.size}:")
+        loop p in g.paths { print("  {plain(p)}") }
+    }
+    print("{groups.each().map(fc(g) { g.extra() }).sum()} bytes to save in {all.len()} files")
+    loop what in bad { eprint("duplicates: {what}") }
+    if !bad.is_empty() { proc.exit(1) }
+}
+
+test "the same key" {
+    var bad: [str] = []
+    fix key = fc(s: str): int! { if s != "x!" { s.len() } else { fail error("no key for {s}") } }
+    fix groups = by_key(["a", "bb", "c", "x!", "ddd", "ee"], key, mut bad)
+    assert_eq(groups, [["a", "c"], ["bb", "ee"]])
+    assert_eq(bad, ["no key for x!"])
+}

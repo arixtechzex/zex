@@ -1,0 +1,276 @@
+// `Broadcast` and `Watch`: every subscriber gets each message in order, or is told how many
+// it missed and where. With a `Watch`, the last value always arrives.
+import std.mem
+import std.rt.{Broadcast, Lagged, Subscriber, Watch, Watcher}
+import std.sync.{Atomic}
+import std.time
+
+extern "C" { fc zx_steady_ns(): int }
+/// Milliseconds of a clock that nobody sets: `time.now_ms` is the time of day, and the
+/// system may move it while the program runs.
+fc now_ms(): int {
+    // SAFETY: reads a clock
+    unsafe { zx_steady_ns() / 1_000_000 }
+}
+
+fc say(s: Subscriber<str>) {
+    fix m = s.recv() else {
+        print("{err.message()}, {(err as Lagged) != none}")
+        return
+    }
+    print(m else "the end")
+}
+
+fc one_by_one() ! {
+    fix b = Broadcast<str>(capacity: 2)
+    try b.send("nobody hears it")
+    fix s = b.subscribe()
+    loop m in ["one", "two", "three", "four"] { try b.send(m) }
+    say(s)
+    // There is room again, but what comes after a gap waits until the gap was reported.
+    try b.send("five")
+    say(s)
+    say(s)
+    try b.send("six")
+    say(s)
+    print("{b.subscribers()} {one_more(b)} {b.subscribers()}")
+
+    // At the end, what was left comes first, then what was missed.
+    loop m in ["seven", "eight", "nine"] { try b.send(m) }
+    b.close()
+    b.close()
+    say(s)
+    say(s)
+    say(s)
+    say(s)
+    say(s)
+    b.send("late") else { print(err.message()) }
+    say(b.subscribe())
+
+    // The last sending handle is gone.
+    fix gone = only_one()
+    say(gone)
+    say(gone)
+}
+
+// Its subscriber ends here.
+fc one_more(b: Broadcast<str>): int { fix _s = b.subscribe(); b.subscribers() }
+
+fc only_one(): Subscriber<str> {
+    fix b = Broadcast<str>()
+    fix s = b.subscribe()
+    b.send("left behind") else { }
+    s
+}
+
+type Tok: Drop {
+    alive: shared Atomic<int>
+    fc drop(mut self) { self.alive.sub(1) }
+}
+
+type Msg: Copy {
+    n: int
+    tok: shared Tok
+}
+
+// Some take all, some are slow, some end early, some are cancelled.
+fc crowd() ! {
+    fix alive = shared Atomic(0)
+    fix bad = shared Atomic(0)
+    {
+        fix b = Broadcast<Msg>(capacity: 8)
+        var ts: [Task<int>] = []
+        loop k in 0..8 {
+            fix s = b.subscribe()
+            ts.push(spawn {
+                var next = 0
+                loop {
+                    fix m = s.recv() else {
+                        fix l = err as Lagged
+                        if l == none { bad.add(1) } else { next += l.missed }
+                        continue
+                    }
+                    fix it = m else break
+                    if it.n != next { bad.add(1) }
+                    next = it.n + 1
+                    if k % 4 == 1 && it.n % 16 == 0 { time.sleep(100us) }
+                    if k % 4 == 2 && it.n > 300 { next = 1000; break }
+                }
+                next
+            })
+        }
+        loop n in 0..1000 {
+            alive.add(1)
+            try b.send(Msg(n: n, tok: shared Tok(alive: alive)))
+            if n % 8 == 0 { time.sleep(20us) }
+            if n == 500 { ts[3].cancel() }
+        }
+        b.close()
+        var k = -1
+        loop t in own ts {
+            k += 1
+            fix got = t.wait() else { if k != 3 { bad.add(1) }; 1000 }
+            if got != 1000 { print("{k} got {got}"); bad.add(1) }
+        }
+        print("{b.subscribers()} left")
+    }
+    print("crowd: bad {bad.load()}, alive {alive.load()}")
+}
+
+fc choose() ! {
+    fix b = Broadcast<int>(capacity: 1)
+    fix stop = Watch(false)
+    fix (s, w) = (b.subscribe(), stop.watcher())
+    // Each message arrives or is reported missing, even when nobody sends any more.
+    fix t = spawn {
+        var (came, stops) = (0, 0)
+        loop {
+            if came == 4 && stops > 0 { break }
+            select {
+                m = s.recv() -> {
+                    fix v = m else {
+                        fix l = err as Lagged
+                        came += if l == none { 100 } else { l.missed }
+                        continue
+                    }
+                    if v != none { came += 1 }
+                }
+                v = w.recv() -> if v else false { stops += 1 }
+            }
+        }
+        (came, stops)
+    }
+    try b.send(1)
+    time.sleep(1ms)
+    loop n in 2..5 { try b.send(n) }
+    stop.set(false)
+    stop.set(true)
+    fix (came, stops) = try t.wait()
+    print("came {came}, stops {stops}")
+
+    fix (s2, w2) = (b.subscribe(), stop.watcher())
+    fix from = now_ms()
+    select {
+        _m = s2.recv() -> print("?")
+        _v = w2.recv() -> print("?")
+        after 5ms -> print("nothing {now_ms() - from >= 4}")
+    }
+    select { _m = s2.recv() -> print("?"); else -> print("nothing now") }
+}
+
+fc watched() ! {
+    fix w = Watch("a")
+    fix x = w.watcher()
+    print("{w.get()} {x.get()}")
+    w.set("b")
+    w.set("c")
+    print("{x.recv() else "?"} {x.get()}")
+
+    // Values only grow, and the last one is always seen.
+    fix n = Watch(0)
+    var ts: [Task<int>] = []
+    loop k in 0..6 {
+        fix mine = n.watcher()
+        ts.push(spawn {
+            var last = n.get()
+            loop {
+                fix v = mine.recv() else break
+                if v < last { return_bad() }
+                last = v
+                if v == 2000 { break }
+                if k % 2 == 0 { time.sleep(10us) }
+            }
+            last
+        })
+    }
+    loop v in 1..=2000 { n.set(v); if v % 100 == 0 { time.sleep(10us) } }
+    var lasts: [int] = []
+    loop t in own ts { lasts.push(try t.wait()) }
+    print(lasts)
+
+    // Nobody can change it any more.
+    fix over = spawn { last_of_one().recv() == none }
+    print(try over.wait())
+    // Cancelled while it waits, and within a limit.
+    fix y = w.watcher()
+    print(time.timeout(1ms, fc(): str! { y.recv() else "?" }) else err.message())
+    w.set("d")
+    print(y.recv() else "?")
+}
+
+fc return_bad() { panic("an older value came later") }
+
+fc last_of_one(): Watcher<int> { Watch(1).watcher() }
+
+// Used in an arena that ends before them.
+fc longer_than_an_arena() ! {
+    fix (b, w) = (Broadcast<str>(), Watch("{1 + 1}"))
+    var subs: [Subscriber<str>] = []
+    var ws: [Watcher<str>] = []
+    loop i in 0..20 {
+        var a = mem.Arena(mem.heap())
+        with allocator(a) {
+            fix (s, x) = (b.subscribe(), w.watcher())
+            try b.send("message {i}")
+            w.set("value {i}")
+            fix got = (try s.recv()) else ""
+            if got != "message {i}" || (x.recv() else "") != "value {i}" { print("wrong") }
+        }
+        subs.push(b.subscribe())
+        ws.push(w.watcher())
+    }
+    try b.send("last")
+    w.set("new")
+    print("{(try subs[0].recv()) else ""} {ws[19].recv() else ""} {w.get()}")
+}
+
+// Two tasks share one `Subscriber`: the one that waits gets what the other one left.
+fc take(s: Subscriber<int>): int {
+    fix r = time.timeout(5s, fc(): int! { (try s.recv()) else -1 })
+    r else { if err.message().contains("missed") { -2 } else { -3 } }
+}
+fc two_for_one() ! {
+    var stuck = 0
+    loop _round in 0..300 {
+        fix b = Broadcast<int>(capacity: 1)
+        fix s = b.subscribe()
+        try b.send(1)
+        try b.send(2)
+        group {
+            fix one = spawn take(s)
+            fix two = spawn take(s)
+            fix (x, y) = (one.wait() else -9, two.wait() else -9)
+            if x + y != -1 { stuck += 1 }
+        }
+    }
+    print("two for one: stuck {stuck}")
+}
+
+// Dropping an old value asks the same `Watch`.
+type Asks: Clone, Drop {
+    n: int
+    w: Channel<Watch<Asks>>
+    fc clone(self): Asks { Asks(n: self.n, w: self.w) }
+    fc drop(mut self) {
+        if self.n != 1 { return }
+        fix w = self.w.recv() else return
+        print("the end of 1, now {w.get().n}")
+    }
+}
+fc asked() ! {
+    fix c = Channel<Watch<Asks>>(capacity: 4)
+    fix w = Watch(Asks(n: 1, w: c))
+    try c.send(w)
+    c.close()
+    w.set(Asks(n: 2, w: c))
+}
+
+fc main() ! {
+    try two_for_one()
+    try asked()
+    try longer_than_an_arena()
+    try one_by_one()
+    try crowd()
+    try choose()
+    try watched()
+}

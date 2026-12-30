@@ -1,0 +1,850 @@
+// Inlines generators and lending functions at their call
+// sites. Port of `inline.rs`.
+//
+// A call `gen(args…, k)` of a known, non-recursive generator is replaced by the generator's blocks,
+// and each `yield` in it, which is a call of `k`, by the blocks of the loop body that `k` stands
+// for. `loop x in f(a) { … }` becomes a single loop in a single function, as if written by hand.
+
+import std.mem
+
+import app.elab
+import app.flow
+import app.ir.{
+    AggKind,
+    Block,
+    BlockId,
+    CallTerm,
+    Callee,
+    Const,
+    Func,
+    FuncId,
+    FuncKind,
+    LocalId,
+    LocalKind,
+    Module,
+    Operand,
+    Place,
+    Proj,
+    Projs,
+    Root,
+    Rvalue,
+    Stmt,
+    Terminator,
+    TyId,
+}
+import app.limits.{Span, pay}
+import app.places
+import app.places.{compact, map_locals, map_stmt, map_term, place_locals, stmt_places, term_places}
+
+/// A generator larger than this is not inlined if it has more than one call site.
+const BIG_GEN: int = 300
+/// A body is duplicated into several `yield`s as long as all copies together stay within this size.
+const BIG_BODY: int = 200
+/// No function grows beyond this many blocks.
+const MAX_BLOCKS: int = 5000
+
+pub fc inline(mut m: Module) {
+    fix refs = m.funcs.map(fc(f) { func_refs(f) })
+    // The bodies inside a function come before it, innermost first.
+    fix (order, cyclic) = callees_first(refs, fc(f) { m.funcs[f].kind != FuncKind.Body })
+    var calls = m.funcs.map(fc(_f) { 0 })
+    loop f in m.funcs {
+        loop b in f.blocks {
+            fix g = called(b.term)
+            if g >= 0 { calls[g] += 1 }
+        }
+    }
+    loop id in order {
+        m.at(id)
+        pay(2 * m.funcs[id].weight())
+        var f = m.funcs[id].clone()
+        var changed = false
+        // The generators it calls itself; those have already been processed.
+        loop b in 0..f.blocks.len() {
+            if f.blocks[b].cleanup || f.blocks.len() > MAX_BLOCKS { continue }
+            fix g = called(f.blocks[b].term)
+            if g < 0 || g == id { continue }
+            fix wanted = m.funcs[g].kind == FuncKind.Generator && !cyclic[g] &&
+                (calls[g] == 1 || is_small(m.funcs[g], BIG_GEN)) && !lends_result(m, m.funcs[g])
+            if wanted {
+                put(m, mut f, b, g)
+                changed = true
+            }
+        }
+        loop bodies(m, mut f) { changed = true }
+        if changed {
+            pay(4 * f.weight())
+            elab.simplify(mut f)
+            direct(m, mut f)
+            unused(mut f)
+            if closures(m, mut f) {
+                elab.simplify(mut f)
+                unused(mut f)
+            }
+            m.funcs[id] = own f
+        }
+    }
+    prune(mut m)
+}
+
+/// The function a call names (`Callee.Func` only), -1 otherwise.
+fc called(t: Terminator): int {
+    match t {
+        Call(c) -> match c.callee {
+            Func(g) -> g.n
+            _ -> -1
+        }
+        _ -> -1
+    }
+}
+
+/// The call of a value at the end of a block.
+fc value_call(t: Terminator): CallTerm? {
+    match t {
+        Call(c) if c.callee == Callee.Value -> c
+        _ -> none
+    }
+}
+
+/// One round over the calls of values: a known body is inlined or called directly. Returns whether
+/// there was one.
+fc bodies(m: Module, mut f: Func): bool {
+    pay(1 + f.blocks.len() / 8)
+    if !f.blocks.each().any(fc(b) { value_call(b.term) != none }) { return false }
+    pay(f.weight())
+    fix defs = Defs.of(m, f)
+    // The block, the body called there, and its environment.
+    var sites: [(int, FuncId, Operand)] = []
+    loop (b, blk) in f.blocks.enumerate() {
+        fix c = value_call(blk.term) else { continue }
+        fix first = c.args.get(0) else { continue }
+        match first {
+            Copy(p) -> {
+                fix known = defs.known_body(m, p.deref())
+                if known != none { sites.push((b, known.0, known.1)) }
+            }
+            _ -> {}
+        }
+    }
+    var times: {FuncId: int} = {}
+    loop (_b, g, _env) in sites { times[g] = (times.get(g) else 0) + 1 }
+    loop (b, g, env) in sites {
+        fix c = value_call(f.blocks[b].term)
+        if c != none {
+            var x = c
+            x.callee = Callee.Func(f: g)
+            var args = c.args.map(fc(o) { o })
+            args[0] = env
+            x.args = shared own args
+            f.blocks[b].term = Terminator.Call(c: x)
+        }
+        fix n = times[g]
+        fix little = (n == 1 || is_small(m.funcs[g.n], BIG_BODY / n)) &&
+            !lends_result(m, m.funcs[g.n])
+        if little && !f.blocks[b].cleanup && f.blocks.len() <= MAX_BLOCKS { put(m, mut f, b, g.n) }
+    }
+    !sites.is_empty()
+}
+
+/// Whether the result of `f` owns memory and `f` takes a `&` or `&mut` of `_0` or a part of it. If
+/// so, `f` is not inlined anywhere.
+///
+/// Such a function returns from inside a loop over a `Seq`, whose body fills `_0` through a pointer
+/// created before the loop. Inlined, `_0` would become an owner of the calling function that is
+/// lent out before it holds anything, which the borrow check never allows: a `&` needs a value to
+/// point to. As a call, it fills its owner in one step.
+///
+/// Evaluated on the blocks that `put` copies, right before it copies them. A "no" stays a "no",
+/// because only lowering creates pointers to `_0`; nothing later does, including this pass. A "yes"
+/// may turn into a "no" if the pointer was never used.
+fc lends_result(m: Module, f: Func): bool {
+    pay(1 + f.weight() / 4)
+    if !m.needs_drop(f.locals[0].ty) { return false }
+    loop b in f.blocks {
+        loop s in b.stmts {
+            match s {
+                Assign(_, Ref(q, _)) if q.root == Root.Local(l: LocalId(n: 0)) -> return true
+                _ -> {}
+            }
+        }
+    }
+    false
+}
+
+/// Closure values `fc(x) { … }` that nobody calls any more. Dropping one is a no-op, since its
+/// environment is in the frame. Returns whether there were any.
+fc closures(m: Module, mut f: Func): bool {
+    var made = f.locals.map(fc(_l) { 0 })
+    var other = f.locals.map(fc(_l) { false })
+    loop b in f.blocks {
+        loop s in b.stmts {
+            fix l = closure_of(m, s)
+            if l >= 0 {
+                made[l] += 1
+                continue
+            }
+            match s {
+                Forget(l) | Init(l) -> { other[l.n] = true }
+                _ -> { loop p in stmt_places(s) { note(mut other, p) } }
+            }
+        }
+        fix whole = match b.term {
+            Drop(d) -> d.flag == none && d.place.as_local() != none
+            _ -> false
+        }
+        if !whole { loop p in term_places(b.term) { note(mut other, p) } }
+    }
+    var some = false
+    var here = f.locals.map(fc(_l) { false })
+    loop l in 1..f.locals.len() {
+        if made[l] == 1 && !other[l] && l > f.params {
+            here[l] = true
+            some = true
+            f.locals[l].kind = LocalKind.Plain
+        }
+    }
+    if !some { return false }
+    loop b in 0..f.blocks.len() {
+        match f.blocks[b].term {
+            Drop(d) -> {
+                fix l = d.place.as_local()
+                if l != none && here[l.n] { f.blocks[b].term = Terminator.Goto(b: d.target) }
+            }
+            _ -> {}
+        }
+    }
+    true
+}
+
+fc note(mut found: [bool], p: Place) {
+    fix l = p.root_local()
+    if l != none { found[l.n] = true }
+}
+
+/// The local that a statement fills with a borrowing closure, -1 otherwise.
+fc closure_of(m: Module, s: Stmt): int {
+    match s {
+        Assign(p, r) -> match r {
+            MakeFn(code, _, false) -> {
+                fix g = code_of(code)
+                fix l = p.as_local()
+                if g >= 0 && l != none && m.funcs[g].kind == FuncKind.Closure { l.n } else { -1 }
+            }
+            _ -> -1
+        }
+        _ -> -1
+    }
+}
+
+/// The function a constant names, -1 otherwise.
+pub fc code_of(o: Operand): int {
+    match o {
+        Const(c, _) -> match c {
+            Func(g) -> g.n
+            _ -> -1
+        }
+        _ -> -1
+    }
+}
+
+/// Replaces the call at the end of block `at` with the blocks of `g`.
+fc put(m: Module, mut f: Func, at: int, g: int) {
+    if m.funcs[g].cleaning && !f.cleaning { return }
+    fix c: CallTerm = match f.blocks[at].term {
+        Call(c) -> c
+        _ -> return
+    }
+    pay(6 * m.funcs[g].weight())
+    // As in Rust, the call is already gone when the line is looked up.
+    f.blocks[at].term = Terminator.Unreachable
+    fix line = line_before(f, at)
+    fix base = f.locals.len()
+    fix first = f.blocks.len()
+    loop (i, l) in m.funcs[g].locals.enumerate() {
+        var x = l
+        if i == 0 { x.kind = if m.needs_drop(l.ty) { LocalKind.Owner } else { LocalKind.Plain } }
+        f.locals.push(x)
+    }
+    loop (i, a) in c.args.enumerate() {
+        f.blocks[at].stmts.push(Stmt.Assign(
+            p: Place.local(LocalId(n: base + 1 + i)),
+            r: Rvalue.Use(o: a),
+        ))
+    }
+    f.blocks[at].term = Terminator.Goto(b: BlockId(n: first))
+    fix result = Place.local(LocalId(n: base))
+    fix value = if f.locals[base].kind == LocalKind.Owner {
+        Operand.Move(p: result)
+    } else {
+        Operand.Copy(p: result)
+    }
+    fix shift = fc(l: LocalId): LocalId { LocalId(n: l.n + base) }
+    fix unwind = c.unwind
+    fix target = c.target
+    loop blk in m.funcs[g].blocks {
+        fix panics = !blk.cleanup && m.can_panic(m.funcs[g], blk.term)
+        var stmts = blk.stmts.map(fc(s) { places.map_stmt_locals(s, shift) })
+        var t = places
+            .map_term_locals(blk.term, shift)
+            .map_successors(fc(b) { BlockId(n: b.n + first) })
+        if panics && elab.may_unwind(t) && elab.unwind_of(t) == none {
+            t = elab.with_unwind(t, unwind)
+        }
+        match t {
+            Return -> {
+                stmts.push(Stmt.Assign(p: c.dest, r: Rvalue.Use(o: value)))
+                if line != none { stmts.push(line) }
+                t = if target != none { Terminator.Goto(b: target) } else { Terminator.Unreachable }
+            }
+            Resume -> { if unwind != none { t = Terminator.Goto(b: unwind) } }
+            _ -> {}
+        }
+        f.blocks.push(Block(stmts: own stmts, term: t, cleanup: blk.cleanup))
+    }
+}
+
+/// The line mark in effect at the end of block `at`: its own last one, or that of the closest
+/// preceding block.
+fc line_before(f: Func, at: int): Stmt? {
+    var seen = f.blocks.map(fc(_b) { false })
+    seen[at] = true
+    var work = [at]
+    var k = 0
+    loop k < work.len() {
+        fix b = work[k]
+        k += 1
+        var i = f.blocks[b].stmts.len() - 1
+        loop i >= 0 {
+            fix s = f.blocks[b].stmts[i]
+            if elab.is_line(s) { return s }
+            i -= 1
+        }
+        pay(1 + f.blocks.len() / 4)
+        loop (p, blk) in f.blocks.enumerate() {
+            if !seen[p] && blk.term.successors().each().any(fc(s) { s.n == b }) {
+                seen[p] = true
+                work.push(p)
+            }
+        }
+    }
+    none
+}
+
+fc nothing(): Rvalue { Rvalue.Use(o: Operand.Const(c: Const.Void, t: TyId(n: 0))) }
+
+fc has_deref(p: Projs): bool { p.each().any(fc(x) { x == Proj.Deref }) }
+
+/// The steps of `a` from `from` on, appended to `b`.
+fc behind_of(b: Place, a: Projs, from: int): Place {
+    if from >= a.len() { return b }
+    var out: [Proj] = []
+    loop x in b.proj.each() { out.push(x) }
+    var i = 0
+    loop x in a.each() {
+        if i >= from { out.push(x) }
+        i += 1
+    }
+    Place(root: b.root, proj: Projs.of(own out))
+}
+
+/// For each local, the single place its value comes from, if there is one.
+type Defs {
+    /// Per local: 0 if never assigned, 1 if unknown, 2 if it has `value`.
+    state: [int]
+    value: [Rvalue]
+    /// A closure that borrows its captures: `_1.*.i.*` is a captured variable.
+    lent: bool
+
+    fc of(m: Module, f: Func): Defs {
+        var d = Defs(state: [], value: [], lent: false)
+        loop (i, l) in f.locals.enumerate() {
+            if i == 1 && f.kind == FuncKind.Closure {
+                match m.ty(l.ty) {
+                    Ptr(_, false) -> { d.lent = true }
+                    _ -> {}
+                }
+            }
+            d.state.push(if i >= 1 && i <= f.params { 1 } else { 0 })
+            d.value.push(nothing())
+        }
+        loop b in f.blocks {
+            loop s in b.stmts {
+                match s {
+                    Assign(p, r) -> d.see(p, r)
+                    Init(l) -> { d.state[l.n] = 1 }
+                    _ -> {}
+                }
+            }
+            match b.term {
+                Call(c) -> d.see(c.dest, none)
+                _ -> {}
+            }
+        }
+        d
+    }
+
+    fc see(mut self, p: Place, r: Rvalue?) {
+        fix l = p.root_local() else { return }
+        if has_deref(p.proj) { return }
+        if r != none && p.proj.is_empty() && self.state[l.n] == 0 {
+            self.state[l.n] = 2
+            self.value[l.n] = r
+        } else {
+            self.state[l.n] = 1
+        }
+    }
+
+    fc value_of(self, l: LocalId): Rvalue? {
+        if self.state[l.n] == 2 { self.value[l.n] } else { none }
+    }
+
+    /// `p` with pointers resolved that always hold the address of the same local, or of a field of
+    /// one.
+    fc behind(self, of: Place): Place? {
+        var found: Place? = none
+        var p = of
+        loop _i in 0..100 {
+            var at = -1
+            var i = 0
+            loop x in p.proj.each() {
+                if at < 0 && x == Proj.Deref { at = i }
+                i += 1
+            }
+            if at < 0 { break }
+            fix q = self.address(Place(root: p.root, proj: p.proj.first(at)), 0) else { break }
+            p = behind_of(q, p.proj, at + 1)
+            found = p
+        }
+        found
+    }
+
+    /// Whether `q` is a place that does not move while the function runs: a local, something a
+    /// closure captured, or a field of either. A closure's environment is created once and its
+    /// pointers are never redirected.
+    fc stays(self, q: Place): bool {
+        var from = 0
+        if self.lent && q.root == Root.Local(l: LocalId(n: 1)) && q.proj.len() >= 3 {
+            fix (a, b, c) = (q.proj.get(0), q.proj.get(1), q.proj.get(2))
+            if a != none && c != none && b != none && a == Proj.Deref && c == Proj.Deref &&
+                    is_field(b) {
+                from = 3
+            }
+        }
+        var i = 0
+        loop x in q.proj.each() {
+            if i >= from && !is_field(x) { return false }
+            i += 1
+        }
+        true
+    }
+
+    /// What the pointer at `p` points to, if that is always one such place.
+    fc address(self, of: Place, depth: int): Place? {
+        if depth > 100 { return none }
+        var p = of
+        if has_deref(p.proj) {
+            fix q = self.behind(p) else { return none }
+            if has_deref(q.proj) { return none }
+            p = q
+        }
+        fix l = p.root_local() else { return none }
+        fix r = self.value_of(l) else { return none }
+        if p.proj.is_empty() {
+            return match r {
+                Ref(q, _) -> if self.stays(q) { q } else { none }
+                Use(o) -> self.copy_of(o, depth)
+                _ -> none
+            }
+        }
+        if p.proj.len() != 1 { return none }
+        fix i = field_no(p.proj.get(0))
+        match r {
+            Aggregate(k, os) if k == AggKind.Tuple && i >= 0 -> {
+                fix o = os.get(i) else { return none }
+                self.copy_of(o, depth)
+            }
+            _ -> none
+        }
+    }
+
+    fc copy_of(self, o: Operand, depth: int): Place? {
+        match o {
+            Copy(q) -> self.address(q, depth + 1)
+            _ -> none
+        }
+    }
+
+    /// The body function that the function value at `p` stands for, with its environment.
+    /// Follows copies, pointers to locals and environments, all of them
+    /// compiler-generated.
+    fc known_body(self, m: Module, of: Place): (FuncId, Operand)? {
+        var p = of
+        loop _i in 0..1000 {
+            fix l = p.root_local() else { return none }
+            fix def = self.value_of(l) else { return none }
+            fix first = p.proj.get(0)
+            var from = 0
+            fix q: Place = match def {
+                Use(o) -> match o {
+                    Copy(q) -> q
+                    _ -> return none
+                }
+                Ref(q, _) -> {
+                    if first == none || first != Proj.Deref { return none }
+                    from = 1
+                    q
+                }
+                Aggregate(k, os) if k == AggKind.Tuple -> {
+                    fix i = field_no(first)
+                    if i < 0 { return none }
+                    from = 1
+                    fix o = os.get(i) else { return none }
+                    match o {
+                        Copy(q) -> q
+                        _ -> return none
+                    }
+                }
+                MakeFn(code, env, false) -> {
+                    fix g = code_of(code)
+                    if first != none || g < 0 { return none }
+                    fix kind = m.funcs[g].kind
+                    if kind != FuncKind.Body && kind != FuncKind.Closure { return none }
+                    return (FuncId(n: g), env)
+                }
+                _ -> return none
+            }
+            p = behind_of(q, p.proj, from)
+            pay(1 + p.proj.len() / 4)
+        }
+        none
+    }
+}
+
+fc is_field(x: Proj): bool {
+    match x {
+        Field(_) -> true
+        _ -> false
+    }
+}
+
+/// The index of a field step, -1 for any other step or none.
+fc field_no(x: Proj?): int {
+    if x == none { return -1 }
+    match x {
+        Field(i) -> i
+        _ -> -1
+    }
+}
+
+/// What a body accesses through its environment is now a local right next to it, so name the local
+/// directly. Owners are left alone: what a body does to them is recorded with `forget` and `init`
+/// at the former call site.
+fc direct(m: Module, mut f: Func) {
+    fix defs = Defs.of(m, f)
+    var plain: [bool] = []
+    loop l in f.locals { plain.push(l.kind == LocalKind.Plain && !m.needs_drop(l.ty)) }
+    fix near = fc(p: Place): Place {
+        fix q = defs.behind(p) else { return p }
+        fix l = q.root_local()
+        if l != none && plain[l.n] { q } else { p }
+    }
+    loop b in 0..f.blocks.len() {
+        loop i in 0..f.blocks[b].stmts.len() {
+            f.blocks[b].stmts[i] = map_stmt(f.blocks[b].stmts[i], near)
+        }
+        f.blocks[b].term = map_term(f.blocks[b].term, near)
+    }
+}
+
+/// Removes unused values that only named something, and locals without a use.
+pub fc unused(mut f: Func) {
+    loop {
+        pay(2 * f.weight())
+        var read = f.locals.map(fc(_l) { false })
+        loop b in f.blocks {
+            loop s in b.stmts {
+                match s {
+                    Assign(p, r) -> {
+                        var all: [LocalId] = []
+                        loop o in flow.rvalue_operands(r) {
+                            match o {
+                                Copy(q) | Move(q) -> place_locals(q, mut all)
+                                Const(..) -> {}
+                            }
+                        }
+                        loop q in flow.rvalue_places(r) { place_locals(q, mut all) }
+                        // Assigning a local as a whole does not read it.
+                        if p.as_local() == none { place_locals(p, mut all) }
+                        loop l in all { read[l.n] = true }
+                    }
+                    Forget(l) | Init(l) -> { read[l.n] = true }
+                    Line(..) -> {}
+                }
+            }
+            var all: [LocalId] = []
+            loop p in term_places(b.term) { place_locals(p, mut all) }
+            loop l in all { read[l.n] = true }
+            match b.term {
+                Drop(d) -> {
+                    fix l = d.flag
+                    if l != none { read[l.n] = true }
+                }
+                _ -> {}
+            }
+        }
+        var gone = false
+        loop b in 0..f.blocks.len() {
+            fix idle = fc(s: Stmt): bool {
+                match s {
+                    Assign(p, r) -> {
+                        fix l = p.as_local() else { return false }
+                        !read[l.n] && f.locals[l.n].kind == LocalKind.Plain && only_names(r)
+                    }
+                    _ -> false
+                }
+            }
+            if !f.blocks[b].stmts.each().any(idle) { continue }
+            fix left = f.blocks[b].stmts.filter(fc(s) { !idle(s) })
+            f.blocks[b].stmts = own left
+            gone = true
+        }
+        if !gone { break }
+    }
+    compact(mut f)
+}
+
+/// Whether the value only names something or is computed without side effects.
+fc only_names(r: Rvalue): bool {
+    match r {
+        Ref(..) | MakeFn(_, _, false) | Len(_) | Cast(..) | BinOp(..) -> true
+        Use(o) -> !is_move(o)
+        Aggregate(k, os) -> k == AggKind.Tuple && !os.each().any(is_move)
+        _ -> false
+    }
+}
+
+fc is_move(o: Operand): bool {
+    match o {
+        Move(_) -> true
+        Copy(_) | Const(..) -> false
+    }
+}
+
+/// Whether a function has at most `n` statements and blocks, not counting line marks.
+fc is_small(f: Func, n: int): bool {
+    var sum = 0
+    loop b in f.blocks {
+        sum += 1
+        loop s in b.stmts {
+            if !elab.is_line(s) { sum += 1 }
+            if sum > n { return false }
+        }
+        if sum > n { return false }
+    }
+    true
+}
+
+/// The functions a function refers to: first those used as values, then those it calls.
+fc func_refs(f: Func): [int] {
+    pay(f.weight())
+    var out: [int] = []
+    loop b in f.blocks {
+        loop s in b.stmts {
+            match s {
+                Assign(_, r) -> { loop o in flow.rvalue_operands(r) { add_code(o, mut out) } }
+                _ -> {}
+            }
+        }
+        loop o in flow.term_operands(b.term) { add_code(o, mut out) }
+    }
+    loop b in f.blocks {
+        match b.term {
+            Call(c) -> match c.callee {
+                Func(g) | Known(g) -> out.push(g.n)
+                _ -> {}
+            }
+            _ -> {}
+        }
+    }
+    out
+}
+
+fc add_code(o: Operand, mut out: [int]) {
+    fix g = code_of(o)
+    if g >= 0 { out.push(g) }
+}
+
+/// Orders functions so that each comes after those it refers to, and finds the recursive ones
+/// (Tarjan). Within a cycle, the ones without `late` come first.
+pub fc callees_first(refs: [[int]], late: fc(int): bool): ([int], [bool]) {
+    fix n = refs.len()
+    var num = refs.map(fc(_r) { 0 })
+    var low = refs.map(fc(_r) { 0 })
+    var on = refs.map(fc(_r) { false })
+    var cyclic: [bool] = []
+    loop (i, r) in refs.enumerate() { cyclic.push(r.contains(i)) }
+    var stack: [int] = []
+    var order: [int] = []
+    var next = 1
+    loop start in 0..n {
+        if num[start] != 0 { continue }
+        var walk = [(start, 0)]
+        loop {
+            fix at = walk.pop() else { break }
+            fix (v, i) = at
+            if i == 0 {
+                num[v] = next
+                low[v] = next
+                next += 1
+                stack.push(v)
+                on[v] = true
+            } else {
+                fix w = refs[v][i - 1]
+                if on[w] { low[v] = low[v].min(low[w]) }
+            }
+            if i < refs[v].len() {
+                fix w = refs[v][i]
+                walk.push((v, i + 1))
+                if num[w] == 0 { walk.push((w, 0)) }
+                continue
+            }
+            if low[v] != num[v] { continue }
+            var group: [int] = []
+            loop {
+                fix w = stack.pop() else { break }
+                group.push(w)
+                if w == v { break }
+            }
+            group.sort()
+            loop w in group {
+                on[w] = false
+                if group.len() > 1 { cyclic[w] = true }
+            }
+            loop w in group { if !late(w) { order.push(w) } }
+            loop w in group { if late(w) { order.push(w) } }
+        }
+    }
+    (own order, own cyclic)
+}
+
+/// Removes bodies and generators that are no longer referenced.
+fc prune(mut m: Module) {
+    fix n = m.funcs.len()
+    var keep = m.funcs.map(fc(f) { f.kind != FuncKind.Body && f.kind != FuncKind.Generator })
+    loop g in roots(m) { keep[g] = true }
+    var work: [int] = []
+    loop i in 0..n { if keep[i] { work.push(i) } }
+    loop {
+        fix i = work.pop() else { break }
+        loop g in func_refs(m.funcs[i]) {
+            if !keep[g] {
+                keep[g] = true
+                work.push(g)
+            }
+        }
+    }
+    if keep.each().all(fc(k) { k }) { return }
+    var map: [int] = []
+    var next = 0
+    loop k in keep {
+        map.push(if k { next } else { 0 })
+        if k { next += 1 }
+    }
+    var old: [Func] = []
+    mem.swap(mut old, mut m.funcs)
+    var i = 0
+    loop f in own old {
+        if keep[i] { m.funcs.push(own f) }
+        i += 1
+    }
+    // Keep the location of each function with it: exceeding a limit is reported where the function
+    // was written.
+    var spans: [Span] = []
+    loop (i, s) in m.spans.enumerate() { if keep.get(i) else false { spans.push(s) } }
+    m.spans = own spans
+    var quiet: Set<FuncId> = Set()
+    loop g in m.quiet { if keep[g.n] { quiet.add(FuncId(n: map[g.n])) } }
+    m.quiet = own quiet
+    fix to = fc(g: FuncId): FuncId { FuncId(n: map[g.n]) }
+    map_roots(mut m, to)
+    loop i in 0..m.funcs.len() { map_funcs(mut m.funcs[i], to) }
+}
+
+/// Rewrites every function reference in `f` with `to`.
+fc map_funcs(mut f: Func, to: fc(FuncId): FuncId) {
+    fix op = fc(o: Operand): Operand {
+        match o {
+            Const(c, t) -> match c {
+                Func(g) -> Operand.Const(c: Const.Func(f: to(g)), t: t)
+                _ -> o
+            }
+            _ -> o
+        }
+    }
+    loop b in 0..f.blocks.len() {
+        loop i in 0..f.blocks[b].stmts.len() {
+            match f.blocks[b].stmts[i] {
+                Assign(p, r) -> { f.blocks[b].stmts[i] = Stmt.Assign(p: p, r: r.map_operands(op)) }
+                _ -> {}
+            }
+        }
+        fix t = f.blocks[b].term.map_operands(op)
+        f.blocks[b].term = match t {
+            Call(c) -> {
+                var x = c
+                x.callee = match c.callee {
+                    Func(g) -> Callee.Func(f: to(g))
+                    Known(g) -> Callee.Known(f: to(g))
+                    _ -> c.callee
+                }
+                Terminator.Call(c: x)
+            }
+            _ -> t
+        }
+    }
+}
+
+/// The functions the module itself refers to. `each_root` in Rust.
+pub fc roots(m: Module): [int] {
+    var out: [int] = []
+    loop v in m.vtables {
+        loop f in v.methods { out.push(f.n) }
+        out.push(v.free.n)
+    }
+    loop a in m.adts { add_root(mut out, a.user_drop) }
+    loop (_k, f) in m.glue { out.push(f.n) }
+    loop c in m.cfuncs { add_root(mut out, c.body) }
+    add_root(mut out, m.main)
+    add_root(mut out, m.start)
+    add_root(mut out, m.init)
+    add_root(mut out, m.keep)
+    loop t in m.tests {
+        out.push(t.func.n)
+        out.push(t.start.n)
+    }
+    out
+}
+
+fc add_root(mut out: [int], f: FuncId?) { if f != none { out.push(f.n) } }
+
+/// Rewrites each of them with `to`.
+fc map_roots(mut m: Module, to: fc(FuncId): FuncId) {
+    loop i in 0..m.vtables.len() {
+        loop k in 0..m.vtables[i].methods.len() {
+            m.vtables[i].methods[k] = to(m.vtables[i].methods[k])
+        }
+        m.vtables[i].free = to(m.vtables[i].free)
+    }
+    fix may = fc(f: FuncId?): FuncId? { if f != none { to(f) } else { none } }
+    loop i in 0..m.adts.len() { m.adts[i].user_drop = may(m.adts[i].user_drop) }
+    loop (_k, f) in mut m.glue { f = to(f) }
+    loop i in 0..m.cfuncs.len() { m.cfuncs[i].body = may(m.cfuncs[i].body) }
+    m.main = may(m.main)
+    m.start = may(m.start)
+    m.init = may(m.init)
+    m.keep = may(m.keep)
+    loop i in 0..m.tests.len() {
+        m.tests[i].func = to(m.tests[i].func)
+        m.tests[i].start = to(m.tests[i].start)
+    }
+}

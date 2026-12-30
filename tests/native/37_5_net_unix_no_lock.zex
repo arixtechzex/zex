@@ -1,0 +1,94 @@
+// A Unix server that can't lock its folder doesn't start, whether at the name of a dead file
+// or at a free one: a server that has the lock could take its file for a dead one (§37.5).
+// First a folder that may be written but not read, then one that another program keeps locked;
+// the message says which. No file is made or removed. With the lock the dead file is taken over.
+import std.c.{c_char, c_int}
+import std.fs
+import std.io
+import std.net
+import std.test
+
+extern "C" {
+    fc chmod(path: *c_char, mode: c_int): c_int
+    fc geteuid(): u32
+    fc zx_open(path: *c_char, to_write: bool): c_int
+    fc zx_close(file: c_int)
+    fc flock(file: c_int, how: c_int): c_int
+}
+
+fc mode(path: str, to: int) ! {
+    // SAFETY: the name lives longer than the call
+    if unsafe { chmod(path.to_cstr().ptr(), to.to_i32()) } != 0 { fail error("chmod") }
+}
+
+/// Leaves a dead socket file behind.
+fc dead(d: str) ! {
+    fix _l = try net.listen("unix:{d}/new")
+    try fs.rename("{d}/new", "{d}/s")
+}
+
+/// The message as it would be if this program couldn't read every folder.
+fc plain(said: str, reads_all: bool): str {
+    if !reads_all { return said }
+    fix kept = "another program is starting there, or keeps the folder locked; try again"
+    fix here = said.replace(kept, "its folder could not be locked")
+    here.replace("address already in use", "permission denied")
+}
+
+/// `reads_all`: this program may read any folder, so this one is locked instead.
+fc start(d: str, reads_all: bool) {
+    fix _l = net.listen("unix:{d}/s") else {
+        fix f = err as io.Failure
+        // `EADDRINUSE` of macOS and of Linux.
+        fix in_use = f != none && (f.code == 48 || f.code == 98)
+        fix denied = f != none && f.denied()
+        fix there = "the file is there: {fs.exists("{d}/s")}"
+        print("in use: {in_use && !reads_all}, denied: {denied || reads_all}, {there}")
+        print(plain(err.message().replace(d, "D"), reads_all))
+        return
+    }
+    print("it listens")
+}
+
+/// A free name in the same folder.
+fc free(d: str, reads_all: bool) {
+    fix _l = net.listen("unix:{d}/free") else {
+        print(plain(err.message().replace(d, "D"), reads_all))
+        print("a file was made: {fs.exists("{d}/free")}")
+        return
+    }
+    print("free: it listens")
+}
+
+fc main() ! {
+    // Root can read everything, so no folder is unreadable to it.
+    // SAFETY: gives a number
+    fix root = unsafe { geteuid() } == 0
+    with top = test.temp_dir() {
+        fix d = "{top}/d"
+        try fs.make_dir(d)
+        try dead(d)
+        fix name = d.to_cstr()
+
+        if !root { try mode(d, 0o300) }
+        defer { mode(d, 0o700) else {} }
+        // SAFETY: the name lives longer than the call, and the file is closed below
+        fix held = unsafe { if root { zx_open(name.ptr(), false) } else { -1 } }
+        if root { unsafe { flock(held, 2) } }
+        start(d, root)
+        free(d, root)
+        if root { unsafe { zx_close(held) } }
+        try mode(d, 0o700)
+
+        // SAFETY: the same; 2 is `LOCK_EX`
+        unsafe {
+            fix other = zx_open(name.ptr(), false)
+            if other < 0 || flock(other, 2) != 0 { fail error("flock") }
+            start(d, false)
+            free(d, false)
+            zx_close(other)
+        }
+        start(d, false)
+        free(d, false)
+    }
+}

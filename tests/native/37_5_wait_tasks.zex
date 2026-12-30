@@ -1,0 +1,197 @@
+// Waits for things outside the program, and how each of these operations stops: by a cancel
+// or by a time limit. No file stays open afterwards.
+import std.fs
+import std.io.{Failure}
+import std.mem
+import std.net
+import std.path
+import std.proc
+import std.proc.{Command, Stdio}
+import std.rt
+import std.test
+import std.thread
+import std.time
+
+/// Says when it ends, however that happens.
+type Note: Drop {
+    name: str
+    fc drop(mut self) { print("  {self.name} is cleaned up") }
+}
+
+fc open_files(): int { fix l = fs.list("/dev/fd") else { return -1 }; l.len() }
+
+fc does(what: str, file: str) ! {
+    match what {
+        "accept" -> { try accepts() }
+        "read" -> { try reads() }
+        "write" -> { try writes() }
+        "wait for a program" -> { fix _o = try proc.run("sleep", ["5"]) }
+        "read from a program" -> { try pipes() }
+        "listen" -> { try starts(file) }
+        _ -> { try locks(file) }
+    }
+}
+
+/// Starts it, cancels it while it waits, and does the same with a time limit.
+fc stopped(what: str, file: str) ! {
+    print(what)
+    fix t = spawn {
+        fix _n = Note(name: "task")
+        try does(what, file)
+    }
+    time.sleep(15ms)
+    fix before = t.is_done()
+    t.cancel()
+    fix r = t.wait()
+    r else { print("  {err.message()}, {before}") }
+    fix l = time.timeout(15ms, fc() ! {
+        fix _n = Note(name: "call")
+        try does(what, file)
+    })
+    l else { print("  {err.message()}") }
+}
+
+fc accepts() ! {
+    fix l = try net.listen("127.0.0.1:0")
+    try l.accept()
+    print("somebody came")
+}
+
+fc reads() ! {
+    fix l = try net.listen("127.0.0.1:0")
+    var c = try net.connect(l.addr())
+    var b: [u8; 8] = [0; 8]
+    print("read {try c.read(mut b[..])}")
+}
+
+/// Nobody reads, so at some point there is no more room.
+fc writes() ! {
+    fix l = try net.listen("127.0.0.1:0")
+    var c = try net.connect(l.addr())
+    fix b = "x".repeat(100_000)
+    loop { try c.write_str(b) }
+}
+
+fc pipes() ! {
+    var c = Command("sleep")
+    c.arg("5")
+    c.stdout(Stdio.Pipe)
+    var p = try c.start()
+    defer p.kill() else {}
+    var b: [u8; 8] = [0; 8]
+    var out = mem.take(mut p.stdout) else { return }
+    print("read {try out.read(mut b[..])}")
+}
+
+fc locks(name: str) ! {
+    var a = try fs.open_with(name, write: true)
+    var b = try fs.open_with(name, write: true)
+    with try a.lock() {
+        with try b.lock() { print("both have the lock") }
+    }
+}
+
+/// Another one has the folder locked, so the server waits for its turn.
+fc starts(name: str) ! {
+    fix folder = path.parent(name) else { fail error("no folder") }
+    fix f = try fs.open(folder)
+    with try f.lock() {
+        fix _l = try net.listen("unix:{folder}/s")
+        print("it listens")
+    }
+}
+
+/// One worker is enough for two tasks that want the same file.
+fc in_turn(name: str): int! {
+    var sum = 0
+    var ts: [rt.Task<int>] = []
+    loop i in 0..8 {
+        ts.push(spawn {
+            var f = try fs.open_with(name, write: true)
+            with try f.lock() {
+                time.sleep(1ms)
+                i
+            }
+        })
+    }
+    loop t in own ts { sum += try t.wait() }
+    sum
+}
+
+/// A task that only waits for a socket keeps the program alive: it is no deadlock.
+fc from_outside() ! {
+    fix l = try net.listen("127.0.0.1:0")
+    fix addr = l.addr()
+    fix th = thread.spawn(own fc() ! {
+        thread.sleep(30ms)
+        var c = try net.connect(addr)
+        try c.write_str("hello")
+    })
+    fix t = spawn {
+        var c = try l.accept()
+        var b: [u8; 5] = [0; 5]
+        try c.read_exact(mut b[..])
+        b[0].to_int()
+    }
+    print(try t.wait())
+    try th.join()
+}
+
+/// A connection that one task began to read goes on in others.
+fc handed_on() ! {
+    fix l = try net.listen("127.0.0.1:0")
+    fix addr = l.addr()
+    fix t = spawn {
+        var c = try l.accept()
+        loop _ in 0..20 {
+            fix next = spawn {
+                var b: [u8; 1] = [0]
+                try c.read_exact(mut b[..])
+                try c.write_all(b[..])
+                c
+            }
+            c = try next.wait()
+        }
+    }
+    var c = try net.connect(addr)
+    c.set_read_timeout(5s)
+    var sum = 0
+    var b: [u8; 1] = [0]
+    loop _ in 0..20 {
+        try c.write_str("a")
+        try c.read_exact(mut b[..])
+        sum += b[0].to_int()
+    }
+    print(sum)
+    try t.wait()
+}
+
+fc main() ! {
+    with d = test.temp_dir() {
+        fix name = path.join(d, "lock")
+        try fs.write_str(name, "")
+        fix before = open_files()
+        fix all = [
+            "accept", "read", "write", "wait for a program", "read from a program", "listen", "lock",
+        ]
+        loop what in all { try stopped(what, name) }
+        print("the server left a file: {fs.exists(path.join(d, "s"))}")
+        loop _ in 0..40 { time.timeout(1ms, fc() ! { try reads() }) else { } }
+        // Every worker has up to two of its own.
+        print(open_files() - before <= 2 * rt.workers())
+        print(try in_turn(name))
+    }
+    try from_outside()
+    try handed_on()
+
+    fix l = try net.listen("127.0.0.1:0")
+    var c = try net.connect(l.addr())
+    c.set_read_timeout(10ms)
+    var b: [u8; 1] = [0]
+    c.read(mut b[..]) else {
+        fix f = err as Failure
+        print(f != none && f.timed_out())
+        0
+    }
+    loop ip in try net.resolve("localhost") { if !ip.is_v6() { print(ip) } }
+}

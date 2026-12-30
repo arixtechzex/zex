@@ -1,0 +1,135 @@
+// Spec §37.6 std.http: `request_reader` and `response_reader` take a head in pieces of
+// any size and agree with `parse_request` and `parse_response`. Each byte is looked at
+// once, and nothing more is read after an error.
+import std.http
+
+fc said(q: http.Request): str { "{q.method} {q.target} 1.{q.minor} {q.headers.len()} fields, body {q.body.name()}" }
+
+fc whole(b: bytes, lim: http.Limits): str {
+    match http.parse_request(b, limits: lim) else { return err.message() } {
+        Done(q, used) -> "{said(q)}, {used} used"
+        More -> "more"
+    }
+}
+
+/// What the reader says of `b` in pieces of `step` bytes.
+fc pieces(b: bytes, step: int, lim: http.Limits): str {
+    var r = http.request_reader(limits: lim)
+    var at = 0
+    loop at < b.len() {
+        fix to = (at + step).min(b.len())
+        match r.feed(b.slice(at, to)) else { return err.message() } {
+            Done(q, used) -> { return "{said(q)}, {at + used} used" }
+            More -> {}
+        }
+        at = to
+    }
+    if r.inside() == (b.len() == 0) { return "inside is wrong" }
+    "more"
+}
+
+fc req(what: str, s: str, lim: http.Limits = http.Limits()) {
+    fix b = s.to_bytes()
+    fix w = whole(b, lim)
+    print("{what}: {w}")
+    loop step in 1..(b.len() + 2) {
+        fix p = pieces(b, step, lim)
+        if p != w { print("  in pieces of {step}: {p}") }
+    }
+}
+
+fc main() {
+    req("plain", "GET /a?b HTTP/1.1\r\nHost: a\r\n\r\n")
+    req("body after it", "POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello")
+    req("two in a row", "GET /1 HTTP/1.1\r\nHost: a\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\n\r\n")
+    req("empty lines first", "\r\n\r\nGET / HTTP/1.0\r\n\r\n")
+    req("nothing", "")
+    req("only empty lines", "\r\n\r\n\r")
+    req("cut", "GET / HTTP/1.1\r\nHost: a\r\n\r")
+    // Line ends: found as soon as they come, at the same place.
+    req("a LF alone", "GET / HTTP/1.1\nHost: a\r\n\r\n")
+    req("a LF at the end", "GET / HTTP/1.1\r\nHost: a\r\n\n")
+    req("a CR alone", "GET / HTTP/1.1\r\nHost: a\rb\r\n\r\n")
+    req("two CR", "GET / HTTP/1.1\r\r\n\r\n")
+    // What only the whole head shows.
+    req("a folded line", "GET / HTTP/1.1\r\nHost: a\r\n b\r\n\r\n")
+    req("both lengths", "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n")
+    // The limits, at their edge.
+    fix l20 = http.Limits(line_bytes: 20)
+    req("request line 20", "GET /{"a".repeat(6)} HTTP/1.0\r\n\r\n", l20)
+    req("request line 21", "GET /{"a".repeat(7)} HTTP/1.0\r\n\r\n", l20)
+    req("field line 20", "GET / HTTP/1.0\r\nX: {"b".repeat(17)}\r\n\r\n", l20)
+    req("field line 21", "GET / HTTP/1.0\r\nX: {"b".repeat(18)}\r\n\r\n", l20)
+    fix h40 = http.Limits(head_bytes: 40)
+    req("head 40", "GET / HTTP/1.0\r\nX: {"d".repeat(17)}\r\n\r\n", h40)
+    req("head 41", "GET / HTTP/1.0\r\nX: {"d".repeat(18)}\r\n\r\n", h40)
+    req("empty lines without end", "\r\n".repeat(30), h40)
+    fix f2 = http.Limits(headers: 2)
+    req("2 fields", "GET / HTTP/1.1\r\nHost: a\r\nX: 1\r\n\r\n", f2)
+    req("3 fields", "GET / HTTP/1.1\r\nHost: a\r\nX: 1\r\nY: 2\r\n\r\n", f2)
+
+    // One reader, one request after the other, and nothing after an error.
+    var r = http.request_reader()
+    fix two = "GET /1 HTTP/1.1\r\nHost: a\r\n\r\nGET /2 HTTP/1.1\r\nHost: b\r\n\r\nGET /3\n GET / HTTP/1.0\r\n\r\n".to_bytes()
+    var at = 0
+    loop _ in 0..4 {
+        match r.feed(two.slice(at, two.len())) else {
+            print("after {at}: {err.message()}")
+            continue
+        } {
+            Done(q, used) -> {
+                print("{q.target} for {q.headers.get("host") else "-"}, {used} used, inside {r.inside()}")
+                at += used
+            }
+            More -> print("more")
+        }
+    }
+    // An error that only the whole head shows ends it too.
+    var bad = http.request_reader()
+    loop s in ["GET / HTTP/1.1\r\n\r\n", "GET / HTTP/1.0\r\n\r\n"] {
+        match bad.feed(s.to_bytes()) else {
+            print(err.message())
+            continue
+        } {
+            Done(_, _) -> print("read on?!")
+            More -> print("more?!")
+        }
+    }
+
+    // Empty lines before a request don't start one: a client that closes after them
+    // has cut nothing off.
+    var e = http.request_reader()
+    var parts: [str] = []
+    loop s in ["\r", "\n", "\r\n\r\n", "G", "ET / HTTP/1.0\r\n", "\r\n", "\r\n"] {
+        fix _ = e.feed(s.to_bytes()) else panic(err.message())
+        parts.push("{e.inside()}")
+    }
+    print("inside: {parts.join(" ")}")
+
+    // The largest head, one byte at a time.
+    var big = "GET / HTTP/1.1\r\nHost: a\r\n"
+    loop big.len() < 16000 { big = big + "X-Field: {"v".repeat(400)}\r\n" }
+    print("{big.len() + 2} bytes, one at a time: {pieces("{big}\r\n".to_bytes(), 1, http.Limits())}")
+
+    // Responses: HEAD has no body, 1xx come first.
+    var c = http.response_reader()
+    fix answer = "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n".to_bytes()
+    loop method in ["GET", "HEAD"] {
+        loop i in 0..answer.len() {
+            match c.feed(answer.slice(i, i + 1), method: method) else {
+                print(err.message())
+                break
+            } {
+                Done(a, _) -> print("{method}: {a.status} {a.reason}, body {a.body.name()}")
+                More -> {}
+            }
+        }
+    }
+    match c.feed("\r\nHTTP/1.1 200 OK\r\n\r\n".to_bytes()) else {
+        print("a response after an empty line: {err.message()}")
+        return
+    } {
+        Done(_, _) -> print("?!")
+        More -> print("more?!")
+    }
+}

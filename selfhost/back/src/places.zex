@@ -1,0 +1,191 @@
+// The places and locals used by a statement or terminator, and rewriting them. These are the
+// helpers from `region.rs` that the passes use. Statements are values, so where Rust modifies one
+// in place, the `map_…` functions return a new one.
+
+import app.ir.{
+    Block,
+    Func,
+    LocalDecl,
+    LocalId,
+    Operand,
+    Place,
+    Proj,
+    Projs,
+    Root,
+    Rvalue,
+    Stmt,
+    Terminator,
+}
+
+fc operand(o: Operand, f: fc(Place): Place): Operand {
+    match o {
+        Copy(p) -> Operand.Copy(p: f(p))
+        Move(p) -> Operand.Move(p: f(p))
+        Const(..) -> o
+    }
+}
+
+pub fc map_rvalue(r: Rvalue, f: fc(Place): Place): Rvalue {
+    match r {
+        Retain(p) -> Rvalue.Retain(p: f(p))
+        Ref(p, m) -> Rvalue.Ref(p: f(p), m: m)
+        Discriminant(p) -> Rvalue.Discriminant(p: f(p))
+        Len(p) -> Rvalue.Len(p: f(p))
+        DynIs(p, v) -> Rvalue.DynIs(p: f(p), v: v)
+        DynData(p, v) -> Rvalue.DynData(p: f(p), v: v)
+        _ -> r.map_operands(fc(o) { operand(o, f) })
+    }
+}
+
+/// Applies `f` to each place, the assigned one last. `each_place` in Rust.
+pub fc map_stmt(s: Stmt, f: fc(Place): Place): Stmt {
+    match s {
+        Assign(p, r) -> {
+            fix x = map_rvalue(r, f)
+            Stmt.Assign(p: f(p), r: x)
+        }
+        Forget(_) | Init(_) | Line(..) -> s
+    }
+}
+
+/// The same for a terminator. `term_places` in Rust.
+pub fc map_term(t: Terminator, f: fc(Place): Place): Terminator {
+    match t {
+        Call(c) -> {
+            var x = c
+            x.args = shared c.args.map(fc(o) { operand(o, f) })
+            x.dest = f(c.dest)
+            Terminator.Call(c: x)
+        }
+        Drop(d) -> {
+            var x = d
+            x.place = f(d.place)
+            Terminator.Drop(d: x)
+        }
+        _ -> t.map_operands(fc(o) { operand(o, f) })
+    }
+}
+
+/// Applies `f` to each local in the place.
+pub fc map_locals(p: Place, f: fc(LocalId): LocalId): Place {
+    fix root = match p.root {
+        Local(l) -> Root.Local(l: f(l))
+        Global(_) -> p.root
+    }
+    var some = false
+    loop x in p.proj.each() {
+        match x {
+            Index(_) -> { some = true }
+            _ -> {}
+        }
+    }
+    if !some { return Place(root: root, proj: p.proj) }
+    var out: [Proj] = []
+    loop x in p.proj.each() {
+        out.push(match x {
+            Index(l) -> Proj.Index(l: f(l))
+            _ -> x
+        })
+    }
+    Place(root: root, proj: Projs.of(own out))
+}
+
+pub fc place_locals(p: Place, mut out: [LocalId]) {
+    match p.root {
+        Local(l) -> out.push(l)
+        Global(_) -> {}
+    }
+    loop x in p.proj.each() {
+        match x {
+            Index(l) -> out.push(l)
+            _ -> {}
+        }
+    }
+}
+
+/// The places of a statement, the assigned one last.
+pub fc stmt_places(s: Stmt): [Place] {
+    var out: [Place] = []
+    map_stmt(s, fc(p) {
+        out.push(p)
+        p
+    })
+    out
+}
+
+pub fc term_places(t: Terminator): [Place] {
+    var out: [Place] = []
+    map_term(t, fc(p) {
+        out.push(p)
+        p
+    })
+    out
+}
+
+/// Every local a block names, including those in `forget`, `init` and flags.
+pub fc block_locals(b: Block): [LocalId] {
+    var out: [LocalId] = []
+    loop s in b.stmts {
+        match s {
+            Forget(l) | Init(l) -> out.push(l)
+            Assign(..) -> { loop p in stmt_places(s) { place_locals(p, mut out) } }
+            Line(..) -> {}
+        }
+    }
+    loop p in term_places(b.term) { place_locals(p, mut out) }
+    match b.term {
+        Drop(d) -> {
+            fix l = d.flag
+            if l != none { out.push(l) }
+        }
+        _ -> {}
+    }
+    out
+}
+
+/// Applies `f` to each local in the statement.
+pub fc map_stmt_locals(s: Stmt, f: fc(LocalId): LocalId): Stmt {
+    match s {
+        Forget(l) -> Stmt.Forget(l: f(l))
+        Init(l) -> Stmt.Init(l: f(l))
+        Assign(..) -> map_stmt(s, fc(p) { map_locals(p, f) })
+        Line(..) -> s
+    }
+}
+
+pub fc map_term_locals(t: Terminator, f: fc(LocalId): LocalId): Terminator {
+    fix x = map_term(t, fc(p) { map_locals(p, f) })
+    match x {
+        Drop(d) -> {
+            fix l = d.flag
+            if l == none { return x }
+            var y = d
+            y.flag = f(l)
+            Terminator.Drop(d: y)
+        }
+        _ -> x
+    }
+}
+
+/// Removes the locals that nothing names, except `_0` and the parameters.
+pub fc compact(mut f: Func) {
+    fix params = f.params
+    var used: [bool] = []
+    loop (i, _l) in f.locals.enumerate() { used.push(i <= params) }
+    loop b in f.blocks { loop l in block_locals(b) { used[l.n] = true } }
+    var map: [int] = []
+    var left: [LocalDecl] = []
+    loop (i, l) in f.locals.enumerate() {
+        map.push(left.len())
+        if used[i] { left.push(l) }
+    }
+    if left.len() == f.locals.len() { return }
+    fix to = fc(l: LocalId): LocalId { LocalId(n: map[l.n]) }
+    loop b in 0..f.blocks.len() {
+        loop i in 0..f.blocks[b].stmts.len() {
+            f.blocks[b].stmts[i] = map_stmt_locals(f.blocks[b].stmts[i], to)
+        }
+        f.blocks[b].term = map_term_locals(f.blocks[b].term, to)
+    }
+    f.locals = own left
+}

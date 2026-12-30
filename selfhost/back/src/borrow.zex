@@ -1,0 +1,1489 @@
+// The second borrow check: nothing is modified, moved or dropped while
+// borrowed, and no borrow outlives what it borrows. It runs on ZIR after monomorphization and
+// inlining and is independent of the first check's results. Port of `borrow.rs`: the walk over one
+// function, and over all of them.
+//
+// `State` records which loans each local holds and which are active. `do_step` takes the state
+// before a step to the one after it, `fix_states` iterates to a fixed point, and `look` then goes
+// through each block once more to report errors.
+
+import app.asks.{
+    Cx,
+    Memo,
+    facts,
+    has_cell,
+    has_seq,
+    holds,
+    is_fn,
+    is_raw,
+    leads_on,
+    leads_to_fn,
+    may_hold,
+    may_in,
+    only_error_opaque,
+    carries,
+    opens,
+    ptr_to,
+    tame,
+    type_of,
+}
+import app.flow
+import app.flow.{Slots, analyze, edges, order_of}
+import app.form.{form, named_fn}
+import app.ir.{
+    Func,
+    FuncId,
+    FuncKind,
+    LocalId,
+    LocalKind,
+    Module,
+    Operand,
+    Place,
+    Proj,
+    Root,
+    Rvalue,
+    Stmt,
+    Ty,
+    TyId,
+}
+import app.items.{cell_begins, make_needs, make_parts, parts_step}
+import app.kept.{kept_by_open_call, kept_by_raw, made_for_others, written_for_others}
+import app.limits.{pay}
+import app.loans.{
+    Acc,
+    At,
+    Bits,
+    Cap,
+    Form,
+    Ids,
+    Kind,
+    NO_LOAN,
+    Op,
+    PARAM,
+    Run,
+    State,
+    Step,
+    Sum,
+    Way,
+    Ways,
+    Wrong,
+    all_in,
+    all_own,
+    is_whole,
+    overlap,
+    through,
+    whole,
+}
+import app.rooms.{Rooms, look_at_rooms}
+import app.runs.{runs, seq_env}
+import app.steps.{find_live, lives, make_steps}
+import app.track.{Data, Flow, guards, last_of, local_name, sum_of, wrong}
+
+/// Result of the check.
+pub type Found {
+    /// Errors.
+    pub wrong: [str] = []
+    /// Functions for which the check gave up.
+    pub large: [str] = []
+    /// The errors with file and line.
+    pub at: [(int, int, str)] = []
+}
+
+/// With `lenient`, whatever is behind a `shared` or a `weak` counts as holding no borrow, and
+/// storing a value in memory with several owners is only refused where a `shared` is created.
+/// A program is never built on the strength of a lenient check: it only
+/// serves to tell a refusal by those rules from any other (E0737).
+pub fc check(mut m: Module, lenient: bool): Found {
+    // The check adds pointer types that the program itself may not have.
+    fix old = m.tys.len()
+    loop i in 0..old {
+        match m.tys[i] {
+            Raw(t) | Ptr(t, false) -> { m.intern(Ty.Ptr(t: t, m: true)) }
+            _ -> {}
+        }
+    }
+    fix found = check_all(m, lenient)
+    loop m.tys.len() > old {
+        fix t = m.tys.pop() else { break }
+        m.ty_map.remove(t)
+    }
+    found
+}
+
+fc check_all(m: Module, lenient: bool): Found {
+    fix k = Memo.new()
+    fix cx = Cx(m: m, lenient: lenient, k: k)
+    loop (i, f) in m.funcs.enumerate() {
+        if f.blocks.is_empty() { continue }
+        m.at(i)
+        look_at(cx, FuncId(n: i))
+    }
+    var rooms = Rooms.new()
+    loop (i, f) in m.funcs.enumerate() {
+        if f.blocks.is_empty() { continue }
+        m.at(i)
+        look_at_rooms(cx, mut rooms, FuncId(n: i))
+    }
+    var found = Found()
+    loop (i, f) in m.funcs.enumerate() {
+        fix id = FuncId(n: i)
+        if !k.errs.read().contains(id) { continue }
+        var errs = k.errs.read()[id].clone()
+        errs.sort()
+        loop e in errs {
+            fix text = "in `{f.name}`: {e.text}"
+            if e.large {
+                if !found.large.contains(text) { found.large.push(text) }
+                continue
+            }
+            if found.wrong.contains(text) { continue }
+            found.wrong.push(text)
+            found.at.push((e.line.0, e.line.1, "in `{f.name}`: {e.said}"))
+        }
+    }
+    found
+}
+
+/// Checks a function after the bodies inside it.
+fc look_at(cx: Cx, id: FuncId) {
+    if cx.k.sums.read().contains(id) { return }
+    cx.k.sums.edit()[id] = shared Sum()
+    fix form = form(cx, id)
+    loop (_t, gs) in form.bodies { loop g in gs { look_at(cx, g) } }
+    var d = Data.new()
+    number(cx, form, mut d)
+    var s = Flow(cx: cx, form: form, id: id, d: mut d)
+    way_through(mut s)
+    cx.k.sums.edit()[id] = shared d.sum.clone()
+}
+
+/// Chooses the locals to track: those that may hold a borrow or own something.
+fc number(cx: Cx, form: shared Form, mut d: Data) {
+    pay(2 * form.f.weight())
+    loop (i, l) in form.f.locals.enumerate() {
+        fix fs = facts(cx, l.ty)
+        // `holds` includes `Deque<V>`, whose elements are in raw memory. A `Cell`
+        // behind a library `*T` (say, a `Deque` of cells) may receive whatever a call stores there.
+        fix is = fs.refs || fs.any || is_raw(cx.m, l.ty) || form.views.contains(LocalId(n: i)) ||
+            fs.owned && (has_cell(cx, l.ty) || l.kind == LocalKind.Plain) || holds(cx, l.ty)
+        if is {
+            d.num.push(d.tracked.len())
+            d.tracked.push(LocalId(n: i))
+        } else {
+            d.num.push(-1)
+        }
+    }
+}
+
+fc way_through(mut s: Flow) {
+    fix form = s.form
+    fix f = form.f
+    loop b in form.lost {
+        s.error(
+            (b, f.blocks[b].stmts.len()),
+            "gives a body an environment that cannot be followed",
+            NO_LOAN,
+        )
+    }
+    make_parts(mut s)
+    if s.d.tracked.is_empty() && s.d.parts.items.is_empty() { return }
+    find_live(mut s)
+    fix steps = make_steps(mut s)
+    lends_empty(s)
+    loop (at, m) in s.d.never { s.error(at, m, NO_LOAN) }
+    // A `Seq` parameter can be walked twice without any loan being involved.
+    var seqs = !form.seqs.is_empty()
+    loop i in 1..f.params + 1 { if !seqs && has_seq(s.cx, f.locals[i].ty) { seqs = true } }
+    loop i in form.outer..f.locals.len() {
+        if !seqs && has_seq(s.cx, f.locals[i].ty) { seqs = true }
+    }
+    if s.d.loans.is_empty() && !hands_on(s, steps) && s.d.parts.items.is_empty() && !seqs {
+        loop (b, all) in steps.enumerate() {
+            loop (i, st) in all.enumerate() {
+                loop op in st.ops { s.through_read((b, i), op.acc, op.place, op.ways) }
+                fix p = st.dest
+                if p != none { s.through_read((b, i), Acc.Write, p.place, p.ways) }
+            }
+        }
+        return
+    }
+    fix (there, ins) = fix_states(mut s, steps)
+    loop b in 0..f.blocks.len() {
+        if !there[b] { continue }
+        // Check a block now that its entry state is final.
+        var st = ins[b].clone()
+        loop (i, live) in lives(s, b).enumerate() {
+            do_step(mut s, steps[b][i], (b, i), mut st, true, live)
+        }
+    }
+    s.d.sum.needs = make_needs(mut s)
+}
+
+/// The local a statement lends to code that expects a value in it. Only a body may be given a place
+/// it has to fill itself.
+fc lends(form: shared Form, x: Stmt): LocalId? {
+    fix (p, of) = match x {
+        Assign(p, Ref(q, _)) -> (p, q)
+        _ -> return none
+    }
+    fix q = of.as_local() else { return none }
+    if q.n >= form.outer || form.f.locals[q.n].kind != LocalKind.Owner { return none }
+    fix l = p.as_local()
+    if l != none && form.env_ptrs.contains(l) { return none }
+    q
+}
+
+/// A place must not be lent while its value may be gone.
+fc lends_empty(s: Flow) {
+    fix form = s.form
+    fix f = form.f
+    // Only owners that are lent matter.
+    var lent = f.locals.map(fc(_l) { false })
+    var some = false
+    pay(1 + f.weight() / 4)
+    loop b in f.blocks {
+        loop x in b.stmts {
+            fix l = lends(form, x) else { continue }
+            lent[l.n] = true
+            some = true
+        }
+    }
+    if !some { return }
+    fix slots = Slots.some(lent)
+    fix found = analyze(f, slots)
+    loop (b, blk) in f.blocks.enumerate() {
+        if !found.reached[b] { continue }
+        pay(1 + blk.stmts.len() / 4)
+        var st = found.states[b].clone()
+        loop (i, x) in blk.stmts.enumerate() {
+            fix l = lends(form, x)
+            if l != none && (slots.of(l) < 0 || flow.get(st, slots.of(l)) != flow.INIT) {
+                s.error((b, i), "lends {local_name(form, l)}, which may be gone", NO_LOAN)
+            }
+            flow.stmt_effect(x, mut st, slots)
+        }
+    }
+}
+
+/// Whether something a parameter holds may end up where it must not stay.
+fc hands_on(s: Flow, steps: [[Step]]): bool {
+    fix f = s.form.f
+    fix ret = facts(s.cx, f.locals[0].ty)
+    if ret.any && !ret.refs {
+        loop i in 1..f.params + 1 { if facts(s.cx, f.locals[i].ty).refs { return true } }
+    }
+    steps.each().any(fc(all) {
+        all.each().any(fc(x) {
+            fix p = x.dest
+            if p == none || !x.holds { return false }
+            fix l = p.place.root_local()
+            p.ways.contains(Way.Mut) || l == none || l.n >= s.form.outer
+        })
+    })
+}
+
+// ----------------------------------------------------------------- flow
+
+/// What an operand contributes.
+fc brings(mut s: Flow, op: Op, st: State, bytes: bool): Ids {
+    var out = Ids()
+    if !op.flows { return out }
+    // Something behind a pointer that owns all its parts holds no borrow.
+    if op.acc == Acc.Move && !all_in(op.ways) && !may_hold(s.cx, op.ty) &&
+            !facts(s.cx, op.ty).dynv {
+        return out
+    }
+    fix l = op.place.root_local()
+    if l != none {
+        fix all = s.held(l, st)
+        fix every = op.place.proj.is_empty() || bytes || op.acc != Acc.Look
+        fix tamed = op.acc == Acc.Lend && !bytes && tame(s.cx, op.ty)
+        pay(all.v.len() / 4)
+        loop x in all.v {
+            if every || s.can(op.ty, x) { out.add(if tamed { s.tamed(x) } else { x }) }
+        }
+    }
+    loop x in op.new { out.add(x) }
+    out
+}
+
+/// The locals a step reads a pointer from.
+fc reads(step: Step): [LocalId] {
+    var out: [LocalId] = []
+    loop o in step.ops {
+        fix l = o.place.root_local() else { continue }
+        fix lend = o.acc == Acc.Lend || o.acc == Acc.LendMut
+        // A place that is only looked at is no longer needed after the step.
+        if lend && !o.flows || (o.acc != Acc.Look || o.flows) && !all_in(o.ways) ||
+                o.flows && !lend {
+            out.push(l)
+        }
+    }
+    fix p = step.dest
+    if p != none && !all_in(p.ways) {
+        fix l = p.place.root_local()
+        if l != none { out.push(l) }
+    }
+    fix d = step.drops
+    if d != none && (d.looks || !all_in(d.ways)) {
+        fix l = d.place.root_local()
+        if l != none { out.push(l) }
+    }
+    out
+}
+
+/// Applies a step to the state. With `look` set, also reports errors; `live` are then the locals
+/// used later.
+fc do_step(mut s: Flow, step: Step, at: At, mut st: State, look: bool, live: Bits) {
+    fix form = s.form
+    pay(2)
+    loop op in step.ops {
+        loop x in op.new {
+            pay(1)
+            fix l = s.d.loans[x]
+            if l.ways.contains(Way.Cell) {
+                s.d.loans[x].guards = shared guards(form, st.cells, l.place, l.ways)
+            }
+        }
+    }
+    // What the operands contribute.
+    var brought: [Ids] = []
+    loop op in step.ops {
+        var b = brings(mut s, op, st, step.bytes)
+        // The header of an array that is lent mutably.
+        if op.acc == Acc.LendMut && op.place.proj.is_empty() {
+            var more: [int] = []
+            loop x in b.v {
+                if x < PARAM && s.d.loans[x].twin != NO_LOAN { more.push(s.d.loans[x].twin) }
+            }
+            loop x in more { b.add(x) }
+        }
+        brought.push(own b)
+    }
+    if step.makes_fn { loop b in brought { s.d.fn_loans.join(b) } }
+    // Borrows that start here.
+    var begins: [int] = []
+    loop l in reads(step) {
+        loop x in s.held(l, st).v {
+            if x < PARAM && s.d.loans[x].waits && !st.begun.has(x) && !begins.contains(x) {
+                begins.push(x)
+            }
+        }
+    }
+    loop x in begins { st.begun.add(x) }
+    loop op in step.ops { loop x in op.new { begin(s, step, x, mut st) } }
+    var h = result(mut s, step, brought, st)
+    var rs: shared [Run] = shared []
+    if step.call && !form.bodies.is_empty() { rs = runs(s.cx, form, at.0, envs_in(s, brought)) }
+    if look {
+        check_step(mut s, step, at, st, live, brought, begins, h)
+        pay(rs.len())
+        loop r in rs.each() {
+            fix again = sum_of(s.cx, r.body).again
+            if again != none && !r.count.once { wrong(s.cx, r.body, again.at, again.text, none) }
+        }
+        if !rs.is_empty() { s.d.sum.runs[at.0] = rs }
+    }
+    walks(mut s, step, at, mut st, brought, look)
+    parts_step(mut s, step, at, mut st, brought, rs, look)
+    kept_by_open_call(s, step, at, mut st, brought, look)
+    // The effect.
+    loop op in step.ops {
+        fix l = if op.acc == Acc.Move { op.place.as_local() } else { none }
+        if l != none { s.empties(l, mut st) }
+    }
+    fix gone = step.drops
+    if gone != none {
+        fix l = gone.place.as_local()
+        if l != none { s.empties(l, mut st) }
+    }
+    fix ends = step.ends
+    if ends != none { s.empties(ends, mut st) }
+    if step.call { call_moves(mut s, step, at, mut st, brought, look) }
+    fix to = step.dest else { return }
+    if step.shares && look { made_for_others(s, to.ty, h, at) }
+    fix l = to.place.root_local() else { return }
+    if to.place.proj.is_empty() {
+        s.forget_root(l, mut st)
+        // From here on the path to a cell leads to a different one.
+        if !st.cells.is_empty() {
+            st.cells = st.cells.filter(fc(b) {
+                fix c = form.cells.get(b) else { return true }
+                c.cell.root != Root.Local(l: l) && !c.cell.proj.each().any(fc(x) {
+                    match x {
+                        Index(i) -> i == l
+                        _ -> false
+                    }
+                })
+            })
+        }
+        // A different sequence from here on.
+        if form.seqs.contains(l) { st.walked.remove(l.n) }
+        fix n = s.d.num[l.n]
+        if n >= 0 {
+            h.keep(fc(x) { !s.roots_in(x, l) })
+            if h.is_empty() { st.held.remove(n) } else { st.held[n] = own h }
+        }
+        return
+    }
+    if h.is_empty() { return }
+    if to.ways.contains(Way.Raw) {
+        kept_by_raw(mut s, to.place, h, mut st, at, look)
+        return
+    }
+    if look { written_for_others(s, to.place, to.ty, h, at, st) }
+    s.give(l, h, mut st)
+    if to.ways.contains(Way.Mut) { s.fill_behind(l, to.ty, h, mut st) }
+    if to.ways.contains(Way.Cell) {
+        fix part = s.fn_part(h)
+        if !part.is_empty() { s.fill_reached(l, part, mut st, Ids()) }
+    }
+}
+
+/// The step creates loan `x`.
+fc begin(s: Flow, step: Step, x: int, mut st: State) {
+    if !s.d.loans[x].waits {
+        st.begun.add(x)
+        return
+    }
+    if step.term || !st.begun.has(x) { return }
+    // Unless another local still holds an earlier one.
+    fix p = step.dest
+    fix l = if p != none { p.place.as_local() } else { none }
+    fix to = if l != none { s.d.num[l.n] } else { -1 }
+    pay(st.held.len() / 4 + st.begun.v.len() / 16)
+    loop (n, b) in st.held { if n != to && b.has(x) { return } }
+    st.begun.remove(x)
+}
+
+/// What the result of a step holds.
+fc result(mut s: Flow, step: Step, brought: [Ids], st: State): Ids {
+    var h = Ids()
+    fix to = step.dest else { return h }
+    fix t = to.ty
+    if step.holds {
+        // An entry points into the table, which is the first argument.
+        fix l = to.place.as_local()
+        fix entry = step.call && l != none && s.form.entries.contains(l)
+        loop (k, b) in brought.enumerate() {
+            if entry && k > 0 { break }
+            pay(b.v.len() / 4)
+            loop x in b.v {
+                if step.bytes || step.raw_head || step.is_view {
+                    h.add(x)
+                } else if s.can(t, x) {
+                    // A `&fc` in the result leads to a function value that existed before the call,
+                    // with everything that one borrows.
+                    fix behind = step.call && x < PARAM && !may_in(s.cx, t, s.d.loans[x].ty) &&
+                        !(leads_to_fn(s.cx, t) && s.went_into_fn(x))
+                    if behind { loop y in s.behind(x) { h.add(y) } } else { h.add(x) }
+                }
+            }
+        }
+    }
+    // A function or interface value passed to a call, moved or copied, may come back: `leaves` lets
+    // a parameter without pointers go into the result. One created by the call borrows nothing it
+    // was lent, since the check of that function refuses results that borrow more than their type
+    // says. So all that a result able to hold a function holds counts as held by a function value.
+    if step.call && facts(s.cx, t).any {
+        if !step.holds {
+            // The same goes for one stored in memory that an argument points to.
+            var back = given_back(s, step, brought)
+            back.join(taken_back(s, t, step, brought, st))
+            loop x in back.v { if s.can(t, x) { h.add(x) } }
+        }
+        s.d.fn_loans.join(h)
+    }
+    h
+}
+
+/// What a call stores somewhere.
+fc call_moves(mut s: Flow, step: Step, at: At, mut st: State, brought: [Ids], look: bool) {
+    fix form = s.form
+    bodies(mut s, brought, mut st)
+    lent_through(mut s, step, at, mut st, brought, look)
+    // A function value that is called, or passed to a callee that may call it.
+    loop (i, op) in step.ops.enumerate() {
+        fix t = ptr_to(s.cx.m, op.ty) else op.ty
+        if i == 0 && step.fn_value || facts(s.cx, t).fun {
+            fn_value_moves(s, step, op, brought, mut st)
+        }
+    }
+    fix h = given(s, step, brought)
+    if !h.is_empty() { loop l in kept_args(s, step) { s.fill_reached(l, h, mut st, Ids()) } }
+    fix c = form.cells.get(at.0) else { return }
+    if c.on {
+        st.cells.push(at.0)
+        cell_begins(s, c.cell, mut st)
+        return
+    }
+    fix i = last_of(form, st.cells, c.cell)
+    if i >= 0 { st.cells.remove(i) }
+}
+
+/// The environments passed to a call.
+fc envs_in(s: Flow, brought: [Ids]): [LocalId] {
+    var out = Ids()
+    loop b in brought { add_envs(s, b, mut out) }
+    out.v.map(fc(n) { LocalId(n: n) })
+}
+
+fc add_envs(s: Flow, b: Ids, mut out: Ids) {
+    pay(b.v.len() / 4)
+    loop x in b.v {
+        if x >= PARAM { break }
+        fix t = s.d.loans[x].place.as_local()
+        if t != none && s.form.bodies.contains(t) { out.add(t.n) }
+    }
+}
+
+/// A `Seq` is walked at most once: that gives away its environment. The receiver may walk it.
+fc walks(mut s: Flow, step: Step, at: At, mut st: State, brought: [Ids], look: bool) {
+    fix form = s.form
+    if form.f.kind == FuncKind.Closure && look {
+        loop op in step.ops {
+            fix l = op.place.root_local() else { continue }
+            fix outer = l.n >= form.outer || l.n == 1 && !op.place.proj.is_empty()
+            if outer && has_seq(s.cx, op.ty) {
+                s.error(
+                    at,
+                    "a closure uses the sequence {s.place_name(op.place)}, and may run again",
+                    NO_LOAN,
+                )
+            }
+        }
+    }
+    if !step.call { return }
+    var all = Ids()
+    loop (i, op) in step.ops.enumerate() {
+        if !gives_seq(s, op.ty, brought[i]) { continue }
+        pay(1 + brought[i].v.len())
+        loop x in brought[i].v {
+            fix l = seq_of(s, x) else { continue }
+            if form.seqs.contains(l) || has_seq(s.cx, form.f.locals[l.n].ty) { all.add(l.n) }
+        }
+    }
+    loop x in all.v {
+        fix l = LocalId(n: x)
+        if look && st.walked.has(x) {
+            s.error(
+                at,
+                if form.seqs.contains(l) {
+                    "uses a sequence a second time"
+                } else {
+                    "uses the sequence {local_name(form, l)} a second time"
+                },
+                NO_LOAN,
+            )
+        }
+        if look && x >= form.outer && form.f.kind == FuncKind.Body {
+            s.again_at(at, "uses the sequence {local_name(form, l)} a second time")
+        }
+    }
+    st.walked.join(all)
+}
+
+/// The sequence that loan `x` may lead to: its environment, or the parameter or captured variable
+/// it lives in.
+fc seq_of(s: Flow, x: int): LocalId? {
+    if x >= PARAM { return LocalId(n: x - PARAM) }
+    fix p = s.d.loans[x].place
+    fix l = p.root_local() else { return none }
+    if p.proj.is_empty() {
+        if s.form.seqs.contains(l) { return l }
+        // A `Seq` of this function: its environment is what gets walked.
+        fix t = seq_env(s.form, l)
+        if t != none { return t }
+    }
+    fix is_given = l.n >= s.form.outer || l.n <= s.form.f.params
+    if l.n != 0 && is_given && p.proj.each().all(fc(q) { q == Proj.Deref }) { l } else { none }
+}
+
+/// Whether the callee of an argument of type `t` with borrows `b` gets a sequence to walk.
+fc gives_seq(s: Flow, t: TyId, b: Ids): bool {
+    if has_seq(s.cx, t) { return true }
+    if !facts(s.cx, t).any { return false }
+    var envs = Ids()
+    add_envs(s, b, mut envs)
+    loop e in envs.v {
+        fix e = LocalId(n: e)
+        if !s.form.envs.contains(e) { continue }
+        pay(1 + s.form.envs[e].len())
+        loop (p, c) in s.form.envs[e] {
+            fix q = s.form.to.get(p)
+            if c.used && q != none && has_seq(s.cx, type_of(s.cx, s.form.f, q)) { return true }
+        }
+    }
+    false
+}
+
+/// The statement that created loan `x`, if it assigns to a local.
+fc made_at(s: Flow, x: int): (LocalId, Rvalue)? {
+    fix (b, i) = s.d.loans[x].at
+    fix blk = s.form.f.blocks[b].stmts.get(i) else { return none }
+    match blk {
+        Assign(p, r) -> {
+            fix l = p.as_local() else { return none }
+            (l, r)
+        }
+        _ -> none
+    }
+}
+
+fc is_ref(r: Rvalue): bool {
+    match r {
+        Ref(..) -> true
+        _ -> false
+    }
+}
+
+/// The pointer loan `x` was created for.
+fc made_for(s: Flow, x: int): LocalId? {
+    fix (l, r) = made_at(s, x) else { return none }
+    if is_ref(r) { l } else { none }
+}
+
+/// What the bodies run by a call may store somewhere. From the environments: whatever a captured
+/// variable holds, if a body reads it out or lends what it points to, and the borrow of the
+/// variable itself, if a body lends it beyond a call (read-only unless a body modifies it). A body
+/// has no name for the environment itself. From the other arguments: what they contribute, provided
+/// a body can take it out of the place it is given, i.e. the place can hold a borrow (`keep`, for
+/// captured variables) or leads on to other memory the body can store into (`leads_on`, for what
+/// the call was given).
+///
+/// With `error`, the place is a `T!` in which only the `Error` can hold a borrow. A captured
+/// closure, which the body can only call, then contributes nothing if it has nothing to give
+/// (`Flow.closure_gives_nothing`).
+fc for_bodies(mut s: Flow, brought: [Ids], st: State, keep: bool, error: bool): Ids {
+    fix form = s.form
+    var out = Ids()
+    fix envs = envs_in(s, brought)
+    if envs.is_empty() { return out }
+    var given = false
+    loop e in envs {
+        if !form.bodies.contains(e) { continue }
+        loop g in form.bodies[e] {
+            fix f = s.cx.m.funcs[g.n]
+            loop i in 2..f.params + 1 {
+                // The place behind a pointer, or the value itself; opaque values can lead anywhere.
+                fix t = ptr_to(s.cx.m, f.locals[i].ty) else f.locals[i].ty
+                if if keep { carries(s.cx, t) } else { leads_on(s.cx, t) } { given = true }
+            }
+        }
+    }
+    // The pointers in the environments, with what the bodies do through each.
+    var ptrs: {LocalId: Cap} = {}
+    loop e in envs {
+        if !form.envs.contains(e) { continue }
+        loop (p, c) in form.envs[e] {
+            pay(1)
+            ptrs[p] = c
+            fix q = form.to.get(p)
+            fix v = if q != none { q.root_local() } else { none }
+            // No idea where it leads: everything it may contribute.
+            if v == none {
+                out.join(s.held(p, st))
+                continue
+            }
+            if error && !c.changed && s.closure_gives_nothing(v, st) { continue }
+            if c.lent || c.flows { out.join(s.held(v, st)) }
+        }
+    }
+    loop b in brought {
+        pay(1 + b.v.len() / 4)
+        var mine = Ids()
+        add_envs(s, b, mut mine)
+        fix of_env = !mine.is_empty()
+        if !of_env && !given { continue }
+        loop x in b.v {
+            if x >= PARAM {
+                if !of_env { out.add(x) }
+                continue
+            }
+            fix r = s.d.loans[x].place.root_local()
+            if r != none && (form.envs.contains(r) || form.env_ptrs.contains(r)) { continue }
+            fix p = made_for(s, x)
+            fix by = if p != none { ptrs.get(p) } else { none }
+            if by != none {
+                // Not included: the borrow of a variable that no body lends.
+                if by.lent { out.add(if by.changed { x } else { s.tamed(x) }) }
+            } else if !of_env {
+                // What a captured variable holds comes from `held` above.
+                out.add(x)
+            }
+        }
+    }
+    out
+}
+
+/// A place where a body may store something.
+type Goal: Copy {
+    l: LocalId
+    /// The place as a whole.
+    whole: bool
+    /// Including the loans of the environments.
+    all: bool
+}
+
+/// A call that runs a body of this function. Inlined or not, we cannot tell here which place the
+/// callee lends the body. The body may store captured data through that place, which may be in
+/// memory of any argument, however many `&mut` away (including a view with a `mut` field passed by
+/// value), or behind something opaque (a sequence, a function value). It may also be a variable
+/// captured by another body run by the same call, if that body passes a place in it to a function
+/// value (`Cap.handed`: a sequence made from a body, a `yield`). So the data goes into every such
+/// place, as an assignment through it would (`stored`). What the other bodies do to their variables
+/// is given by their caps; the loans of the pointers in the environments are not followed.
+fc lent_through(mut s: Flow, step: Step, at: At, mut st: State, brought: [Ids], look: bool) {
+    fix w = for_bodies(mut s, brought, st, false, false)
+    if w.is_empty() { return }
+    fix form = s.form
+    var skip = Ids()
+    pay(1 + s.d.loans.len() / 4)
+    loop x in 0..s.d.loans.len() {
+        fix p = made_for(s, x)
+        if p != none && form.env_ptrs.contains(p) { skip.add(x) }
+    }
+    var to: [Goal] = []
+    loop l in kept_args(s, step) { to.push(Goal(l: l, whole: false, all: false)) }
+    loop e in envs_in(s, brought) {
+        if !form.envs.contains(e) { continue }
+        loop (p, c) in form.envs[e] {
+            if !c.handed { continue }
+            fix q = form.to.get(p)
+            fix v = if q != none { q.root_local() } else { none }
+            to.push(if v != none {
+                Goal(l: v, whole: true, all: false)
+            } else {
+                Goal(l: p, whole: false, all: true)
+            })
+        }
+    }
+    loop g in to {
+        if g.whole { s.give_kept(g.l, w, mut st) }
+        var params = if g.all {
+            s.fill_reached(g.l, w, mut st, Ids())
+        } else {
+            s.fill_reached(g.l, w, mut st, skip)
+        }
+        fix mine = PARAM + g.l.n
+        if g.whole && g.l.n >= 1 && g.l.n <= form.f.params && !params.contains(mine) {
+            params.push(mine)
+        }
+        if !look { continue }
+        loop q in params {
+            loop t in opens(s.cx, form.f.locals[q - PARAM].ty).kept {
+                s.goes_to_params(at, t, w, [q])
+            }
+        }
+    }
+}
+
+/// Calling a function value, or a function that is given one, runs code not visible here, so assume
+/// the worst: it may take anything held by the variables it reaches or passed to it and store it in
+/// any of them it may modify, as `g = l.pop()` in a closure does. It cannot store a borrow of such
+/// a variable itself; the check of the closure's own body does not let one escape.
+fc fn_value_moves(s: Flow, step: Step, called: Op, brought: [Ids], mut st: State) {
+    fix form = s.form
+    fix f = form.f
+    // The called value and its environment are only the path there, so the environment's pointers
+    // do not count as given. Same for a closure it reaches as a captured variable.
+    var way = Ids()
+    var ptrs = Ids()
+    // A `with`, loop or generator body passed to the call, and the pointers in its environment.
+    // What may pass through those is handled in `bodies` and `lent_through`.
+    var body_ptrs = Ids()
+    loop op in step.ops { body_env(s, op, mut way, mut body_ptrs) }
+    var todo: [LocalId] = []
+    fix first = called.place.as_local()
+    if first != none {
+        match form.d[first.n] {
+            One(Ref(q, _)) -> {
+                fix r = q.root_local()
+                if r != none { todo.push(r) }
+            }
+            _ -> todo.push(first)
+        }
+    }
+    loop {
+        fix c = todo.pop() else { break }
+        pay(1)
+        var cur = c
+        var env: LocalId? = none
+        loop _i in 0..8 {
+            way.add(cur.n)
+            match form.d[cur.n] {
+                One(Use(o)) -> {
+                    fix p = whole(o) else { break }
+                    cur = p
+                }
+                One(MakeFn(code, e, _)) -> {
+                    // A `with` or loop body: `bodies` covers what it does.
+                    fix g = named_fn(code)
+                    if g != none && s.cx.m.funcs[g.n].kind == FuncKind.Body { return }
+                    env = whole(e)
+                    break
+                }
+                _ -> break
+            }
+        }
+        fix e = env else { continue }
+        way.add(e.n)
+        fix q = match form.d[e.n] {
+            One(Ref(q, _)) -> q
+            _ -> continue
+        }
+        fix t = q.as_local() else { continue }
+        way.add(t.n)
+        fix os = match form.d[t.n] {
+            One(Aggregate(Tuple, os)) -> os
+            _ -> continue
+        }
+        loop o in os.each() {
+            fix pl = whole(o) else { continue }
+            ptrs.add(pl.n)
+            fix r = match form.d[pl.n] {
+                One(Ref(q, _)) -> q.as_local()
+                _ -> none
+            }
+            if r != none && is_fn(s.cx.m, f.locals[r.n].ty) && !way.has(r.n) { todo.push(r) }
+        }
+    }
+    // Everything it reaches, transitively. What may move is what those places hold (`kept`), not
+    // the arguments of the call themselves: a pointer is not kept beyond the call (the check of the
+    // callee ensures that), and where the contents of an argument passed by value may go is decided
+    // by `given` and `kept_args`.
+    var all = Ids()
+    loop b in brought { all.join(b) }
+    var kept = Ids()
+    var seen = Ids()
+    var work = all.v.clone()
+    loop !work.is_empty() {
+        var next: [int] = []
+        loop x in work {
+            pay(1)
+            if x >= PARAM { continue }
+            fix r = s.d.loans[x].place.root_local() else { continue }
+            if !seen.add(r.n) { continue }
+            fix held = s.held(r, st)
+            loop y in held.v { if !all.has(y) { next.push(y) } }
+            all.join(held)
+            kept.join(held)
+        }
+        work = own next
+    }
+    var inside = Ids()
+    var changed: [LocalId] = []
+    loop x in all.v {
+        pay(1)
+        // What came in through a parameter, except the parameter that is the called value, which is
+        // only the path there.
+        if x >= PARAM {
+            if !way.has(x - PARAM) && kept.has(x) { inside.add(x) }
+            continue
+        }
+        fix r = s.d.loans[x].place.root_local() else { continue }
+        fix made = made_at(s, x)
+        fix to = if made != none { made.0.n } else { -1 }
+        if to >= 0 && body_ptrs.has(to) { continue }
+        if s.d.loans[x].kind == Kind.Mut { changed.push(r) }
+        if !way.has(r.n) && !(to >= 0 && ptrs.has(to)) && kept.has(x) { inside.add(x) }
+    }
+    if inside.is_empty() { return }
+    loop v in changed { s.give(v, inside, mut st) }
+}
+
+/// If `op` is a function value of a body (the rest of a statement), copied or moved to where it is
+/// now, adds the locals on the path to it and its environment to `way`, and the pointers in the
+/// environment to `ptrs`.
+fc body_env(s: Flow, op: Op, mut way: Ids, mut ptrs: Ids) {
+    fix form = s.form
+    var on: [LocalId] = []
+    var l = op.place.as_local() else { return }
+    loop _i in 0..form.d.len() + 1 {
+        pay(1)
+        on.push(l)
+        match form.d[l.n] {
+            One(Use(o)) -> {
+                fix p = whole(o) else { return }
+                l = p
+            }
+            One(MakeFn(code, e, _)) -> {
+                fix g = named_fn(code) else { return }
+                if s.cx.m.funcs[g.n].kind != FuncKind.Body { return }
+                loop x in on { way.add(x.n) }
+                fix env = whole(e) else { return }
+                way.add(env.n)
+                fix t = match form.d[env.n] {
+                    One(Ref(q, _)) -> q.as_local()
+                    _ -> none
+                }
+                if t == none { return }
+                way.add(t.n)
+                match form.d[t.n] {
+                    One(Aggregate(Tuple, os)) -> {
+                        loop o in os.each() {
+                            fix p = whole(o)
+                            if p != none { ptrs.add(p.n) }
+                        }
+                    }
+                    _ -> {}
+                }
+                return
+            }
+            _ -> return
+        }
+    }
+}
+
+/// For a call that runs a body: what the body may store in variables here.
+fc bodies(mut s: Flow, brought: [Ids], mut st: State) {
+    fix form = s.form
+    if form.envs.is_empty() { return }
+    var all = Ids()
+    loop b in brought { all.join(b) }
+    var fills: [LocalId] = []
+    loop x in all.v {
+        if x >= PARAM { break }
+        fix t = s.d.loans[x].place.as_local() else { continue }
+        if !form.envs.contains(t) { continue }
+        loop (p, c) in form.envs[t] { if c.filled { fills.push(p) } }
+    }
+    // What the body may store there, which is less than everything the call was given. Index 0 is
+    // for places in which only an `Error` can hold a borrow.
+    var there = [false, false]
+    var puts = [Ids(), Ids()]
+    loop p in fills {
+        pay(1 + all.v.len() / 4)
+        // `p` is the pointer to the variable; its loan says which one.
+        loop x in all.v {
+            if x >= PARAM { break }
+            fix v = s.d.loans[x].place.root_local() else { continue }
+            fix made = made_at(s, x) else { continue }
+            if made.0 != p { continue }
+            fix t = form.f.locals[v.n].ty
+            fix error = only_error_opaque(s.cx, t)
+            fix k = if error { 0 } else { 1 }
+            if !there[k] {
+                puts[k] = for_bodies(mut s, brought, st, true, error)
+                there[k] = true
+            }
+            s.give(v, puts[k], mut st)
+            match s.cx.m.ty(t) {
+                Ptr(a, true) -> { s.fill_behind(v, a, puts[k], mut st) }
+                _ -> {}
+            }
+        }
+    }
+}
+
+fc start(s: Flow): State {
+    var st = State()
+    loop i in 1..s.form.f.params + 1 {
+        fix n = s.d.num[i]
+        if n >= 0 && !is_raw(s.cx.m, s.form.f.locals[i].ty) { st.held[n] = Ids(v: [PARAM + i]) }
+    }
+    st
+}
+
+/// The state on entry to every block, and whether the block is reachable.
+fc fix_states(mut s: Flow, steps: [[Step]]): ([bool], [State]) {
+    fix form = s.form
+    fix f = form.f
+    fix order = order_of(f)
+    var at = f.blocks.map(fc(_b) { 0 })
+    loop (i, b) in order.enumerate() { at[b] = i }
+    var there = f.blocks.map(fc(_b) { false })
+    var ins = f.blocks.map(fc(_b) { State() })
+    ins[0] = start(s)
+    there[0] = true
+    fix nothing = Bits()
+    // Indexed by position in `order`; always continue with the first changed block.
+    var queued = order.map(fc(_b) { false })
+    queued[0] = true
+    var i = 0
+    loop i < order.len() {
+        if !queued[i] {
+            i += 1
+            continue
+        }
+        queued[i] = false
+        fix b = order[i]
+        var st = ins[b].copy()
+        fix last = f.blocks[b].stmts.len()
+        loop k in 0..last { do_step(mut s, steps[b][k], (b, k), mut st, false, nothing) }
+        fix before = st.copy()
+        do_step(mut s, steps[b][last], (b, last), mut st, false, nothing)
+        fix t = f.blocks[b].term
+        fix dies = dies(s, b, st)
+        var next = i + 1
+        loop (to, unwind) in edges(t) {
+            if dies && !unwind { continue }
+            fix dest = match t {
+                Call(c) if unwind -> c.dest
+                _ -> {
+                    if enter(s, mut there, mut ins, to.n, st, false) {
+                        next = queue(mut queued, at[to.n], next)
+                    }
+                    continue
+                }
+            }
+            // The result does not exist, but what was moved is gone.
+            var out = st.copy()
+            // A borrow of a cell's contents that never started.
+            fix c = form.cells.get(b)
+            if c != none && c.on { out.cells = before.cells.clone() }
+            fix l = dest.as_local()
+            if l != none && s.d.num[l.n] >= 0 {
+                fix n = s.d.num[l.n]
+                if before.held.contains(n) {
+                    out.held[n] = before.held[n].clone()
+                } else {
+                    out.held.remove(n)
+                }
+            }
+            if enter(s, mut there, mut ins, to.n, out, false) {
+                next = queue(mut queued, at[to.n], next)
+            }
+        }
+        match t {
+            Return if s.body() -> {
+                fix k = form.kept
+                if k != none && s.d.num[k.n] >= 0 {
+                    fix h = s.held(LocalId(n: 0), st)
+                    if !h.is_empty() { st.hold(s.d.num[k.n], h) }
+                }
+                if enter(s, mut there, mut ins, 0, st, true) { next = queue(mut queued, 0, next) }
+            }
+            _ -> {}
+        }
+        i = next
+    }
+    (own there, own ins)
+}
+
+/// Queues block `k` of the order. Returns the first one to visit next.
+fc queue(mut queued: [bool], k: int, next: int): int {
+    queued[k] = true
+    next.min(k)
+}
+
+/// Whether the assertion at the end of block `b` always panics, because the cell is borrowed and
+/// that borrow started with an assertion of its own.
+fc dies(s: Flow, b: int, st: State): bool {
+    fix form = s.form
+    fix c = form.checks.get(b) else { return false }
+    fix p = through(form, c.cell)
+    pay(1 + st.cells.len())
+    st.cells.each().any(fc(x) {
+        fix o = form.cells.get(x) else { return false }
+        (c.on || form.edits.contains(x)) && through(form, o.cell) == p
+    })
+}
+
+/// Merges `st` into the entry state of block `to`. Returns whether anything changed.
+fc enter(s: Flow, mut there: [bool], mut ins: [State], to: int, st: State, only_outer: bool): bool {
+    pay(st.size())
+    var grew = !there[to]
+    if !there[to] {
+        there[to] = true
+        ins[to] = State(cells: st.cells.clone())
+    }
+    var same = 0
+    loop same < ins[to].cells.len() && same < st.cells.len() &&
+            ins[to].cells[same] == st.cells[same] { same += 1 }
+    if same < ins[to].cells.len() {
+        loop ins[to].cells.len() > same { ins[to].cells.pop() }
+        grew = true
+    }
+    // Many bodies run only once, so nothing here comes from an earlier run.
+    if !only_outer {
+        if ins[to].unsure.join(st.unsure) { grew = true }
+        if ins[to].walked.join(st.walked) { grew = true }
+    }
+    loop (n, b) in st.held {
+        if !s.d.live_in[to].has(n) || only_outer && s.d.tracked[n].n < s.form.outer { continue }
+        if ins[to].hold(n, b) { grew = true }
+        loop x in b.v { if st.begun.has(x) && ins[to].begun.add(x) { grew = true } }
+    }
+    grew
+}
+
+// ------------------------------------------------------------- the rules
+
+fc check_step(
+    mut s: Flow,
+    step: Step,
+    at: At,
+    st: State,
+    live: Bits,
+    brought: [Ids],
+    begins: [int],
+    h: Ids,
+) {
+    fix form = s.form
+    fix f = form.f
+    fix dest = step.dest
+    fix drops = step.drops
+    fix into = if dest != none { dest.place.as_local() } else { none }
+    fix dropped = if drops != none { drops.place.as_local() } else { none }
+    // Loans that are live after the step.
+    pay(1 + st.held.len() / 2)
+    var alive = Ids()
+    loop (n, b) in st.held {
+        fix l = s.d.tracked[n]
+        if !live.has(n) || into != none && l == into || dropped != none && l == dropped { continue }
+        if is_raw(s.cx.m, f.locals[l.n].ty) { continue }
+        if step.ops.each().any(fc(o) { o.acc == Acc.Move && is_whole(o.place, l) }) { continue }
+        alive.join(b)
+    }
+    // Including those the result already had.
+    var new: [int] = []
+    loop op in step.ops { loop x in op.new { new.push(x) } }
+    var after = alive.clone()
+    if dest == none || !is_raw(s.cx.m, dest.ty) {
+        loop x in h.v { if !new.contains(x) { after.add(x) } }
+    }
+    // Borrows of the same place from an earlier iteration of a loop.
+    loop x in new {
+        if s.d.loans[x].kind == Kind.Mut && alive.has(x) {
+            s.say(at, Acc.LendMut, s.d.loans[x].place, x)
+        }
+    }
+    // New borrows against all the others.
+    var during = after.clone()
+    if step.term { loop b in brought { during.join(b) } }
+    loop x in begins {
+        fix l = s.d.loans[x]
+        // Loans derived from it in this same step do not conflict with it.
+        var others = during.clone()
+        loop y in s.made_from(x) { if !alive.has(y) { others.remove(y) } }
+        s.access(
+            at,
+            if l.kind == Kind.Mut { Acc.LendMut } else { Acc.Lend },
+            l.place,
+            l.ways,
+            others,
+            st,
+            x,
+        )
+    }
+    // The operands.
+    loop (k, op) in step.ops.enumerate() {
+        s.through_read(at, op.acc, op.place, op.ways)
+        s.through_fixed(at, op.acc, op.place, op.ways)
+        if op.raw { continue }
+        loop q in op.on { s.access(at, Acc.LendMut, q.place, q.ways, after, st, NO_LOAN) }
+        if op.acc == Acc.Look {
+            // Another pointer to what a `&mut` leads to.
+            loop x in op.new {
+                fix l = s.d.loans[x]
+                if l.kind == Kind.Mut { s.access(at, Acc.LendMut, l.place, l.ways, after, st, x) }
+            }
+            continue
+        }
+        var acc = op.acc
+        if acc == Acc.Lend || acc == Acc.LendMut {
+            var still = false
+            loop x in op.new {
+                if s.d.loans[x].waits {
+                    // The location is determined at this point.
+                    still = s.d.loans[x].still
+                    acc = Acc.Lend
+                    break
+                }
+            }
+            if still { continue }
+        }
+        if step.term && (acc == Acc.Move || acc == Acc.Lend) {
+            // The other arguments live as long as the call runs.
+            var others = after.clone()
+            loop (j, b) in brought.enumerate() { if j != k { others.join(b) } }
+            s.access(at, acc, op.place, op.ways, others, st, NO_LOAN)
+        } else {
+            s.access(at, acc, op.place, op.ways, after, st, NO_LOAN)
+        }
+    }
+    if drops != none {
+        s.through_fixed(at, Acc.Drop, drops.place, drops.ways)
+        s.access(at, Acc.Drop, drops.place, drops.ways, alive, st, NO_LOAN)
+    }
+    fix c = if step.call { form.cells.get(at.0) } else { none }
+    if c != none && !c.on {
+        fix i = last_of(form, st.cells, c.cell)
+        if i >= 0 {
+            loop x in alive.v {
+                if x < PARAM && s.d.loans[x].guards.contains(st.cells[i]) {
+                    fix name = s.place_name(c.cell)
+                    s.error(
+                        at,
+                        "the borrow of the contents of {name} ends while they are still used",
+                        x,
+                    )
+                    break
+                }
+            }
+        }
+    }
+    if dest != none {
+        s.through_read(at, Acc.Write, dest.place, dest.ways)
+        s.through_fixed(at, Acc.Write, dest.place, dest.ways)
+        s.access(at, Acc.Write, dest.place, dest.ways, after, st, NO_LOAN)
+        stored(mut s, dest.place, dest.ways, dest.ty, at, st, h)
+    }
+    if step.ret { leaves(s, at, st) }
+    if step.keeps { kept_for_good(s, step, at, brought) }
+    if !st.cells.is_empty() { cell_roots(s, step, at, st) }
+    kept_by_call(mut s, step, at, st, brought)
+}
+
+/// A `with` borrows the contents of its cell until the end of the block, whether or not its name is
+/// used again: the end refers to the cell it started on. Until then neither the cell nor anything
+/// containing it may be written, moved, dropped or lent mutably as a whole.
+fc cell_roots(s: Flow, step: Step, at: At, st: State) {
+    var done: [(Acc, Place)] = []
+    loop op in step.ops {
+        if op.acc == Acc.Move || op.acc == Acc.LendMut { done.push((op.acc, op.place)) }
+    }
+    fix d = step.drops
+    if d != none { done.push((Acc.Drop, d.place)) }
+    fix to = step.dest
+    if to != none { done.push((Acc.Write, to.place)) }
+    loop (acc, q) in done {
+        fix p = s.plain(q)
+        fix n = p.proj.len()
+        loop b in st.cells {
+            fix x = s.form.cells.get(b) else { continue }
+            fix c = s.plain(x.cell)
+            if c.root != p.root || n > c.proj.len() || !overlap(c.proj, p.proj) { continue }
+            if acc == Acc.LendMut && n == c.proj.len() { continue }
+            fix (a, z) = (s.place_name(p), s.place_name(c))
+            s.error(at, "{acc.verb()} {a} while a `with` borrows the contents of {z}", NO_LOAN)
+            return
+        }
+    }
+}
+
+/// What goes into an `own fc` or an owned interface value holds no loan, and no borrow that came in
+/// through a parameter, since nothing would ever end it.
+fc kept_for_good(s: Flow, step: Step, at: At, brought: [Ids]) {
+    fix to = step.dest else { return }
+    loop b in brought {
+        loop x in b.v {
+            if x >= PARAM && !facts(s.cx, s.form.f.locals[x - PARAM].ty).refs { continue }
+            s.error(at, "{s.place_name(to.place)} keeps a borrow for good", x)
+            return
+        }
+    }
+}
+
+/// A value with borrows stored in the caller's memory.
+fc stored(mut s: Flow, p: Place, w: Ways, t: TyId, at: At, st: State, h: Ids) {
+    if h.is_empty() { return }
+    fix l = p.root_local()
+    if l == none {
+        s.error(at, "a value that borrows {s.what(h.v[0])} goes into a `static`", h.v[0])
+        return
+    }
+    if !p.proj.is_empty() && all_own(w) {
+        // The borrow would be left dangling when the value moves.
+        loop x in h.v {
+            if s.roots_in(x, l) && all_own(s.d.loans[x].ways) {
+                s.error(at, "{local_name(s.form, l)} borrows {s.what(x)}, which is in it", x)
+                break
+            }
+        }
+    }
+    if w.contains(Way.Cell) {
+        // The contents of a `Cell` are written through a `&` to the `Cell`, so this counts as
+        // mutable memory.
+        fix part = s.fn_part(h)
+        var next = st.copy()
+        if !part.is_empty() && kept_through(mut s, at, l, part, mut next) { return }
+    }
+    if !w.contains(Way.Mut) { return }
+    var next = st.copy()
+    fix to = s.fill_behind(l, t, h, mut next)
+    s.goes_to_params(at, t, h, to)
+}
+
+/// What a call may keep: whatever is borrowed by the function and interface values moved into it. A
+/// borrowing closure has the same type as one that borrows nothing. Arguments copied into a call
+/// are only lent, so a function value passed that way is not kept (E0510 in `zex_check`).
+fc given(s: Flow, step: Step, brought: [Ids]): Ids {
+    var all = Ids()
+    if !step.call { return all }
+    loop (i, op) in step.ops.enumerate() {
+        if op.acc == Acc.Move && facts(s.cx, op.ty).any { all.join(brought[i]) }
+    }
+    s.fn_part(all)
+}
+
+/// What a call may return: whatever is borrowed by the function and interface values passed to it,
+/// moved, copied or lent. The exception is the rest of a statement that a generator receives: its
+/// code has no name for that and can only continue with it (`yield`).
+fc given_back(s: Flow, step: Step, brought: [Ids]): Ids {
+    var all = Ids()
+    loop (i, op) in step.ops.enumerate() {
+        if facts(s.cx, op.ty).any && !s.goes_on(op.place) { all.join(brought[i]) }
+    }
+    s.fn_part(all)
+}
+
+/// What a call returning `t` may take out of memory an argument points to and give back, the way
+/// `pop` returns an element of a list of closures: what that memory holds, and what came in through
+/// a parameter passed by value. Not the argument itself, since a result only borrows that if its
+/// type says so. A function value in the result may hold anything that memory holds (the check of
+/// the callee allows it, `may_hold`). An interface value alone holds only what came from a function
+/// value or from another interface value (`kept_for_good`) owned by an argument, as `pop` on a
+/// `List<G>` returns. For an interface value passed by pointer, its methods only return what their
+/// types say ("the result borrows"). The body of a `with` or a loop returns nothing here
+/// (`goes_on`).
+fc taken_back(s: Flow, t: TyId, step: Step, brought: [Ids], st: State): Ids {
+    fix fun = facts(s.cx, t).fun
+    fix error = only_error_opaque(s.cx, t)
+    var out = Ids()
+    loop (i, op) in step.ops.enumerate() {
+        fix a = ptr_to(s.cx.m, op.ty) else op.ty
+        fix fa = facts(s.cx, a)
+        if !(fun || fa.fun || owned_dyn(s, a)) || s.goes_on(op.place) { continue }
+        // A closure that is called or lent, where only an `Error` could carry something away and
+        // there is nothing to carry (`Flow.error_holds_nothing`).
+        fix code = is_fn(s.cx.m, a) && match s.cx.m.ty(op.ty) {
+            Ptr(_, false) -> true
+            _ -> false
+        }
+        if error && code && s.error_holds_nothing(brought[i], st) { continue }
+        loop x in brought[i].v {
+            pay(1)
+            if x < PARAM {
+                out.join(memory_holds(s, x, st))
+            } else if ptr_to(s.cx.m, s.form.f.locals[x - PARAM].ty) == none {
+                // What came in through a parameter passed by value. Memory behind a pointer
+                // parameter belongs to the caller, who sees what it holds (`memory_holds`).
+                out.add(x)
+            }
+        }
+    }
+    out
+}
+
+/// Whether a value of type `t` owns an interface value, as opposed to being one.
+fc owned_dyn(s: Flow, t: TyId): bool {
+    facts(s.cx, t).dynv && match s.cx.m.ty(t) {
+        Dyn(_) -> false
+        _ -> true
+    }
+}
+
+/// What the memory that loan `x` points to holds. If the path goes through a pointer, that is what
+/// the memory behind the pointer holds, not the loan of the pointer variable. What is behind a
+/// pointer that came in through a parameter is the caller's business, so nothing is reported here.
+fc memory_holds(s: Flow, x: int, st: State): Ids {
+    var out = Ids()
+    var seen = Ids()
+    var todo = [x]
+    loop {
+        fix x = todo.pop() else { return out }
+        pay(1)
+        if x >= PARAM || !seen.add(x) { continue }
+        fix loan = s.d.loans[x]
+        fix r = loan.place.root_local() else { continue }
+        fix held = s.held(r, st)
+        if loan.ways.contains(Way.Read) || loan.ways.contains(Way.Mut) {
+            loop y in held.v { todo.push(y) }
+        } else {
+            out.join(held)
+        }
+    }
+}
+
+/// Stores `h` into the places `l` leads to, as a call would. An error if one of them is what a
+/// parameter points to.
+fc kept_through(mut s: Flow, at: At, l: LocalId, h: Ids, mut st: State): bool {
+    loop q in s.fill_reached(l, h, mut st, Ids()) {
+        loop t in opens(s.cx, s.form.f.locals[q - PARAM].ty).kept {
+            if s.goes_to_params(at, t, h, [q]) { return true }
+        }
+    }
+    false
+}
+
+/// The arguments through which a call can store what it is given: those with a `&mut` or a `Cell`
+/// in them or behind them.
+fc kept_args(s: Flow, step: Step): [LocalId] {
+    var out: [LocalId] = []
+    loop op in step.ops {
+        fix l = op.place.as_local() else { continue }
+        fix o = opens(s.cx, op.ty)
+        if (!o.kept.is_empty() || o.cell) && !out.contains(l) { out.push(l) }
+    }
+    out
+}
+
+/// A call stores what it is given wherever an argument leads; that is the caller's memory if a
+/// parameter points there.
+fc kept_by_call(mut s: Flow, step: Step, at: At, st: State, brought: [Ids]) {
+    fix h = given(s, step, brought)
+    if h.is_empty() { return }
+    var next = st.copy()
+    loop l in kept_args(s, step) { if kept_through(mut s, at, l, h, mut next) { return } }
+}
+
+/// What the frame holds when it ends.
+fc leaves(s: Flow, at: At, st: State) {
+    fix form = s.form
+    fix f = form.f
+    // A vtable entry that returns its data as another interface value: the caller keeps the borrow
+    // (`steps.term_step`).
+    fix up = f.kind == FuncKind.Glue && match s.cx.m.ty(f.locals[0].ty) {
+        Dyn(_) -> true
+        _ -> false
+    }
+    var out = [LocalId(n: 0)]
+    if s.body() { loop i in form.outer..f.locals.len() { out.push(LocalId(n: i)) } }
+    loop l in out {
+        fix k = form.kept
+        if k != none && k == l { continue }
+        fix h = s.held(l, st)
+        fix t = facts(s.cx, f.locals[l.n].ty)
+        fix outer = l.n != 0
+        loop x in h.v {
+            if x >= PARAM {
+                fix of = f.locals[x - PARAM]
+                fix refs = facts(s.cx, of.ty).refs
+                // What a body is given only exists while the body runs.
+                if outer && x != PARAM + 1 && (of.kind != LocalKind.Owner || refs) {
+                    s.error(
+                        at,
+                        "what is lent to the body stays in {local_name(form, l)} after it",
+                        x,
+                    )
+                }
+                // An interface value in the result may hold whatever is held by an interface value
+                // in what the parameter points to; the caller sees it come back (`taken_back`). It
+                // holds no borrow of that memory itself, because `MakeDyn` refuses what the value's
+                // type names (`kept_for_good`).
+                fix says = t.refs || t.dynv && owned_dyn(s, ptr_to(s.cx.m, of.ty) else of.ty)
+                if !outer && !up && !says && refs {
+                    s.error(at, "the result borrows {s.what(x)}, which its type cannot say", x)
+                }
+                continue
+            }
+            fix loan = s.d.loans[x]
+            fix r = loan.place.root_local() else { continue }
+            // The caller of a closure does not see what it stores where.
+            fix here = r.n < form.outer || outer && f.kind == FuncKind.Closure && r != l
+            if !here || loan.kind == Kind.Bytes || !loan.inside() { continue }
+            fix who = if outer { local_name(form, l) } else { "the result" }
+            s.error(
+                at,
+                if r.n >= form.outer {
+                    "a borrow of {s.what(x)} stays in {who} after the closure"
+                } else {
+                    "{who} borrows {s.what(x)}, which ends with the function"
+                },
+                x,
+            )
+        }
+    }
+}

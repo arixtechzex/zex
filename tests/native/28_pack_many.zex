@@ -1,0 +1,97 @@
+// Many tasks wait to read for so long that their stacks are packed even without shuffling:
+// the runtime looks at them once a second, and a stack goes after one or two looks.
+// Then all are woken, some by data and some by a cancel, and each checks its variables.
+// The connections fit in 256 open files, two for each, and need no local ports.
+import std.fs
+import std.net
+import std.proc
+import std.sync.{Atomic}
+import std.time
+
+const TASKS: int = 100
+
+type Seen {
+    there: Atomic<int>
+    dropped: Atomic<int>
+    wrong: Atomic<int>
+}
+
+type Guard: Drop {
+    n: int
+    seen: shared Seen
+    fc drop(mut self) { self.seen.dropped.add(self.n) }
+}
+
+fc sum(xs: Slice<int>): int { var t = 0; loop x in xs { t += x }; t }
+
+/// Uses about 100 KB of stack, memory that was already touched before the stack was packed.
+fc deep(n: int): int {
+    var room: [int; 128] = [n; 128]
+    room[n % 128] += 1
+    if n == 0 { return room[0] }
+    deep(n - 1) + room[(n + 1) % 128] - n + room[n % 128] - n
+}
+
+fc one(own conn: net.Conn, i: int, seen: shared Seen): int! {
+    var c = own conn
+    var table: [int; 256] = [i; 256]
+    table[i] = 1000
+    fix part = table[0..128]
+    fix word = "task {i}"
+    fix _g = Guard(n: i, seen: seen)
+    defer { if sum(part) != 127 * i + 1000 || word != "task {i}" { seen.wrong.add(1) } }
+    fix before = deep(80)
+    var b: [u8; 64] = [5; 64]
+    seen.there.add(1)
+    try c.read_exact(mut b[8..12])
+    var bytes = 0
+    loop x in b { bytes += x.to_int() }
+    // The stack grows into memory that went back to the system.
+    if deep(80) != before || bytes != 60 * 5 + 4 * i { seen.wrong.add(1) }
+    // A second, short wait.
+    try c.write_all(b[8..9])
+    try c.read_exact(mut b[..1])
+    sum(table[..]) + b[0].to_int()
+}
+
+fc main() ! {
+    // The runtime starts with the first task; 28_pack_early has a connection from before.
+    try (spawn { }).wait()
+    fix l = try net.listen("unix:{fs.temp_dir()}/zex-pack-{proc.id()}.sock")
+    fix seen = shared Seen(there: Atomic(0), dropped: Atomic(0), wrong: Atomic(0))
+    var fars: [net.Conn] = []
+    var ts: [Task<int>] = []
+    loop i in 0..TASKS {
+        fix c = try net.connect(l.addr(), timeout: 5s)
+        fars.push(try l.accept())
+        ts.push(spawn one(own c, i, seen))
+    }
+    loop { if seen.there.load() == TASKS { break }; time.sleep(1ms) }
+    time.sleep(2500ms)
+    var i = 0
+    loop f in mut fars {
+        fix b: [u8; 4] = [i.to_u8(); 4]
+        if i % 4 == 3 { ts[i].cancel() } else { try f.write_all(b[..]) }
+        i += 1
+    }
+    i = 0
+    loop f in mut fars {
+        if i % 4 != 3 {
+            var b: [u8; 1] = [0]
+            try f.read_exact(mut b[..])
+            try f.write_all(b[..])
+        }
+        i += 1
+    }
+    var (good, cancelled) = (0, 0)
+    i = 0
+    loop t in own ts {
+        fix got = t.wait() else {
+            if err.message() == "the task was cancelled" { cancelled += 1 } else { print(err.message()) }
+            -1
+        }
+        if got == 255 * i + 1000 + i { good += 1 }
+        i += 1
+    }
+    print("good {good}, cancelled {cancelled}, dropped {seen.dropped.load()}, wrong {seen.wrong.load()}")
+}

@@ -1,0 +1,130 @@
+// Two programs start as servers at the same moment, first where a dead server's file lies,
+// then where there is nothing: one gets the address and a client finds it, the other is told
+// that it is in use, and no other file is left (§37.5). Both are ready before a round begins
+// and poll for the file `go` without a pause. The program starts itself twice, with the word
+// `server`; with any other words it starts nothing.
+import std.env
+import std.fs
+import std.io
+import std.net
+import std.proc.{Child, Command, Pipe, Stdio}
+import std.test
+
+// What a server says: `r` (it is there), `1` (it listens), `0` (in use), `?` (another
+// error).
+const READY: u8 = 114
+const YES: u8 = 49
+const ODD: u8 = 63
+/// Rounds with a dead file, and with nothing there.
+const DEAD: int = 300
+const FREE: int = 1000
+const CHILD: str = "ZEX_TWO_CHILD"
+
+extern "C" fc zx_steady_ns(): int
+
+fc now(): int {
+    // SAFETY: reads a clock
+    unsafe { zx_steady_ns() }
+}
+
+fc say(s: str) ! {
+    var o = io.stdout()
+    try o.write_str(s)
+    try o.flush()
+}
+
+fc heard() ! {
+    var b: [u8; 1] = [0; 1]
+    var i = io.stdin()
+    try i.read_exact(mut b[..])
+}
+
+fc turn(at: str) ! {
+    fix _l = net.listen(at) else {
+        // `EADDRINUSE` of macOS and of Linux.
+        fix f = err as io.Failure
+        try say(if f != none && (f.code == 48 || f.code == 98) { "0" } else { "?" })
+        return try heard()
+    }
+    try say("1")
+    try heard()
+}
+
+fc server(d: str, rounds: int) ! {
+    loop r in 0..rounds {
+        try say("r")
+        fix end = now() + 20_000_000_000
+        // The parent may be gone.
+        loop !fs.exists("{d}/go{r}") { if now() > end { return } }
+        try turn("unix:{d}/s")
+    }
+}
+
+/// One byte of each.
+fc from_both(mut all: [Child]): [u8]! {
+    var got: [u8] = []
+    loop i in 0..all.len() {
+        var b: [u8; 1] = [0; 1]
+        match mut all[i].stdout {
+            none -> { }
+            p -> { try p.read_exact(mut b[..]) }
+        }
+        got.push(b[0])
+    }
+    got
+}
+
+fc finds(at: str): bool {
+    fix _c = net.connect(at, timeout: 5s) else { return false }
+    true
+}
+
+/// `rounds` rounds from `first` on.
+fc play(mut all: [Child], d: str, first: int, rounds: int, what: str) ! {
+    var (one, both, none_of, found, odd) = (0, 0, 0, 0, 0)
+    loop r in first..first + rounds {
+        if (try from_both(mut all)) != [READY, READY] { fail error("a server is not ready") }
+        if first == 0 {
+            // Leaves a dead socket file.
+            fix _l = try net.listen("unix:{d}/new")
+            try fs.rename("{d}/new", "{d}/s")
+        }
+        try fs.write_str("{d}/go{r}", "")
+        fix got = try from_both(mut all)
+        loop g in got { if g == ODD { odd += 1 } }
+        fix listen = got.filter(fc(g) { g == YES }).len()
+        if listen == 2 { both += 1 } else if listen == 0 { none_of += 1 } else { one += 1 }
+        if finds("unix:{d}/s") { found += 1 }
+        loop i in 0..all.len() {
+            match mut all[i].stdin {
+                none -> { }
+                p -> { try p.write_str("n") }
+            }
+        }
+    }
+    print("{what}: one listens: {one} of {rounds}, both: {both}, none: {none_of}")
+    print("  a client finds it: {found}, an error that is not \"in use\": {odd}")
+}
+
+fc main() ! {
+    fix args = env.args()
+    // A child is recognised by its word and never starts another one, or there'd be no end to it.
+    if args.len() == 3 && args[0] == "server" { return try server(args[1], try args[2].to_int()) }
+    if args.len() != 0 || env.get(CHILD) != none { fail error("this program takes no arguments") }
+    with d = test.temp_dir() {
+        var all: [Child] = []
+        loop _ in 0..2 {
+            var c = Command(try env.exe_path())
+            c.args(["server", d, "{DEAD + FREE}"])
+            c.env(CHILD, "1")
+            c.stdin(Stdio.Pipe)
+            c.stdout(Stdio.Pipe)
+            all.push(own (try c.start()))
+        }
+        try play(mut all, d, 0, DEAD, "a dead file")
+        try play(mut all, d, DEAD, FREE, "nothing there")
+        loop i in 0..all.len() { fix _e = try all[i].wait() }
+        fix left = (try fs.list(d)).filter(fc(e) { !e.name.starts_with("go") }).len()
+        print("files left: {left}")
+    }
+}

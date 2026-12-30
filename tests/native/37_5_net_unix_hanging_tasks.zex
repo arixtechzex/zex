@@ -1,0 +1,72 @@
+// A Unix server starts at a free name although every file thread hangs, opening a FIFO that
+// nobody writes to: it needs none of them, neither to start nor to end (§37.5).
+import std.c.{c_char, c_int}
+import std.fs
+import std.net
+import std.proc
+import std.test
+import std.time
+
+extern "C" {
+    fc open(path: *c_char, how: c_int): c_int
+    fc close(file: c_int): c_int
+    fc access(path: *c_char, how: c_int): c_int
+}
+
+/// As many as the default of `blocking_threads`.
+const HANGING: int = 64
+
+/// Whether a file call fails to come back because it is queued behind the others.
+fc all_hang(d: str): bool {
+    loop _ in 0..30 {
+        fix name = "{d}/none"
+        fix t = spawn { fs.exists(name) }
+        time.sleep(200ms)
+        if !t.is_done() { return true }
+    }
+    false
+}
+
+/// Checked without a file thread, since those all hang.
+fc is_there(d: str): bool {
+    // SAFETY: the name lives longer than the call; 0 is `F_OK`
+    unsafe { access("{d}/short".to_cstr().ptr(), 0) == 0 }
+}
+
+fc main() ! {
+    with d = test.temp_dir() {
+        var names: [str] = []
+        loop i in 0..HANGING { names.push("{d}/pipe{i}") }
+        fix made = try proc.run("mkfifo", names)
+        if made.code != 0 { fail error("mkfifo: {made.stderr_str()}") }
+        var readers: [Task<int>] = []
+        loop i in 0..HANGING {
+            fix name = names[i].clone()
+            readers.push(spawn { fix _f = try fs.open(name); 1 })
+        }
+        print("every thread hangs: {all_hang(d)}")
+
+        fix at = "unix:{d}/s"
+        fix to = at.clone()
+        fix server = spawn { try net.listen(to) }
+        loop _ in 0..500 { if server.is_done() { break }; time.sleep(10ms) }
+        print("the server listens: {server.is_done()}")
+        fix short = "unix:{d}/short"
+        fix ended = spawn { fix _l = try net.listen(short); 1 }
+        loop _ in 0..500 { if ended.is_done() { break }; time.sleep(10ms) }
+        print("another one began and ended: {ended.is_done()}, its file is there: {is_there(d)}")
+
+        // Each has its reader, so none of these opens waits.
+        var writers: [c_int] = []
+        // SAFETY: the name lives longer than the call; 1 is `O_WRONLY`
+        loop name in names { writers.push(unsafe { open(name.to_cstr().ptr(), 1) }) }
+        var opened = 0
+        loop t in own readers { opened += try t.wait() }
+        // SAFETY: these are numbers of this program, and nobody else has them
+        loop f in writers { fix _e = unsafe { close(f) } }
+        print("{opened} files were opened in the end")
+        fix _l = try server.wait()
+        fix _c = try net.connect(at, timeout: 5s)
+        print("a client finds the server")
+    }
+}

@@ -1,0 +1,1043 @@
+// TOML 1.0 (spec §37.4): `toml.parse(text): Value!` reads a document into a tree whose shape
+// isn't known beforehand. Decoding straight into a record type (`toml.decode<T>`) isn't there
+// yet; it needs `meta`.
+//
+// Input is untrusted: a parse never panics, and the size, the depth and the
+// number of values are limited (`Limits`), so a document can't use unbounded
+// memory or stack.
+
+import std.text
+
+/// Limits for one parse.
+pub type Limits {
+    /// Most bytes in the text.
+    pub bytes: int = 8 * 1024 * 1024
+    /// Most levels. The document is level 1. A table or array is one
+    /// level below the table or array it is in, whether it came from a
+    /// header, a dotted key or braces, and so is any other value (a
+    /// string, a number, a boolean, a date). So `x = 1` has 2 levels,
+    /// `x = [[1]]` has 4, and `[a.b]` with `k = 1` has 4. A key can
+    /// have at most this many parts. Capped at `MOST_DEPTH` (96)
+    /// whatever you ask for, because a parse recurses for each level
+    /// and task stacks don't grow.
+    pub depth: int = 64
+    /// Most values, tables and arrays in total.
+    pub items: int = 500000
+}
+
+/// What is wrong with a document.
+pub type TomlError: Error {
+    | Syntax(line: int, column: int, what: str)
+    | TooBig(what: str)
+
+    fc message(self): str {
+        match self {
+            Syntax(line, column, what) -> "toml: {what} at line {line}, column {column}"
+            TooBig(what) -> "toml: the document is too big: {what}"
+        }
+    }
+}
+
+/// A date, a time of day, or both, either local or with an offset from UTC.
+pub type Datetime {
+    pub has_date: bool
+    pub has_time: bool
+    pub year: int = 0
+    pub month: int = 0
+    pub day: int = 0
+    pub hour: int = 0
+    pub minute: int = 0
+    pub second: int = 0
+    /// Fraction digits past the ninth are dropped.
+    pub nanosecond: int = 0
+    /// Minutes east of UTC; `none` for a local date or time.
+    pub offset: int? = none
+
+    /// RFC 3339: `1979-05-27T07:32:00.5-07:00`, `1979-05-27`, `07:32:00`.
+    pub fc to_str(self): str {
+        var b = text.StrBuilder()
+        if self.has_date {
+            b.add("{pad(self.year, 4)}-{pad(self.month, 2)}-{pad(self.day, 2)}")
+            if self.has_time { b.add("T") }
+        }
+        if self.has_time {
+            b.add("{pad(self.hour, 2)}:{pad(self.minute, 2)}:{pad(self.second, 2)}")
+            if self.nanosecond > 0 {
+                var f = pad(self.nanosecond, 9)
+                loop f.len() > 1 && f.slice(f.len() - 1, f.len()) == "0" { f = f.slice(0, f.len() - 1) }
+                b.add(".{f}")
+            }
+        }
+        fix off = self.offset
+        if off != none {
+            if off == 0 {
+                b.add("Z")
+            } else {
+                fix sign = if off < 0 { "-" } else { "+" }
+                fix m = off.abs()
+                b.add("{sign}{pad(m / 60, 2)}:{pad(m % 60, 2)}")
+            }
+        }
+        b.to_str()
+    }
+}
+
+fc pad(n: int, width: int): str {
+    var s = n.to_str()
+    loop s.len() < width { s = "0" + s }
+    s
+}
+
+/// A TOML value. Tables keep their keys in document order.
+pub type Value {
+    | Str(v: str)
+    | Int(v: int)
+    | Float(v: f64)
+    | Bool(v: bool)
+    | Time(v: Datetime)
+    | Array(items: [Value])
+    | Table(keys: [str], values: [Value])
+
+    /// The value of `key`, if this is a table that has it.
+    pub fc get(self, key: str): Value? {
+        match self {
+            Table(keys, values) -> {
+                loop (i, k) in keys.enumerate() {
+                    if k == key { return values.get(i) }
+                }
+                none
+            }
+            _ -> none
+        }
+    }
+
+    pub fc as_str(self): str? {
+        match self {
+            Str(v) -> v
+            _ -> none
+        }
+    }
+
+    pub fc as_int(self): int? {
+        match self {
+            Int(v) -> v
+            _ -> none
+        }
+    }
+
+    pub fc as_float(self): f64? {
+        match self {
+            Float(v) -> v
+            _ -> none
+        }
+    }
+
+    pub fc as_bool(self): bool? {
+        match self {
+            Bool(v) -> v
+            _ -> none
+        }
+    }
+
+    pub fc as_time(self): Datetime? {
+        match self {
+            Time(v) -> v.clone()
+            _ -> none
+        }
+    }
+
+    /// The items of an array, or the values of a table.
+    pub fc items(self): [Value] {
+        match self {
+            Array(items) -> items.clone()
+            Table(_, values) -> values.clone()
+            _ -> []
+        }
+    }
+
+    /// The keys of a table, in document order.
+    pub fc keys(self): [str] {
+        match self {
+            Table(keys, _) -> keys.clone()
+            _ -> []
+        }
+    }
+}
+
+/// Deepest nesting of a document, whatever `Limits.depth` says. A parse recurses
+/// for each level, and task stacks don't grow: they have 256 KiB in a release
+/// build and 1 MiB in a debug build. This cap leaves half of that free with
+/// every compiler measured, in the worst case, which is nested inline tables.
+/// Bytes used at 96 levels on Linux x86-64: gcc 13.3 release 121,247 (fits 2.16
+/// times, the tightest) and debug 189,151 (5.5); clang 18 release 59,599 (4.4)
+/// and debug 244,815 (4.3). On an ARM Mac with Apple clang 17: 64,255 and
+/// 258,719 (4.1 for both). gcc needs about 1,220 bytes per level, so 104 levels
+/// would leave no margin.
+pub const MOST_DEPTH: int = 96
+
+/// Parses a whole TOML document.
+pub fc parse(src: str, limits: Limits = Limits()): Value ! TomlError {
+    if src.len() > limits.bytes { fail TomlError.TooBig(what: "more than {limits.bytes} bytes") }
+    fix s = src.replace("\r\n", "\n")
+    var lim = limits.clone()
+    if lim.depth > MOST_DEPTH { lim.depth = MOST_DEPTH }
+    var p = Parser(src: s, b: s.to_bytes(), n: s.len(), lim: own lim)
+    try p.document()
+    p.build(0)
+}
+
+// ------------------------------------------------------------ the parser
+
+const K_STR: int = 0
+const K_INT: int = 1
+const K_FLOAT: int = 2
+const K_BOOL: int = 3
+const K_TIME: int = 4
+const K_ARRAY: int = 5
+const K_TABLE: int = 6
+
+/// A value during parsing. Tables and arrays refer to their children by index, so that a header can
+/// reach any table in the document.
+type Node {
+    kind: int
+    s: str = ""
+    i: int = 0
+    f: f64 = 0.0
+    kids: [int] = []
+    keys: [str] = []
+    depth: int = 0
+    /// A table defined by a header, or by dotted keys in a section that has since ended; or an
+    /// array created by `[[...]]`.
+    explicit: bool = false
+    /// Inside an inline table or array: nothing can be added.
+    frozen: bool = false
+    /// Created by `[[...]]`.
+    aot: bool = false
+}
+
+type Parser {
+    src: str
+    b: bytes
+    n: int
+    lim: Limits
+    i: int = 0
+    nodes: [Node] = []
+    times: [Datetime] = []
+    /// Maps `"{table}\0{key}"` to the node.
+    child: {str: int} = {}
+    /// Tables that dotted keys in this section created or passed through.
+    pending: [int] = []
+    /// The last part of the key read by `key_place`.
+    last_key: str = ""
+
+    fc at(self, i: int): int {
+        fix x = self.b.get(i) else return -1
+        x.to_int()
+    }
+
+    fc peek(self): int { self.at(self.i) }
+
+    fc bad(self, what: str): TomlError {
+        var line = 1
+        var start = 0
+        var k = 0
+        loop k < self.i && k < self.n {
+            if self.at(k) == 10 {
+                line += 1
+                start = k + 1
+            }
+            k += 1
+        }
+        // Columns count characters, so skip continuation bytes.
+        var col = 1
+        k = start
+        loop k < self.i && k < self.n {
+            if (self.at(k) & 0xC0) != 0x80 { col += 1 }
+            k += 1
+        }
+        TomlError.Syntax(line: line, column: col, what: what)
+    }
+
+    fc starts(self, s: str): bool {
+        fix t = s.to_bytes()
+        var k = 0
+        loop k < s.len() {
+            if self.at(self.i + k) != (t.get(k) else 0).to_int() { return false }
+            k += 1
+        }
+        true
+    }
+
+    fc ws(mut self) {
+        loop self.peek() == 32 || self.peek() == 9 { self.i += 1 }
+    }
+
+    /// Skips a comment, if there is one, and validates its characters.
+    fc comment(mut self) ! TomlError {
+        if self.peek() != 35 { return }
+        self.i += 1
+        loop {
+            fix c = self.peek()
+            if c < 0 || c == 10 { break }
+            if is_ctrl(c) && c != 9 { fail self.bad("a control character in a comment") }
+            self.i += 1
+        }
+    }
+
+    // -------------------------------------------------------- nodes
+
+    @noinline
+    fc node(mut self, kind: int, depth: int): int ! TomlError {
+        if self.nodes.len() >= self.lim.items { fail TomlError.TooBig(what: "more than {self.lim.items} values") }
+        if depth > self.lim.depth { fail TomlError.TooBig(what: "more than {self.lim.depth} levels") }
+        self.nodes.push(Node(kind: kind, depth: depth))
+        self.nodes.len() - 1
+    }
+
+    fc find(self, t: int, key: str): int? { self.child.get("{t}\u{0}{key}") }
+
+    /// Adds `v` to table `t` under `key`, which must not exist yet.
+    @noinline
+    fc put(mut self, t: int, key: str, v: int) {
+        self.child["{t}\u{0}{key}"] = v
+        self.nodes[t].keys.push(key)
+        self.nodes[t].kids.push(v)
+    }
+
+    /// Creates a table under `key` in table `t`.
+    fc new_table(mut self, t: int, key: str): int ! TomlError {
+        fix id = try self.node(K_TABLE, self.nodes[t].depth + 1)
+        self.put(t, key, id)
+        id
+    }
+
+    // -------------------------------------------------------- statements
+
+    fc document(mut self) ! TomlError {
+        fix root = try self.node(K_TABLE, 1)
+        var cur = root
+        loop {
+            self.ws()
+            fix c = self.peek()
+            if c < 0 { break }
+            if c == 10 {
+                self.i += 1
+                continue
+            }
+            if c == 91 {
+                loop p in self.pending { self.nodes[p].explicit = true }
+                self.pending.clear()
+                cur = if self.at(self.i + 1) == 91 { try self.array_header(root) } else { try self.table_header(root) }
+            } else if is_key_start(c) {
+                try self.key_value(cur, false)
+            } else if c != 35 {
+                fail self.bad("a key, a `[table]` or a comment expected")
+            }
+            self.ws()
+            try self.comment()
+            fix e = self.peek()
+            if e < 0 { break }
+            if e != 10 { fail self.bad("the end of the line expected") }
+            self.i += 1
+        }
+    }
+
+    /// `[a.b.c]`: returns the table it opens.
+    fc table_header(mut self, root: int): int ! TomlError {
+        self.i += 1
+        self.ws()
+        fix path = try self.key()
+        self.ws()
+        if self.peek() != 93 { fail self.bad("`]` expected") }
+        self.i += 1
+        fix t = try self.walk(root, path, path.len() - 1)
+        fix last = path[path.len() - 1]
+        fix found = self.find(t, last)
+        if found == none {
+            fix id = try self.new_table(t, last)
+            self.nodes[id].explicit = true
+            return id
+        }
+        fix nd = found
+        if self.nodes[nd].kind == K_TABLE && !self.nodes[nd].explicit && !self.nodes[nd].frozen {
+            self.nodes[nd].explicit = true
+            return nd
+        }
+        fail self.bad("`{last}` is defined already")
+    }
+
+    /// `[[a.b.c]]`: returns the new table at the end of the array.
+    fc array_header(mut self, root: int): int ! TomlError {
+        self.i += 2
+        self.ws()
+        fix path = try self.key()
+        self.ws()
+        if self.peek() != 93 || self.at(self.i + 1) != 93 { fail self.bad("`]]` expected") }
+        self.i += 2
+        fix t = try self.walk(root, path, path.len() - 1)
+        fix last = path[path.len() - 1]
+        fix found = self.find(t, last)
+        var arr = -1
+        if found == none {
+            arr = try self.node(K_ARRAY, self.nodes[t].depth + 1)
+            self.nodes[arr].aot = true
+            self.nodes[arr].explicit = true
+            self.put(t, last, arr)
+        } else {
+            fix nd = found
+            if self.nodes[nd].kind != K_ARRAY || !self.nodes[nd].aot || self.nodes[nd].frozen {
+                fail self.bad("`{last}` is not an array of tables")
+            }
+            arr = nd
+        }
+        fix id = try self.node(K_TABLE, self.nodes[arr].depth + 1)
+        self.nodes[id].explicit = true
+        self.nodes[arr].kids.push(id)
+        id
+    }
+
+    /// Follows the first `upto` keys of a header from `t`, creating missing tables. For an array of
+    /// tables, continues in its last table.
+    fc walk(mut self, t: int, path: [str], upto: int): int ! TomlError {
+        var cur = t
+        loop k in 0..upto {
+            fix key = path[k]
+            fix found = self.find(cur, key)
+            if found == none {
+                cur = try self.new_table(cur, key)
+                continue
+            }
+            fix nd = found
+            if self.nodes[nd].frozen { fail self.bad("`{key}` is an inline value: nothing can be added to it") }
+            fix kind = self.nodes[nd].kind
+            if kind == K_ARRAY && self.nodes[nd].aot {
+                fix kids = self.nodes[nd].kids.len()
+                cur = self.nodes[nd].kids[kids - 1]
+            } else if kind == K_TABLE {
+                cur = nd
+            } else {
+                fail self.bad("`{key}` is not a table")
+            }
+        }
+        cur
+    }
+
+    /// Parses `a.b = value` into table `t`. Inside an inline table, tables created by dotted keys
+    /// aren't marked, since the whole table is frozen at its end.
+    fc key_value(mut self, t: int, inline: bool) ! TomlError {
+        // The value is parsed in a frame with nothing else in it: nested inline tables recurse
+        // through here, and a thread's stack may be small.
+        fix cur = try self.key_place(t, inline)
+        // Save it before parsing the value: an inline table in there reads keys too.
+        fix last = self.last_key
+        fix v = try self.value(self.nodes[cur].depth + 1)
+        self.put(cur, last, v)
+    }
+
+    /// Parses the key of `key = value` and the `=`. Returns the table the value goes into, created
+    /// if missing, and leaves the last part of the key in `last_key`.
+    @noinline
+    fc key_place(mut self, t: int, inline: bool): int ! TomlError {
+        fix path = try self.key()
+        self.ws()
+        if self.peek() != 61 { fail self.bad("`=` expected") }
+        self.i += 1
+        self.ws()
+        var cur = t
+        loop k in 0..path.len() - 1 {
+            fix key = path[k]
+            fix found = self.find(cur, key)
+            if found == none {
+                cur = try self.new_table(cur, key)
+            } else {
+                fix nd = found
+                if self.nodes[nd].kind != K_TABLE || self.nodes[nd].frozen {
+                    fail self.bad("`{key}` is not a table that keys can be added to")
+                }
+                if self.nodes[nd].explicit { fail self.bad("the table `{key}` is defined already") }
+                cur = nd
+            }
+            if !inline { self.pending.push(cur) }
+        }
+        fix last = path[path.len() - 1]
+        if self.find(cur, last) != none { fail self.bad("`{last}` is defined already") }
+        self.last_key = last
+        cur
+    }
+
+    /// `a`, `"a b"`, `'a'`, `a.b.c`.
+    fc key(mut self): [str] ! TomlError {
+        var path: [str] = []
+        loop {
+            if path.len() >= self.lim.depth { fail TomlError.TooBig(what: "a key of more than {self.lim.depth} parts") }
+            fix c = self.peek()
+            if c == 34 {
+                self.i += 1
+                path.push(try self.basic(false))
+            } else if c == 39 {
+                self.i += 1
+                path.push(try self.literal())
+            } else if is_bare(c) {
+                fix from = self.i
+                loop is_bare(self.peek()) { self.i += 1 }
+                path.push(self.src.slice(from, self.i))
+            } else {
+                fail self.bad("a key expected")
+            }
+            self.ws()
+            if self.peek() != 46 { break }
+            self.i += 1
+            self.ws()
+        }
+        path
+    }
+
+    // -------------------------------------------------------- values
+
+    /// Parses a value whose node has depth `d`. Arrays and inline tables recurse through here, so
+    /// this frame is kept small; the rest is in `scalar`.
+    fc value(mut self, d: int): int ! TomlError {
+        fix c = self.peek()
+        if c == 91 { return try self.array(d) }
+        if c == 123 { return try self.inline_table(d) }
+        self.scalar(d)
+    }
+
+    /// Any value other than an array or an inline table.
+    @noinline
+    fc scalar(mut self, d: int): int ! TomlError {
+        fix c = self.peek()
+        if c == 34 {
+            if self.starts("\"\"\"") {
+                self.i += 3
+                return try self.text(d, try self.multi_basic())
+            }
+            self.i += 1
+            return try self.text(d, try self.basic(false))
+        }
+        if c == 39 {
+            if self.starts("'''") {
+                self.i += 3
+                return try self.text(d, try self.multi_literal())
+            }
+            self.i += 1
+            return try self.text(d, try self.literal())
+        }
+        if c == 116 && self.starts("true") {
+            self.i += 4
+            return try self.boolean(d, true)
+        }
+        if c == 102 && self.starts("false") {
+            self.i += 5
+            return try self.boolean(d, false)
+        }
+        fix dt = try self.datetime()
+        if dt.has_date || dt.has_time {
+            fix id = try self.node(K_TIME, d)
+            self.nodes[id].i = self.times.len()
+            self.times.push(own dt)
+            return id
+        }
+        if self.number_ahead() { return try self.number(d) }
+        fix from = self.i
+        var sign = 1.0
+        if c == 43 || c == 45 {
+            self.i += 1
+            if c == 45 { sign = -1.0 }
+        }
+        if self.starts("inf") {
+            self.i += 3
+            return try self.float(d, sign / 0.0)
+        }
+        if self.starts("nan") {
+            self.i += 3
+            return try self.float(d, 0.0 / 0.0)
+        }
+        self.i = from
+        fail self.bad("a value expected")
+    }
+
+    fc text(mut self, d: int, s: str): int ! TomlError {
+        fix id = try self.node(K_STR, d)
+        self.nodes[id].s = s
+        id
+    }
+
+    fc boolean(mut self, d: int, v: bool): int ! TomlError {
+        fix id = try self.node(K_BOOL, d)
+        self.nodes[id].i = if v { 1 } else { 0 }
+        id
+    }
+
+    fc float(mut self, d: int, v: f64): int ! TomlError {
+        fix id = try self.node(K_FLOAT, d)
+        self.nodes[id].f = v
+        id
+    }
+
+    fc array(mut self, d: int): int ! TomlError {
+        fix id = try self.node(K_ARRAY, d)
+        fix first = id
+        self.i += 1
+        try self.array_space()
+        if self.peek() == 93 {
+            self.i += 1
+        } else {
+            loop {
+                fix v = try self.value(d + 1)
+                self.nodes[id].kids.push(v)
+                try self.array_space()
+                fix c = self.peek()
+                if c == 93 {
+                    self.i += 1
+                    break
+                }
+                if c != 44 { fail self.bad("`,` or `]` expected") }
+                self.i += 1
+                try self.array_space()
+                if self.peek() == 93 {
+                    self.i += 1
+                    break
+                }
+            }
+        }
+        self.freeze(first)
+        id
+    }
+
+    /// Skips spaces, newlines and comments inside an array.
+    @noinline
+    fc array_space(mut self) ! TomlError {
+        loop {
+            self.ws()
+            fix c = self.peek()
+            if c == 10 {
+                self.i += 1
+            } else if c == 35 {
+                try self.comment()
+            } else {
+                break
+            }
+        }
+    }
+
+    fc inline_table(mut self, d: int): int ! TomlError {
+        fix id = try self.node(K_TABLE, d)
+        self.i += 1
+        self.ws()
+        if self.peek() == 125 {
+            self.i += 1
+        } else {
+            loop {
+                try self.key_value(id, true)
+                self.ws()
+                fix c = self.peek()
+                if c == 125 {
+                    self.i += 1
+                    break
+                }
+                if c != 44 { fail self.bad("`,` or `}` expected") }
+                self.i += 1
+                self.ws()
+            }
+        }
+        self.freeze(id)
+        id
+    }
+
+    /// Freezes all nodes created since `from`: an inline value and its parts.
+    @noinline
+    fc freeze(mut self, from: int) {
+        var k = from
+        loop k < self.nodes.len() {
+            self.nodes[k].frozen = true
+            k += 1
+        }
+    }
+
+    // -------------------------------------------------------- strings
+
+    /// After `"`: reads up to the closing `"`, or `"""` if `multi`.
+    fc basic(mut self, multi: bool): str ! TomlError {
+        var out = text.StrBuilder()
+        var from = self.i
+        loop {
+            fix c = self.peek()
+            if c < 0 { fail self.bad("an unclosed string") }
+            if c == 34 {
+                if !multi {
+                    out.add(self.src.slice(from, self.i))
+                    self.i += 1
+                    return out.to_str()
+                }
+                if self.starts("\"\"\"") {
+                    out.add(self.src.slice(from, self.i))
+                    self.i += 3
+                    return out.to_str()
+                }
+                self.i += 1
+                continue
+            }
+            if c == 92 {
+                out.add(self.src.slice(from, self.i))
+                self.i += 1
+                try self.escape(mut out, multi)
+                from = self.i
+                continue
+            }
+            if c == 10 {
+                if !multi { fail self.bad("a newline in a string") }
+            } else if is_ctrl(c) && c != 9 {
+                fail self.bad("a control character in a string")
+            }
+            self.i += 1
+        }
+    }
+
+    /// After `\`.
+    fc escape(mut self, mut out: text.StrBuilder, multi: bool) ! TomlError {
+        fix c = self.peek()
+        if multi && (c == 32 || c == 9 || c == 10) {
+            // A `\` at the end of a line swallows the whitespace and newlines after it.
+            self.ws()
+            if self.peek() != 10 { fail self.bad("a `\\` that does not end the line") }
+            loop self.peek() == 32 || self.peek() == 9 || self.peek() == 10 { self.i += 1 }
+            return
+        }
+        self.i += 1
+        var code = -1
+        if c == 98 {
+            code = 8
+        } else if c == 116 {
+            code = 9
+        } else if c == 110 {
+            code = 10
+        } else if c == 102 {
+            code = 12
+        } else if c == 114 {
+            code = 13
+        } else if c == 34 {
+            code = 34
+        } else if c == 92 {
+            code = 92
+        } else if c == 117 {
+            code = try self.hex(4)
+        } else if c == 85 {
+            code = try self.hex(8)
+        } else {
+            self.i -= 1
+            fail self.bad("an unknown escape")
+        }
+        fix ch = code.to_char() else fail self.bad("not a Unicode scalar value")
+        out.add_char(ch)
+    }
+
+    fc hex(mut self, count: int): int ! TomlError {
+        var v = 0
+        loop _ in 0..count {
+            fix d = hex_digit(self.peek()) else fail self.bad("a hexadecimal digit expected")
+            v = v * 16 + d
+            self.i += 1
+        }
+        v
+    }
+
+    /// After `"""`.
+    fc multi_basic(mut self): str ! TomlError {
+        if self.peek() == 10 { self.i += 1 }
+        fix s = try self.basic(true)
+        self.quotes_after(s, 34)
+    }
+
+    /// Up to two more quotes right after the closing three belong to the string.
+    fc quotes_after(mut self, s: str, q: int): str {
+        fix mark = if q == 34 { "\"" } else { "'" }
+        if self.peek() != q { return s }
+        self.i += 1
+        if self.peek() != q { return s + mark }
+        self.i += 1
+        s + mark + mark
+    }
+
+    /// After `'`.
+    fc literal(mut self): str ! TomlError {
+        fix from = self.i
+        loop {
+            fix c = self.peek()
+            if c < 0 || c == 10 { fail self.bad("an unclosed string") }
+            if c == 39 { break }
+            if is_ctrl(c) && c != 9 { fail self.bad("a control character in a string") }
+            self.i += 1
+        }
+        fix s = self.src.slice(from, self.i)
+        self.i += 1
+        s
+    }
+
+    /// After `'''`.
+    fc multi_literal(mut self): str ! TomlError {
+        if self.peek() == 10 { self.i += 1 }
+        fix from = self.i
+        loop {
+            fix c = self.peek()
+            if c < 0 { fail self.bad("an unclosed string") }
+            if c == 39 && self.starts("'''") { break }
+            if is_ctrl(c) && c != 9 && c != 10 { fail self.bad("a control character in a string") }
+            self.i += 1
+        }
+        fix s = self.src.slice(from, self.i)
+        self.i += 3
+        self.quotes_after(s, 39)
+    }
+
+    // -------------------------------------------------------- numbers
+
+    /// Whether a number starts here: `0x`, `0o`, `0b`, or a sign and a digit.
+    fc number_ahead(self): bool {
+        var k = self.i
+        fix c = self.at(k)
+        if c == 43 || c == 45 { k += 1 }
+        is_digit(self.at(k))
+    }
+
+    /// Reads digits in base `base` from `self.i`, allowing `_` only between two of them. Returns
+    /// the text without the `_`s.
+    fc digits(mut self, base: int): str {
+        var out = text.StrBuilder()
+        fix from = self.i
+        var run = self.i
+        loop {
+            fix c = self.peek()
+            if digit_value(c, base) >= 0 {
+                self.i += 1
+            } else if c == 95 && self.i > from && digit_value(self.at(self.i + 1), base) >= 0 {
+                out.add(self.src.slice(run, self.i))
+                self.i += 1
+                run = self.i
+            } else {
+                break
+            }
+        }
+        out.add(self.src.slice(run, self.i))
+        out.to_str()
+    }
+
+    fc number(mut self, d: int): int ! TomlError {
+        fix c = self.peek()
+        fix start = self.i
+        if c == 48 {
+            fix x = self.at(self.i + 1)
+            var base = 0
+            if x == 120 { base = 16 } else if x == 111 { base = 8 } else if x == 98 { base = 2 }
+            if base > 0 && digit_value(self.at(self.i + 2), base) >= 0 {
+                self.i += 2
+                fix ds = self.digits(base)
+                var v = 0
+                loop ch in ds.chars() {
+                    fix dv = digit_value(ch.to_int(), base)
+                    fix m = v.checked_mul(base) else fail self.bad("an integer that does not fit in 64 bits")
+                    v = m.checked_add(dv) else fail self.bad("an integer that does not fit in 64 bits")
+                }
+                fix id = try self.node(K_INT, d)
+                self.nodes[id].i = v
+                return id
+            }
+        }
+        var neg = false
+        if c == 43 || c == 45 {
+            neg = c == 45
+            self.i += 1
+        }
+        // The integer part: `0`, or digits that don't start with `0`.
+        var whole = ""
+        if self.peek() == 48 {
+            self.i += 1
+            whole = "0"
+        } else {
+            whole = self.digits(10)
+        }
+        var frac = ""
+        var exp = ""
+        if self.peek() == 46 && is_digit(self.at(self.i + 1)) {
+            self.i += 1
+            frac = self.digits(10)
+        }
+        fix e = self.peek()
+        if e == 101 || e == 69 {
+            var k = self.i + 1
+            fix s = self.at(k)
+            if s == 43 || s == 45 { k += 1 }
+            if is_digit(self.at(k)) {
+                fix sign = if s == 45 { "-" } else { "" }
+                self.i = k
+                exp = sign + self.digits(10)
+            }
+        }
+        if frac.is_empty() && exp.is_empty() {
+            var v = 0
+            loop ch in whole.chars() {
+                fix dv = ch.to_int() - 48
+                fix m = v.checked_mul(10) else fail self.bad("an integer that does not fit in 64 bits")
+                // Accumulate downwards from zero, so that the smallest integer fits.
+                v = m.checked_sub(dv) else fail self.bad("an integer that does not fit in 64 bits")
+            }
+            if !neg { v = v.checked_mul(-1) else fail self.bad("an integer that does not fit in 64 bits") }
+            fix id = try self.node(K_INT, d)
+            self.nodes[id].i = v
+            return id
+        }
+        var t = whole
+        if !frac.is_empty() { t = t + "." + frac }
+        if !exp.is_empty() { t = t + "e" + exp }
+        if neg { t = "-" + t }
+        fix v = f64.parse(t) else {
+            self.i = start
+            fail self.bad("a number that cannot be read")
+        }
+        try self.float(d, v)
+    }
+
+    // -------------------------------------------------------- dates
+
+    /// Reads a date, a time or both if one starts here; otherwise neither is set.
+    fc datetime(mut self): Datetime ! TomlError {
+        fix start = self.i
+        if self.fixed(start, 4) && self.at(start + 4) == 45 && self.fixed(start + 5, 2) && self.at(start + 7) == 45 && self.fixed(start + 8, 2) {
+            fix year = self.num(start, 4)
+            fix month = self.num(start + 5, 2)
+            fix day = self.num(start + 8, 2)
+            if month < 1 || month > 12 || day < 1 || day > 31 { return Datetime(has_date: false, has_time: false) }
+            self.i = start + 10
+            var dt = Datetime(has_date: true, has_time: false, year: year, month: month, day: day)
+            fix sep = self.peek()
+            if (sep == 84 || sep == 116 || sep == 32) && self.time_ahead(self.i + 1) {
+                self.i += 1
+                try self.time(mut dt)
+                fix z = self.peek()
+                if z == 90 || z == 122 {
+                    self.i += 1
+                    dt.offset = 0
+                } else if (z == 43 || z == 45) && self.fixed(self.i + 1, 2) && self.at(self.i + 3) == 58 && self.fixed(self.i + 4, 2) {
+                    fix h = self.num(self.i + 1, 2)
+                    fix m = self.num(self.i + 4, 2)
+                    if h <= 23 && m <= 59 {
+                        fix off = h * 60 + m
+                        dt.offset = if z == 45 { -off } else { off }
+                        self.i += 6
+                    }
+                }
+            }
+            if day > days_in(year, month) {
+                self.i = start
+                fail self.bad("a date that does not exist")
+            }
+            return dt
+        }
+        if self.time_ahead(start) {
+            var dt = Datetime(has_date: false, has_time: true)
+            try self.time(mut dt)
+            return dt
+        }
+        Datetime(has_date: false, has_time: false)
+    }
+
+    /// Whether a valid `HH:MM:SS` starts at `k`.
+    fc time_ahead(self, k: int): bool {
+        if !(self.fixed(k, 2) && self.at(k + 2) == 58 && self.fixed(k + 3, 2) && self.at(k + 5) == 58 && self.fixed(k + 6, 2)) {
+            return false
+        }
+        self.num(k, 2) <= 23 && self.num(k + 3, 2) <= 59 && self.num(k + 6, 2) <= 59
+    }
+
+    fc time(mut self, mut dt: Datetime) ! TomlError {
+        fix k = self.i
+        dt.has_time = true
+        dt.hour = self.num(k, 2)
+        dt.minute = self.num(k + 3, 2)
+        dt.second = self.num(k + 6, 2)
+        self.i = k + 8
+        if self.peek() == 46 && is_digit(self.at(self.i + 1)) {
+            self.i += 1
+            var ns = 0
+            var count = 0
+            loop is_digit(self.peek()) {
+                if count < 9 {
+                    ns = ns * 10 + self.peek() - 48
+                    count += 1
+                }
+                self.i += 1
+            }
+            loop count < 9 {
+                ns *= 10
+                count += 1
+            }
+            dt.nanosecond = ns
+        }
+    }
+
+    /// Whether there are `count` digits at `k`.
+    fc fixed(self, k: int, count: int): bool {
+        loop j in 0..count {
+            if !is_digit(self.at(k + j)) { return false }
+        }
+        true
+    }
+
+    fc num(self, k: int, count: int): int {
+        var v = 0
+        loop j in 0..count { v = v * 10 + self.at(k + j) - 48 }
+        v
+    }
+
+    // -------------------------------------------------------- the tree
+
+    fc build(self, id: int): Value {
+        fix kind = self.nodes[id].kind
+        if kind == K_STR { return Value.Str(v: self.nodes[id].s) }
+        if kind == K_INT { return Value.Int(v: self.nodes[id].i) }
+        if kind == K_FLOAT { return Value.Float(v: self.nodes[id].f) }
+        if kind == K_BOOL { return Value.Bool(v: self.nodes[id].i == 1) }
+        if kind == K_TIME { return Value.Time(v: self.times[self.nodes[id].i].clone()) }
+        var items: [Value] = []
+        loop k in self.nodes[id].kids { items.push(self.build(k)) }
+        if kind == K_ARRAY { return Value.Array(items: own items) }
+        Value.Table(keys: self.nodes[id].keys.clone(), values: own items)
+    }
+}
+
+fc days_in(year: int, month: int): int {
+    if month == 2 {
+        fix leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+        return if leap { 29 } else { 28 }
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+fc is_ctrl(c: int): bool { (c >= 0 && c < 32) || c == 127 }
+
+fc is_digit(c: int): bool { c >= 48 && c <= 57 }
+
+fc is_bare(c: int): bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || is_digit(c) || c == 95 || c == 45
+}
+
+fc is_key_start(c: int): bool { is_bare(c) || c == 34 || c == 39 }
+
+fc hex_digit(c: int): int? {
+    fix v = digit_value(c, 16)
+    if v < 0 { return none }
+    v
+}
+
+/// The value of the digit `c` in base `base`, or -1.
+fc digit_value(c: int, base: int): int {
+    var v = -1
+    if c >= 48 && c <= 57 {
+        v = c - 48
+    } else if c >= 97 && c <= 102 {
+        v = c - 87
+    } else if c >= 65 && c <= 70 {
+        v = c - 55
+    }
+    if v >= base { -1 } else { v }
+}

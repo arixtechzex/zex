@@ -1,0 +1,951 @@
+// What a step assumes about a place: that a value is still the variant it was when last inspected,
+// that a list is still as long as when an index was checked, and that nothing was taken out of
+// memory somebody else owns. A name bound by a pattern is not a pointer in ZIR but a place,
+// `_3@1.0`, so no loan says that `_3` must stay as it is. Port of `borrow/parts.rs`.
+
+import app.asks.{is_mut_ptr, is_raw, type_of, ways}
+import app.flow.{edges, rvalue_operands, rvalue_places, term_operands}
+import app.form.{defs}
+import app.ir.{
+    BinOp,
+    FuncId,
+    FuncKind,
+    LocalId,
+    Operand,
+    Place,
+    Proj,
+    Projs,
+    Root,
+    Rvalue,
+    Stmt,
+    Ty,
+    TyId,
+}
+import app.limits.{pay}
+import app.loans.{
+    At,
+    Bits,
+    Def,
+    Ids,
+    Kind,
+    NO_LOAN,
+    Need,
+    PARAM,
+    Run,
+    SOME,
+    State,
+    Step,
+    Way,
+    What,
+    all_in,
+    derefs,
+    has_deref,
+    key,
+    overlap,
+    place_of,
+    rest,
+    starts_with,
+}
+import app.track.{Does, Flow, Item, sum_of, wrong}
+
+/// Two locals that hold the same number, the first being a copy of the second.
+type Same: Copy {
+    to: LocalId
+    of: LocalId
+}
+
+/// Code that used to be a body has copies of the numbers it indexes with.
+fc make_same(s: Flow, d: [Def]): {LocalId: LocalId} {
+    // How often each index is used while still a copy. Far below zero if it is also used elsewhere.
+    var uses: {LocalId: int} = {}
+    var of: {LocalId: LocalId} = {}
+    loop b in s.form.f.blocks {
+        var now: [Same] = []
+        loop x in b.stmts {
+            fix (p, r) = match x {
+                Assign(p, r) -> (p, r)
+                _ -> continue
+            }
+            loop q in rvalue_places(r) { see(q, now, mut uses) }
+            loop o in rvalue_operands(r) {
+                fix q = place_of(o)
+                if q != none { see(q, now, mut uses) }
+            }
+            see(p, now, mut uses)
+            fix l = p.as_local() else { continue }
+            now = now.filter(fc(x) { x.of != l })
+            match (d[l.n], r) {
+                (One(_), Use(Copy(q))) -> {
+                    fix q = q.as_local()
+                    if q != none {
+                        now.push(Same(to: l, of: q))
+                        of[l] = q
+                    }
+                }
+                _ -> {}
+            }
+        }
+        loop o in term_operands(b.term) {
+            fix q = place_of(o)
+            if q != none { see(q, now, mut uses) }
+        }
+        match b.term {
+            Call(c) -> see(c.dest, now, mut uses)
+            Drop(d) -> see(d.place, now, mut uses)
+            _ -> {}
+        }
+    }
+    var out: {LocalId: LocalId} = {}
+    loop (l, q) in of { if (uses.get(l) else 0) > 0 { out[l] = q } }
+    out
+}
+
+/// A place is used: counts how often each index in it is still a copy of another local.
+fc see(p: Place, now: [Same], mut uses: {LocalId: int}) {
+    loop x in p.proj.each() {
+        match x {
+            Index(l) -> {
+                fix n = uses.get(l) else 0
+                uses[l] = n + (if copy_of(now, l) != none { 1 } else { -1099511627776 })
+            }
+            _ -> {}
+        }
+    }
+}
+
+/// What each local that is always the same pointer points to.
+fc make_behind(mut s: Flow) {
+    fix form = s.form
+    fix d = defs(form.f)
+    s.d.parts.same = make_same(s, d)
+    s.d.parts.behind = d.map(fc(_x) { no_place() })
+    // Marks visited locals, so that a cycle of copies terminates.
+    var seen = d.map(fc(_x) { false })
+    loop l in 0..d.len() {
+        var walk: [(int, Place)] = []
+        var x = l
+        loop !seen[x] {
+            seen[x] = true
+            fix q = points_to(s, d[x]) else { break }
+            walk.push((x, q))
+            fix r = q.root_local() else { break }
+            if !derefs(q.proj, 0) { break }
+            x = r.n
+        }
+        loop {
+            fix (x, q) = walk.pop() else { break }
+            s.d.parts.behind[x] = s.plain(q)
+        }
+    }
+}
+
+fc no_place(): Place? { none }
+
+fc points_to(s: Flow, d: Def): Place? {
+    match d {
+        One(Ref(q, _)) -> q
+        One(Use(Copy(q))) -> q.deref()
+        // The memory of a box that is being taken apart.
+        One(Cast(Move(q), t)) -> {
+            fix boxed = match s.cx.m.ty(type_of(s.cx, s.form.f, q)) {
+                Box(_) -> true
+                _ -> false
+            }
+            if boxed && is_raw(s.cx.m, t) { q.deref() } else { none }
+        }
+        _ -> none
+    }
+}
+
+fc add_to(mut m: {int: [int]}, k: int, v: int) {
+    if !m.contains(k) { m[k] = [] }
+    m[k].push(v)
+}
+
+/// The number of an item.
+fc item(mut s: Flow, place: Place, what: What): int {
+    pay(2 + place.proj.len() / 4)
+    fix it = Item(place: place, what: what)
+    fix have = s.d.parts.by_item.get(it)
+    if have != none { return have }
+    fix id = s.d.parts.items.len()
+    s.d.parts.items.push(it)
+    s.d.parts.by_item[it] = id
+    add_to(mut s.d.parts.by_root, key(place.root), id)
+    if what == What.Taken { add_to(mut s.d.parts.taken, key(place.root), id) }
+    id
+}
+
+/// What a place assumes.
+fc needs(mut s: Flow, p: Place, mut out: [int]) {
+    fix some = p.proj.each().any(fc(x) {
+        match x {
+            Variant(_) | Index(_) | ConstIndex(_) -> true
+            _ -> false
+        }
+    })
+    if !some { return }
+    fix w = ways(s.cx, s.form.f, p)
+    var i = 0
+    loop x in p.proj.each() {
+        if w[i] == Way.Raw { return }
+        // An element is checked together with its index, so the item ends there.
+        fix (what, end) = match x {
+            Variant(v) -> (What.Variant(v: v), i)
+            Index(_) | ConstIndex(_) if w[i] == Way.Own -> (What.Len, i + 1)
+            _ -> (What.Len, -1)
+        }
+        i += 1
+        if end < 0 { continue }
+        fix id = item(mut s, Place(root: p.root, proj: p.proj.first(end)), what)
+        if !out.contains(id) { out.push(id) }
+    }
+}
+
+/// The item that says that moving the value in `p` out leaves the memory's owner without it. -1 if
+/// it does not matter.
+fc taken(mut s: Flow, from: Place, p: Place): int {
+    fix form = s.form
+    fix w = ways(s.cx, form.f, p)
+    // Glue that frees memory takes everything apart, including the memory itself.
+    if form.f.kind == FuncKind.Glue || w.contains(Way.Raw) { return -1 }
+    // The verifier tracks what belongs to the frame, and `rooms.zex` what is carried into or out of
+    // a body.
+    if all_in(w) && all_in(ways(s.cx, form.f, from)) { return -1 }
+    fix l = p.root_local()
+    if l != none && l.n >= form.outer && is_mut_ptr(s.cx.m, form.f.locals[l.n].ty) { return -1 }
+    item(mut s, p, What.Taken)
+}
+
+/// A step, the places it uses, the one it fills, and with which variant if it says so.
+type Later {
+    b: int
+    i: int
+    used: [Place]
+    dest: Place?
+    made: int?
+}
+
+/// A comparison of numbers, with what each side equals at that point.
+type Compare {
+    b: int
+    i: int
+    x: [Proj]
+    y: [Proj]
+}
+
+/// A whole `P = move Q` at a step.
+type Whole: Copy {
+    b: int
+    i: int
+    p: Place
+    q: Place
+}
+
+pub fc make_parts(mut s: Flow) {
+    fix form = s.form
+    fix f = form.f
+    make_behind(mut s)
+    var all: [[Does]] = []
+    // Needs all items to be present, so it is done at the end.
+    var later: [Later] = []
+    var compares: [Compare] = []
+    loop (b, blk) in f.blocks.enumerate() {
+        var v: [Does] = []
+        // Locals that are currently a copy of another one, neither having changed since.
+        var now: [Same] = []
+        loop (i, x) in blk.stmts.enumerate() {
+            var does = Does()
+            fix cmp = numbers(s, x, mut now)
+            if cmp != none {
+                compares.push(Compare(b: b, i: i, x: cmp.0.clone(), y: cmp.1.clone()))
+            }
+            fix (at, r) = match x {
+                Assign(p, r) -> (p, r)
+                Forget(l) -> {
+                    later.push(Later(b: b, i: i, used: [], dest: Place.local(l), made: none))
+                    v.push(own does)
+                    continue
+                }
+                _ -> {
+                    v.push(own does)
+                    continue
+                }
+            }
+            // `_5 = len(_3.0)`: `_5` is the length of `_3.0` until either changes.
+            match r {
+                Len(q) -> {
+                    fix n = at.as_local()
+                    if n != none {
+                        fix c = s.plain(q.plus(Proj.Index(l: n)))
+                        does.sure.push(item(mut s, c, What.Counted))
+                    }
+                }
+                _ -> {}
+            }
+            fix dest = s.plain(at)
+            var used: [Place] = []
+            loop q in rvalue_places(r) { used.push(s.plain(q)) }
+            loop o in rvalue_operands(r) { use(mut s, o, mut does, mut used) }
+            loop q in used { needs(mut s, q, mut does.needs) }
+            needs(mut s, dest, mut does.needs)
+            fix made: int? = match r {
+                Aggregate(Adt(_, v), _) -> v
+                Aggregate(Opt, os) -> if os.is_empty() { 0 } else { 1 }
+                Aggregate(Res(e), _) -> if e { 1 } else { 0 }
+                _ -> none
+            }
+            later.push(Later(b: b, i: i, used: own used, dest: dest, made: made))
+            v.push(own does)
+        }
+        var does = Does()
+        var used: [Place] = []
+        loop o in term_operands(blk.term) { use(mut s, o, mut does, mut used) }
+        var dest: Place? = none
+        match blk.term {
+            Call(c) -> {
+                does.call = true
+                fix p = s.plain(c.dest)
+                needs(mut s, p, mut does.needs)
+                dest = p
+            }
+            Drop(d) -> {
+                fix q = s.plain(d.place)
+                fix t = taken(mut s, d.place, q)
+                if t >= 0 { does.unsure.push(t) }
+                used.push(q)
+            }
+            Return | Resume -> { does.ends = true }
+            _ -> {}
+        }
+        loop q in used { needs(mut s, q, mut does.needs) }
+        later.push(Later(b: b, i: blk.stmts.len(), used: own used, dest: dest, made: none))
+        v.push(own does)
+        all.push(own v)
+    }
+    make_of_body(mut s)
+    // `P = move Q` is the same variant as `Q` was, and so is `P = retain Q`, a refcounted copy (the
+    // names in a pattern on a `str?`).
+    var wholes: [Whole] = []
+    loop x in later {
+        fix st = f.blocks[x.b].stmts.get(x.i) else { continue }
+        fix p = x.dest else { continue }
+        match st {
+            Assign(_, Use(Copy(q))) | Assign(_, Use(Move(q))) | Assign(_, Retain(q)) -> wholes.push(
+                Whole(b: x.b, i: x.i, p: p, q: s.plain(q)),
+            )
+            _ -> {}
+        }
+    }
+    loop {
+        fix before = s.d.parts.items.len()
+        loop x in wholes {
+            fix ids = of_root(s, x.p.root)
+            pay(1 + ids.len() / 4)
+            loop id in ids {
+                fix it = s.d.parts.items[id]
+                if !is_variant(it.what) || it.place != x.p { continue }
+                fix pair = (id, item(mut s, x.q, it.what))
+                if !all[x.b][x.i].like.contains(pair) { all[x.b][x.i].like.push(pair) }
+            }
+        }
+        if s.d.parts.items.len() == before { break }
+    }
+    var by_index: {int: [int]} = {}
+    loop (id, it) in s.d.parts.items.enumerate() {
+        if it.what == What.Taken { continue }
+        loop x in it.place.proj.each() {
+            match x {
+                Index(l) -> add_to(mut by_index, l.n, id)
+                _ -> {}
+            }
+        }
+    }
+    loop c in compares {
+        loop pair in checks(s, c.x, c.y, by_index) {
+            if !all[c.b][c.i].gains.contains(pair) { all[c.b][c.i].gains.push(pair) }
+        }
+    }
+    loop x in later {
+        fix st = f.blocks[x.b].stmts.get(x.i)
+        loop q in x.used {
+            fix k = key(q.root)
+            pay(1)
+            if !s.d.parts.taken.contains(k) { continue }
+            pay(s.d.parts.taken[k].len() / 4)
+            loop id in s.d.parts.taken[k] {
+                if overlap(s.d.parts.items[id].place.proj, q.proj) { all[x.b][x.i].avoids.push(id) }
+            }
+        }
+        // Reading a length checks no index yet; `numbers` and `checks` tell which one it does.
+        if st != none {
+            match st {
+                Assign(_, Discriminant(p)) -> {
+                    fix p = s.plain(p)
+                    loop id in of_root(s, p.root) {
+                        fix it = s.d.parts.items[id]
+                        if is_variant(it.what) && it.place == p { all[x.b][x.i].sure.push(id) }
+                    }
+                }
+                _ -> {}
+            }
+        }
+        fix p = x.dest else { continue }
+        fix l = p.as_local()
+        if l != none && by_index.contains(l.n) {
+            loop id in by_index[l.n] { all[x.b][x.i].unsure.push(id) }
+        }
+        var forget = false
+        if st != none {
+            match st {
+                Forget(_) -> { forget = true }
+                _ -> {}
+            }
+        }
+        loop id in changes(s, p) {
+            fix it = s.d.parts.items[id]
+            if it.what == What.Taken {
+                if it.place.proj.len() >= p.proj.len() { all[x.b][x.i].sure.push(id) }
+                continue
+            }
+            if forget || all[x.b][x.i].like.each().any(fc(y) { y.0 == id }) { continue }
+            fix is_made = match it.what {
+                Variant(v) -> (x.made else -1) == v && it.place == p
+                _ -> false
+            }
+            if is_made { all[x.b][x.i].sure.push(id) } else { all[x.b][x.i].unsure.push(id) }
+        }
+    }
+    s.d.parts.does = shared own all
+    var vars: [int] = []
+    loop (id, it) in s.d.parts.items.enumerate() {
+        match it.place.root {
+            Global(g) if s.cx.m.globals[g.n].mutable && it.what != What.Taken -> vars.push(id)
+            _ -> {}
+        }
+    }
+    s.d.parts.vars = own vars
+}
+
+/// A step uses an operand.
+fc use(mut s: Flow, o: Operand, mut does: Does, mut used: [Place]) {
+    fix from = place_of(o) else { return }
+    fix q = s.plain(from)
+    match o {
+        Move(_) -> {
+            fix t = taken(mut s, from, q)
+            if t >= 0 { does.unsure.push(t) }
+        }
+        _ -> {}
+    }
+    used.push(q)
+}
+
+fc is_variant(w: What): bool {
+    match w {
+        Variant(_) -> true
+        _ -> false
+    }
+}
+
+fc of_root(s: Flow, r: Root): [int] {
+    fix k = key(r)
+    if s.d.parts.by_root.contains(k) { s.d.parts.by_root[k].clone() } else { [] }
+}
+
+/// The items for what the bodies here need.
+fc make_of_body(mut s: Flow) {
+    fix form = s.form
+    var all: [(LocalId, FuncId)] = []
+    var envs: [LocalId] = []
+    loop (t, _gs) in form.bodies { envs.push(t) }
+    envs.sort()
+    loop t in envs {
+        var gs = form.bodies[t].clone()
+        gs.sort()
+        loop g in gs { all.push((t, g)) }
+    }
+    loop (t, g) in all {
+        fix sum = sum_of(s.cx, g)
+        var ids: [(int, int)] = []
+        loop (n, need) in sum.needs.enumerate() {
+            pay(1 + need.proj.len())
+            var p = around(s, t, need.outer) else { continue }
+            loop x in need.proj.each() {
+                p = p.plus(match x {
+                    Index(l) if l != SOME -> {
+                        fix q = around(s, t, l.n)
+                        fix l = if q != none { q.as_local() } else { none }
+                        Proj.Index(l: if l != none { l } else { SOME })
+                    }
+                    _ -> x
+                })
+            }
+            fix at = s.plain(p)
+            ids.push((item(mut s, at, need.what), n))
+        }
+        s.d.parts.of_body[(t, g)] = own ids
+    }
+}
+
+/// What the captured variable `i` of a body with environment `t` is here.
+fc around(s: Flow, t: LocalId, i: int): Place? {
+    if !s.form.envs.contains(t) { return none }
+    fix x = s.form.envs[t].get(i) else { return none }
+    s.form.to.get(x.0)
+}
+
+/// What the body needs on entry: whatever it uses before checking it itself. Also reports when it
+/// must not run twice.
+pub fc make_needs(mut s: Flow): [Need] {
+    fix form = s.form
+    fix f = form.f
+    var out: [Need] = []
+    if f.kind != FuncKind.Body { return out }
+    var all = Ids()
+    loop (id, it) in s.d.parts.items.enumerate() {
+        fix l = it.place.root_local() else { continue }
+        if it.what != What.Taken && l.n >= form.outer { all.add(id) }
+    }
+    if all.is_empty() { return out }
+    fix table = s.d.parts.does else { return out }
+    var ins = f.blocks.map(fc(_b) { Ids() })
+    var there = f.blocks.map(fc(_b) { false })
+    ins[0] = own all
+    there[0] = true
+    var work = [0]
+    var first: {int: At} = {}
+    loop {
+        fix b = work.pop() else { break }
+        var st = ins[b].clone()
+        pay(2 + table[b].len() * (1 + st.v.len() / 8))
+        loop (i, d) in table[b].enumerate() {
+            fix at: At = (b, i)
+            loop id in d.needs {
+                if !st.has(id) { continue }
+                fix x = first.get(id)
+                if x == none || before(at, x) { first[id] = at }
+            }
+            // The bodies nested in this one.
+            if d.call && s.d.sum.runs.contains(b) {
+                fix runs = s.d.sum.runs[b]
+                loop r in runs.each() {
+                    fix k = (r.env, r.body)
+                    if !s.d.parts.of_body.contains(k) { continue }
+                    loop (id, _n) in s.d.parts.of_body[k] {
+                        if st.has(id) && !first.contains(id) { first[id] = at }
+                    }
+                }
+            }
+            loop (to, from) in d.like { if !st.has(from) { st.remove(to) } }
+            loop (to, from) in d.gains { if !st.has(from) { st.remove(to) } }
+            loop x in d.sure { st.remove(x) }
+            loop x in d.unsure { st.remove(x) }
+        }
+        loop (to, _u) in edges(f.blocks[b].term) {
+            fix new = !there[to.n]
+            there[to.n] = true
+            if ins[to.n].join(st) || new { work.push(to.n) }
+        }
+    }
+    var ids: [int] = []
+    loop (id, _at) in first { ids.push(id) }
+    ids.sort()
+    loop id in ids {
+        if s.d.parts.ended.has(id) {
+            if s.d.sum.again == none { s.again_at(first[id], unsure_text(s, id, false)) }
+            break
+        }
+    }
+    loop id in ids {
+        fix it = s.d.parts.items[id]
+        fix l = it.place.root_local() else { continue }
+        var ps: [Proj] = []
+        loop x in it.place.proj.each() {
+            ps.push(match x {
+                Index(i) -> Proj.Index(l: if i.n >= form.outer {
+                    LocalId(n: i.n - form.outer)
+                } else {
+                    SOME
+                })
+                _ -> x
+            })
+        }
+        out.push(Need(
+            outer: l.n - form.outer,
+            proj: Projs.of(own ps),
+            what: it.what,
+            at: first[id],
+            name: s.place_name(shown(it)),
+        ))
+    }
+    out
+}
+
+fc before(a: At, b: At): bool { a.0 < b.0 || a.0 == b.0 && a.1 < b.1 }
+
+/// The items that become uncertain when `p` changes.
+fc changes(s: Flow, p: Place): [int] {
+    var out: [int] = []
+    fix k = key(p.root)
+    pay(1)
+    if !s.d.parts.by_root.contains(k) { return out }
+    pay(s.d.parts.by_root[k].len() / 4)
+    fix n = p.proj.len()
+    fix last = p.proj.last()
+    fix ends_in_field = if last != none { is_field(last) } else { false }
+    loop id in s.d.parts.by_root[k] {
+        fix it = s.d.parts.items[id]
+        // For an element or a length, the list is the item's place without the index: writing an
+        // element leaves the length alone.
+        fix list = it.what == What.Len || it.what == What.Counted
+        fix m = it.place.proj.len() - (if list { 1 } else { 0 })
+        fix header = list && n == m + 1 && ends_in_field
+        if (n <= m || header) && overlap(it.place.proj, p.proj) { out.push(id) }
+    }
+    out
+}
+
+fc is_field(x: Proj): bool {
+    match x {
+        Field(_) -> true
+        _ -> false
+    }
+}
+
+/// What one side of a comparison equals, in the form of indexes.
+fc side(s: Flow, o: Operand, now: [Same]): [Proj] {
+    var out: [Proj] = []
+    match o {
+        Copy(q) | Move(q) -> {
+            var at = q.as_local()
+            // No cycles here: each copy was made after the one it copies.
+            loop out.len() <= now.len() {
+                fix l = at else { break }
+                out.push(Proj.Index(l: s.d.parts.same.get(l) else l))
+                at = copy_of(now, l)
+            }
+        }
+        Const(Int(i, _), _) -> {
+            fix k = i.to_int()
+            if k != none && k >= 0 { out.push(Proj.ConstIndex(k: k)) }
+        }
+        Const(..) -> {}
+    }
+    out
+}
+
+fc copy_of(now: [Same], l: LocalId): LocalId? {
+    loop x in now { if x.to == l { return x.of } }
+    none
+}
+
+/// Processes a statement in a block: which locals are copies of others and, for a comparison of two
+/// numbers, what each side equals.
+fc numbers(s: Flow, x: Stmt, mut now: [Same]): ([Proj], [Proj])? {
+    fix (p, r) = match x {
+        Assign(p, r) -> (p, r)
+        Forget(l) -> {
+            forget(mut now, l)
+            return none
+        }
+        _ -> return none
+    }
+    var is_cmp = false
+    var a: [Proj] = []
+    var b: [Proj] = []
+    match r {
+        BinOp(op, l, m) if op == BinOp.Lt || op == BinOp.Le || op == BinOp.Gt || op == BinOp.Ge -> {
+            is_cmp = true
+            a = side(s, l, now)
+            b = side(s, m, now)
+        }
+        _ -> {}
+    }
+    // A write through a pointer that is always the same changes its target; through any other
+    // pointer, it may change any local.
+    fix q = s.plain(p)
+    if has_deref(q.proj) {
+        now.clear()
+    } else {
+        fix l = q.root_local()
+        if l != none { forget(mut now, l) }
+    }
+    fix l = p.root_local()
+    if l != none {
+        forget(mut now, l)
+        fix from = match r {
+            Use(Copy(q)) -> q.as_local()
+            Cast(Copy(q), t) if is_number(s, t) -> q.as_local()
+            _ -> none
+        }
+        if from != none && p.proj.is_empty() && from != l { now.push(Same(to: l, of: from)) }
+    }
+    if is_cmp { (own a, own b) } else { none }
+}
+
+fc is_number(s: Flow, t: TyId): bool {
+    match s.cx.m.ty(t) {
+        Int(_) -> true
+        _ -> false
+    }
+}
+
+fc forget(mut now: [Same], l: LocalId) {
+    if now.is_empty() { return }
+    now = now.filter(fc(x) { x.to != l && x.of != l })
+}
+
+/// What comparing `x` with `y` checks: list elements whose index is one of them while the other is
+/// the list's length. Returns pairs of an element and the length that checks it.
+fc checks(s: Flow, x: [Proj], y: [Proj], by_index: {int: [int]}): [(int, int)] {
+    var out: [(int, int)] = []
+    check_side(s, x, y, by_index, mut out)
+    check_side(s, y, x, by_index, mut out)
+    out
+}
+
+fc check_side(s: Flow, xs: [Proj], ys: [Proj], by_index: {int: [int]}, mut out: [(int, int)]) {
+    loop n in ys {
+        fix l = match n {
+            Index(l) -> l.n
+            _ -> continue
+        }
+        if !by_index.contains(l) { continue }
+        loop c in by_index[l] {
+            fix it = s.d.parts.items[c]
+            if it.what != What.Counted { continue }
+            fix last = it.place.proj.last() else { continue }
+            if last != n { continue }
+            fix list = Place(
+                root: it.place.root,
+                proj: it.place.proj.first(it.place.proj.len() - 1),
+            )
+            // The `Len` items of the same list whose index is in `xs`, in creation order. Looked up
+            // directly, since scanning all items of the root gets slow in long functions.
+            pay(1 + xs.len() * (1 + list.proj.len() / 4))
+            var ids = Ids()
+            loop i in xs {
+                fix id = s.d.parts.by_item.get(Item(place: list.plus(i), what: What.Len))
+                if id != none { ids.add(id) }
+            }
+            loop id in ids.v { out.push((id, c)) }
+        }
+    }
+}
+
+/// The places that can be modified through a value with borrows `h`. A pointer into a place also
+/// carries the borrow of the whole, but does not lead to all of it.
+fc leads(mut s: Flow, h: Ids): [Place] {
+    var out: [Place] = []
+    loop x in h.v {
+        if x >= PARAM || s.d.loans[x].kind != Kind.Mut { continue }
+        fix have = s.d.parts.of_loan.get(x)
+        fix p = if have != none { have } else { s.plain(s.d.loans[x].place) }
+        if have == none { s.d.parts.of_loan[x] = p }
+        if !out.contains(p) { out.push(p) }
+    }
+    pay(1 + h.v.len() / 4 + out.len() * out.len() / 4)
+    if out.len() < 2 { return out }
+    out.filter(fc(p) {
+        !out
+            .each()
+            .any(fc(q) {
+                q.root == p.root && q.proj.len() > p.proj.len() && starts_with(q.proj, p.proj)
+            })
+    })
+}
+
+/// Applies a step and reports the errors in it.
+pub fc parts_step(
+    mut s: Flow,
+    step: Step,
+    at: At,
+    mut st: State,
+    brought: [Ids],
+    runs: shared [Run],
+    look: bool,
+) {
+    if s.d.parts.items.is_empty() { return }
+    fix form = s.form
+    fix table = s.d.parts.does else { return }
+    fix d = table[at.0][at.1]
+    if look {
+        loop id in d.needs { if st.unsure.has(id) { unsure(s, at, id, false) } }
+        loop id in d.avoids { if st.unsure.has(id) { unsure(s, at, id, false) } }
+        bodies_need(s, st, runs)
+        if step.ret && ends_with_zero(s, at.0) { s.d.parts.ended.join(Ids(v: st.unsure.ids())) }
+        if d.ends {
+            // Everything in the frame goes away with it, except the result.
+            loop id in st.unsure.ids() {
+                fix it = s.d.parts.items[id]
+                if it.what != What.Taken { continue }
+                fix seen = match it.place.root {
+                    Local(l) if l.n == 0 -> step.ret
+                    Local(l) -> l.n >= form.outer ||
+                        l.n <= form.f.params && derefs(it.place.proj, 0)
+                    Global(_) -> true
+                }
+                if seen { unsure(s, at, id, true) }
+            }
+        }
+    }
+    loop (to, from) in d.like {
+        if st.unsure.has(from) { st.unsure.add(to) } else { st.unsure.remove(to) }
+    }
+    loop (to, from) in d.gains { if !st.unsure.has(from) { st.unsure.remove(to) } }
+    var cells: [Place] = []
+    var old = Bits()
+    if st.cells.len() > 1 {
+        cells = twice(s, st)
+        if !cells.is_empty() { old = st.unsure.clone() }
+    }
+    if d.call {
+        loop h in brought { loop p in leads(mut s, h) { unsure_from(s, p, mut st) } }
+        pay(s.d.parts.vars.len() / 2)
+        loop id in s.d.parts.vars { st.unsure.add(id) }
+    }
+    // A write through a pointer that was not always the same.
+    fix dest = step.dest
+    if dest != none && dest.ways.contains(Way.Mut) {
+        fix l = dest.place.root_local()
+        if l != none {
+            fix h = s.held(l, st)
+            loop to in leads(mut s, h) {
+                var q = to
+                if derefs(dest.place.proj, 0) {
+                    loop x in rest(dest.place.proj, 1).each() { q = q.plus(x) }
+                }
+                unsure_from(s, q, mut st)
+            }
+        }
+    }
+    loop id in d.unsure { st.unsure.add(id) }
+    if !cells.is_empty() {
+        loop id in st.unsure.ids() {
+            if old.has(id) { continue }
+            fix p = s.d.parts.items[id].place
+            if cells.each().any(fc(c) { c.root == p.root && starts_with(p.proj, c.proj) }) {
+                st.unsure.remove(id)
+            }
+        }
+    }
+    pay(d.sure.len())
+    loop id in d.sure { st.unsure.remove(id) }
+}
+
+/// The contents of cells that are borrowed more than once at this point. If the program is still
+/// running, all of those borrows are reads.
+fc twice(s: Flow, st: State): [Place] {
+    var all: [Place] = []
+    loop b in st.cells {
+        fix c = s.form.cells.get(b)
+        if c != none { all.push(s.plain(c.cell).deref()) }
+    }
+    pay(1 + all.len() * all.len() / 8)
+    var out: [Place] = []
+    loop {
+        fix p = all.pop() else { return out }
+        if all.contains(p) && !out.contains(p) { out.push(p) }
+    }
+}
+
+/// Whether a body may have ended with the code that asks for more.
+pub fc ends_with_zero(s: Flow, b: int): bool {
+    var i = s.form.f.blocks[b].stmts.len()
+    loop i > 0 {
+        i -= 1
+        match s.form.f.blocks[b].stmts[i] {
+            Assign(p, r) -> {
+                fix l = p.as_local() else { continue }
+                if l.n != 0 { continue }
+                return match r {
+                    Use(Const(Int(v, _), _)) -> v.is_zero()
+                    _ -> true
+                }
+            }
+            _ -> {}
+        }
+    }
+    true
+}
+
+/// Checks what the bodies that run now assume.
+fc bodies_need(s: Flow, st: State, runs: shared [Run]) {
+    loop r in runs.each() {
+        fix k = (r.env, r.body)
+        if !s.d.parts.of_body.contains(k) { continue }
+        pay(1 + s.d.parts.of_body[k].len() * runs.len())
+        loop (id, n) in s.d.parts.of_body[k] {
+            fix changed = is_unsure(s, id, st) ||
+                runs.each().any(fc(o) { o.env != r.env && changed_by(s, o.env).contains(id) })
+            if changed {
+                fix need = sum_of(s.cx, r.body).needs[n]
+                wrong(s.cx, r.body, need.at, text_of(need.what, need.name, false), none)
+            }
+        }
+    }
+}
+
+/// An item with an index that has no name here stands for all of them.
+fc is_unsure(s: Flow, id: int, st: State): bool {
+    fix it = s.d.parts.items[id]
+    if !it.place.proj.each().any(fc(x) { x == Proj.Index(l: SOME) }) { return st.unsure.has(id) }
+    fix ids = st.unsure.ids()
+    pay(1 + ids.len() / 4)
+    ids.each().any(fc(x) {
+        fix o = s.d.parts.items[x]
+        o.what == it.what && o.place.root == it.place.root &&
+            o.place.proj.len() == it.place.proj.len() && overlap(o.place.proj, it.place.proj)
+    })
+}
+
+/// The items that a body with environment `t` may change.
+fc changed_by(s: Flow, t: LocalId): [int] {
+    var out: [int] = []
+    if !s.form.envs.contains(t) { return out }
+    loop (p, c) in s.form.envs[t] {
+        fix q = s.form.to.get(p)
+        if q != none && c.changed { loop id in changes(s, s.plain(q)) { out.push(id) } }
+    }
+    out
+}
+
+/// The contents of cell `of` may have changed since they were last borrowed.
+pub fc cell_begins(s: Flow, of: Place, mut st: State) {
+    fix p = s.plain(of).deref()
+    if twice(s, st).contains(p) { return }
+    fix ids = of_root(s, p.root)
+    pay(1 + ids.len() / 4)
+    loop id in ids {
+        fix it = s.d.parts.items[id]
+        if it.what != What.Taken && starts_with(it.place.proj, p.proj) { st.unsure.add(id) }
+    }
+}
+
+/// `p` is modified through a pointer.
+fc unsure_from(s: Flow, p: Place, mut st: State) {
+    loop id in changes(s, p) { if s.d.parts.items[id].what != What.Taken { st.unsure.add(id) } }
+}
+
+fc unsure(s: Flow, at: At, id: int, end: bool) { s.error(at, unsure_text(s, id, end), NO_LOAN) }
+
+fc unsure_text(s: Flow, id: int, end: bool): str {
+    fix it = s.d.parts.items[id]
+    text_of(it.what, s.place_name(shown(it)), end)
+}
+
+/// The place an item is about: for an element or a length, the list.
+fc shown(it: Item): Place {
+    if it.what != What.Len && it.what != What.Counted { return it.place }
+    Place(root: it.place.root, proj: it.place.proj.first(it.place.proj.len() - 1))
+}
+
+fc text_of(it: What, what: str, end: bool): str {
+    match it {
+        Variant(_) -> "uses a part of {what} as it was before {what} changed"
+        Len | Counted -> "uses an element of {what}, which changed after the index was checked"
+        Taken if end -> "ends without a value in {what}, which was taken out"
+        Taken -> "uses {what}, whose value was taken out"
+    }
+}

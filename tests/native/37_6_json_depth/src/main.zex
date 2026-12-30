@@ -1,0 +1,63 @@
+// §37.6 std.json: a value that `parse` accepts can be read, copied, written both ways
+// and dropped on a task's stack. `json.MOST_DEPTH` used to be 1000 and the default 128,
+// but with gcc -O2 a task's 256 KiB held only about 210 levels. The deepest values
+// allowed go through all of it here on a thread with a stack of that size; one level
+// more, and a great many more, is an error.
+import std.json
+
+extern "C" {
+    fc on_thread(depth: i32, kind: i32, size: i64): i32
+}
+
+/// The stack of a task, which does not grow.
+@if(build.mode == "debug")
+fc task_stack(): int { 1024 * 1024 }
+@if(build.mode == "release")
+fc task_stack(): int { 256 * 1024 }
+
+const FORMS: int = 4
+
+/// `d` levels: arrays, objects, the two in turn, and arrays with more in each.
+fc doc(d: int, kind: int): str {
+    fix half = d / 2
+    match kind {
+        0 -> "[".repeat(d) + "]".repeat(d)
+        1 -> "\{\"a\":".repeat(d) + "1" + "}".repeat(d)
+        2 -> "[\{\"a\":".repeat(half) + (if d % 2 == 0 { "1" } else { "[]" }) + "}]".repeat(half)
+        _ -> "[1,\"b\",".repeat(d) + "null" + ",2.5]".repeat(d)
+    }
+}
+
+/// Reads, copies, writes and drops it with `depth` levels allowed.
+fc all_of_it(d: int, kind: int, depth: int): str {
+    fix text = doc(d, kind)
+    fix v = json.parse_with(text, json.Limits(depth: depth)) else return err.message()
+    fix c = v.clone()
+    if json.encode(c) != text { return "written in another way" }
+    fix again = json.parse_with(json.encode_pretty(c), json.Limits(depth: depth))
+        else return err.message()
+    if json.encode(again) != text { return "read in another way" }
+    "the same"
+}
+
+/// 1: the same; 2: too deep; 3: something else.
+@export("zex_json_probe")
+extern "C" fc probe(depth: i32, kind: i32): i32 {
+    fix r = all_of_it(depth.to_int(), kind.to_int(), 1_000_000)
+    if r == "the same" { return 1 }
+    if r.contains("deep") { 2 } else { 3 }
+}
+
+fc main() {
+    fix most = json.MOST_DEPTH
+    print("most {most}, default {json.Limits().depth}")
+    loop kind in 0..FORMS {
+        print("form {kind}: {most} {all_of_it(most, kind, 1_000_000)}; {most + 1} {all_of_it(most + 1, kind, 1_000_000)}; 9 of 8 {all_of_it(9, kind, 8)}")
+        var got: [i32] = []
+        loop n in [40, most, most + 1, 100_000] {
+            // SAFETY: the helper makes a thread, waits for it and gives back what it gave
+            got.push(unsafe { on_thread(n.to_i32(), kind.to_i32(), task_stack().to_i64()) })
+        }
+        print("  on the stack of a task: {got}")
+    }
+}

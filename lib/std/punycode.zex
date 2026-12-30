@@ -1,0 +1,214 @@
+// Punycode from RFC 3492 (spec §37.4): any text as ASCII, the form behind `xn--` in host names.
+// `encode("bücher")` is `bcher-kva`.
+//
+// THIS IS NOT IDNA. These functions handle one text, not a host name: they
+// don't split at dots, don't add or strip `xn--`, don't change case, don't
+// normalize, and don't check which characters a host name may contain.
+// `decode` returns whatever is encoded: spaces, control characters,
+// right-to-left text, letters of another alphabet that look like those of a
+// name the reader trusts (`decode("pple-43d")` looks like `apple` but starts
+// with a Cyrillic letter). So never show a decoded label as if it were
+// trusted: show the `xn--` form, or both. And an encoded text is no proof that
+// a registry would accept the name.
+//
+// Each text has exactly one encoded form, apart from the case of the letters after the last `-`;
+// `decode` refuses all others.
+//
+// Invariants of the decoder:
+// - `cs` only holds valid characters: each number is checked before it goes in. `i` is a position
+//   in `cs` or its end.
+// - `i` is at most `END * places` while its digits are read, and `w` at most 35 times that, so
+//   nothing overflows and no number is endless.
+// - Characters are inserted in order of their number, then of their position, always ascending,
+//   and each step can be written in one way only. So two different inputs never give the same text,
+//   except for the case of the letters after the last `-`.
+
+import alloc.list
+
+/// Limits for reading and writing. Time is quadratic in them.
+pub type Limits {
+    /// Most characters in the unencoded text, in both directions. A host name label
+    /// has fewer than 63.
+    pub chars: int = 256
+}
+
+/// What went wrong. `at` counts bytes from 0.
+pub type PunycodeError: Error {
+    /// A byte that isn't ASCII or, after the last `-`, isn't a letter or a digit.
+    | BadChar(at: int)
+    /// The number starting at `at` leads past U+10FFFF or to a surrogate half, which
+    /// no text contains.
+    | Overflow(at: int)
+    /// The text ends inside a number.
+    | CutOff
+    /// Over the limit.
+    | TooBig(what: str)
+
+    pub fc message(self): str {
+        match self {
+            BadChar(i) -> "punycode: the byte at {i} does not belong there"
+            Overflow(i) -> "punycode: the number at {i} stands for no character"
+            CutOff -> "punycode: the text is cut off"
+            TooBig(what) -> "punycode: too big: {what}"
+        }
+    }
+}
+
+// Parameters from RFC 3492 §5.
+const BASE: int = 36
+const T_MIN: int = 1
+const T_MAX: int = 26
+const SKEW: int = 38
+const DAMP: int = 700
+const FIRST_BIAS: int = 72
+const FIRST_N: int = 128
+
+/// One past the number of the last character.
+const END: int = 0x110000
+
+const DIGITS: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+/// Encodes `s` as Punycode: its ASCII characters unchanged, a `-` if there are
+/// any, then the rest, in lowercase letters. All-ASCII text gets a trailing `-`;
+/// when writing host names, leave such a label as it is instead. Fails only if `s`
+/// is over the limit.
+pub fc encode(s: str, limits: Limits = Limits()): str ! PunycodeError {
+    // A character takes at most 4 bytes, so a text that is too long is refused
+    // before it is split up.
+    if s.len() / 4 > limits.chars { fail too_big(limits) }
+    var cs: [int] = []
+    loop c in s.chars() { cs.push(c.to_int()) }
+    if cs.len() > limits.chars { fail too_big(limits) }
+    var out: [u8] = []
+    loop c in cs {
+        if c < 128 { out.push(c.to_u8()) }
+    }
+    fix basic = out.len()
+    if basic > 0 { out.push(45) }
+    fix abc = DIGITS.to_bytes()
+    var n = FIRST_N
+    var delta = 0
+    var bias = FIRST_BIAS
+    // Characters written so far.
+    var h = basic
+    loop h < cs.len() {
+        // The smallest character not written yet.
+        var m = END
+        loop c in cs {
+            if c >= n && c < m { m = c }
+        }
+        delta += (m - n) * (h + 1)
+        n = m
+        loop c in cs {
+            if c < n { delta += 1 }
+            if c == n {
+                var q = delta
+                var k = BASE
+                loop {
+                    fix t = threshold(k, bias)
+                    if q < t { break }
+                    out.push(abc[t + (q - t) % (BASE - t)])
+                    q = (q - t) / (BASE - t)
+                    k += BASE
+                }
+                out.push(abc[q])
+                bias = adapt(delta, h + 1, h == basic)
+                delta = 0
+                h += 1
+            }
+        }
+        delta += 1
+        n += 1
+    }
+    // The characters below 128 and the digits are ASCII, hence valid UTF-8.
+    list.bytes_of(own out).to_str() else panic("punycode: the text written is not UTF-8")
+}
+
+/// Decodes the Punycode text `s`. Everything before the last `-` is taken as is; after it,
+/// letters are accepted in either case. The top of this module says what this doesn't tell
+/// you about the text.
+pub fc decode(s: str, limits: Limits = Limits()): str ! PunycodeError {
+    fix b = s.to_bytes()
+    fix len = b.len()
+    // On average a character takes fewer than 8 digits, though a single one
+    // can take more.
+    if len / 8 > limits.chars { fail too_big(limits) }
+    var dash = -1
+    loop i in 0..len {
+        fix c = b[i].to_int()
+        if c > 127 { fail PunycodeError.BadChar(at: i) }
+        if c == 45 { dash = i }
+    }
+    // A `-` with nothing before it separates nothing (RFC 3492 §6.2), and it
+    // isn't a digit either.
+    if dash == 0 { fail PunycodeError.BadChar(at: 0) }
+    var cs: [int] = []
+    loop i in 0..dash.max(0) { cs.push(b[i].to_int()) }
+    if cs.len() > limits.chars { fail too_big(limits) }
+    var n = FIRST_N
+    var i = 0
+    var bias = FIRST_BIAS
+    var first = true
+    var at = dash + 1
+    loop at < len {
+        if cs.len() >= limits.chars { fail too_big(limits) }
+        fix start = at
+        fix before = i
+        fix places = cs.len() + 1
+        // Beyond this the character would be past the last one. `w` is at most 35 times as large,
+        // so nothing here overflows.
+        fix most = END * places
+        var w = 1
+        var k = BASE
+        loop {
+            if at == len { fail PunycodeError.CutOff }
+            fix d = digit(b[at].to_int())
+            if d < 0 { fail PunycodeError.BadChar(at: at) }
+            at += 1
+            if d > (most - i) / w { fail PunycodeError.Overflow(at: start) }
+            i += d * w
+            fix t = threshold(k, bias)
+            if d < t { break }
+            w = w * (BASE - t)
+            k += BASE
+        }
+        bias = adapt(i - before, places, first)
+        first = false
+        n += i / places
+        i = i % places
+        if n >= END || (n >= 0xD800 && n <= 0xDFFF) { fail PunycodeError.Overflow(at: start) }
+        cs.insert(i, n)
+        i += 1
+    }
+    var out: [u8] = []
+    loop c in cs {
+        fix x = c.to_char() else panic("punycode: {c} is no character")
+        list.append_str(mut out, x.to_str())
+    }
+    list.bytes_of(own out).to_str() else panic("punycode: the text written is not UTF-8")
+}
+
+fc too_big(limits: Limits): PunycodeError { PunycodeError.TooBig(what: "more than {limits.chars} characters") }
+
+/// The smallest digit at position `k` that means another one follows.
+fc threshold(k: int, bias: int): int { (k - bias).max(T_MIN).min(T_MAX) }
+
+/// The next bias (RFC 3492 §6.1).
+fc adapt(change: int, places: int, first: bool): int {
+    var d = if first { change / DAMP } else { change / 2 }
+    d += d / places
+    var k = 0
+    loop d > (BASE - T_MIN) * T_MAX / 2 {
+        d = d / (BASE - T_MIN)
+        k += BASE
+    }
+    k + (BASE - T_MIN + 1) * d / (d + SKEW)
+}
+
+/// The value of a digit, or -1.
+fc digit(c: int): int {
+    if c >= 97 && c <= 122 { return c - 97 }    // a-z
+    if c >= 65 && c <= 90 { return c - 65 }     // A-Z
+    if c >= 48 && c <= 57 { return c - 22 }     // 0-9
+    -1
+}

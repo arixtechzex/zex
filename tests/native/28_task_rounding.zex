@@ -1,0 +1,184 @@
+// The rounding mode belongs to the task that set it through C. The task keeps it after others
+// ran, after its stack was packed and on another thread, and no other task sees it, not even
+// one it spawns or one that runs after it on the same thread.
+import std.c.{c_int}
+import std.env
+import std.fs
+import std.net
+import std.proc
+import std.rt
+import std.sync.{Atomic}
+import std.time
+
+extern "C" {
+    fc fesetround(mode: c_int): c_int
+    fc fegetround(): c_int
+    fc zx_steady_ns(): int
+}
+
+/// FE_UPWARD of arm64 and of x86-64; each refuses the other's. FE_TONEAREST is 0 on both.
+const UPWARD_ARM: c_int = 0x400000
+const UPWARD_X86: c_int = 0x800
+
+const NEAR: int = 1
+const UP: int = 2
+
+// The C compiler doesn't know about rounding modes and may move or merge divisions. So each
+// takes its operands from an atomic and stores its result in one; those stay where they are.
+static OVER: Atomic<int> = Atomic(1)
+static UNDER: Atomic<int> = Atomic(3)
+
+/// NEAR or UP, if a computed third and C agree on it; another number when they don't.
+fc mode(last: shared Atomic<int>): int {
+    fix third = OVER.load().to_f64() / UNDER.load().to_f64()
+    last.store(if third == 0.3333333333333333 { NEAR } else if third == 0.33333333333333337 { UP } else { 10 })
+    // SAFETY: reads the mode of this thread
+    fix said = unsafe { fegetround() }
+    fix of_c = if said == 0 { NEAR } else if said == UPWARD_ARM || said == UPWARD_X86 { UP } else { 20 }
+    if last.load() == of_c { of_c } else { 100 * last.load() + of_c }
+}
+
+fc round_up() {
+    // SAFETY: sets the mode of this thread, or nothing
+    if unsafe { fesetround(UPWARD_ARM) != 0 && fesetround(UPWARD_X86) != 0 } { print("refused") }
+}
+
+fc round_to_nearest() {
+    // SAFETY: as above
+    if unsafe { fesetround(0) } != 0 { print("refused") }
+}
+
+fc now_us(): int {
+    // SAFETY: reads a clock
+    unsafe { zx_steady_ns() / 1000 }
+}
+
+fc spin(us: int) { fix end = now_us() + us; loop { if now_us() >= end { break } } }
+
+type Seen {
+    up: Atomic<int>
+    near: Atomic<int>
+    done: Atomic<int>
+    wrong: Atomic<int>
+}
+
+fc none_yet(): shared Seen { shared Seen(up: Atomic(0), near: Atomic(0), done: Atomic(0), wrong: Atomic(0)) }
+
+/// Rounds upward until `n` others are done, and ends without putting the mode back.
+fc upward(s: shared Seen, n: int, long: int) {
+    fix last = shared Atomic(0)
+    round_up()
+    var i = 0
+    loop {
+        if mode(last) != UP { s.wrong.add(1) }
+        s.up.add(1)
+        if s.done.load() == n && i >= 20 { break }
+        // A long step: another thread takes the worker, and this task goes home after it.
+        if i % 8 == 3 { spin(long) }
+        rt.yield_now()
+        i += 1
+    }
+}
+
+/// Rounds to nearest, 20 times, each after the other task has run once more.
+fc nearest(s: shared Seen) {
+    fix last = shared Atomic(0)
+    var before = 0
+    var i = 0
+    loop {
+        if i == 20 { break }
+        if mode(last) != NEAR { s.wrong.add(1) }
+        fix ups = s.up.load()
+        if ups > before { before = ups; i += 1; s.near.add(1) }
+        rt.yield_now()
+    }
+    s.done.add(1)
+}
+
+fc tell(what: str, s: shared Seen) { print("{what}: nearest {s.near.load()}, wrong {s.wrong.load()}") }
+
+/// Waits to read, twice, and must still have its mode each time.
+fc reads(own conn: net.Conn, want: int, there: shared Atomic<int>): int! {
+    var c = own conn
+    fix last = shared Atomic(0)
+    if want == UP { round_up() }
+    var good = 0
+    loop _ in 0..2 {
+        var b: [u8; 1] = [0]
+        there.add(1)
+        try c.read_exact(mut b[..])
+        if mode(last) == want { good += 1 }
+    }
+    good
+}
+
+/// Pairs of tasks that wait for a connection while others run. When shuffling, each stack
+/// is packed at once, otherwise after up to two seconds.
+fc put_away(pause: Duration): int! {
+    fix l = try net.listen("unix:{fs.temp_dir()}/zex-round-{proc.id()}.sock")
+    fix there = shared Atomic(0)
+    var fars: [net.Conn] = []
+    var ts: [Task<int>] = []
+    loop i in 0..8 {
+        fix c = try net.connect(l.addr(), timeout: 5s)
+        fars.push(try l.accept())
+        ts.push(spawn reads(own c, if i % 2 == 0 { UP } else { NEAR }, there))
+    }
+    loop r in 0..2 {
+        loop { if there.load() == 8 * (r + 1) { break }; time.sleep(100us) }
+        time.sleep(if r == 0 { pause } else { 1ms })
+        fix b: [u8; 1] = [1]
+        loop f in mut fars { try f.write_all(b[..]) }
+    }
+    var good = 0
+    loop t in own ts { good += try t.wait() }
+    good
+}
+
+/// The mode of a task spawned by one that rounds upward, and the spawner's mode afterwards.
+fc starts(): (int, int)! {
+    fix last = shared Atomic(0)
+    round_up()
+    fix t = spawn mode(shared Atomic(0))
+    fix child = try t.wait()
+    (child, mode(last))
+}
+
+fc main() ! {
+    fix last = shared Atomic(0)
+    // The runtime begins here.
+    print(try (spawn mode(shared Atomic(0))).wait())
+
+    // One task rounds upward and yields to others again and again.
+    fix a = none_yet()
+    fix up = spawn upward(a, 3, 300)
+    var ts: [Task<void>] = []
+    loop _ in 0..3 { ts.push(spawn nearest(a)) }
+    loop t in own ts { try t.wait() }
+    try up.wait()
+    tell("in turns", a)
+
+    // Same, with steps longer than the runtime lets a worker stand still.
+    fix b = none_yet()
+    fix up_long = spawn upward(b, 1, 5000)
+    try (spawn nearest(b)).wait()
+    try up_long.wait()
+    tell("long steps", b)
+
+    // It ended without putting the mode back; tasks that come after must not inherit it.
+    var after = 0
+    loop _ in 0..20 { if try (spawn mode(shared Atomic(0))).wait() == NEAR { after += 1 } }
+    print("after it: {after}")
+
+    fix shuffled = (env.get("ZEX_RT_CHAOS") else { "0" }) != "0"
+    print("put away: {try put_away(if shuffled || rt.workers() > 1 { 1ms } else { 2500ms })}")
+    fix (child, own_mode) = try (spawn starts()).wait()
+    print("starts: {child} {own_mode}")
+
+    // `main` too, whose stack is the thread's own.
+    round_up()
+    fix other = try (spawn mode(shared Atomic(0))).wait()
+    fix mine = mode(last)
+    round_to_nearest()
+    print("main: {other} {mine} {mode(last)}")
+}

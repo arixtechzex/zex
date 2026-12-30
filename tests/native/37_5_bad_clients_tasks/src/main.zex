@@ -1,0 +1,123 @@
+// A server with badly behaved clients: silent ones, ones that leave halfway, ones that never read.
+// All cancelled at odd moments; no file stays open and every guard is dropped once (§37.5).
+import core.ptr
+import std.c.{c_char, c_int}
+import std.net
+import std.rt
+import std.sync.{Atomic}
+import std.time
+
+extern "C" {
+    fc zx_steady_ns(): int
+    fc files_open(to: *c_char, size: usize): c_int
+}
+/// Milliseconds of a clock that nobody sets: `time.now_ms` is the time of day, and the
+/// system may move it while the program runs.
+fc now_ms(): int {
+    // SAFETY: reads a clock
+    unsafe { zx_steady_ns() / 1_000_000 }
+}
+type G: Drop {
+    gone: shared Atomic<int>
+    fc drop(mut self) { self.gone.add(1) }
+}
+/// Every open file, of whatever kind: "4 kqueue", "7 socket".
+fc files(): [str] {
+    var room: [u8; 16384] = [0; 16384]
+    // SAFETY: it writes no more than there is room for, and a zero byte at the end
+    unsafe {
+        fix at = ptr.of(mut room).cast<c_char>()
+        if files_open(at, room.len().to_usize()) == 0 { panic("the open files are not known") }
+        fix all = str.from_cstr(at) else ""
+        all.split(", ").to_list()
+    }
+}
+fc g(made: shared Atomic<int>, gone: shared Atomic<int>): G { made.add(1); G(gone: gone) }
+
+fc serve(own conn: net.Conn) ! {
+    var c = own conn
+    c.set_read_timeout(10s)
+    c.set_write_timeout(10s)
+    var b: [u8; 4096] = [0; 4096]
+    loop {
+        fix n = try c.read(mut b[..])
+        if n == 0 { return }
+        try c.write_all(b[0..n])
+    }
+}
+fc client(addr: str, kind: int, good: shared Atomic<int>) ! {
+    var c = try net.connect(addr, timeout: 5s)
+    var b: [u8; 1000] = [7; 1000]
+    if kind == 0 { time.sleep(5s) }                       // silent
+    if kind == 1 { try c.write_all(b[..]); return }       // leaves with data on the way
+    if kind == 2 { loop _ in 0..100000 { try c.write_all(b[..]) } } // never reads
+    loop _ in 0..20 {
+        try c.write_all(b[..])
+        try c.read_exact(mut b[..])
+        loop x in b { if x != 7 { fail error("other bytes") } }
+    }
+    good.add(1)
+}
+/// Waits until every worker is there. Each is made when there is work for it, and has a file of
+/// its own from then on. A fixed time would be too short on a busy machine.
+fc warm() ! {
+    fix until = now_ms() + 10_000
+    loop {
+        fix (k, n) = (files().filter(fc(f) { f.contains("kqueue") || f.contains("epoll") }).len(), rt.workers())
+        if k >= n { break }
+        if now_ms() > until { fail error("workers did not start: {k} of {n}") }
+        group {
+            loop _ in 0..2 * n {
+                spawn {
+                    fix from = now_ms()
+                    loop now_ms() < from + 2 { }
+                }
+            }
+        }
+    }
+    fix l = try net.listen("127.0.0.1:0")
+    fix t = spawn { time.sleep(1ms) }
+    fix _c = try net.connect(l.addr())
+    try t.wait()
+}
+fc main() ! {
+    fix made = shared Atomic(0)
+    fix gone = shared Atomic(0)
+    fix good = shared Atomic(0)
+    fix bad = shared Atomic(0)
+    try warm()
+    fix before = files()
+    loop _ in 0..8 {
+        fix l = try net.listen("127.0.0.1:0")
+        fix addr = l.addr()
+        fix door = spawn {
+            loop {
+                fix c = l.accept() else { time.sleep(1ms); continue }
+                spawn { fix _g = g(made, gone); serve(own c) else {} }
+            }
+        }
+        var ts: [Task<void>] = []
+        loop i in 0..24 {
+            ts.push(spawn {
+                fix _g = g(made, gone)
+                client(addr, i % 4, good) else {
+                    if i % 4 == 3 { bad.add(1); eprint(err.message()) }
+                }
+            })
+        }
+        loop i in 0..24 {
+            if i % 4 == 0 { fix t = ts.pop() else break; t.wait() else {} }
+            else { fix t = ts.pop() else break; t.cancel(); t.wait() else {} }
+        }
+        door.cancel()
+        door.wait() else {}
+    }
+    // macOS tells a server that it can't send any more only after 5 seconds.
+    loop _ in 0..2500 { if files().len() == before.len() && made.load() == gone.load() { break }; time.sleep(10ms) }
+    fix now = files()
+    if now.len() != before.len() {
+        loop f in now { if !before.contains(f) { eprint("still open: {f}") } }
+        eprint("open before: {before.join(", ")}")
+    }
+    print("good {good.load()} bad {bad.load()} files {now.len() - before.len()} guards {made.load() == gone.load()}")
+}

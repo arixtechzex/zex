@@ -1,0 +1,486 @@
+// The subset of TOML used by `zex.toml` and `zex.lock`: tables, strings, integers, `true` and
+// `false`, lists, inline tables.
+
+import std.text.{StrBuilder}
+
+import app.chars
+import app.span.{FileId, Span}
+
+/// Maximum nesting depth of a value, since the file may come from anyone.
+const MAX_DEPTH: int = 64
+
+pub type Key: Copy {
+    pub text: str
+    pub span: Span
+}
+
+pub type Val {
+    | Str(s: str)
+    | Int(n: int)
+    | Bool(yes: bool)
+    | Array(xs: [Value])
+    | Table(es: [Entry])
+}
+
+pub type Value {
+    pub val: Val
+    pub span: Span
+}
+
+/// `(Key, Value)` in the Rust compiler.
+pub type Entry {
+    pub key: Key
+    pub value: Value
+}
+
+/// `[path]` and its entries. The first table has no path and holds everything before the first
+/// header.
+pub type Table {
+    pub path: [Key]
+    pub span: Span
+    pub entries: [Entry]
+}
+
+/// What is wrong, and where.
+pub type Fail: Error, Copy {
+    pub span: Span
+    pub msg: str
+
+    pub fc message(self): str { self.msg }
+}
+
+/// Reads the tables of a file.
+pub fc parse(text: str, file: FileId): [Table] ! Fail {
+    var p = Parser(s: text, b: text.to_bytes(), file: file)
+    try p.tables()
+}
+
+/// The string in TOML syntax, including quotes.
+pub fc quote(s: str): str {
+    var out = StrBuilder()
+    out.add_char('"')
+    loop c in s.chars() {
+        fix n = c.to_int()
+        match c {
+            '"' | '\\' -> {
+                out.add_char('\\')
+                out.add_char(c)
+            }
+            '\n' -> out.add("\\n")
+            '\t' -> out.add("\\t")
+            '\r' -> out.add("\\r")
+            _ if n < 0x20 || n == 0x7f -> out.add("\\u{n:04x}")
+            _ -> out.add_char(c)
+        }
+    }
+    out.add_char('"')
+    out.to_str()
+}
+
+fc is_alnum(c: char): bool {
+    fix n = c.to_int()
+    (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122)
+}
+
+/// The value of the hexadecimal digits; `none` if one of them isn't a digit.
+fc hex_of(s: str): int? {
+    fix b = s.to_bytes()
+    var n = 0
+    loop i in 0..b.len() {
+        fix x = b[i].to_int()
+        fix d = if x >= 48 && x <= 57 {
+            x - 48
+        } else if x >= 97 && x <= 102 {
+            x - 87
+        } else if x >= 65 && x <= 70 {
+            x - 55
+        } else {
+            return none
+        }
+        n = n * 16 + d
+    }
+    n
+}
+
+/// `str::parse::<i64>`: digits with an optional sign.
+fc whole(s: str): int? {
+    fix b = s.to_bytes()
+    fix minus = b.len() > 0 && b[0] == 45
+    fix from = if minus || (b.len() > 0 && b[0] == 43) { 1 } else { 0 }
+    if from == b.len() { return none }
+    // Accumulate as a negative number, whose range is larger by one.
+    var n = 0
+    loop i in from..b.len() {
+        fix d = b[i].to_int() - 48
+        if d < 0 || d > 9 { return none }
+        fix ten = n.checked_mul(10) else { return none }
+        n = ten.checked_sub(d) else { return none }
+    }
+    if minus { return n }
+    0.checked_sub(n)
+}
+
+type Parser {
+    s: str
+    /// The bytes of `s`.
+    b: bytes
+    i: int = 0
+    file: FileId
+    depth: int = 0
+
+    fc span(self, from: int): Span { Span(file: self.file, lo: from, hi: self.i) }
+
+    fc wrong(self, msg: str): Fail {
+        fix c = self.peek()
+        fix n = if c == none { 0 } else { chars.width(c) }
+        Fail(span: Span(file: self.file, lo: self.i, hi: self.i + n), msg: msg)
+    }
+
+    fc peek(self): char? {
+        if self.i >= self.b.len() { return none }
+        chars.char_at(self.b, self.i)
+    }
+
+    fc is_at(self, c: char): bool {
+        fix x = self.peek()
+        x != none && x == c
+    }
+
+    fc next(mut self): char? {
+        fix c = self.peek() else { return none }
+        self.i += chars.width(c)
+        c
+    }
+
+    fc eat(mut self, c: char): bool {
+        fix yes = self.is_at(c)
+        if yes { self.i += chars.width(c) }
+        yes
+    }
+
+    /// Skips whitespace, and with `lines` also newlines and comments.
+    fc skip(mut self, lines: bool) {
+        loop {
+            fix c = self.peek() else { return }
+            match c {
+                ' ' | '\t' -> {}
+                '\r' | '\n' if lines -> {}
+                '#' if lines -> {
+                    loop {
+                        fix c = self.peek() else { break }
+                        if c == '\n' { break }
+                        self.next()
+                    }
+                    continue
+                }
+                _ -> { return }
+            }
+            self.next()
+        }
+    }
+
+    fc end_of_line(mut self) ! Fail {
+        self.skip(false)
+        fix c = self.peek()
+        fix ok = if c == none {
+            true
+        } else {
+            match c {
+                '\n' | '#' -> true
+                '\r' -> self.i + 1 < self.b.len() && self.b[self.i + 1] == 10
+                _ -> false
+            }
+        }
+        if !ok { fail self.wrong("expected the end of the line") }
+        self.skip(true)
+    }
+
+    fc tables(mut self): [Table] ! Fail {
+        var out = [Table(path: [], span: self.span(0), entries: [])]
+        // A path as a key: length-prefixed names, since a name may contain any character.
+        var paths: Set<str> = Set()
+        var keys: Set<str> = Set()
+        self.skip(true)
+        loop self.peek() != none {
+            if self.is_at('[') {
+                fix from = self.i
+                self.next()
+                if self.is_at('[') {
+                    fail self.wrong("lists of tables (`[[name]]`) are not used in `zex.toml`")
+                }
+                var path: [Key] = []
+                var all = StrBuilder()
+                loop {
+                    self.skip(false)
+                    fix k = try self.key()
+                    all.add("{k.text.len()}:{k.text}")
+                    path.push(k)
+                    self.skip(false)
+                    if !self.eat('.') { break }
+                }
+                if !self.eat(']') { fail self.wrong("expected `]`") }
+                fix span = self.span(from)
+                fix names = all.to_str()
+                if paths.contains(names) {
+                    fix name = self.s.slice(from, self.i)
+                    fail Fail(span: span, msg: "the table `{name}` is written twice")
+                }
+                paths.add(names)
+                try self.end_of_line()
+                keys = Set()
+                out.push(Table(path: own path, span: span, entries: []))
+                continue
+            }
+            fix e = try self.entry()
+            try self.end_of_line()
+            fix last = out.len() - 1
+            try add(mut out[last].entries, mut keys, own e)
+        }
+        out
+    }
+
+    fc entry(mut self): Entry ! Fail {
+        fix k = try self.key()
+        self.skip(false)
+        if self.is_at('.') {
+            fail self.wrong("keys with a `.` are not used in `zex.toml`; write a table")
+        }
+        if !self.eat('=') { fail self.wrong("expected `=` after the key") }
+        self.skip(false)
+        fix v = try self.value()
+        Entry(key: k, value: own v)
+    }
+
+    fc key(mut self): Key ! Fail {
+        fix from = self.i
+        if self.is_at('"') {
+            fix text = try self.string()
+            return Key(text: text, span: self.span(from))
+        }
+        loop {
+            fix c = self.peek() else { break }
+            if !is_alnum(c) && c != '_' && c != '-' { break }
+            self.next()
+        }
+        if self.i == from { fail self.wrong("expected a key") }
+        Key(text: self.s.slice(from, self.i), span: self.span(from))
+    }
+
+    fc string(mut self): str ! Fail {
+        fix from = self.i
+        fix plain = self.is_at('\'')
+        self.next()
+        fix quote = if plain { '\'' } else { '"' }
+        if self.three(from, 34) || self.three(from, 39) {
+            fail self.wrong("texts of several lines are not used in `zex.toml`")
+        }
+        var out = StrBuilder()
+        loop {
+            fix at = self.i
+            fix c = self.next() else '\n'
+            if c == '\n' {
+                self.i = at
+                fail Fail(span: self.span(from), msg: "this text has no closing quote")
+            }
+            if c == quote { return out.to_str() }
+            if c == '\\' && !plain { out.add_char(try self.escape(at)) } else { out.add_char(c) }
+        }
+    }
+
+    /// Whether the byte `x` occurs three times starting at `from`.
+    fc three(self, from: int, x: int): bool {
+        if from + 3 > self.b.len() { return false }
+        loop i in from..from + 3 {
+            if self.b[i].to_int() != x { return false }
+        }
+        true
+    }
+
+    /// The character for the escape whose `\` is at `at`.
+    fc escape(mut self, at: int): char ! Fail {
+        // At the end of the text, use a character that is not a valid escape.
+        fix c = self.next() else ' '
+        match c {
+            'n' -> '\n'
+            't' -> '\t'
+            'r' -> '\r'
+            'b' -> '\u{8}'
+            'f' -> '\u{c}'
+            '"' | '\\' -> c
+            'u' | 'U' -> {
+                fix n = if c == 'u' { 4 } else { 8 }
+                fix end = self.i + n
+                fix whole = end == self.b.len() ||
+                    (end < self.b.len() && self.b[end] & 0xC0 != 0x80)
+                fix hex = if whole { self.s.slice(self.i, end) } else { "" }
+                self.i += hex.len()
+                // Surrogates and values above U+10FFFF are not characters.
+                fix code = if whole { hex_of(hex) else -1 } else { -1 }
+                fix made = code.to_char() else {
+                    fail Fail(span: self.span(at), msg: "not a character")
+                }
+                made
+            }
+            _ -> { fail Fail(span: self.span(at), msg: "unknown escape in a text") }
+        }
+    }
+
+    fc value(mut self): Value ! Fail {
+        if self.depth == MAX_DEPTH { fail self.wrong("values are nested too deep here") }
+        self.depth += 1
+        fix v = self.value_inside()
+        self.depth -= 1
+        v
+    }
+
+    fc value_inside(mut self): Value ! Fail {
+        fix from = self.i
+        fix c = self.peek() else '\0'
+        fix val = match c {
+            '"' | '\'' -> Val.Str(s: try self.string())
+            '[' -> try self.array()
+            '{' -> try self.inline_table()
+            _ -> try self.word()
+        }
+        Value(val: own val, span: self.span(from))
+    }
+
+    fc array(mut self): Val ! Fail {
+        self.next()
+        var xs: [Value] = []
+        loop {
+            self.skip(true)
+            if self.eat(']') { break }
+            xs.push(try self.value())
+            self.skip(true)
+            if !self.eat(',') && !self.is_at(']') { fail self.wrong("expected `,` or `]`") }
+        }
+        Val.Array(xs: own xs)
+    }
+
+    fc inline_table(mut self): Val ! Fail {
+        self.next()
+        var es: [Entry] = []
+        var keys: Set<str> = Set()
+        self.skip(false)
+        loop !self.eat('}') {
+            try add(mut es, mut keys, try self.entry())
+            self.skip(false)
+            if self.eat(',') {
+                self.skip(false)
+            } else if !self.is_at('}') {
+                fail self.wrong("expected `,` or `}`")
+            }
+        }
+        Val.Table(es: own es)
+    }
+
+    /// `true`, `false` or a number.
+    fc word(mut self): Val ! Fail {
+        fix from = self.i
+        loop {
+            fix c = self.peek() else { break }
+            match c {
+                '+' | '-' | '_' | '.' | ':' -> {}
+                _ -> { if !is_alnum(c) { break } }
+            }
+            self.next()
+        }
+        fix w = self.s.slice(from, self.i)
+        if w == "" { fail self.wrong("expected a value") }
+        if w == "true" || w == "false" { return Val.Bool(yes: w == "true") }
+        fix n = whole(w.replace("_", "")) else {
+            fail Fail(span: self.span(from), msg: "`{w}` is not a value; a text needs quotes")
+        }
+        Val.Int(n: n)
+    }
+}
+
+/// Adds an entry. `keys` has the keys in `to`, so that a file with very many stays fast.
+fc add(mut to: [Entry], mut keys: Set<str>, own e: Entry) ! Fail {
+    if keys.contains(e.key.text) {
+        fail Fail(span: e.key.span, msg: "the key `{e.key.text}` is written twice")
+    }
+    keys.add(e.key.text)
+    to.push(own e)
+}
+
+/// The message without the names in it that may be addresses containing a password. They can be
+/// found in `zex.toml`, where the message's arrow points.
+pub fc without_addresses(msg: str): str {
+    var parts: [str] = []
+    loop p in msg.split("`") {
+        fix hide = parts.len() % 2 == 1 && (p.contains("@") || p.contains(":"))
+        parts.push(if hide { "..." } else { p })
+    }
+    parts.join("`")
+}
+
+/// A file's text as shown in messages: possible user names and passwords in addresses are replaced
+/// by `*`, and everything else keeps its position.
+pub fc stars(text: str): str {
+    fix b = text.to_bytes()
+    var out = StrBuilder.with_capacity(b.len())
+    var i = 0
+    loop i < b.len() {
+        fix from = i
+        loop i < b.len() && b[i] != 10 { i += 1 }
+        if i < b.len() { i += 1 }
+        fix l = text.slice(from, i)
+        fix hide = secret(l)
+        if hide == none {
+            out.add(l)
+        } else {
+            fix (x, y) = hide
+            out.add(l.slice(0, x))
+            out.add("*".repeat(y - x))
+            out.add(l.slice(y, l.len()))
+        }
+    }
+    out.to_str()
+}
+
+/// The range of a line that may contain a user name and password: from the first `//`, or from the
+/// start of the word if there is an `@` before that, to the last `@`. A password may contain any
+/// character, so this deliberately covers too much.
+pub fc secret(line: str): (int, int)? {
+    fix first = line.find("@") else { return none }
+    fix b = line.to_bytes()
+    var at = b.len() - 1
+    loop b[at] != 64 { at -= 1 }
+    fix slashes = line.slice(0, first).find("//")
+    var from = 0
+    if slashes != none {
+        from = slashes + 2
+    } else {
+        // After the last character before `first` that ends a word.
+        var end = first
+        loop end > 0 {
+            fix k = chars.before(b, end)
+            fix c = chars.char_at(b, k)
+            fix stops = match c {
+                '"' | '\'' | '`' | '=' | ',' | '{' -> true
+                _ -> c.is_whitespace()
+            }
+            if stops {
+                from = end
+                break
+            }
+            end = k
+        }
+    }
+    if from < at { (from, at) } else { none }
+}
+
+test "numbers and texts" {
+    assert_eq(whole("-9223372036854775808") else 0, -9223372036854775808)
+    assert_eq(whole("+7") else 0, 7)
+    assert(whole("9223372036854775808") == none && whole("") == none && whole("-") == none)
+    assert_eq(quote("a\"\\\n\u{1}"), "\"a\\\"\\\\\\n\\u0001\"")
+}
+
+test "addresses are hidden" {
+    assert_eq(stars("git = \"https://u:p@h/x\"\n"), "git = \"https://***@h/x\"\n")
+    assert_eq(stars("a = \"u:p@h\""), "a = \"***@h\"")
+    assert_eq(without_addresses("no `a@b` in `c`"), "no `...` in `c`")
+}

@@ -1,0 +1,180 @@
+// std.breaker: every sequence of up to 7 out of 7 steps (ask; the oldest or the newest
+// pending call ends well, or badly; the oldest one is given back; time goes on), where
+// time goes on by 5 (by 1 in 37_9_breaker_all),
+// against a slow model that keeps every end of a call. After
+// each step the state, the counts and the answer must match.
+import std.breaker
+import std.breaker.{Permit, State}
+
+const WINDOW: int = 10
+const OPEN_FOR: int = 2
+const TRIAL_TIME: int = 2
+const TRIALS: int = 2
+
+/// A pending call, and what the model knows of it.
+type Under {
+    permit: Permit
+    stay: int
+    trial: int
+}
+
+/// The rules, taken word for word.
+type Model {
+    state: State = State.Closed
+    /// How many times the state has changed.
+    stay: int = 0
+    /// The calls that ended since the last change: when, and whether they went well.
+    ends: [(int, bool)] = []
+    until: int = 0
+    /// Pending trials: number, and when each counts as failed.
+    trials: [(int, int)] = []
+    good: int = 0
+    last: int = 0
+
+    fc enter(mut self, s: State) {
+        self.state = s
+        self.stay += 1
+        self.ends = []
+        self.trials = []
+        self.good = 0
+    }
+
+    fc open(mut self, t: int) {
+        self.enter(State.Open)
+        self.until = t + OPEN_FOR
+    }
+
+    /// Until nothing changes any more.
+    fc pass(mut self, t: int) {
+        loop {
+            if self.state == State.Open && t >= self.until {
+                self.enter(State.HalfOpen)
+                continue
+            }
+            var first = t + 1
+            loop (_, u) in self.trials { first = first.min(u) }
+            if first > t { return }
+            self.open(first)
+        }
+    }
+
+    fc counts(self, t: int): (int, int) {
+        var calls = 0
+        var failed = 0
+        loop (at, ok) in self.ends {
+            if t - at >= WINDOW { continue }
+            calls += 1
+            if !ok { failed += 1 }
+        }
+        (calls, failed)
+    }
+
+    /// The number of the trial, 0 for a call when it is closed, -1 when refused.
+    fc ask(mut self): int {
+        if self.state == State.Closed { return 0 }
+        if self.state == State.Open || self.trials.len() + self.good >= TRIALS { return -1 }
+        self.last += 1
+        self.trials.push((self.last, -1))
+        self.last
+    }
+
+    /// Whether this trial was pending; it no longer is.
+    fc end(mut self, trial: int): bool {
+        fix before = self.trials.len()
+        self.trials = self.trials.filter(fc(x) { x.0 != trial })
+        self.trials.len() < before
+    }
+
+    fc report(mut self, stay: int, trial: int, ok: bool, t: int) {
+        if stay != self.stay { return }
+        if trial == 0 {
+            self.ends.push((t, ok))
+            fix (calls, failed) = self.counts(t)
+            if calls >= 2 && failed * 2 >= calls { self.open(t) }
+            return
+        }
+        if !self.end(trial) { return }
+        if !ok {
+            self.open(t)
+            return
+        }
+        self.good += 1
+        if self.good == TRIALS { self.enter(State.Closed) }
+    }
+}
+
+/// Whether the breaker does what the model does, for the sequence `s` of `n` steps.
+fc same(s: int, n: int, tick: int, mut seen: [int]): bool {
+    var b = breaker.breaker(breaker.Rules(
+        window: 1ns * WINDOW,
+        min_calls: 2,
+        failure_percent: 50,
+        open_for: 1ns * OPEN_FOR,
+        trials: TRIALS,
+        trial_timeout: 1ns * TRIAL_TIME,
+    )) else panic(err.message())
+    fix _ = b.state(0ns)
+    var m = Model()
+    var calls: [Under] = []
+    var t = 0
+    var rest = s
+    loop _ in 0..n {
+        fix op = rest % 7
+        rest /= 7
+        fix now = 1ns * t
+        match op {
+            0 -> {
+                m.pass(t)
+                fix want = m.ask()
+                if want > 0 { m.trials[m.trials.len() - 1] = (want, t + TRIAL_TIME) }
+                fix wait = if m.state == State.Open { m.until - t } else { 0 }
+                match own b.ask(now) {
+                    Go(permit) -> {
+                        if want < 0 || permit.is_trial() != (want > 0) { return false }
+                        calls.push(Under(permit: own permit, stay: m.stay, trial: want))
+                    }
+                    Refused(after) -> { if want >= 0 || after.to_ns() != wait { return false } }
+                }
+            }
+            1..6 if calls.len() > 0 -> {
+                m.pass(t)
+                fix u = if op <= 3 { calls.remove(0) } else { calls.remove(calls.len() - 1) }
+                if op == 3 {
+                    if u.stay == m.stay && u.trial > 0 { fix _ = m.end(u.trial) }
+                    b.cancel(u.permit.clone(), now)
+                } else {
+                    m.report(u.stay, u.trial, op % 3 == 1, t)
+                    b.report(u.permit.clone(), op % 3 == 1, now)
+                }
+            }
+            6 -> { t += tick }
+            _ -> {}
+        }
+        m.pass(t)
+        if b.state(1ns * t) != m.state || b.counts(1ns * t) != m.counts(t) { return false }
+    }
+    seen[if m.state == State.Closed { 0 } else if m.state == State.Open { 1 } else { 2 }] += 1
+    true
+}
+
+fc main() {
+    loop tick in [5] {
+        var count = 0
+        var wrong = 0
+        var seen = [0, 0, 0]
+        var all = 1
+        loop n in 0..=7 {
+            loop s in 0..all {
+                count += 1
+                if !same(s, n, tick, mut seen) {
+                    wrong += 1
+                    if wrong <= 3 {
+                        print("tick {tick}, sequence {s} of {n} steps: another answer")
+                    }
+                }
+            }
+            all *= 7
+        }
+        print("tick {tick}: {count} sequences, {wrong} wrong; ends of every kind: {seen[0] > 0 && seen[1] > 0 && seen[2] > 0}")
+    }
+}

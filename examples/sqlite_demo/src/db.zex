@@ -1,0 +1,141 @@
+//! A safe face for the part of SQLite that this example uses. All `unsafe` of
+//! the program is here; `sqlite3.zex` is made by `zex bindgen`.
+import core.ptr
+
+import std.c.{c_char, c_int, c_void}
+import std.mem
+
+import app.sqlite3
+
+pub type DbError: Error {
+    /// The error code and the message from SQLite.
+    pub code: int
+    pub text: str
+
+    fc message(self): str { "{self.text} (SQLite {self.code})" }
+}
+
+/// An open database.
+pub type Db: Drop {
+    raw: *sqlite3.sqlite3
+
+    /// The path `":memory:"` opens a database in memory, without a file.
+    pub fc open(path: str): Db ! DbError {
+        fix name = path.to_cstr()
+        var raw = ptr.null<sqlite3.sqlite3>()
+        // SAFETY: both pointers are to variables that live longer than the call
+        fix code = unsafe { sqlite3.sqlite3_open(name.ptr(), ptr.of(mut raw)) }
+        // After most errors SQLite still returns a handle, and it must be closed.
+        fix db = Db(raw: raw)
+        if code != sqlite3.SQLITE_OK { fail db.error(code) }
+        db
+    }
+
+    /// Runs statements that return no rows.
+    pub fc run(self, sql: str) ! DbError {
+        fix text = sql.to_cstr()
+        // SAFETY: `raw` is open and `text` lives longer than the call. The callback and
+        // the place for a message may be null; SQLite then uses neither
+        fix code = unsafe {
+            sqlite3.sqlite3_exec(self.raw, text.ptr(), sqlite3.null_fn(), ptr.null(), ptr.null())
+        }
+        if code != sqlite3.SQLITE_OK { fail self.error(code) }
+    }
+
+    /// Prepares one statement. `?1`, `?2` stand for values that are set later.
+    pub fc prepare(self, sql: str): Statement ! DbError {
+        fix text = sql.to_cstr()
+        var raw = ptr.null<sqlite3.sqlite3_stmt>()
+        // SAFETY: as above; -1 means that the text ends with a zero byte
+        fix code = unsafe {
+            sqlite3.sqlite3_prepare_v2(self.raw, text.ptr(), -1, ptr.of(mut raw), ptr.null())
+        }
+        if code != sqlite3.SQLITE_OK { fail self.error(code) }
+        Statement(raw: raw)
+    }
+
+    fc error(self, code: c_int): DbError {
+        // SAFETY: SQLite returns a text that ends with a zero byte, even if the
+        // database could not be opened; it is copied at once
+        fix text = unsafe { str.from_cstr(sqlite3.sqlite3_errmsg(self.raw)) } else "?"
+        DbError(code: code.to_int(), text: text)
+    }
+
+    fc drop(mut self) {
+        // SAFETY: nothing uses `raw` after this. If statements are still open,
+        // `close_v2` keeps the connection until the last one is finalized.
+        unsafe { sqlite3.sqlite3_close_v2(self.raw) }
+    }
+}
+
+/// A prepared statement. It may live longer than its `Db`.
+pub type Statement: Drop {
+    raw: *sqlite3.sqlite3_stmt
+
+    /// Sets the value `?at`. The first one is 1.
+    pub fc set_text(mut self, at: int, value: str) ! DbError {
+        // SAFETY: the bytes of `value` live longer than the call, and
+        // `SQLITE_TRANSIENT`, the address -1, makes SQLite copy them
+        fix code = unsafe {
+            fix copy = mem.transmute<isize, extern fc(*c_void)>(-1)
+            fix bytes = value.to_bytes()
+            fix from = bytes.ptr().cast<c_char>()
+            sqlite3.sqlite3_bind_text(self.raw, at.to_i32(), from, bytes.len().to_i32(), copy)
+        }
+        self.check(code)
+    }
+
+    pub fc set_int(mut self, at: int, value: int) ! DbError {
+        // SAFETY: `raw` is a statement that is not finalized
+        self.check(unsafe { sqlite3.sqlite3_bind_int64(self.raw, at.to_i32(), value.to_i64()) })
+    }
+
+    /// Moves to the next row. Returns `false` after the last one.
+    pub fc step(mut self): bool ! DbError {
+        // SAFETY: as above
+        fix code = unsafe { sqlite3.sqlite3_step(self.raw) }
+        if code == sqlite3.SQLITE_ROW { return true }
+        if code != sqlite3.SQLITE_DONE { fail self.error(code) }
+        false
+    }
+
+    /// Resets the statement, so that it can run again with other values.
+    pub fc reset(mut self) ! DbError {
+        // SAFETY: as above
+        self.check(unsafe { sqlite3.sqlite3_reset(self.raw) })
+    }
+
+    /// Column `at` of the current row, counted from 0. A missing column gives 0.
+    pub fc int(self, at: int): int {
+        // SAFETY: as above; SQLite checks whether the column exists
+        unsafe { sqlite3.sqlite3_column_int64(self.raw, at.to_i32()).to_int() }
+    }
+
+    /// `none` if the value is `NULL` or not valid UTF-8.
+    pub fc text(self, at: int): str? {
+        // SAFETY: the text ends with a zero byte and is copied before the statement
+        // is used again
+        unsafe {
+            fix p = sqlite3.sqlite3_column_text(self.raw, at.to_i32())
+            if p == ptr.null() { return none }
+            str.from_cstr(p.cast<c_char>()) else return none
+        }
+    }
+
+    fc check(self, code: c_int) ! DbError {
+        if code != sqlite3.SQLITE_OK { fail self.error(code) }
+    }
+
+    fc error(self, code: c_int): DbError {
+        // SAFETY: the statement knows its database; the rest is as for `Db`
+        fix text = unsafe {
+            str.from_cstr(sqlite3.sqlite3_errmsg(sqlite3.sqlite3_db_handle(self.raw)))
+        } else "?"
+        DbError(code: code.to_int(), text: text)
+    }
+
+    fc drop(mut self) {
+        // SAFETY: nothing uses `raw` after this; errors were reported before
+        unsafe { sqlite3.sqlite3_finalize(self.raw) }
+    }
+}

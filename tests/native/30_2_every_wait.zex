@@ -1,0 +1,163 @@
+// A task is cancelled at every kind of place where it can wait (§28, §30.2): before it gets
+// there, just as it does, and after it has been there for a while. What it holds is
+// dropped once and each `defer` runs once, a few calls deep; nothing after the place
+// runs; and the next task finds whatever it waited for intact.
+import std.fs
+import std.net
+import std.proc
+import std.sync.{Atomic, Mutex, RwLock, Semaphore}
+import std.time
+
+type Counts {
+    made: Atomic<int>
+    gone: Atomic<int>
+    began: Atomic<int>
+    defers: Atomic<int>
+    passed: Atomic<int>
+    there: Atomic<int>
+}
+
+type Guard: Drop {
+    c: shared Counts
+    fc drop(mut self) { self.c.gone.add(1) }
+}
+
+fc guard(c: shared Counts): Guard { c.made.add(1); Guard(c: c) }
+
+type Things {
+    never: Channel<Guard>
+    full: Channel<Guard>
+    none_takes: Channel<Guard>
+    m: Mutex<int>
+    rw: RwLock<int>
+    s: Semaphore
+    addr: str
+    lock: str
+}
+
+const KINDS: int = 18
+
+fc name(kind: int): str {
+    fix names = ["sleep", "recv", "send to a full one", "send with capacity 0", "select", "lock",
+        "read", "write", "acquire", "wait for a task", "end of a group", "group in a group",
+        "accept", "read from a connection", "write to a connection", "a child",
+        "the output of a child", "the lock of a file"]
+    names[kind]
+}
+
+/// Waits at that place for longer than the test lasts.
+fc wait_at(kind: int, t: shared Things, c: shared Counts) ! {
+    fix g = guard(c)
+    match kind {
+        0 -> time.sleep(1h)
+        1 -> { fix _r = t.never.recv() }
+        2 -> t.full.send(own g) else { }
+        3 -> t.none_takes.send(own g) else { }
+        4 -> select {
+            _r = t.never.recv() -> { }
+            _s = t.full.send(guard(c)) -> { }
+            after 1h -> { }
+        }
+        5 -> with v = t.m.lock() { v += 1 }
+        6 -> with v = t.rw.read() { c.passed.add(v) }
+        7 -> with v = t.rw.write() { v += 1 }
+        8 -> with t.s.acquire() { c.passed.add(1) }
+        9 -> {
+            fix inner = spawn { fix _g = guard(c); time.sleep(1s); guard(c) }
+            fix _r = inner.wait() else guard(c)
+        }
+        10 -> group { loop _ in 0..3 { spawn { fix _g = guard(c); time.sleep(1h) } } }
+        11 -> group {
+            spawn { group { spawn { fix _g = guard(c); fix _r = t.never.recv() } } }
+            spawn { fix _g = guard(c); with v = t.m.lock() { v += 1 } }
+        }
+        12 -> {
+            fix l = try net.listen("127.0.0.1:0")
+            fix _c = try l.accept()
+        }
+        13 -> {
+            var conn = try net.connect(t.addr)
+            var b: [u8; 8] = [0; 8]
+            fix _n = try conn.read(mut b[..])
+        }
+        14 -> {
+            var conn = try net.connect(t.addr)
+            var b: [u8; 8192] = [1; 8192]
+            loop { try conn.write_all(b[..]) }
+        }
+        15 -> {
+            var p = proc.Command("sleep")
+            p.arg("2")
+            p.stdout(proc.Stdio.None)
+            p.stderr(proc.Stdio.None)
+            var h = try p.start()
+            fix _r = try h.wait()
+        }
+        16 -> { fix _r = try proc.run("sleep", ["2"]) }
+        _ -> { fix f = try fs.create(t.lock); with try f.lock() { c.passed.add(1) } }
+    }
+    c.passed.add(1000)
+}
+
+fc deep(n: int, kind: int, t: shared Things, c: shared Counts) ! {
+    c.began.add(1)
+    defer c.defers.add(1)
+    fix _g = guard(c)
+    if n > 0 { try deep(n - 1, kind, t, c); return }
+    c.there.add(1)
+    try wait_at(kind, t, c)
+}
+
+fc main() ! {
+    fix l = try net.listen("127.0.0.1:0")
+    // Nobody accepts and nobody reads: the system takes the connections.
+    fix path = "{fs.temp_dir()}/zex-every-wait-{proc.id()}.lock"
+    fix c = shared Counts(made: Atomic(0), gone: Atomic(0), began: Atomic(0), defers: Atomic(0),
+        passed: Atomic(0), there: Atomic(0))
+    fix t = shared Things(never: Channel<Guard>(), full: Channel<Guard>(capacity: 1),
+        none_takes: Channel<Guard>(), m: Mutex(0), rw: RwLock(0), s: Semaphore(permits: 1),
+        addr: l.addr(), lock: path)
+    try t.full.send(guard(c))
+    var bad = 0
+    loop kind in 0..KINDS {
+        loop round in 0..12 {
+            fix (began, there) = (c.began.load(), c.there.load())
+            fix run = fc() ! {
+                fix task = spawn deep(2, kind, t, c)
+                if round >= 2 {
+                    loop { if c.there.load() > there { break }; time.sleep(100us) }
+                    if round >= 4 { time.sleep(1us * (1 << round)) }
+                }
+                task.cancel()
+                task.cancel()
+                task.wait() else {
+                    if err.message() != "the task was cancelled" { print("{name(kind)}: {err.message()}"); bad += 1 }
+                    return
+                }
+                print("{name(kind)}: it went on")
+                bad += 1
+            }
+            match kind {
+                5 | 11 -> with _v = t.m.lock() { try run() }
+                6 -> with _v = t.rw.write() { try run() }
+                7 -> with _v = t.rw.read() { try run() }
+                8 -> with t.s.acquire() { try run() }
+                17 -> { fix f = try fs.create(path); with try f.lock() { try run() } }
+                _ -> try run()
+            }
+            if c.defers.load() != c.began.load() { print("{name(kind)}: a defer is missing"); bad += 1 }
+            if round >= 2 && c.began.load() != began + 3 { print("{name(kind)}: it did not begin"); bad += 1 }
+        }
+    }
+    // All of them are free again, and nothing after the place was done.
+    with v = t.m.lock() { print("mutex {v}") }
+    with v = t.rw.write() { print("rwlock {v}") }
+    with t.s.acquire() { print("semaphore") }
+    fix f = try fs.create(path)
+    with try f.lock() { print("file") }
+    print("passed {c.passed.load()}, in the channel {t.full.recv() != none}")
+    fs.remove(path) else { }
+    // The tasks that were waited for end by themselves.
+    loop _ in 0..2000 { if c.made.load() == c.gone.load() { break }; time.sleep(1ms) }
+    print("dropped once {c.made.load() == c.gone.load()}, bad {bad}")
+}

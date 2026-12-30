@@ -1,0 +1,203 @@
+// std.http.redirect: every way from one of 16 origins to another; every Location of up to 4
+// out of 14 pieces; and every field that must not go with a request, written in three ways.
+// The rules are checked after each: a step leads to http or https with a host, from https to
+// http only when that is allowed, and never with the user name of the Location; no secret
+// goes to another origin.
+import std.http
+import std.http.redirect
+import std.http.redirect.{Rules, Step}
+import std.url
+
+fc at(s: str): url.Url { url.parse(s) else panic("{s}: {err.message()}") }
+
+fc reply(status: int, to: str): http.Response {
+    http.Response(
+        minor: 1,
+        status: status,
+        reason: "",
+        headers: http.Headers(list: [http.Header(name: "Location", value: to)]),
+        body: http.Body.Empty,
+    )
+}
+
+/// The step, or none when it is refused or nothing follows.
+fc go(from: url.Url, to: str, rules: Rules): Step? {
+    fix s = redirect.next(from, "GET", reply(307, to), 0, rules) else return none
+    s
+}
+
+type Origin {
+    scheme: str
+    host: str
+    port: str
+    /// The effective port.
+    number: int
+}
+
+fc origins(): [Origin] {
+    var l: [Origin] = []
+    loop scheme in ["http", "https"] {
+        loop host in ["a.example", "b.example"] {
+            fix usual = if scheme == "http" { 80 } else { 443 }
+            loop (port, number) in [("", usual), (":80", 80), (":443", 443), (":8443", 8443)] {
+                l.push(Origin(scheme: scheme, host: host, port: port, number: number))
+            }
+        }
+    }
+    l
+}
+
+fc ways() {
+    fix all = origins()
+    var count = 0
+    var same = 0
+    var refused = 0
+    var wrong = 0
+    loop downgrade in [false, true] {
+        loop a in all {
+            loop b in all {
+                count += 1
+                fix may = downgrade || a.scheme == "http" || b.scheme == "https"
+                fix equal = a.scheme == b.scheme && a.host == b.host && a.number == b.number
+                fix s = go(
+                    at("{a.scheme}://{a.host}{a.port}/x"),
+                    "{b.scheme}://{b.host}{b.port}/y",
+                    Rules(downgrade: downgrade),
+                ) else {
+                    refused += 1
+                    if may { wrong += 1 }
+                    continue
+                }
+                if s.same_origin { same += 1 }
+                if !may || s.same_origin != equal || s.url.scheme != b.scheme ||
+                        s.url.host != b.host {
+                    wrong += 1
+                }
+            }
+        }
+    }
+    print("origins: {count}, {same} the same, {refused} refused, {wrong} wrong")
+}
+
+fc places() {
+    fix pieces = [
+        "/",
+        "//",
+        "?",
+        "#",
+        ":",
+        "@",
+        "\\",
+        "%",
+        "[",
+        "]",
+        "a",
+        "b.example",
+        "http:",
+        "https:",
+    ]
+    fix from = at("https://me:pw@a.example/x/y?q")
+    var count = 0
+    var wrong = 0
+    var some = 0
+    loop downgrade in [false, true] {
+        fix rules = Rules(downgrade: downgrade)
+        var texts = 1
+        loop n in 0..=4 {
+            loop v in 0..texts {
+                var to = ""
+                var rest = v
+                loop _ in 0..n {
+                    to += pieces[rest % pieces.len()]
+                    rest /= pieces.len()
+                }
+                count += 1
+                fix s = go(from, to, rules) else continue
+                some += 1
+                fix u = s.url.clone()
+                fix web = u.scheme == "https" || (u.scheme == "http" && downgrade)
+                // Only the user name of `from`, and only to where that name was meant for.
+                fix user = u.userinfo == none ||
+                    (u.userinfo == from.userinfo && u.host == from.host &&
+                        u.scheme == from.scheme && u.port == from.port)
+                fix equal = u.scheme == "https" && u.host == "a.example" && (u.port else 443) == 443
+                fix again = url.parse(u.text() else "") else {
+                    wrong += 1
+                    continue
+                }
+                if !web || u.host == "" || !user || s.same_origin != equal || again.host != u.host {
+                    wrong += 1
+                }
+            }
+            texts *= pieces.len()
+        }
+    }
+    print("places: {count}, many lead on: {some > 1000}, {wrong} wrong")
+}
+
+fc fields() {
+    fix secrets = [
+        "authorization",
+        "cookie",
+        "proxy-authorization",
+        "origin",
+        "referer",
+        "host",
+        "x-key",
+    ]
+    fix one_hop = ["te", "x-hop"]
+    fix of_content = ["content-type"]
+    var count = 0
+    var wrong = 0
+    fix names = [
+        "authorization",
+        "cookie",
+        "proxy-authorization",
+        "origin",
+        "referer",
+        "host",
+        "x-key",
+        "te",
+        "x-hop",
+        "content-type",
+        "accept",
+    ]
+    loop name in names {
+        loop way in 0..3 {
+            fix cap = name.slice(0, 1).to_upper() + name.slice(1, name.len())
+            fix written = if way == 0 { name } else if way == 1 { name.to_upper() } else { cap }
+            loop same_origin in [false, true] {
+                loop content in [false, true] {
+                    fix step = Step(
+                        url: at("https://a.example/"),
+                        method: "GET",
+                        content: content,
+                        same_origin: same_origin,
+                        secret: ["X-Key"],
+                    )
+                    fix out = redirect.headers(
+                        [
+                            http.Header(name: "Connection", value: "x-hop"),
+                            http.Header(name: written, value: "v"),
+                        ],
+                        step,
+                    )
+                    fix goes = !one_hop.contains(name) &&
+                        (same_origin || !secrets.contains(name)) &&
+                        (content || !of_content.contains(name))
+                    count += 1
+                    if out.len() != (if goes { 1 } else { 0 }) || (goes && out[0].name != written) {
+                        wrong += 1
+                    }
+                }
+            }
+        }
+    }
+    print("fields: {count}, {wrong} wrong")
+}
+
+fc main() {
+    ways()
+    places()
+    fields()
+}

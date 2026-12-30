@@ -1,0 +1,186 @@
+// Splits paths like Rust's `std::path::Path`, which differs from `std.path`: the name of `a/.` is
+// `a`, `..` is kept, and `join` with an empty path appends a slash. Nothing here accesses the disk,
+// except that `absolute` asks for the current directory.
+
+import std.env
+
+import app.sys
+import app.sys.{IoError}
+
+/// The position of a component: `/` (only the first), `.` (only the first), `..` or a name.
+type Part: Copy {
+    lo: int
+    hi: int
+}
+
+/// The components, without empty ones and without `.` except at the start.
+fc parts(p: str): [Part] {
+    fix b = p.to_bytes()
+    var out: [Part] = []
+    if b.len() > 0 && b[0] == 47 { out.push(Part(lo: 0, hi: 1)) }
+    var i = 0
+    loop i < b.len() {
+        if b[i] == 47 {
+            i += 1
+            continue
+        }
+        fix lo = i
+        loop i < b.len() && b[i] != 47 { i += 1 }
+        fix dot = i - lo == 1 && b[lo] == 46
+        if !dot || lo == 0 { out.push(Part(lo: lo, hi: i)) }
+    }
+    out
+}
+
+/// `Path::components`, each as a string.
+pub fc components(p: str): [str] { parts(p).map(fc(x) { p.slice(x.lo, x.hi) }) }
+
+/// Whether a component is a name: not `/`, `.` or `..`.
+pub fc is_name(c: str): bool { c != "/" && c != "." && c != ".." }
+
+pub fc is_absolute(p: str): bool { p.starts_with("/") }
+
+/// `Path::file_name`
+pub fc file_name(p: str): str? {
+    fix x = parts(p).last() else { return none }
+    fix c = p.slice(x.lo, x.hi)
+    if is_name(c) { return c }
+    none
+}
+
+/// `Path::parent`: `none` for the root and the empty path; empty for a bare name.
+pub fc parent(p: str): str? {
+    fix all = parts(p)
+    fix n = all.len()
+    if n == 0 || p.slice(all[n - 1].lo, all[n - 1].hi) == "/" { return none }
+    if n == 1 { return "" }
+    p.slice(0, all[n - 2].hi)
+}
+
+/// `Path::ancestors`: the path itself, followed by each parent.
+pub fc ancestors(p: str): [str] {
+    var out = [p]
+    var at = p
+    loop {
+        fix up = parent(at) else { break }
+        out.push(up)
+        at = up
+    }
+    out
+}
+
+/// `Path::join`
+pub fc join(a: str, b: str): str {
+    if is_absolute(b) { return b }
+    if a == "" || a.ends_with("/") { return a + b }
+    "{a}/{b}"
+}
+
+/// `Path::with_file_name`
+pub fc with_file_name(p: str, name: str): str {
+    if file_name(p) == none { return join(p, name) }
+    join(parent(p) else "", name)
+}
+
+/// The position of the dot before a name's extension, or -1 if it has none.
+fc dot(name: str): int {
+    fix b = name.to_bytes()
+    var i = b.len() - 1
+    loop i > 0 {
+        if b[i] == 46 { return i }
+        i -= 1
+    }
+    -1
+}
+
+/// `Path::file_stem`
+pub fc file_stem(p: str): str? {
+    fix n = file_name(p) else { return none }
+    fix i = dot(n)
+    if i < 0 { return n }
+    n.slice(0, i)
+}
+
+/// `Path::extension`
+pub fc extension(p: str): str? {
+    fix n = file_name(p) else { return none }
+    fix i = dot(n)
+    if i < 0 { return none }
+    n.slice(i + 1, n.len())
+}
+
+/// `Path::with_extension`; an empty `ext` removes the extension.
+pub fc with_extension(p: str, ext: str): str {
+    fix n = file_name(p) else { return p }
+    fix i = dot(n)
+    fix all = parts(p)
+    fix at = all[all.len() - 1].lo
+    fix stem = p.slice(0, at + if i < 0 { n.len() } else { i })
+    if ext == "" { stem } else { "{stem}.{ext}" }
+}
+
+/// `Path::strip_prefix`: what follows `base`, or `none` if `p` is not inside it. Compares whole
+/// components.
+pub fc strip_prefix(p: str, base: str): str? {
+    fix (a, b) = (parts(p), parts(base))
+    if b.len() > a.len() { return none }
+    loop i in 0..b.len() {
+        if p.slice(a[i].lo, a[i].hi) != base.slice(b[i].lo, b[i].hi) { return none }
+    }
+    if a.len() == b.len() { return "" }
+    p.slice(a[b.len()].lo, a[a.len() - 1].hi)
+}
+
+/// `==` for two paths: component by component.
+pub fc same(a: str, b: str): bool {
+    fix rest = strip_prefix(a, b) else { return false }
+    rest == ""
+}
+
+/// `Path::starts_with`
+pub fc starts_with(p: str, base: str): bool { strip_prefix(p, base) != none }
+
+/// `std::path::absolute`: removes `.` and double slashes, but keeps `..` and links.
+pub fc absolute(p: str): str ! IoError {
+    if p == "" { fail sys.other("cannot make an empty path absolute") }
+    var all = components(p)
+    var out = "/"
+    if !is_absolute(p) {
+        out = env.cwd() else { fail sys.other(err.message()) }
+        if all[0] == "." { all.remove(0) }
+    } else {
+        all.remove(0)
+        // Two leading slashes may have a special meaning.
+        if p.starts_with("//") && !p.starts_with("///") { out = "//" }
+    }
+    loop c in all { out = join(out, c) }
+    if p.ends_with("/") && !out.ends_with("/") { "{out}/" } else { out }
+}
+
+test "paths as Rust has them" {
+    assert_eq(components("/a//b/./c/"), ["/", "a", "b", "c"])
+    assert_eq(components("./a/.."), [".", "a", ".."])
+    assert_eq(file_name("a/.") else "none", "a")
+    assert(file_name("a/..") == none && file_name("/") == none && file_name("") == none)
+    assert_eq(parent("/a") else "none", "/")
+    assert_eq(parent("a//b/") else "none", "a")
+    assert_eq(parent("a") else "none", "")
+    assert(parent("/") == none && parent("") == none)
+    assert_eq(ancestors("/a/b"), ["/a/b", "/a", "/"])
+    assert_eq(join("a", ""), "a/")
+    assert_eq(join("a", "/b"), "/b")
+    assert_eq(with_file_name("a/b.zex", "c"), "a/c")
+    assert_eq(with_file_name("b", "c"), "c")
+    assert_eq(with_file_name("/", "c"), "/c")
+    assert_eq(file_stem(".git") else "none", ".git")
+    assert_eq(file_stem("a.b.zex") else "none", "a.b")
+    assert(extension(".git") == none)
+    assert_eq(extension("a.") else "none", "")
+    assert_eq(with_extension("/x/a.b/", "zex"), "/x/a.zex")
+    assert_eq(with_extension("a.zex", ""), "a")
+    assert_eq(strip_prefix("/a/b//c/", "/a/") else "none", "b//c")
+    assert_eq(strip_prefix("/a", "/a") else "none", "")
+    assert(strip_prefix("/ab", "/a") == none && starts_with("/a/b", "/a"))
+    assert_eq(absolute("/a/./b//../c/") else "none", "/a/b/../c/")
+    assert_eq(absolute("//a") else "none", "//a")
+}

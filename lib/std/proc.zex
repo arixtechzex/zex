@@ -1,0 +1,361 @@
+// Child processes, signals, and this process (spec §37.5).
+
+import alloc.str.{lossy}
+import alloc.text
+import core.fmt.{Format}
+import core.ptr
+import std.c.{CString, c_char, c_int}
+import std.io
+import std.io.{Failure, Reader, Writer}
+import std.mem
+@if(build.tasks)
+import std.rt.channel.{Channel}
+@if(build.tasks)
+import std.rt.task
+
+extern "C" {
+    fc zx_close(file: c_int)
+    fc zx_read(file: c_int, to: *u8, n: usize): isize
+    fc zx_os_spawn(
+        args: **c_char,
+        env: **c_char,
+        dir: *c_char,
+        how: *c_int,
+        ends: *c_int,
+    ): c_int
+    fc zx_os_environ(): **c_char
+    fc zx_env_lock(on: bool)
+    fc zx_os_wait(pid: c_int, now: bool): int
+    fc zx_os_kill(pid: c_int): c_int
+    fc zx_os_pid(): c_int
+    fc zx_os_exit(code: c_int)
+    fc zx_os_ready(a: c_int, b: c_int): c_int
+    fc zx_os_signals(which: c_int): c_int
+    fc zx_os_write_pipe(file: c_int, from: *u8, n: usize): isize
+}
+
+const PIECE: int = 64 * 1024
+/// How many signals fit in their channel.
+const HELD: int = 16
+/// `ECHILD`.
+const NO_CHILD: int = 10
+
+/// What a stream of the new program is connected to.
+pub type Stdio: Copy {
+    /// Inherited from this program.
+    | Same
+    /// Nothing: there is no input, and output is discarded.
+    | None
+    /// This program, through a field of `Child`.
+    | Pipe
+}
+
+/// The result of running a program.
+pub type Output {
+    /// The exit code, or 128 plus the number of the signal that ended it.
+    pub code: int
+    pub stdout: bytes
+    pub stderr: bytes
+
+    /// As a string. Invalid UTF-8 becomes `U+FFFD`.
+    pub fc stdout_str(self): str { lossy(self.stdout) }
+    pub fc stderr_str(self): str { lossy(self.stderr) }
+}
+
+/// Runs a program to its end, without input. `program` is looked up in `PATH` if it
+/// has no `/`. The arguments don't go through a shell.
+pub fc run(program: str, args: [str]): Output! {
+    var c = Command.new(program)
+    c.args(args)
+    c.run()
+}
+
+/// A program to start. It inherits its three streams, and no other open file.
+pub type Command {
+    words: [str]
+    vars: [(str, str)] = []
+    at: str = ""
+    streams: [Stdio; 3] = [Stdio.Same, Stdio.Same, Stdio.Same]
+
+    @lang("init")
+    pub fc new(program: str): Command { Command(words: [program]) }
+
+    /// Adds an argument.
+    pub fc arg(mut self, s: str) { self.words.push(s) }
+    pub fc args(mut self, list: [str]) { loop s in list { self.words.push(s) } }
+    /// Sets an environment variable; the others are inherited.
+    pub fc env(mut self, k: str, v: str) { self.vars.push((k, v)) }
+    /// The working directory to start in.
+    pub fc dir(mut self, path: str) { self.at = path }
+
+    // Where its streams go. `Stdio.Same` by default.
+    pub fc stdin(mut self, to: Stdio) { self.streams[0] = to }
+    pub fc stdout(mut self, to: Stdio) { self.streams[1] = to }
+    pub fc stderr(mut self, to: Stdio) { self.streams[2] = to }
+
+    pub fc start(self): Child! { self.start_with(self.streams) }
+
+    /// Runs it to its end, without input, and captures its output.
+    pub fc run(self): Output! {
+        var c = try self.start_with([Stdio.None, Stdio.Pipe, Stdio.Pipe])
+        c.output()
+    }
+
+    fc start_with(self, streams: [Stdio; 3]): Child! {
+        fix what = "cannot start {self.words[0]}"
+        var held: [CString] = []
+        loop w in self.words { held.push(try c_text(w, what)) }
+        fix n = held.len()
+        if !self.vars.is_empty() { try self.environ(mut held, what) }
+        fix dir = try c_text(self.at, what)
+        var how: [c_int; 3] = [0; 3]
+        loop i in 0..3 {
+            how[i] = match streams[i] {
+                Same -> 0
+                None -> 1
+                Pipe -> 2
+            }
+        }
+        var ends: [c_int; 3] = [0; 3]
+        // Both arrays end with a null.
+        var args: [*c_char] = []
+        var env: [*c_char] = []
+        loop i in 0..held.len() { if i < n { args.push(held[i].ptr()) } else { env.push(held[i].ptr()) } }
+        args.push(ptr.null<c_char>())
+        env.push(ptr.null<c_char>())
+        // SAFETY: the strings and the arrays of them outlive the call
+        fix pid = unsafe {
+            zx_os_spawn(
+                args.ptr(),
+                if self.vars.is_empty() { ptr.null<*c_char>() } else { env.ptr() },
+                if self.at == "" { ptr.null<c_char>() } else { dir.ptr() },
+                ptr.of(mut how).cast<c_int>(),
+                ptr.of(mut ends).cast<c_int>(),
+            )
+        }
+        if pid < 0 { fail Failure(what: what, code: -pid.to_int()) }
+        Child(
+            pid: pid,
+            stdin: end_of(ends[0]),
+            stdout: end_of(ends[1]),
+            stderr: end_of(ends[2]),
+        )
+    }
+
+    /// Adds the environment of the new program, as `name=value`.
+    fc environ(self, mut held: [CString], what: str) ! {
+        loop (k, _) in self.vars {
+            if k == "" || k.contains("=") { fail error("{what}: a variable cannot have the name {k}") }
+        }
+        // SAFETY: the array ends with a null, and nobody changes it meanwhile
+        unsafe {
+            zx_env_lock(true)
+            defer zx_env_lock(false)
+            fix all = zx_os_environ()
+            var i: isize = 0
+            loop !all.offset(i).read().is_null() {
+                fix s = str.from_cstr(all.offset(i).read()) else ""
+                i += 1
+                fix at = s.find("=") else { continue }
+                if !self.sets(s.slice(0, at)) { held.push(s.to_cstr()) }
+            }
+        }
+        loop i in 0..self.vars.len() {
+            fix (k, v) = self.vars[i].clone()
+            // The last one wins.
+            if !self.sets_after(k, i + 1) { held.push(try c_text("{k}={v}", what)) }
+        }
+    }
+
+    fc sets(self, name: str): bool { self.sets_after(name, 0) }
+
+    fc sets_after(self, name: str, from: int): bool {
+        loop i in from..self.vars.len() { if self.vars[i].0 == name { return true } }
+        false
+    }
+}
+
+fc c_text(s: str, what: str): CString! {
+    if s.contains("\0") { fail error("{what}: an argument has a zero byte") }
+    s.to_cstr()
+}
+
+fc end_of(n: c_int): Pipe? {
+    if n < 0 { none } else { Pipe(number: n) }
+}
+
+/// Our end of a pipe to another program. Closed when dropped, which is how the
+/// program learns that its input has ended.
+pub type Pipe: Reader, Writer, Format, Drop {
+    number: c_int
+    failed: Error? = none
+
+    pub fc read(mut self, mut into: SliceMut<u8>): int! {
+        // SAFETY: the slice has room for that many
+        fix n = unsafe { zx_read(self.number, into.ptr(), into.len().to_usize()).to_int() }
+        if n < 0 { fail Failure(what: "cannot read from the program", code: -n) }
+        n
+    }
+
+    pub fc write(mut self, data: Slice<u8>): int! {
+        // SAFETY: the slice has that many bytes
+        fix n = unsafe { zx_os_write_pipe(self.number, data.ptr(), data.len().to_usize()).to_int() }
+        if n < 0 { fail Failure(what: "cannot write to the program", code: -n) }
+        n
+    }
+
+    /// Reports an error from an earlier `put`; nothing else is buffered.
+    pub fc flush(mut self) ! {
+        fix e = mem.take(mut self.failed)
+        if e != none { fail e }
+    }
+
+    pub fc put(mut self, text: str) {
+        if self.failed != none { return }
+        self.write_str(text) else { self.failed = own err }
+    }
+
+    fc drop(mut self) {
+        // SAFETY: the pipe is open, and nothing else closes it
+        unsafe { zx_close(self.number) }
+    }
+}
+
+/// A running program. It keeps running if the `Child` is dropped.
+pub type Child: Drop {
+    pid: c_int
+    code: int = -1
+    /// The system no longer knows the program, although nobody ever collected its exit
+    /// code. Its pid may belong to another process by now.
+    lost: bool = false
+    /// The other ends of `Stdio.Pipe`. `child.stdin = none` ends the input.
+    pub stdin: Pipe?
+    pub stdout: Pipe?
+    pub stderr: Pipe?
+
+    pub fc id(self): int { self.pid.to_int() }
+
+    /// Closes its input, waits for it to end and returns its exit code.
+    pub fc wait(mut self): int! {
+        self.stdin = none
+        if self.code < 0 {
+            // SAFETY: nobody waited for the program yet, so the pid is still its own
+            fix n = if self.lost { -1 - NO_CHILD } else { unsafe { zx_os_wait(self.pid, false) } }
+            if n < 0 {
+                self.lost = true
+                fail Failure(what: "cannot wait for the program", code: -1 - n)
+            }
+            self.code = n
+        }
+        self.code
+    }
+
+    /// Closes its input, waits for it to end and collects what it writes to the pipes.
+    pub fc output(mut self): Output! {
+        self.stdin = none
+        var out = text.new_text(0)
+        var err_out = text.new_text(0)
+        fix o = mem.take(mut self.stdout)
+        fix e = mem.take(mut self.stderr)
+        var (a, b): (c_int, c_int) = (-1, -1)
+        if o != none { a = o.number }
+        if e != none { b = e.number }
+        loop a >= 0 || b >= 0 {
+            // SAFETY: both are open or negative
+            fix ready = unsafe { zx_os_ready(a, b) }
+            if ready < 0 { fail Failure(what: "cannot read from the program", code: -ready.to_int()) }
+            if ready & 1 != 0 && !(try more(a, mut out)) { a = -1 }
+            if ready & 2 != 0 && !(try more(b, mut err_out)) { b = -1 }
+        }
+        Output(
+            code: try self.wait(),
+            stdout: out.finish().to_bytes(),
+            stderr: err_out.finish().to_bytes(),
+        )
+    }
+
+    /// Ends the program at once. Not an error if it has already ended.
+    pub fc kill(mut self) ! {
+        if self.code >= 0 || self.lost { return }
+        // SAFETY: nobody waited for the program, neither here nor the system itself (`zx_os_spawn`
+        // makes sure of that), so the pid is still its own
+        fix e = unsafe { zx_os_kill(self.pid) }
+        if e < 0 { fail Failure(what: "cannot end the program", code: -e.to_int()) }
+    }
+
+    fc drop(mut self) {
+        // SAFETY: the pid is still the program's own, as above; this doesn't wait
+        if self.code < 0 && !self.lost { unsafe { zx_os_wait(self.pid, true) } }
+    }
+}
+
+/// Reads what is in a pipe; false at its end.
+fc more(file: c_int, mut t: text.Text): bool! {
+    // SAFETY: there is room for that many bytes, and they are written
+    unsafe {
+        fix n = zx_read(file, t.reserve(PIECE), PIECE.to_usize()).to_int()
+        if n < 0 { fail Failure(what: "cannot read from the program", code: -n) }
+        t.filled(n)
+        n > 0
+    }
+}
+
+/// Signals this program can receive.
+pub type Signal: Copy, Eq {
+    /// Ctrl+C.
+    | Interrupt
+    /// `kill`, or a service manager stopping it.
+    | Terminate
+    /// The terminal is gone. Often used to mean "reload the configuration".
+    | Hangup
+}
+
+/// Delivers the signals in `list` through the returned channel, for the rest of
+/// the program: they no longer end it. If nobody receives them, whatever exceeds
+/// the channel's capacity is lost.
+@if(build.tasks)
+pub fc signals(list: [Signal]): Channel<Signal> {
+    var which = 0
+    loop s in list {
+        which = which | match s {
+            Interrupt -> 1
+            Terminate -> 2
+            Hangup -> 4
+        }
+    }
+    fix ch = Channel<Signal>(capacity: HELD)
+    // SAFETY: it returns a new file, which belongs to the task from here on
+    fix n = unsafe { zx_os_signals(which.to_i32()) }
+    if n < 0 { panic("the system gives no file for the signals") }
+    fix to = ch.clone()
+    spawn {
+        var from = Pipe(number: n)
+        var b: [u8; 1] = [0]
+        loop {
+            fix k = from.read(mut b[..]) else 0
+            if k == 0 { break }
+            fix s = match b[0] {
+                0 -> Signal.Interrupt
+                1 -> Signal.Terminate
+                _ -> Signal.Hangup
+            }
+            // Nobody else sends, so there is still room.
+            if to.len() < HELD { to.send(s) else { break } }
+        }
+    }
+    ch
+}
+
+/// Ends this program at once. No `defer` or `drop` runs, but output
+/// already printed is flushed.
+pub fc exit(code: int): never {
+    // SAFETY: it doesn't return
+    unsafe { zx_os_exit(code.to_i32()) }
+    panic("the process goes on after its end")
+}
+
+/// The pid of this process.
+pub fc id(): int {
+    // SAFETY: it only returns a number
+    unsafe { zx_os_pid().to_int() }
+}

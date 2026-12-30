@@ -1,0 +1,64 @@
+// §37.9 std.db.sql: condition groups nested up to `sql.MOST_DEPTH` deep can be made,
+// copied, written and dropped on a task's stack. The limit used to be 100, which left
+// only 12 % of a task's 256 KiB free with gcc -O2. The deepest go through all of
+// it here on a thread with a stack of that size; one more, and a great many more, is an
+// error.
+import std.db.sql
+
+extern "C" {
+    fc on_thread(depth: i32, kind: i32, size: i64): i32
+}
+
+/// The stack of a task, which does not grow.
+@if(build.mode == "debug")
+fc task_stack(): int { 1024 * 1024 }
+@if(build.mode == "release")
+fc task_stack(): int { 256 * 1024 }
+
+const FORMS: int = 4
+
+/// `d` nested groups: any, all, none_of with one condition beside each, and
+/// none_of alone.
+fc groups(d: int, kind: int): sql.Cond {
+    var c = sql.is_null("a")
+    loop _ in 0..d {
+        c = match kind {
+            0 -> sql.any([own c, sql.is_null("b")])
+            1 -> sql.all([sql.is_null("b"), own c])
+            2 -> sql.none_of([own c, sql.is_null("b")])
+            _ -> sql.none_of([own c])
+        }
+    }
+    c
+}
+
+fc all_of_it(d: int, kind: int): str {
+    fix c = groups(d, kind)
+    fix copy = c.clone()
+    fix lim = sql.Limits(depth: 1_000_000, conditions: 1_000_000)
+    fix a = sql.fragment(c, sql.Dialect.Postgres, lim) else return err.message()
+    fix b = sql.fragment(copy, sql.Dialect.Postgres, lim) else return err.message()
+    if a.sql == b.sql { "the same" } else { "another text" }
+}
+
+/// 1: the same; 2: too many groups; 3: something else.
+@export("zex_sql_probe")
+extern "C" fc probe(depth: i32, kind: i32): i32 {
+    fix r = all_of_it(depth.to_int(), kind.to_int())
+    if r == "the same" { return 1 }
+    if r.contains("inside each other") { 2 } else { 3 }
+}
+
+fc main() {
+    fix most = sql.MOST_DEPTH
+    print("most {most}, default {sql.Limits().depth}")
+    loop kind in 0..FORMS {
+        print("form {kind}: {most} {all_of_it(most, kind)}; {most + 1} {all_of_it(most + 1, kind)}")
+        var got: [i32] = []
+        loop n in [8, most, most + 1, 10_000] {
+            // SAFETY: the helper makes a thread, waits for it and gives back what it gave
+            got.push(unsafe { on_thread(n.to_i32(), kind.to_i32(), task_stack().to_i64()) })
+        }
+        print("  on the stack of a task: {got}")
+    }
+}

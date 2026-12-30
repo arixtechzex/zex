@@ -1,0 +1,621 @@
+// multipart/form-data, RFC 7578, using the body syntax of RFC 2046 §5.1.1 (spec
+// §37.6). `multipart.boundary(content_type)` extracts the boundary from a
+// request's Content-Type, `multipart.parse(body, boundary)` splits a complete
+// body, given as bytes, into its parts, and `multipart.writer(boundary)` builds a
+// body from fields and files.
+//
+// Input is untrusted. `Limits` bounds the number of parts, the bytes
+// of a part, of a part's headers, of the whole body and of a name.
+// Bad input is an error, never a panic, and error messages never
+// copy it. Parsing is strict: header lines end in CR LF (a bare CR
+// or LF is an error), the boundary only counts at the start of a
+// line, a line that starts with the boundary must be a boundary
+// line, and the closing `--boundary--` must be present, since a body
+// without it was truncated.
+//
+// File names are returned as sent, which means the attacker chose them: they may contain
+// `../`, a full path, a drive (`C:`) or control characters. To use one as an actual file
+// name, go through `safe_name` (or `Part.safe_filename`). It returns the last piece after
+// any `/`, `\` or `:`, or `none` if that piece is empty, starts with a dot, ends in a dot
+// or a space, is the name of a Windows device, is longer than 255 bytes, or contains a
+// control character.
+//
+// Deviations from the RFCs, and choices where they leave room: a body with no
+// parts at all (`--b--`, what browsers send for an empty form) is accepted,
+// though RFC 2046 wants at least one part; a line that starts with the boundary
+// and continues is an error, not data (RFC 2046 says it must not occur); header
+// lines can't be folded and must be UTF-8; in a quoted string of a Content-Type
+// `\` escapes the next character (RFC 9110), but in a Content-Disposition only
+// a `"` or a `\`, since browsers send the `\` in a file name unescaped (so a
+// name ending in one is an error: its quote never closes); `%22` and the like
+// aren't decoded; `filename*` is ignored (RFC 7578 §4.2 says not to send it);
+// Content-Transfer-Encoding isn't undone (§4.7); `_charset_` (§4.6) is an
+// ordinary part, a part's `charset` isn't looked at (`text` is UTF-8 or an
+// error), and a `multipart/mixed` part is returned as is; a name can't be
+// empty; headers that run up to the boundary without the empty line make a part
+// with no data. The writer refuses data that contains the boundary anywhere,
+// not just after CR LF.
+//
+// Invariants while parsing:
+// - `p` is at the `--` of a boundary line, which is at the start of the body or right after a CR
+//   LF. `p` grows with every part.
+// - A line that starts with the boundary is a boundary line or an error, never data. A missing
+//   closing boundary is an error, so a truncated body is never accepted.
+// - No header byte of a part lies beyond `header_bytes` or beyond the end of the part. Parts,
+//   headers and parameters are counted before the next one is stored.
+// - The boundary contains no CR, so the search looks at each byte at most twice.
+// For the writer: `out` consists of complete parts only. The boundary occurs nowhere in the data
+// and no name or type contains a control byte, so `parse` finds the same parts again if its limits
+// allow them. `Part.data` shares the memory of the whole body.
+
+import alloc.list
+
+/// Limits on what the parser accepts.
+pub type Limits {
+    /// Most parts in a body.
+    pub parts: int = 1000
+    /// Largest part in bytes, counting its data only.
+    pub part_bytes: int = 16 * 1024 * 1024
+    /// Most bytes of headers in a part, including the empty line after them.
+    pub header_bytes: int = 8 * 1024
+    /// Most headers in a part.
+    pub headers: int = 32
+    /// Most parameters (`; name=value`) in one header.
+    pub parameters: int = 16
+    /// Largest body in bytes.
+    pub total_bytes: int = 64 * 1024 * 1024
+    /// Longest part name in bytes (`name="..."`, after unquoting).
+    pub name_bytes: int = 256
+}
+
+/// What went wrong. `at` is the byte offset in the body (or in the Content-Type value), from 0. The
+/// message never copies the input.
+pub type MultipartError: Error {
+    /// Violates the syntax of RFC 2046 or RFC 7578.
+    | Syntax(at: int, what: str)
+    /// Over a limit.
+    | TooBig(what: str)
+    /// The data isn't what was asked for: not UTF-8 in `Part.text`.
+    | BadData(what: str)
+    /// Something the writer can't write.
+    | Usage(what: str)
+
+    fc message(self): str {
+        match self {
+            Syntax(at, what) -> "multipart: {what} at byte {at}"
+            TooBig(what) -> "multipart: too big: {what}"
+            BadData(what) -> "multipart: {what}"
+            Usage(what) -> "multipart: cannot {what}"
+        }
+    }
+}
+
+fc syntax(at: int, what: str): MultipartError { MultipartError.Syntax(at: at, what: what) }
+
+/// One part of a body.
+pub type Part {
+    /// The `name` of the Content-Disposition, unquoted; never empty.
+    pub name: str
+    /// The `filename`, unquoted but otherwise as sent: see `safe_filename`. `none` if there was
+    /// none; it can also be `""`.
+    pub filename: str? = none
+    /// The part's Content-Type as sent, or `none`.
+    pub content_type: str? = none
+    /// All headers of the part in order: names in lower case, values without
+    /// surrounding spaces.
+    pub headers: [(str, str)] = []
+    /// The data as sent. RFC 7578 §4.7 says Content-Transfer-Encoding isn't used,
+    /// so none is undone.
+    pub data: bytes
+
+    /// The media type: the Content-Type, or `text/plain` when there is none
+    /// (RFC 7578 §4.4).
+    pub fc media_type(self): str {
+        fix c = self.content_type else { return "text/plain" }
+        c
+    }
+
+    /// The file name reduced to a safe base name: see `safe_name`.
+    pub fc safe_filename(self): str? {
+        fix f = self.filename else { return none }
+        safe_name(f)
+    }
+
+    /// The data as a string; an error if it isn't UTF-8.
+    pub fc text(self): str ! MultipartError {
+        fix s = self.data.to_str() else fail MultipartError.BadData(what: "the data of a part is not UTF-8")
+        s
+    }
+}
+
+/// Extracts the boundary from a Content-Type value such as
+/// `multipart/form-data; boundary=AaB03x` or `...; boundary="a b"`. The type must be
+/// `multipart/form-data` (in any case). Parameters are `name=token` or
+/// `name="quoted text"` (`\` escapes the next character), and a name may occur only
+/// once. The boundary is 1 to 70 characters from the set of RFC 2046 (letters,
+/// digits and `'()+_,-./:=? `) and doesn't end in a space. Of the limits, only
+/// `parameters` applies here.
+pub fc boundary(content_type: str, limits: Limits = Limits()): str ! MultipartError {
+    if content_type.len() > 8192 { fail MultipartError.TooBig(what: "a Content-Type of more than 8192 bytes") }
+    fix h = try read_params(content_type, 0, limits.parameters, true)
+    if h.kind != "multipart/form-data" { fail syntax(0, "a Content-Type that is not multipart/form-data") }
+    var found = false
+    var b = ""
+    loop (k, v) in h.params {
+        if k == "boundary" {
+            found = true
+            b = v
+        }
+    }
+    if !found { fail syntax(content_type.len(), "a Content-Type without a boundary") }
+    if !good_boundary(b) { fail syntax(0, "a boundary that is not 1 to 70 characters of the set of RFC 2046") }
+    b
+}
+
+/// Whether `b` is a valid boundary (RFC 2046 §5.1.1): 1 to 70 characters, each a letter, a digit or
+/// one of `'()+_,-./:=? `, and the last not a space.
+pub fc good_boundary(b: str): bool {
+    fix d = b.to_bytes()
+    fix n = d.len()
+    if n < 1 || n > 70 { return false }
+    loop i in 0..n {
+        if !is_bchar(d[i].to_int()) { return false }
+    }
+    d[n - 1].to_int() != 32
+}
+
+/// Parses a complete `body` into its parts, in order. Parts with the same name are all
+/// kept. The preamble (before the first boundary line) and the epilogue (after the
+/// closing one) are skipped.
+pub fc parse(body: bytes, boundary: str, limits: Limits = Limits()): [Part] ! MultipartError {
+    if !good_boundary(boundary) { fail MultipartError.Usage(what: "read with a boundary that is not 1 to 70 characters of the set of RFC 2046") }
+    fix n = body.len()
+    if n > limits.total_bytes { fail MultipartError.TooBig(what: "a body of {n} bytes, more than {limits.total_bytes}") }
+    fix d = boundary.to_bytes()
+    fix m = d.len()
+    // `p` is where the `--` of a boundary line starts.
+    var p = 0
+    if !dash_boundary(body, 0, d) {
+        fix q = next_delimiter(body, 0, d)
+        if q < 0 { fail syntax(n, "no boundary line: the body is cut off, or the boundary is not this one") }
+        p = q + 2
+    }
+    var parts: [Part] = []
+    loop {
+        var i = p + 2 + m
+        if i + 1 < n && body[i].to_int() == 45 && body[i + 1].to_int() == 45 {
+            // The closing boundary, optional spaces, then the end or CR LF.
+            i = skip_padding(body, i + 2)
+            if i == n { break }
+            if body[i].to_int() == 13 {
+                if i + 1 == n { fail syntax(n, "the body is cut off after the closing boundary") }
+                if body[i + 1].to_int() == 10 { break }
+            }
+            fail syntax(i, "something after the closing boundary on its line")
+        }
+        i = skip_padding(body, i)
+        if i == n || (i + 1 == n && (body[i].to_int() == 13 || body[i].to_int() == 45)) {
+            fail syntax(n, "the body is cut off in a boundary line")
+        }
+        if body[i].to_int() != 13 || body[i + 1].to_int() != 10 {
+            fail syntax(i, "a line that starts with the boundary and goes on")
+        }
+        fix start = i + 2
+        fix q = next_delimiter(body, start, d)
+        if q < 0 { fail syntax(n, "the body is cut off: no boundary after a part") }
+        if parts.len() >= limits.parts { fail MultipartError.TooBig(what: "more than {limits.parts} parts") }
+        fix part = try read_part(body, start, q, limits)
+        parts.push(own part)
+        p = q + 2
+    }
+    parts
+}
+
+/// Reduces `name` to a base name that is safe to join to a folder: the piece after the last `/`,
+/// `\` or `:`. Returns `none` if that piece
+///
+/// - is empty, or longer than 255 bytes;
+/// - starts with a dot (`..`, `.htaccess`: hidden, or read by a server as configuration);
+/// - ends in a dot or a space, which Windows drops (`shell.php.` becomes `shell.php`, getting
+///   past an extension check);
+/// - is a Windows device, with or without an extension, in any case: `CON`, `PRN`,
+///   `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM1` to `COM9`, `LPT1` to `LPT9` (also
+///   with `¹`, `²`, `³`);
+/// - contains a control character (U+0000 to U+001F, U+007F to U+009F) or one that reverses
+///   the text direction (U+202A to U+202E, U+2066 to U+2069), which can make `txt.exe`
+///   display as `exe.txt`.
+///
+/// A file with that name may already exist, so don't overwrite.
+pub fc safe_name(name: str): str? {
+    fix b = name.to_bytes()
+    fix n = b.len()
+    var start = 0
+    loop i in 0..n {
+        fix c = b[i].to_int()
+        if c == 47 || c == 92 || c == 58 { start = i + 1 }
+    }
+    if start == n || n - start > 255 { return none }
+    loop i in start..n {
+        fix c = b[i].to_int()
+        if c < 32 || c == 127 { return none }
+        if c == 0xC2 && i + 1 < n && b[i + 1].to_int() < 0xA0 { return none }
+        if c == 0xE2 && i + 2 < n {
+            fix d = b[i + 1].to_int()
+            fix e = b[i + 2].to_int()
+            if (d == 0x80 && e >= 0xAA && e <= 0xAE) || (d == 0x81 && e >= 0xA6 && e <= 0xA9) { return none }
+        }
+    }
+    if b[start].to_int() == 46 || b[n - 1].to_int() == 46 || b[n - 1].to_int() == 32 { return none }
+    fix s = name.slice(start, n)
+    if is_device(s) { return none }
+    fix r: str? = s
+    r
+}
+
+/// Whether Windows takes `s` for a device: compares what precedes the first dot,
+/// without trailing spaces.
+fc is_device(s: str): bool {
+    fix dot = s.find(".") else { s.len() }
+    var stem = s.slice(0, dot)
+    loop stem.ends_with(" ") { stem = stem.slice(0, stem.len() - 1) }
+    stem = stem.to_upper()
+    loop d in ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"] {
+        if stem == d { return true }
+    }
+    if !stem.starts_with("COM") && !stem.starts_with("LPT") { return false }
+    fix rest = stem.slice(3, stem.len())
+    loop d in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"] {
+        if rest == d { return true }
+    }
+    false
+}
+
+/// Builds a body: `field` and `file` append parts in order, `finish` returns the body
+/// with its closing boundary. The caller supplies the boundary; this module never
+/// makes one up. It should be long and random (for example 32 characters from a
+/// strong source). Data that contains the boundary anywhere is refused, and nothing
+/// of that part is written.
+pub type Writer {
+    bnd: str
+    out: [u8] = []
+
+    /// Adds a field: `name` and a string value, without a Content-Type (which means
+    /// `text/plain`, RFC 7578 §4.4).
+    pub fc field(mut self, name: str, value: str) ! MultipartError {
+        try check_name(name, "a name")
+        fix data = value.to_bytes()
+        if has(data, self.bnd.to_bytes()) { fail MultipartError.Usage(what: "write data that holds the boundary") }
+        list.append_str(mut self.out, "--{self.bnd}\r\nContent-Disposition: form-data; name=\"{quote(name)}\"\r\n\r\n")
+        add_bytes(mut self.out, data)
+        list.append_str(mut self.out, "\r\n")
+    }
+
+    /// Adds a file: `name`, its `filename` (may be `""`), its `content_type`
+    /// (`type/subtype` with parameters, as in a Content-Type header, no trailing
+    /// space) and its data.
+    pub fc file(mut self, name: str, filename: str, content_type: str, data: bytes) ! MultipartError {
+        try check_name(name, "a name")
+        if filename != "" { try check_name(filename, "a file name") }
+        fix h = read_params(content_type, 0, Limits().parameters, true) else fail MultipartError.Usage(what: "write a content type that is not type/subtype with parameters")
+        if !media_kind(h.kind) || content_type.ends_with(" ") || content_type.ends_with("\t") { fail MultipartError.Usage(what: "write a content type that is not type/subtype with parameters") }
+        if has(data, self.bnd.to_bytes()) { fail MultipartError.Usage(what: "write data that holds the boundary") }
+        list.append_str(mut self.out, "--{self.bnd}\r\nContent-Disposition: form-data; name=\"{quote(name)}\"; filename=\"{quote(filename)}\"\r\nContent-Type: {content_type}\r\n\r\n")
+        add_bytes(mut self.out, data)
+        list.append_str(mut self.out, "\r\n")
+    }
+
+    /// The body so far, with the closing boundary. More parts can still be added.
+    pub fc finish(self): bytes {
+        var l = self.out.clone()
+        list.append_str(mut l, "--{self.bnd}--\r\n")
+        list.bytes_of(own l)
+    }
+}
+
+/// A `Writer` with this boundary; fails unless `good_boundary` accepts it. The caller writes the
+/// Content-Type, `multipart/form-data; boundary=...`. A boundary with a space or any of `(),/:=?`
+/// has to be in double quotes there (RFC 2046 §5.1.1).
+pub fc writer(boundary: str): Writer ! MultipartError {
+    if !good_boundary(boundary) { fail MultipartError.Usage(what: "write with a boundary that is not 1 to 70 characters of the set of RFC 2046") }
+    Writer(bnd: boundary)
+}
+
+/// Copies `data` into `bytes`, for a body or file built in a list.
+pub fc bytes_of(data: Slice<u8>): bytes {
+    var l: [u8] = []
+    loop b in data { l.push(b) }
+    list.bytes_of(own l)
+}
+
+// ------------------------------------------------------------ inside
+
+/// A header value: its first word (`form-data`, `text/plain`) in lower case, and its parameters
+/// with lower-case names.
+type Header {
+    kind: str
+    params: [(str, str)]
+}
+
+fc is_alpha(c: int): bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+fc is_digit(c: int): bool { c >= 48 && c <= 57 }
+
+/// Token characters (RFC 9110 §5.6.2).
+fc is_tchar(c: int): bool {
+    is_alpha(c) || is_digit(c) || c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 || c == 42 || c == 43 || c == 45 || c == 46 || c == 94 || c == 95 || c == 96 || c == 124 || c == 126
+}
+
+/// Boundary characters (RFC 2046 §5.1.1): letters, digits, `'()+_,-./:=?` and space.
+fc is_bchar(c: int): bool {
+    is_alpha(c) || is_digit(c) || c == 39 || c == 40 || c == 41 || c == 43 || c == 95 || c == 44 || c == 45 || c == 46 || c == 47 || c == 58 || c == 61 || c == 63 || c == 32
+}
+
+fc is_control(c: int): bool { (c < 32 && c != 9) || c == 127 }
+
+/// Whether `body[at..]` starts with `--` and the boundary.
+fc dash_boundary(body: bytes, at: int, d: bytes): bool {
+    fix m = d.len()
+    if at + 2 + m > body.len() { return false }
+    if body[at].to_int() != 45 || body[at + 1].to_int() != 45 { return false }
+    loop k in 0..m {
+        if body[at + 2 + k] != d[k] { return false }
+    }
+    true
+}
+
+/// Where the next CR LF `--` boundary starts at or after `from`, or -1. A boundary contains
+/// no CR, so a comparison that fails stops at the next CR at the latest: the search is
+/// linear in the body.
+fc next_delimiter(body: bytes, from: int, d: bytes): int {
+    fix n = body.len()
+    fix m = d.len()
+    var i = from
+    loop i + 4 + m <= n {
+        if body[i].to_int() == 13 && body[i + 1].to_int() == 10 && dash_boundary(body, i + 2, d) { return i }
+        i += 1
+    }
+    -1
+}
+
+/// Skips the spaces and tabs from `i` (transport-padding).
+fc skip_padding(body: bytes, from: int): int {
+    var i = from
+    loop i < body.len() && (body[i].to_int() == 32 || body[i].to_int() == 9) { i += 1 }
+    i
+}
+
+/// Parses the part in `body[start..end]`: headers, an empty line, data.
+fc read_part(body: bytes, start: int, end: int, lim: Limits): Part ! MultipartError {
+    var headers: [(str, str)] = []
+    var offs: [int] = []
+    // No header byte is at or beyond `stop`.
+    fix most = lim.header_bytes.max(0)
+    fix stop = if end - start < most { end } else { start + most }
+    var i = start
+    var data_at = end
+    loop {
+        if i == end { break }
+        var j = i
+        loop j < stop && body[j].to_int() != 13 && body[j].to_int() != 10 { j += 1 }
+        if j == stop {
+            if stop == end { fail syntax(i, "a header line that the boundary cuts, or a part without the empty line after its headers") }
+            fail MultipartError.TooBig(what: "the headers of a part, more than {lim.header_bytes} bytes")
+        }
+        if body[j].to_int() == 10 { fail syntax(j, "a LF without a CR before it") }
+        if j + 1 == stop && stop != end { fail MultipartError.TooBig(what: "the headers of a part, more than {lim.header_bytes} bytes") }
+        if j + 1 == end || body[j + 1].to_int() != 10 { fail syntax(j, "a CR without a LF after it") }
+        if j == i {
+            data_at = j + 2
+            break
+        }
+        if headers.len() >= lim.headers { fail MultipartError.TooBig(what: "more than {lim.headers} headers in a part") }
+        try header_line(body, i, j, mut headers, mut offs)
+        i = j + 2
+    }
+    // The headers RFC 7578 uses.
+    var cd = -1
+    var ct = -1
+    loop k in 0..headers.len() {
+        fix (hn, _) = headers[k]
+        if hn == "content-disposition" {
+            if cd >= 0 { fail syntax(offs[k], "a part with two Content-Disposition headers") }
+            cd = k
+        } else if hn == "content-type" {
+            if ct >= 0 { fail syntax(offs[k], "a part with two Content-Type headers") }
+            ct = k
+        }
+    }
+    if cd < 0 { fail syntax(start, "a part without a Content-Disposition header") }
+    fix (_, cdv) = headers[cd]
+    fix h = try read_params(cdv, offs[cd], lim.parameters, false)
+    if h.kind != "form-data" { fail syntax(offs[cd], "a Content-Disposition that is not form-data") }
+    var name = ""
+    var has_name = false
+    var filename: str? = none
+    loop (k, v) in h.params {
+        if k == "name" {
+            name = v
+            has_name = true
+        } else if k == "filename" {
+            filename = v
+        }
+    }
+    if !has_name { fail syntax(offs[cd], "a part without a name") }
+    if name == "" { fail syntax(offs[cd], "a part with an empty name") }
+    if name.len() > lim.name_bytes { fail MultipartError.TooBig(what: "a name of {name.len()} bytes, more than {lim.name_bytes}") }
+    var content_type: str? = none
+    if ct >= 0 {
+        fix (_, ctv) = headers[ct]
+        fix t = try read_params(ctv, offs[ct], lim.parameters, true)
+        if !media_kind(t.kind) { fail syntax(offs[ct], "a Content-Type that is not type/subtype") }
+        content_type = ctv
+    }
+    fix size = end - data_at
+    if size > lim.part_bytes { fail MultipartError.TooBig(what: "a part of {size} bytes, more than {lim.part_bytes}") }
+    Part(name: name, filename: filename, content_type: content_type, headers: own headers, data: body.slice(data_at, end))
+}
+
+/// Parses the header line `body[i..j]`, without its CR LF: `Name: value`.
+fc header_line(body: bytes, i: int, j: int, mut headers: [(str, str)], mut offs: [int]) ! MultipartError {
+    fix first = body[i].to_int()
+    if first == 32 || first == 9 { fail syntax(i, "a folded header line (one that starts with a space)") }
+    var c = i
+    loop c < j && body[c].to_int() != 58 {
+        if !is_tchar(body[c].to_int()) { fail syntax(c, "a header name with a character that a name cannot have") }
+        c += 1
+    }
+    if c == j { fail syntax(i, "a header line without a colon") }
+    if c == i { fail syntax(i, "a header line without a name") }
+    var vs = c + 1
+    loop k in vs..j {
+        if is_control(body[k].to_int()) { fail syntax(k, "a control byte in a header") }
+    }
+    loop vs < j && (body[vs].to_int() == 32 || body[vs].to_int() == 9) { vs += 1 }
+    var ve = j
+    loop ve > vs && (body[ve - 1].to_int() == 32 || body[ve - 1].to_int() == 9) { ve -= 1 }
+    fix value = body.slice(vs, ve).to_str() else fail syntax(vs, "a header that is not UTF-8")
+    fix name = body.slice(i, c).to_str() else fail syntax(i, "a header name that is not ASCII")
+    headers.push((name.to_lower(), value))
+    offs.push(vs)
+}
+
+/// Whether `k` is `type/subtype`, two tokens.
+fc media_kind(k: str): bool {
+    fix b = k.to_bytes()
+    var slash = -1
+    loop i in 0..b.len() {
+        if b[i].to_int() == 47 {
+            if slash >= 0 { return false }
+            slash = i
+        }
+    }
+    slash > 0 && slash < b.len() - 1
+}
+
+/// Parses `word *(OWS ";" OWS [name "=" (token / quoted-string)])` (RFC 9110 §5.6.6: a
+/// parameter may be missing, as after a final `;`). `base` is the offset of `v`, for errors.
+/// Parameter names can't repeat, and there are at most `most` of them. With `quotes_all`, `\`
+/// escapes any character. Otherwise it only escapes `"` and `\`, and before anything else it
+/// stands for itself.
+fc read_params(v: str, base: int, most: int, quotes_all: bool): Header ! MultipartError {
+    fix b = v.to_bytes()
+    fix n = b.len()
+    var i = 0
+    loop i < n && (is_tchar(b[i].to_int()) || b[i].to_int() == 47) { i += 1 }
+    if i == 0 { fail syntax(base, "a header value that does not start with a word") }
+    fix kind = v.slice(0, i).to_lower()
+    var params: [(str, str)] = []
+    loop {
+        i = skip_ows(b, i)
+        if i == n { break }
+        if b[i].to_int() != 59 { fail syntax(base + i, "a character where ; or the end should be") }
+        i = skip_ows(b, i + 1)
+        if i == n || b[i].to_int() == 59 { continue }
+        if params.len() >= most { fail MultipartError.TooBig(what: "more than {most} parameters in a header") }
+        fix ns = i
+        loop i < n && is_tchar(b[i].to_int()) { i += 1 }
+        if i == ns { fail syntax(base + i, "a parameter without a name") }
+        fix pname = v.slice(ns, i).to_lower()
+        if i == n || b[i].to_int() != 61 { fail syntax(base + i, "a parameter without =") }
+        i += 1
+        var value = ""
+        if i < n && b[i].to_int() == 34 {
+            var sb: [str] = []
+            i += 1
+            var seg = i
+            var closed = false
+            loop i < n && !closed {
+                fix c = b[i].to_int()
+                if c == 34 {
+                    closed = true
+                } else if c == 92 {
+                    if i + 1 == n { fail syntax(base + i, "a \\ at the end of a quoted text") }
+                    if !quotes_all && b[i + 1].to_int() != 34 && b[i + 1].to_int() != 92 {
+                        i += 1
+                        continue
+                    }
+                    if is_control(b[i + 1].to_int()) { fail syntax(base + i + 1, "a control byte in a quoted text") }
+                    sb.push(v.slice(seg, i))
+                    seg = i + 1
+                    i += 2
+                } else if is_control(c) {
+                    fail syntax(base + i, "a control byte in a quoted text")
+                } else {
+                    i += 1
+                }
+            }
+            if !closed { fail syntax(base + n, "a quoted text without its closing quote") }
+            sb.push(v.slice(seg, i))
+            value = sb.join("")
+            i += 1
+        } else {
+            fix vs = i
+            loop i < n && is_tchar(b[i].to_int()) { i += 1 }
+            if i == vs { fail syntax(base + i, "a parameter without a value") }
+            value = v.slice(vs, i)
+        }
+        loop (k, _) in params {
+            if k == pname { fail syntax(base + ns, "a parameter that comes twice") }
+        }
+        params.push((pname, value))
+    }
+    Header(kind: kind, params: own params)
+}
+
+fc skip_ows(b: bytes, from: int): int {
+    var i = from
+    loop i < b.len() && (b[i].to_int() == 32 || b[i].to_int() == 9) { i += 1 }
+    i
+}
+
+/// Checks that the writer can put a name or file name in quotes: not empty, no
+/// control characters.
+fc check_name(s: str, what: str) ! MultipartError {
+    if s == "" { fail MultipartError.Usage(what: "write an empty name") }
+    fix b = s.to_bytes()
+    loop i in 0..b.len() {
+        fix c = b[i].to_int()
+        if c < 32 || c == 127 { fail MultipartError.Usage(what: "write {what} with a control character") }
+    }
+}
+
+/// `s` with a `\` before each `"` and `\`.
+fc quote(s: str): str {
+    fix b = s.to_bytes()
+    var sb: [str] = []
+    var seg = 0
+    loop i in 0..b.len() {
+        fix c = b[i].to_int()
+        if c == 34 || c == 92 {
+            sb.push(s.slice(seg, i))
+            sb.push("\\")
+            seg = i
+        }
+    }
+    sb.push(s.slice(seg, b.len()))
+    sb.join("")
+}
+
+/// Whether `h` contains `nd` anywhere (Knuth-Morris-Pratt, linear).
+fc has(h: bytes, nd: bytes): bool {
+    fix m = nd.len()
+    if m == 0 { return true }
+    var back: [int] = [0]
+    var k = 0
+    loop i in 1..m {
+        loop k > 0 && nd[i] != nd[k] { k = back[k - 1] }
+        if nd[i] == nd[k] { k += 1 }
+        back.push(k)
+    }
+    var q = 0
+    loop i in 0..h.len() {
+        loop q > 0 && h[i] != nd[q] { q = back[q - 1] }
+        if h[i] == nd[q] { q += 1 }
+        if q == m { return true }
+    }
+    false
+}
+
+fc add_bytes(mut out: [u8], b: bytes) {
+    loop i in 0..b.len() { out.push(b[i]) }
+}

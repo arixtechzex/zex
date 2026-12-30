@@ -1,0 +1,81 @@
+// Several servers start at the same moment where a dead server's file lies: one gets the
+// address and keeps it. One that starts while another ends keeps it too (§37.5).
+import std.fs
+import std.net
+import std.sync.{Atomic}
+import std.test
+import std.thread
+import std.time
+
+const ROUNDS: int = 600
+const SERVERS: int = 4
+
+/// Leaves a dead socket file behind.
+fc dead(d: str) ! {
+    fix _l = try net.listen("unix:{d}/new")
+    try fs.rename("{d}/new", "{d}/s")
+}
+
+/// All of them begin once the last one is there.
+fc together(here: Atomic<int>, all: int) {
+    here.add(1)
+    loop here.load() < all { }
+}
+
+fc start(at: str, here: Atomic<int>, tried: Atomic<int>, got: Atomic<int>, good: Atomic<int>) {
+    together(here, SERVERS)
+    fix l = net.listen(at) else { tried.add(1); return }
+    got.add(1)
+    tried.add(1)
+    // The winner holds the address until the others are done, and clients find it.
+    loop tried.load() < SERVERS { thread.sleep(50us) }
+    if got.load() > 1 { return }
+    fix _c = net.connect(at, timeout: 5s) else { return }
+    fix _s = l.accept() else { return }
+    good.add(1)
+}
+
+fc main() ! {
+    with d = test.temp_dir() {
+        fix at = "unix:{d}/s"
+        var one = 0
+        var found = 0
+        loop _ in 0..ROUNDS {
+            try dead(d)
+            fix here = Atomic(0)
+            fix tried = Atomic(0)
+            fix got = Atomic(0)
+            fix good = Atomic(0)
+            thread.scope(fc() {
+                loop _ in 0..SERVERS { thread.spawn(fc() { start(at, here, tried, got, good) }) }
+            })
+            if got.load() == 1 { one += 1 }
+            if good.load() == 1 { found += 1 }
+            fs.remove("{d}/s") else { }
+        }
+        print("one server of {SERVERS} got the address: {one} of {ROUNDS}, clients found it: {found}")
+
+        var kept = 0
+        loop _ in 0..ROUNDS {
+            fix here = Atomic(0)
+            fix over = Atomic(0)
+            thread.scope(fc() {
+                thread.spawn(fc() {
+                    fix _l = net.listen(at) else { print(err.message()); return }
+                    together(here, 2)
+                })
+                thread.spawn(fc() {
+                    together(here, 2)
+                    loop {
+                        fix _l = net.listen(at) else { continue }
+                        thread.sleep(200us)
+                        if fs.exists("{d}/s") { over.add(1) }
+                        break
+                    }
+                })
+            })
+            kept += over.load()
+        }
+        print("the next server kept the address: {kept} of {ROUNDS}")
+    }
+}

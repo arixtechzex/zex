@@ -1,0 +1,96 @@
+// §37.4 std.toml: `Limits.depth` has a hard cap, `toml.MOST_DEPTH`. Without
+// it, asking for depth 10000 overflowed the stack, a panic. The deepest
+// document allowed, at the cap and at the default, parses on the main thread
+// and on a thread with the stack of a task (1 MiB in debug, 256 KiB in
+// release), for each form of nesting. Also: `\u` takes four hexadecimal
+// digits and no sign.
+import std.toml
+
+extern "C" {
+    fc on_thread(depth: i32, kind: i32, capped: i32, size: i64): i32
+}
+
+/// The stack of a task, which does not grow.
+@if(build.mode == "debug")
+fc task_stack(): int { 1024 * 1024 }
+@if(build.mode == "release")
+fc task_stack(): int { 256 * 1024 }
+
+const FORMS: int = 6
+
+/// A document nested `d` times: arrays, inline tables, a table header, a
+/// dotted key, arrays and inline tables in turn (`d` pairs), and two arrays
+/// then an inline table (`d` times).
+fc doc(d: int, kind: int): str {
+    if kind == 0 { return "x = " + "[".repeat(d) + "]".repeat(d) }
+    if kind == 1 { return "x = " + "\{a = ".repeat(d) + "1" + "}".repeat(d) }
+    if kind == 2 { return "[" + "a.".repeat(d - 1) + "a]\nk = 1\n" }
+    if kind == 3 { return "a.".repeat(d - 1) + "a = 1\n" }
+    if kind == 4 { return "x = " + "[\{a = ".repeat(d) + "1" + "}]".repeat(d) }
+    "x = " + "[[\{a = ".repeat(d) + "1" + "}]]".repeat(d)
+}
+
+/// The largest `d` of a form whose levels (the document, each table and
+/// array, the value inside) are at most `levels`.
+fc deepest(levels: int, kind: int): int {
+    if kind == 0 || kind == 3 { return levels - 1 }
+    if kind == 4 { return (levels - 2) / 2 }
+    if kind == 5 { return (levels - 2) / 3 }
+    levels - 2
+}
+
+/// The fewest levels `Limits.depth` must allow for `doc`, for the
+/// examples in the documentation of `Limits.depth`.
+fc levels(doc: str): int {
+    loop n in 1..10 {
+        fix _ = toml.parse(doc, toml.Limits(depth: n)) else continue
+        return n
+    }
+    -1
+}
+
+fc parse(d: int, kind: int, most: int): str {
+    fix limits = if most > 0 { toml.Limits(depth: most) } else { toml.Limits() }
+    fix _ = toml.parse(doc(d, kind), limits) else return err.message()
+    "ok"
+}
+
+@export("zex_toml_probe")
+extern "C" fc probe(depth: i32, kind: i32, capped: i32): i32 {
+    fix r = parse(depth.to_int(), kind.to_int(), if capped == 1 { 1000000 } else { 0 })
+    if r == "ok" { return 1 }
+    if r.starts_with("toml: the document is too big") { return 2 }
+    0
+}
+
+fc main() {
+    fix dflt = toml.Limits().depth
+    loop doc in ["", "x = 1", "x = []", "x = [[1]]", "x = \{a = 1}", "a.b = 1", "[a.b]\nk = 1", "[[a]]\nk = [1]"] {
+        print("{levels(doc)} levels: {doc.replace("\n", " | ")}")
+    }
+    print("cap {toml.MOST_DEPTH}, default {dflt}")
+    print(parse(10000, 0, 10005))
+    print(parse(10000, 1, 10005))
+    loop kind in 0..FORMS {
+        fix c = deepest(toml.MOST_DEPTH, kind)
+        fix d = deepest(dflt, kind)
+        print("form {kind}: cap {parse(c, kind, 1000000)} | {parse(c + 1, kind, 1000000)}; default {parse(d, kind, 0)} | {parse(d + 1, kind, 0)}")
+    }
+    // On a task's stack, 1: parsed, 2: too big. A stack overflow would
+    // end the program here.
+    loop kind in 0..FORMS {
+        fix c = deepest(toml.MOST_DEPTH, kind)
+        fix d = deepest(dflt, kind)
+        var got: [i32] = []
+        loop (n, capped) in [(c, 1), (c + 1, 1), (100000, 1), (d, 0), (d + 1, 0)] {
+            // SAFETY: the helper makes a thread, waits for it and gives back what it gave
+            got.push(unsafe { on_thread(n.to_i32(), kind.to_i32(), capped.to_i32(), task_stack().to_i64()) })
+        }
+        print("stack of a task, form {kind}: {got}")
+    }
+    fix e = toml.parse("x = \"\\u+076\"") else {
+        print(err.message())
+        return
+    }
+    print(e)
+}

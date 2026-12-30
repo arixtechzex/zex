@@ -1,0 +1,190 @@
+// Remembers programs that were already built: if the sources, the flags, the target and both
+// compilers are the same, nothing is compiled again, not even to C. The messages about the program
+// are shown again. Port of zex_cli's `cache.rs`.
+
+import std.env
+import std.text.{StrBuilder}
+
+import app.build_c
+import app.exe.{Exe, built}
+import app.kept
+import app.kept.{Seen}
+import app.objects.{Header}
+import app.options.{Options}
+import app.sys
+import app.target
+import app.target.{Lib}
+import app.trust
+
+/// A program that is already built.
+pub type Built {
+    pub exe: Exe
+    /// `file_id` of the executable.
+    pub id: str
+    /// The warnings, as they were shown.
+    pub said: str
+    pub tests: [Test]
+}
+
+/// A test of a program, in numerical order.
+pub type Test: Copy {
+    pub file: str
+    pub module: str
+    pub name: str
+    pub loc: str
+}
+
+const FIRST: str = "zex front 5"
+
+/// Everything a build depends on besides its sources: `what` describes the request, and `files` are
+/// read for it. `none` without a C compiler.
+pub fc key(o: Options, what: str, files: [str]): str? {
+    fix cc = target.cc_for(o.target, o.release) else { return none }
+    fix zex = env.exe_path() else { return none }
+    fix id = kept.file_id(zex) else { return none }
+    fix here = env.cwd() else { return none }
+    var s = StrBuilder()
+    s.add("{zex}\n{id}\n{cc.shown()}\n{cc.which()}\n{cc.version}\n")
+    loop f in o.cflags { s.add("{kept.quoted(f)} ") }
+    s.add("\n{here}\n{kept.env_text()}{what}")
+    loop f in files {
+        fix b = sys.read(f) else { continue }
+        s.add("\n{kept.hash(b)} {f}")
+    }
+    kept.hash(s.to_str().to_bytes())
+}
+
+/// `split_once` at a space.
+fc cut(s: str): (str, str)? {
+    fix i = s.find(" ") else { return none }
+    (s.slice(0, i), s.slice(i + 1, s.len()))
+}
+
+/// The rest of the line after `head`, if it starts with that.
+fc after(l: str, head: str): str? {
+    if l.starts_with(head) { l.slice(head.len(), l.len()) } else { none }
+}
+
+/// The build with this key, if its sources are still the same.
+pub fc load(o: Options, key: str): Built? {
+    // Only accept a file that nobody but this user could have written.
+    fix b = build_c.read_own(o.front()) else { return none }
+    fix text = b.to_str() else { return none }
+    var id = ""
+    var tests: [Test] = []
+    var libs: [Lib] = []
+    var at = 0
+    var n = 0
+    loop l in text.split("\n") {
+        at += l.len() + 1
+        n += 1
+        if n == 1 {
+            if l != FIRST { return none }
+            continue
+        }
+        if n == 2 {
+            if l != key { return none }
+            continue
+        }
+        if n == 3 {
+            id = l
+            if (kept.file_id(o.made()) else { return none }) != id || !build_c.own_file(o.made()) {
+                return none
+            }
+            continue
+        }
+        if l == "said" {
+            // If there is no newline here, the file was truncated.
+            if at > text.len() || !same_libs(o, libs) { return none }
+            return Built(exe: built(o), id: id, said: text.slice(at, text.len()), tests: own tests)
+        }
+        fix file = after(l, "file ")
+        fix lib = after(l, "lib ")
+        fix header = after(l, "header ")
+        fix test_line = after(l, "test ")
+        if file != none {
+            fix (h, p) = cut(file) else { continue }
+            fix now = sys.read(p) else { return none }
+            if kept.hash(now) != h { return none }
+        } else if lib != none {
+            fix p = lib.split("\t").to_list()
+            if p.len() < 4 { return none }
+            libs.push(Lib(name: p[0], path: p[3], seen: Seen(hash: p[1], stat: p[2])))
+        } else if header != none {
+            fix (h, rest) = cut(header) else { continue }
+            // Not read again as long as its metadata is unchanged.
+            fix (stat, p) = cut(rest) else { return none }
+            if !kept.same_text(p, Seen(hash: h, stat: stat)) { return none }
+        } else if test_line != none {
+            fix p = test_line.split("\t").to_list()
+            if p.len() < 4 { return none }
+            tests.push(Test(file: p[0], module: p[1], loc: p[2], name: unescape(p[3])))
+        }
+    }
+    none
+}
+
+/// Whether `libs` are still the files that were linked.
+fc same_libs(o: Options, libs: [Lib]): bool {
+    if libs.is_empty() { return true }
+    fix cc = target.cc_for(o.target, o.release) else { return false }
+    target.same_libs(libs, cc, o.target)
+}
+
+/// Whether a path can be written on a line and read back unchanged.
+fc plain(p: str): bool { sys.shown(p) == p && !p.contains("\n") && !p.contains("\t") }
+
+/// Records what was built from `files` and the headers in `heard` (with their hashes). If this
+/// fails the next build just takes longer, so that is not an error.
+pub fc save(o: Options, key: str, files: [(str, bytes)], heard: [Header], b: Built) {
+    var s = StrBuilder()
+    s.add("{FIRST}\n{key}\n{b.id}\n")
+    loop (p, text) in files {
+        if !plain(p) { return }
+        s.add("file {kept.hash(text)} {p}\n")
+    }
+    loop l in o.libs {
+        if !plain(l.path) { return }
+        s.add("lib {l.name}\t{l.seen.hash}\t{l.seen.stat}\t{l.path}\n")
+    }
+    loop h in heard {
+        if !plain(h.path) { return }
+        s.add("header {h.seen.hash} {h.seen.stat} {h.path}\n")
+    }
+    loop t in b.tests {
+        if !plain(t.file) { return }
+        s.add("test {t.file}\t{t.module}\t{t.loc}\t{escape(t.name)}\n")
+    }
+    s.add("said\n{b.said}")
+    trust.put(o.front(), s.to_str().to_bytes()) else {}
+}
+
+fc escape(s: str): str { s.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t") }
+
+fc unescape(s: str): str {
+    var out = StrBuilder()
+    var after_mark = false
+    loop c in s.chars() {
+        if after_mark {
+            out.add_char(match c {
+                'n' -> '\n'
+                't' -> '\t'
+                _ -> c
+            })
+            after_mark = false
+        } else if c == '\\' {
+            after_mark = true
+        } else {
+            out.add_char(c)
+        }
+    }
+    if after_mark { out.add_char('\\') }
+    out.to_str()
+}
+
+test "names come back" {
+    loop s in ["", "a b", "a\tb\nc", "\\n", "\\\\\n"] {
+        assert_eq(unescape(escape(s)), s)
+        assert(!escape(s).contains("\n") && !escape(s).contains("\t"))
+    }
+}

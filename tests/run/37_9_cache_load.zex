@@ -1,0 +1,140 @@
+// std.cache: concurrent loads of one key joined into one, and loads that no longer count.
+import std.cache
+import std.cache.{Cache, Limits, Ticket}
+
+/// Asks as a caller willing to load; returns the ticket if it gets one.
+fc begin(what: str, mut c: Cache<str>, key: str, now: Duration): Ticket? {
+    match own c.begin(key, now) {
+        Hit(v) -> print("{what}: '{v}'")
+        Absent -> print("{what}: there is none")
+        Wait(most) -> print("{what}: wait, at most {most}")
+        Load(ticket) -> {
+            print("{what}: load")
+            fix t: Ticket? = own ticket
+            return t
+        }
+    }
+    none
+}
+
+fc must(what: str, mut c: Cache<str>, key: str, now: Duration): Ticket {
+    begin(what, mut c, key, now) else panic("no ticket")
+}
+
+/// How often a client that asks each second gets the value, and how often it must wait.
+fc away(to_its_end: bool): str {
+    var c = cache.cache<str>()
+    var got = 0
+    var waits = 0
+    loop s in 0..600 {
+        if s % 30 == 0 {
+            match own c.begin("home", 1s * s) {
+                Load(ticket) -> { if to_its_end { c.finish(own ticket, "v", 1s * s + 400ms, ttl: 20s) } }
+                _ -> {}
+            }
+        }
+        match own c.begin("home", 1s * s + 500ms) {
+            Hit(_) -> { got += 1 }
+            Load(ticket) -> {
+                c.finish(own ticket, "v", 1s * s + 900ms, ttl: 20s)
+                got += 1
+            }
+            Wait(_) -> { waits += 1 }
+            Absent -> {}
+        }
+    }
+    "got it {got} times, waited {waits} times"
+}
+
+fc main() {
+    var c = cache.cache<str>()
+    print("three ask at once:")
+    fix a = must("  first", mut c, "k", 0s)
+    begin("  second", mut c, "k", 1s)
+    begin("  third", mut c, "k", 2s)
+    print("  values {c.len()}")
+    print("  finished: {c.finish(own a, "v", 3s, ttl: 1m)}")
+    begin("  second again", mut c, "k", 3s)
+
+    print("it fails:")
+    fix b = must("  first", mut c, "bad", 3s)
+    begin("  second", mut c, "bad", 3s)
+    c.give_up(own b)
+    fix b2 = must("  second again", mut c, "bad", 3s)
+    print("  there is none: {c.finish_absent(own b2, 3s, ttl: 1m)}")
+    begin("  third", mut c, "bad", 3s)
+
+    print("removed while it was loaded: what was read may be old")
+    fix d = must("  first", mut c, "x", 4s)
+    print("  something was known: {c.remove("x")}")
+    fix d2 = must("  after the change", mut c, "x", 5s)
+    print("  the first is done, kept: {c.finish(own d, "old", 6s, ttl: 1m)}")
+    begin("  third still waits", mut c, "x", 6s)
+    print("  the second is done, kept: {c.finish(own d2, "new", 7s, ttl: 1m)}")
+    begin("  then", mut c, "x", 7s)
+
+    print("set while it was loaded:")
+    fix e = must("  first", mut c, "y", 7s)
+    c.set("y", "set", 7s, ttl: 1m)
+    print("  kept: {c.finish(own e, "old", 8s, ttl: 1m)}")
+    begin("  then", mut c, "y", 8s)
+
+    print("cleared while it was loaded:")
+    fix f = must("  first", mut c, "z", 8s)
+    c.clear()
+    print("  kept: {c.finish_absent(own f, 8s, ttl: 1m)}")
+
+    print("a load that never ends:")
+    fix g = must("  first", mut c, "slow", 10s)
+    begin("  just before 30s", mut c, "slow", 40s - 1ns)
+    fix g2 = must("  after 30s", mut c, "slow", 40s)
+    print("  the first comes after all, kept: {c.finish(own g, "late", 41s, ttl: 1m)}")
+    print("  the second, kept: {c.finish(own g2, "v", 41s, ttl: 1m)}")
+    fix h = must("  another", mut c, "late", 50s)
+    print("  late, but nobody else began, kept: {c.finish(own h, "v", 90s, ttl: 1m)}")
+
+    print("more loads than are kept track of (2):")
+    c = cache.cache<str>(limits: Limits(loads: 2, key_bytes: 3))
+    fix p = must("  a", mut c, "a", 0s)
+    fix q = must("  b", mut c, "b", 1s)
+    fix r = must("  c", mut c, "c", 1s)
+    fix r2 = must("  c again, not joined", mut c, "c", 1s)
+    begin("  a again, joined", mut c, "a", 1s)
+    print("  c kept: {c.finish(own r, "v", 2s, ttl: 1m)} {c.finish(own r2, "v", 2s, ttl: 1m)}")
+    print("  a kept: {c.finish(own p, "v", 2s, ttl: 1m)}")
+    fix s = must("  c has a place now", mut c, "c", 2s)
+    begin("  and is joined", mut c, "c", 2s)
+    c.give_up(own q)
+    c.give_up(own s)
+    fix u = must("  a key that is too long", mut c, "long", 2s)
+    fix u2 = must("  is not joined", mut c, "long", 2s)
+    print("  nor kept: {c.finish(own u, "v", 2s, ttl: 1m)} {c.finish_absent(own u2, 2s, ttl: 1m)}")
+    print("  a place whose load is lost is used again:")
+    fix v = must("  d", mut c, "d", 3s)
+    fix w = must("  e", mut c, "e", 4s)
+    fix x = must("  f, at 33s", mut c, "f", 33s)
+    begin("  joined", mut c, "f", 33s)
+    print("  d kept: {c.finish(own v, "v", 33s, ttl: 1m)}, e: {c.finish(own w, "v", 33s, ttl: 1m)}, f: {c.finish(own x, "v", 33s, ttl: 1m)}")
+
+    print("without time to load nobody waits:")
+    c = cache.cache<str>(limits: Limits(load_timeout: 0s))
+    begin("  first", mut c, "a", 0s)
+    begin("  second", mut c, "a", 0s)
+
+    print("whether a load of 31s is kept does not hang on other keys:")
+    loop others in [0, 1, 3, 1000] {
+        c = cache.cache<str>()
+        fix slow = must("  slow", mut c, "slow", 0s)
+        loop i in 0..others { c.set("other{i}", "v", 30s, ttl: 1h) }
+        fix swept = c.sweep(30s, most: 2000)
+        print("  {others} others set, {swept} swept, kept: {c.finish(own slow, "v", 31s, ttl: 1m)}")
+    }
+    c = cache.cache<str>()
+    fix asked = must("  asked for at 30s", mut c, "slow", 0s)
+    c.get("slow", 30s)
+    print("  kept: {c.finish(own asked, "v", 31s, ttl: 1m)}")
+
+    print("an attacker asks for a key each 30s and goes away; somebody else asks each second, 600 times:")
+    print("  the load is broken off with its client: {away(false)}")
+    print("  the load runs to its end: {away(true)}")
+}

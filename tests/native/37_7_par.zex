@@ -1,0 +1,218 @@
+// `std.par` (spec §37.7): the same results as sequentially, in order, even when a part
+// panics, is cancelled, or compares inconsistently.
+import std.mem
+import std.par
+import std.sync.{Atomic}
+import std.time
+
+type Tok: Drop, Clone, Ord {
+    n: int
+    alive: shared Atomic<int>
+
+    fc drop(mut self) { self.alive.sub(1) }
+    fc clone(self): Tok { tok(self.n, self.alive) }
+    fc eq(self, other: Tok): bool { self.n == other.n }
+    fc compare(self, other: Tok): int { self.n - other.n }
+}
+
+fc tok(n: int, alive: shared Atomic<int>): Tok {
+    alive.add(1)
+    Tok(n: n, alive: alive)
+}
+
+fc mixed(n: int): [int] {
+    var xs: [int] = []
+    loop i in 0..n { xs.push((i * 7919 + i / 3) % 10007) }
+    xs
+}
+
+fc twice(x: int): int { x * 2 }
+
+fc maps() {
+    var bad = 0
+    loop n in [0, 1, 2, 3, 255, 256, 257, 1000, 12345] {
+        fix xs = mixed(n)
+        fix ys = par.map(xs, fc(x) { "{x}" })
+        if ys.len() != n { bad += 1 }
+        loop i in 0..n { if ys[i] != "{xs[i]}" { bad += 1 } }
+        fix zs = par.map(xs, twice)
+        loop i in 0..n { if zs[i] != xs[i] * 2 { bad += 1 } }
+    }
+    // What it borrows: a text, a list, a `shared` value.
+    fix (head, more) = ("n", [10, 20, 30])
+    fix seen = shared Atomic(0)
+    fix named = par.map(more, fc(x) { seen.add(1); "{head}{x + more.len()}" })
+    print("maps: bad {bad}, {named}, {seen.load()}")
+}
+
+fc changes() {
+    var bad = 0
+    loop (n, size) in [(0, 4), (1, 4), (10, 3), (1000, 1), (1000, 7), (5000, 4096), (100000, 100)] {
+        var xs = mixed(n)
+        fix was = xs.clone()
+        fix parts = shared Atomic(0)
+        par.each(mut xs.chunks_mut(size), fc(mut c) {
+            parts.add(1)
+            if c.len() > size || c.is_empty() { panic("a wrong part") }
+            loop x in mut c { x = x * 3 + 1 }
+        })
+        loop i in 0..n { if xs[i] != was[i] * 3 + 1 { bad += 1 } }
+        if parts.load() != (n + size - 1) / size { bad += 1 }
+    }
+    var names = ["a", "b", "c", "d", "e"]
+    par.each(mut names.chunks_mut(2), fc(mut c) { loop s in mut c { s = "{s}{s}" } })
+    print("changes: bad {bad}, {names}")
+}
+
+fc sums() {
+    var (f, n) = (0.0, 0)
+    loop i in 0..1000 { n += i * i }
+    fix g = par.sum(0..100000, fc(i) { 1.0 / (i + 1).to_f64() })
+    f = par.sum(0..100000, fc(i) { 1.0 / (i + 1).to_f64() })
+    print("sums: {par.sum(0..1000, fc(i) { i * i }) == n} {g == f} {(g - 12.09014612986) < 0.0000001}")
+    print("{par.sum(5..5, fc(i) { i })} {par.sum(7..3, fc(i) { i })} {par.sum(1..=3, fc(i) { i })}")
+}
+
+fc together() {
+    fix xs = mixed(10000)
+    fix most = par.reduce(xs, 0, fc(own a, x) { a.max(x) }, fc(own a, own b) { a.max(b) })
+    // The order stays: the text is the same as sequentially.
+    fix words = par.map(mixed(500), fc(x) { "{x} " })
+    fix text = par.reduce(words, "", fc(own a, w) { "{a}{w}" }, fc(own a, own b) { "{a}{b}" })
+    fix none_there: [int] = []
+    fix nothing = par.reduce(none_there, 7, fc(own a, x) { a + x }, fc(own a, own b) { a + b })
+    print("together: {most} {text == words.join("")} {nothing}")
+}
+
+fc sorts() {
+    var bad = 0
+    loop n in [0, 1, 5, 4096, 8192, 8193, 20000, 100000, 262144] {
+        var a = mixed(n)
+        var b = a.clone()
+        par.sort(mut a)
+        b.sort()
+        if a != b { bad += 1 }
+        // Equal ones stay in their order.
+        var pairs: [(int, int)] = []
+        loop i in 0..n { pairs.push((i * 31 % 17, i)) }
+        par.sort_by(mut pairs, fc(x, y) { x.0 - y.0 })
+        loop i in 1..n { if pairs[i - 1].0 * n + pairs[i - 1].1 >= pairs[i].0 * n + pairs[i].1 { bad += 1 } }
+    }
+    var words = par.map(mixed(50000), fc(x) { "w{x}" })
+    var same = words.clone()
+    par.sort(mut words)
+    same.sort()
+    print("sorts: bad {bad}, {words == same}")
+}
+
+// Each value is dropped once, whatever goes wrong.
+fc ends_once() {
+    fix alive = shared Atomic(0)
+    {
+        // Each number once: a second panic at the same time would be reported on stderr.
+        var xs: [int] = []
+        loop i in 0..30000 { xs.push(29999 - i) }
+        fix made = par.map(xs, fc(x) { tok(x, alive) })
+        print("alive {alive.load()}")
+
+        fix wrong = spawn {
+            fix ys = par.map(xs, fc(x) { if x == 5000 { panic("no 5000") }; tok(x, alive) })
+            ys.len()
+        }
+        wrong.wait() else { print(err.message()); 0 }
+        fix more = spawn {
+            par.reduce(made, tok(0, alive), fc(own a, t) { if t.n == 77 { panic("no 77") }; tok(a.n + t.n, alive) }, fc(own a, own _b) { a }).n
+        }
+        more.wait() else { print(err.message()); 0 }
+        print("alive {alive.load()}")
+    }
+    print("alive {alive.load()}")
+
+    {
+        // A comparator that panics, and one that makes no sense.
+        var ts = par.map(mixed(40000), fc(x) { tok(x, alive) })
+        loop limit in [10, 100000, 300000] {
+            fix asked = shared Atomic(0)
+            fix mine = ts.clone()
+            fix t = spawn {
+                var own_one = own mine
+                par.sort_by(mut own_one, fc(a, b) {
+                    if asked.add(1) == limit { panic("enough") }
+                    a.n - b.n
+                })
+                own_one.len()
+            }
+            print(t.wait() else { if err.message() == "the task panicked: enough" { -1 } else { -2 } })
+        }
+        fix before = par.reduce(ts, 0, fc(own a, t) { a + t.n }, fc(own a, own b) { a + b })
+        fix dice = shared Atomic(1)
+        par.sort_by(mut ts, fc(_a, _b) { dice.add(7919) % 3 - 1 })
+        fix after = par.reduce(ts, 0, fc(own a, t) { a + t.n }, fc(own a, own b) { a + b })
+        print("{ts.len()} {before == after} {alive.load()}")
+        par.sort(mut ts)
+        print("{par.sum(1..ts.len(), fc(i) { if ts[i - 1].n > ts[i].n { 1 } else { 0 } })} wrong")
+    }
+    print("alive {alive.load()}")
+}
+
+// One part cancels the task that waits for all of them.
+fc cancelled() ! {
+    fix done = shared Atomic(0)
+    fix t = spawn {
+        par.sum(0..1000000, fc(i) { if i % 4000 == 0 { time.sleep(1ms) }; done.add(1) * 0 })
+    }
+    time.sleep(3ms)
+    t.cancel()
+    t.wait() else { print(err.message()); 0 }
+    fix at = done.load()
+    time.sleep(5ms)
+    print("stopped {done.load() == at} {at < 1000000}")
+    print(time.timeout(5ms, fc(): int! { par.sum(0..1000000, fc(i) { if i % 4000 == 0 { time.sleep(1ms) }; 1 }) }) else { print(err.message()); 0 })
+}
+
+// Nested calls, and several callers at the same time.
+fc inside() ! {
+    fix rows = par.map(mixed(40), fc(x) { par.sum(0..x, fc(i) { i }) })
+    fix xs = mixed(40)
+    print("inside {par.sum(0..40, fc(i) { if rows[i] == xs[i] * (xs[i] - 1) / 2 { 1 } else { 0 } })}")
+    fix total = group {
+        fix a = spawn { par.sum(0..10000, fc(i) { i }) }
+        fix b = spawn { par.map(xs, fc(x) { x }).len() }
+        (try a.wait()) + (try b.wait())
+    }
+    print(total)
+}
+
+// In an allocator of the caller: what the parts made goes with the rest.
+fc in_memory_of_its_own() {
+    var a = mem.Arena(mem.heap())
+    fix n = with allocator(a) {
+        var words = par.map(mixed(3000), fc(x) { "word {x}" })
+        par.sort(mut words)
+        par.each(mut words.chunks_mut(10), fc(mut c) { loop s in mut c { s = "{s}!" } })
+        words[0].len() + words.len()
+    }
+    print(n)
+}
+
+/// Ranges at the ends of `int`, and empty ones.
+fc far() {
+    fix (top, low) = (9_223_372_036_854_775_807, -9_223_372_036_854_775_807 - 1)
+    fix ones = [par.sum(top - 10..=top, fc(_i) { 1 }), par.sum(top - 10..top, fc(_i) { 1 }),
+        par.sum(low..=low + 999, fc(_i) { 1 }), par.sum(5..low, fc(_i) { 1 }), par.sum(top..=low, fc(_i) { 1 }),
+        par.sum(top..=top, fc(_i) { 1 }), par.sum(3..=3, fc(_i) { 1 }), par.sum(3..3, fc(_i) { 1 })]
+    print("far: {ones} {par.sum(top - 1..=top, fc(i) { i - top })}")
+}
+
+fc main() ! {
+    far()
+    maps()
+    changes()
+    sums()
+    together()
+    sorts()
+    ends_once()
+    try cancelled()
+    try inside()
+    in_memory_of_its_own()
+}

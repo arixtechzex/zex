@@ -1,0 +1,194 @@
+// Stacks are packed by rounds over all tasks of a worker, between their turns: with one seed
+// in three only so when shuffling, otherwise a round begins once a second. Meanwhile tasks
+// of every kind run, end and begin: some wait to read, with and without a limit, some have
+// an open group whose task uses their variables, and some rest in a sleep, a channel or a
+// lock, where nothing may be packed.
+import std.fs
+import std.io.{Failure}
+import std.net
+import std.proc
+import std.rt
+import std.sync.{Atomic, Mutex}
+import std.time
+
+/// Tasks of each kind; those with a connection use two files each.
+const EACH: int = 12
+const KINDS: int = 5
+const TASKS: int = EACH * KINDS
+const ROUNDS: int = 24
+
+type Seen {
+    wrong: Atomic<int>
+    /// The tasks without a connection go on until it is set.
+    over: Atomic<int>
+}
+
+fc sum(xs: Slice<int>): int { var t = 0; loop x in xs { t += x }; t }
+
+fc one_byte(mut c: net.Conn, seen: shared Seen): int! {
+    var b: [u8; 24] = [6; 24]
+    try c.read_exact(mut b[11..12])
+    var others = 0
+    loop k in 0..24 { if k != 11 { others += b[k].to_int() } }
+    if others != 23 * 6 { seen.wrong.add(1) }
+    b[11].to_int()
+}
+
+/// Same, however often it times out first.
+fc in_time(mut c: net.Conn, i: int, r: int, seen: shared Seen): int! {
+    var b: [u8; 24] = [8; 24]
+    loop k in 0..100000 {
+        c.set_read_timeout(1us * (60 + (i * 7 + r * 11 + k * 13) % 200))
+        fix n = c.read(mut b[5..6]) else {
+            fix f = err as Failure
+            if f == none || !f.timed_out() { fail err }
+            -1
+        }
+        if b[4] + b[6] != 16 { seen.wrong.add(1) }
+        if n == 1 { return b[5].to_int() }
+        if n == 0 { fail error("the end came early") }
+    }
+    fail error("no message came")
+}
+
+fc in_group(mut c: net.Conn, i: int, r: int, seen: shared Seen): int! {
+    var xs: [int; 16] = [i; 16]
+    var got = 0
+    group {
+        fix t = spawn {
+            loop k in 0..6 {
+                if k % 3 == r % 3 { time.sleep(40us) } else { rt.yield_now() }
+                loop q in 0..xs.len() { xs[q] += 1 }
+            }
+        }
+        got = try one_byte(mut c, seen)
+        try t.wait()
+    }
+    if sum(xs[..]) != 16 * (i + 6) { seen.wrong.add(1) }
+    got
+}
+
+/// Reads one message and gives the connection back.
+fc hand(own conn: net.Conn, i: int, seen: shared Seen): (net.Conn, int)! {
+    var c = own conn
+    var room: [int; 20] = [i; 20]
+    room[i % 20] += 3
+    fix n = try one_byte(mut c, seen)
+    if sum(room[..]) != 20 * i + 3 { seen.wrong.add(1) }
+    (own c, n)
+}
+
+fc large(mut c: net.Conn, i: int, seen: shared Seen): int! {
+    var room: [int; 9000] = [i; 9000]
+    fix n = try one_byte(mut c, seen)
+    room[n] += 1
+    if sum(room[..]) != 9000 * i + 1 { seen.wrong.add(1) }
+    n
+}
+
+fc one(own conn: net.Conn, i: int, seen: shared Seen): int! {
+    var c = own conn
+    var table: [int; 48] = [i; 48]
+    fix word = "task {i}"
+    var all = 0
+    loop r in 0..ROUNDS {
+        var n = 0
+        match i % KINDS {
+            0 -> { n = try one_byte(mut c, seen) }
+            // Each read has a limit, which often expires just about when the message comes.
+            1 -> { n = try in_time(mut c, i, r, seen) }
+            2 -> { n = try in_group(mut c, i, r, seen) }
+            // Another task reads the message, and ends.
+            3 -> {
+                fix (back, got) = try (spawn hand(own c, i, seen)).wait()
+                c = own back
+                n = got
+            }
+            // Uses more stack than a round packs.
+            _ -> { n = try large(mut c, i, seen) }
+        }
+        table[r] += n
+        all += n
+        fix b: [u8; 1] = [(n + 1).to_u8()]
+        try c.write_all(b[..])
+        if sum(table[..]) != 48 * i + all || word != "task {i}" { seen.wrong.add(1) }
+    }
+    all
+}
+
+/// This and the next two rest where others, or the runtime, use what is on their stacks.
+fc sleeps(i: int, seen: shared Seen) {
+    var k = 0
+    loop seen.over.load() == 0 {
+        var xs: [int; 8] = [i + k; 8]
+        time.sleep(1us * (30 + (i * 17 + k * 29) % 300))
+        if sum(xs[..]) != 8 * (i + k) { seen.wrong.add(1) }
+        k += 1
+    }
+}
+
+fc asks(to: Sender<int>, from: Receiver<int>, i: int, seen: shared Seen) ! {
+    var k = 0
+    loop seen.over.load() == 0 {
+        try to.send(i * 1000 + k)
+        if (from.recv() else -1) != i * 1000 + k + 7 { seen.wrong.add(1) }
+        k = (k + 1) % 1000
+    }
+    to.close()
+}
+
+fc answers(to: Sender<int>, from: Receiver<int>) ! {
+    loop v in from { time.sleep(50us); try to.send(v + 7) }
+}
+
+fc locks(m: shared Mutex<int>, seen: shared Seen) {
+    loop seen.over.load() == 0 {
+        with v = m.lock() { fix was = v; time.sleep(20us); v = was + 1 }
+        rt.yield_now()
+    }
+}
+
+fc main() ! {
+    // The runtime starts with the first task; 28_pack_early has a connection from before.
+    try (spawn { }).wait()
+    fix l = try net.listen("unix:{fs.temp_dir()}/zex-pack-{proc.id()}.sock")
+    fix seen = shared Seen(wrong: Atomic(0), over: Atomic(0))
+    var others: [Task<void>] = []
+    fix m = shared Mutex(0)
+    loop i in 0..4 {
+        others.push(spawn { sleeps(i, seen) })
+        fix (there, back) = (Channel<int>(capacity: 0), Channel<int>(capacity: 0))
+        others.push(spawn asks(there.sender(), back.receiver(), i, seen))
+        others.push(spawn answers(back.sender(), there.receiver()))
+        others.push(spawn { locks(m, seen) })
+    }
+    var fars: [net.Conn] = []
+    var ts: [Task<int>] = []
+    loop i in 0..TASKS {
+        fix c = try net.connect(l.addr(), timeout: 5s)
+        fars.push(try l.accept())
+        ts.push(spawn one(own c, i, seen))
+    }
+    loop r in 0..ROUNDS {
+        // In a different order each time and a few at a time, so that the others rest long.
+        loop k in 0..TASKS {
+            fix i = (k * 7 + r * 13) % TASKS
+            if k % 8 == r % 8 { time.sleep(1us * (20 + (k * 31 + r * 17) % 200)) }
+            fix b: [u8; 1] = [((i + r) % 200).to_u8()]
+            try fars[i].write_all(b[..])
+        }
+        loop i in 0..TASKS {
+            var b: [u8; 1] = [0]
+            try fars[i].read_exact(mut b[..])
+            if b[0].to_int() != (i + r) % 200 + 1 { print("task {i} sends {b[0]} in round {r}") }
+        }
+    }
+    seen.over.store(1)
+    var (good, i) = (0, 0)
+    loop t in own ts {
+        if try t.wait() == ROUNDS * i + ROUNDS * (ROUNDS - 1) / 2 { good += 1 }
+        i += 1
+    }
+    loop t in own others { try t.wait() }
+    print("good {good} of {TASKS}, wrong {seen.wrong.load()}")
+}

@@ -1,0 +1,105 @@
+// A 4,096-byte buffer filled by messages of growing and shrinking sizes, some all zeros or
+// with zeros in them. The reader's stack is packed before each message, and also when only
+// part of one has arrived: whatever the message doesn't write must stay as it was.
+// The expected contents are kept in a list, which is not on the stack.
+import std.env
+import std.fs
+import std.net
+import std.proc
+import std.sync.{Atomic}
+import std.time
+
+const READERS: int = 12
+const STEPS: int = 40
+
+/// Length of message `i`.
+fc size_of(i: int): int {
+    fix sizes: [int; 20] = [1, 7, 8, 9, 63, 64, 65, 72, 200, 511, 1024, 3000, 4095, 4096,
+        2049, 640, 100, 71, 16, 3]
+    sizes[i % 20]
+}
+
+/// Where in the buffer it goes: at the start, at the end or in between.
+fc place_of(i: int): int {
+    fix room = 4096 - size_of(i)
+    match i % 4 { 0 | 1 -> 0; 2 -> room; _ -> (i * 331) % (room + 1) }
+}
+
+/// Byte `k` of message `i`: nonzero, all zero, zero in every other stretch of 80 bytes, or
+/// a single nonzero byte.
+fc byte_of(i: int, k: int): u8 {
+    fix v = (1 + (i * 31 + k * 7) % 255).to_u8()
+    match (i + i / 20) % 5 {
+        0 | 1 -> v
+        2 -> 0
+        3 -> if (k / 80) % 2 == 0 { v } else { 0 }
+        _ -> if k == size_of(i) / 2 { v } else { 0 }
+    }
+}
+
+fc message(i: int): [u8] {
+    var m: [u8] = []
+    loop k in 0..size_of(i) { m.push(byte_of(i, k)) }
+    m
+}
+
+/// The first place where they differ, or -1.
+fc differ(have: Slice<u8>, want: Slice<u8>): int {
+    loop k in 0..have.len() { if have.get(k) != want.get(k) { return k } }
+    -1
+}
+
+/// Reads `steps` messages starting at `first`. Returns how many left the buffer as expected.
+fc reader(own conn: net.Conn, first: int, steps: int, there: shared Atomic<int>): int! {
+    var c = own conn
+    var b: [u8; 4096] = [0; 4096]
+    var model: [u8] = []
+    loop _ in 0..4096 { model.push(0) }
+    var good = 0
+    loop i in first..first + steps {
+        fix (at, n) = (place_of(i), size_of(i))
+        there.add(1)
+        try c.read_exact(mut b[at..at + n])
+        loop k in 0..n { model[at + k] = byte_of(i, k) }
+        fix k = differ(b[..], model[..])
+        if k < 0 { good += 1 } else { print("message {i} of {n} bytes to {at}: {b[k]} at {k}, not {model[k]}") }
+    }
+    good
+}
+
+fc main() ! {
+    // When shuffling, every stack is packed at once. Otherwise it takes up to two seconds, so
+    // there are few messages, but of all sizes, since each reader begins with a different one.
+    fix shuffled = (env.get("ZEX_RT_CHAOS") else { "0" }) != "0"
+    fix (steps, pause) = if shuffled { (STEPS, 300us) } else { (2, 2500ms) }
+    fix l = try net.listen("unix:{fs.temp_dir()}/zex-pack-{proc.id()}.sock")
+    fix there = shared Atomic(0)
+    var fars: [net.Conn] = []
+    var ts: [Task<int>] = []
+    loop r in 0..READERS {
+        fix c = try net.connect(l.addr(), timeout: 5s)
+        fars.push(try l.accept())
+        ts.push(spawn reader(own c, r * 7, steps, there))
+    }
+    loop s in 0..steps {
+        loop { if there.load() == READERS * (s + 1) { break }; time.sleep(50us) }
+        time.sleep(pause)
+        // Half of it now, the rest when the reader waits again.
+        var r = 0
+        loop f in mut fars {
+            fix m = message(r * 7 + s)
+            try f.write_all(m[0..m.len() / 2])
+            r += 1
+        }
+        time.sleep(pause)
+        r = 0
+        loop f in mut fars {
+            fix m = message(r * 7 + s)
+            try f.write_all(m[m.len() / 2..])
+            r += 1
+        }
+    }
+    var good = 0
+    loop t in own ts { if try t.wait() == steps { good += 1 } }
+    print("good {good}")
+}

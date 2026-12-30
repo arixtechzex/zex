@@ -1,0 +1,326 @@
+// Range requests (RFC 9110 §14), without I/O. `select` reads `Range` and `If-Range`
+// of a GET and decides which parts of the content to send; `content_range`,
+// `part_head` and `parts_end` write what goes around them, and `parse_content_range`
+// is for the client side.
+//
+// Range is untrusted, and the known attack is one small request for many
+// overlapping ranges that costs the server many times the content. So ranges that
+// overlap or touch are merged (§15.3.7.2 allows it) and sorted in ascending
+// order, although §15.3.7.2 would prefer the order of the request; a client
+// locates each part by its Content-Range. What is sent is therefore never more
+// than the content plus one head per part. A header with more than
+// `Limits.ranges` ranges, with invalid syntax or with a unit other than bytes is
+// ignored: the answer is the whole content with 200, as if there were no Range
+// (§14.2). The same goes for any Range on empty content. No Content-Range can
+// describe 0 bytes, and this way a client that puts `bytes=0-` on every request
+// gets an empty file and not an error.
+//
+// Invariants of the `Parts` that `select` returns: there is at least one, each lies inside the
+// content, and they ascend with at least one byte between neighbours. So no byte is sent twice, and
+// never more than the content, whatever the header says.
+// A Range that isn't entirely valid, or whose If-Range doesn't hold, counts as absent.
+// `parse_content_range` reads the output of `content_range` back as the same span and size.
+
+import std.http
+import std.http.conditional
+import std.http.date
+
+/// Limits for one call.
+pub type Limits {
+    /// Most ranges in a request, counted before merging; with more, Range is ignored.
+    pub ranges: int = 16
+    /// Longest header in bytes; a longer one is ignored.
+    pub bytes: int = 1024
+}
+
+/// Errors of the writers and of `parse_content_range`.
+pub type RangeError: Error {
+    /// An invalid Content-Range.
+    | Syntax(what: str)
+    /// Something the writers refuse to write.
+    | Usage(what: str)
+
+    fc message(self): str {
+        match self {
+            Syntax(what) -> "range: {what}"
+            Usage(what) -> "range: cannot {what}"
+        }
+    }
+}
+
+/// Bytes `first` to `last`, both included, counted from 0.
+pub type Span: Copy {
+    pub first: int
+    pub last: int
+
+    pub fc len(self): int { self.last - self.first + 1 }
+}
+
+/// What to send.
+pub type Chosen {
+    /// The whole content, with 200 (or whatever the status would be).
+    | Whole
+    /// These parts, ascending and disjoint, with 206. For a single part, put Content-Range in the
+    /// head. For several, send `multipart/byteranges` (`part_head`) and no Content-Range in the
+    /// head. The head carries the ETag, Date, Cache-Control, Content-Location, Expires and Vary
+    /// that a 200 would have had (§15.3.7).
+    | Parts(spans: [Span])
+    /// 416 with `Content-Range: bytes */size` (`unsatisfied`): the ranges are valid, but none lies
+    /// inside the content, which is not empty.
+    | Unsatisfiable
+}
+
+/// Which part of a content of `size` bytes a request wants. `current` is the value passed to
+/// `conditional.check`. That check comes first, and `select` is for requests that would be answered
+/// with 200 if they had no Range.
+///
+/// Only GET has ranges. With If-Range (§13.1.5) the ranges apply only if it is the
+/// current entity tag by the strong comparison, or exactly the date in
+/// `current.modified`, and that date is more than one second before `now` (a second
+/// change within the same second would go unnoticed). Anything else in If-Range means
+/// the whole content.
+pub fc select(method: str, headers: http.Headers, current: conditional.Current, size: int, now: int, limits: Limits = Limits()): Chosen {
+    if method != "GET" || size <= 0 { return Chosen.Whole }
+    fix all = headers.get_all("range")
+    if all.len() != 1 { return Chosen.Whole }
+    if headers.count("if-range") > 0 && !same(headers.get_all("if-range"), current, now) { return Chosen.Whole }
+    fix wanted = read(all[0], size, limits) else return Chosen.Whole
+    if wanted.is_empty() { return Chosen.Unsatisfiable }
+    Chosen.Parts(spans: joined(wanted))
+}
+
+/// The Content-Range value for one part: `bytes 0-499/1234`. Refuses the same things as
+/// `parse_content_range`: a part that is empty or not inside the content, and a size of
+/// more than 18 digits.
+pub fc content_range(span: Span, size: int): str ! RangeError {
+    if size > BIG || span.first < 0 || span.last < span.first || span.last >= size { fail RangeError.Usage(what: "write the part {span.first}-{span.last} of {size} bytes") }
+    "bytes {span.first}-{span.last}/{size}"
+}
+
+/// The Content-Range value for a 416: `bytes */1234`.
+pub fc unsatisfied(size: int): str ! RangeError {
+    if size < 0 || size > BIG { fail RangeError.Usage(what: "write a size of {size} bytes") }
+    "bytes */{size}"
+}
+
+/// The head of one part of a `multipart/byteranges` body. The bytes of the part
+/// follow it, and `parts_end` follows the last part. The Content-Type of the whole
+/// is `multipart/byteranges; boundary=<boundary>`. The caller supplies a random
+/// boundary of 16 to 70 letters and digits, so that nobody can craft content that
+/// contains it. Refuses a content type with a control character, and any part that
+/// `content_range` refuses.
+pub fc part_head(span: Span, size: int, content_type: str, boundary: str): str ! RangeError {
+    try good_boundary(boundary)
+    fix b = content_type.to_bytes()
+    loop i in 0..b.len() {
+        fix c = b[i].to_int()
+        if c < 32 || c == 127 { fail RangeError.Usage(what: "write a content type with a control character") }
+    }
+    fix kind = if content_type == "" { "" } else { "Content-Type: {content_type}\r\n" }
+    fix place = try content_range(span, size)
+    "\r\n--{boundary}\r\n{kind}Content-Range: {place}\r\n\r\n"
+}
+
+/// The end of a `multipart/byteranges` body.
+pub fc parts_end(boundary: str): str ! RangeError {
+    try good_boundary(boundary)
+    "\r\n--{boundary}--\r\n"
+}
+
+/// The Content-Length of a `multipart/byteranges` body made of these parts.
+pub fc parts_length(spans: [Span], size: int, content_type: str, boundary: str): int ! RangeError {
+    fix end = try parts_end(boundary)
+    var total = end.len()
+    loop s in spans {
+        fix head = try part_head(s, size, content_type, boundary)
+        total += head.len() + s.len()
+        if total > BIG { fail RangeError.Usage(what: "write parts of more than {BIG} bytes") }
+    }
+    total
+}
+
+/// A parsed Content-Range.
+pub type ContentRange {
+    /// The part that was sent; `none` for `bytes */1234`.
+    pub span: Span? = none
+    /// The size of the whole content; `none` for `*`.
+    pub size: int? = none
+}
+
+/// Parses a Content-Range value in bytes (§14.4). A client must check it before joining
+/// the part to what it already has. An end before the start or not below the size is an
+/// error, and so is `*/*`.
+pub fc parse_content_range(s: str): ContentRange ! RangeError {
+    fix b = s.to_bytes()
+    fix n = b.len()
+    if n > 80 || !unit(b, 32) { fail RangeError.Syntax(what: "a Content-Range that is not in bytes") }
+    var slash = 6
+    loop slash < n && byte_at(b, slash) != 47 { slash += 1 }
+    if slash == n { fail RangeError.Syntax(what: "a Content-Range without a size") }
+    var size: int? = none
+    if !(slash + 2 == n && byte_at(b, slash + 1) == 42) {
+        fix v = exact(b, slash + 1, n) else fail RangeError.Syntax(what: "a Content-Range whose size is not a number")
+        size = v
+    }
+    fix whole = size
+    if slash == 7 && byte_at(b, 6) == 42 {
+        if whole == none { fail RangeError.Syntax(what: "a Content-Range that says nothing") }
+        return ContentRange(size: whole)
+    }
+    var dash = 6
+    loop dash < slash && byte_at(b, dash) != 45 { dash += 1 }
+    if dash == slash { fail RangeError.Syntax(what: "a Content-Range without a range") }
+    fix first = exact(b, 6, dash) else fail RangeError.Syntax(what: "a Content-Range whose start is not a number")
+    fix last = exact(b, dash + 1, slash) else fail RangeError.Syntax(what: "a Content-Range whose end is not a number")
+    if last < first { fail RangeError.Syntax(what: "a Content-Range that ends before it starts") }
+    if whole != none && last >= whole { fail RangeError.Syntax(what: "a Content-Range that ends after the size") }
+    ContentRange(span: Span(first: first, last: last), size: whole)
+}
+
+// ------------------------------------------------------------ inside
+
+/// The largest size written or read back: 18 digits, so that no sum
+/// can overflow.
+const BIG: int = 999_999_999_999_999_999
+
+/// The largest `int`.
+const MOST: int = 9_223_372_036_854_775_807
+
+fc byte_at(b: bytes, i: int): int {
+    fix x = b.get(i) else return -1
+    x.to_int()
+}
+
+fc is_digit(c: int): bool { c >= 48 && c <= 57 }
+
+/// Whether `b` starts with `bytes`, in any case, followed by `next`.
+fc unit(b: bytes, next: int): bool {
+    fix l = "bytes".to_bytes()
+    loop i in 0..5 {
+        fix c = byte_at(b, i)
+        if c != l[i].to_int() && c + 32 != l[i].to_int() { return false }
+    }
+    byte_at(b, 5) == next
+}
+
+/// The number `b[from..to]`, digits only. Anything above `MOST` becomes `MOST`, which is past the
+/// end of any content.
+fc number(b: bytes, from: int, to: int): int? {
+    if from >= to { return none }
+    var v = 0
+    var i = from
+    loop i < to {
+        fix c = byte_at(b, i)
+        if !is_digit(c) { return none }
+        fix d = c - 48
+        v = if v > (MOST - d) / 10 { MOST } else { v * 10 + d }
+        i += 1
+    }
+    v
+}
+
+/// Whether the number `b[i..j]` is less than `b[k..l]`. Both are digits
+/// only, of any length.
+fc less(b: bytes, i: int, j: int, k: int, l: int): bool {
+    var x = i
+    var y = k
+    loop x < j && byte_at(b, x) == 48 { x += 1 }
+    loop y < l && byte_at(b, y) == 48 { y += 1 }
+    if j - x != l - y { return j - x < l - y }
+    loop x < j {
+        if byte_at(b, x) != byte_at(b, y) { return byte_at(b, x) < byte_at(b, y) }
+        x += 1
+        y += 1
+    }
+    false
+}
+
+/// Like `number`, but `none` for more than 18 digits.
+fc exact(b: bytes, from: int, to: int): int? {
+    if to - from > 18 { return none }
+    number(b, from, to)
+}
+
+/// Whether If-Range identifies the current version.
+fc same(values: [str], current: conditional.Current, now: int): bool {
+    if values.len() != 1 || !current.exists { return false }
+    fix t = date.parse(values[0], now)
+    fix changed = current.modified
+    if t != none { return changed != none && changed == t && changed < now.saturating_sub(1) }
+    fix tag = conditional.parse_etag(values[0]) else return false
+    fix have = current.etag
+    have != none && tag.same_strong(have)
+}
+
+/// The ranges of a Range header that lie inside a content of `size`
+/// bytes, in header order; empty if there are none. `none` means the
+/// header is to be ignored.
+fc read(s: str, size: int, lim: Limits): [Span]? {
+    if s.len() > lim.bytes { return none }
+    fix b = s.to_bytes()
+    fix n = b.len()
+    if !unit(b, 61) { return none }
+    var out: [Span] = []
+    // All elements, empty ones included (§5.6.1), and how many of them are ranges.
+    var count = 0
+    var ranges = 0
+    var i = 6
+    loop i <= n {
+        var j = i
+        loop j < n && byte_at(b, j) != 44 { j += 1 }
+        var from = i
+        var to = j
+        loop from < to && (byte_at(b, from) == 32 || byte_at(b, from) == 9) { from += 1 }
+        loop to > from && (byte_at(b, to - 1) == 32 || byte_at(b, to - 1) == 9) { to -= 1 }
+        i = j + 1
+        count += 1
+        if count > lim.ranges { return none }
+        if from == to { continue }
+        ranges += 1
+        var dash = from
+        loop dash < to && byte_at(b, dash) != 45 { dash += 1 }
+        if dash == from {
+            // The last bytes: `-500`.
+            fix tail = try number(b, dash + 1, to)
+            if tail > 0 { out.push(Span(first: (size - tail).max(0), last: size - 1)) }
+            continue
+        }
+        if dash == to { return none }
+        fix first = try number(b, from, dash)
+        var last = size - 1
+        if dash + 1 < to {
+            fix l = try number(b, dash + 1, to)
+            if less(b, dash + 1, to, from, dash) { return none }
+            last = l.min(size - 1)
+        }
+        if first < size { out.push(Span(first: first, last: last)) }
+    }
+    if ranges == 0 { return none }
+    out
+}
+
+/// Sorts the spans and merges those that overlap or touch.
+fc joined(spans: [Span]): [Span] {
+    var all = spans.clone()
+    all.sort_by(fc(a: Span, b: Span): int { if a.first != b.first { a.first - b.first } else { a.last - b.last } })
+    var out: [Span] = []
+    loop s in all {
+        fix k = out.len() - 1
+        if k >= 0 && s.first <= out[k].last + 1 {
+            if s.last > out[k].last { out[k] = Span(first: out[k].first, last: s.last) }
+        } else {
+            out.push(s)
+        }
+    }
+    out
+}
+
+/// Checks that a boundary is letters and digits, and long enough to be random.
+fc good_boundary(s: str) ! RangeError {
+    fix b = s.to_bytes()
+    if b.len() < 16 || b.len() > 70 { fail RangeError.Usage(what: "use a boundary that is not 16 to 70 characters") }
+    loop i in 0..b.len() {
+        fix c = b[i].to_int()
+        if !is_digit(c) && !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) { fail RangeError.Usage(what: "use a boundary that is not letters and digits") }
+    }
+}

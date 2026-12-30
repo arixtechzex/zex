@@ -1,0 +1,351 @@
+// A circuit breaker: stops calling a service that fails, and uses a few calls to find
+// out whether it has recovered. No clock, no lock and no tasks: `now` is a parameter
+// (see `std.steady`).
+//
+// - Closed: every call goes through. The breaker opens when at least `min_calls` calls ended
+//   within `Rules.window` and `failure_percent` in 100 of them failed.
+// - Open: no call goes through, for `open_for`.
+// - Half open: at most `trials` calls go through at a time. Once `trials` of them have
+//   succeeded it closes with an empty window; the first failure opens it again. A trial
+//   whose result isn't reported within `trial_timeout` counts as failed at that moment,
+//   no matter when somebody next asks. Otherwise a cancelled task would keep the breaker
+//   half open forever.
+//
+// A result only counts in the state in which its call began. A call that
+// started before the breaker opened and fails long afterwards says nothing
+// about the service now.
+//
+// Every permit must be returned with the result of its call, timeouts and lost connections
+// included. While the breaker is closed nothing else reveals hanging calls: one whose end is never
+// reported counts neither as a success nor as a failure.
+//
+// What to report is whether the SERVICE is healthy, not whether the request got what it wanted.
+// While closed, `failure_percent` of what is reported decides, and a single failed trial reopens
+// the breaker, so clients must not be able to influence either:
+//
+// - No response within the time the program allows is a failure, and so are 500, 502, 503 and
+//   504: `report` with `ok: false`. So is 429 if the program as a whole asked too often; if it was
+//   the one client, the next item applies.
+// - A response that is only about the request, such as 404, 413 or 422, is returned with
+//   `cancel`, which counts nothing. Reported as failures, bad requests would open the breaker for
+//   everybody. Reported as `ok`, enough of them hide that the service is failing everybody else,
+//   and it never opens.
+// - Successful calls hide failing ones in the same way. Anything that can fail independently
+//   gets its own breaker.
+// - No request carries a trial: see `Permit.is_trial`.
+// - Where a client can cause what looks like a service failure, also limit how
+//   often each client may ask (`std.ratelimit`), to well below what is reported for
+//   all the others together. The breaker opens as soon as client-caused failures make
+//   up `failure_percent` of the reports. With little traffic or a low
+//   `failure_percent`, one client within its limit is enough, and with any limit many
+//   clients together can be.
+// - A call returned with `cancel` isn't reported: it counts neither for `failure_percent` nor
+//   for `min_calls`. If most responses are like 404, choose the per-client limit and `min_calls`
+//   based on what remains.
+//
+// Invariants, after every call:
+// - `turn` increases with every change of state. So a permit with the breaker's current `turn`
+//   was issued in this very stay, and anything reported with another one isn't counted.
+// - Half open: trials in progress plus successful trials never exceed `Rules.trials`. `trials` is
+//   sorted by `until`, so checking the first is enough.
+// - `pass` runs first in every call. After it, an open breaker has time left and no trial has
+//   timed out. So the answer doesn't depend on how often somebody asked before.
+// - When closed, it only opens on a reported result, never because successful calls leave the
+//   window. When half open, it also opens when a trial times out.
+
+import std.steady
+import std.steady.{Steady}
+
+/// When to stop calling, and when to start again.
+pub type Rules {
+    /// How far back calls count. The window advances in steps of a tenth.
+    pub window: Duration = 10s
+    /// With fewer calls than this in the window, it stays closed.
+    pub min_calls: int = 20
+    /// Opens at this many failures per 100 calls, from 1 to 100.
+    pub failure_percent: int = 50
+    /// How long to let no call through.
+    pub open_for: Duration = 30s
+    /// Number of trial calls when half open, from 1 to 1000.
+    pub trials: int = 3
+    /// A trial without a result after this long has failed.
+    pub trial_timeout: Duration = 30s
+}
+
+/// A rule that makes no sense.
+pub type BreakerError: Error {
+    | BadRule(name: str, what: str)
+
+    fc message(self): str {
+        match self {
+            BadRule(name, what) -> "breaker: {name} is {what}"
+        }
+    }
+}
+
+pub type State {
+    | Closed
+    | Open
+    | HalfOpen
+
+    pub fc name(self): str {
+        match self {
+            Closed -> "closed"
+            Open -> "open"
+            HalfOpen -> "half open"
+        }
+    }
+}
+
+/// Permission to make one call. Return it with `report`, or with `cancel` if there is nothing to
+/// say about the service. Only use it with the breaker that issued it: another one can't tell that
+/// it is foreign and counts the result as its own.
+pub type Permit {
+    /// The stay in a state it belongs to.
+    turn: int
+    /// The trial's number; 0 if it isn't one.
+    trial: int
+
+    /// Whether the call is a trial for a half-open breaker. Never let a request carry one: a
+    /// failing request would open the breaker again, and one that is never reported holds its slot
+    /// until `Rules.trial_timeout` and then counts as failed. Instead, the program makes a call of
+    /// its own, with nothing from a client in it, in its own task, without holding the lock, and
+    /// with a time limit below `Rules.trial_timeout`. The request itself is refused, like all
+    /// others in the meantime:
+    ///
+    ///     // Not compiled in this version, which has no tasks.
+    ///     fc leave(b: shared Mutex<Breaker>, start: Instant): Permit? {
+    ///         match own b.lock().ask(start.elapsed()) {
+    ///             Refused(_) -> none
+    ///             Go(permit) -> {
+    ///                 if !permit.is_trial() { return permit }
+    ///                 fix _ = spawn probe(b, own permit, start)
+    ///                 none
+    ///             }
+    ///         }
+    ///     }
+    ///
+    ///     fc probe(b: shared Mutex<Breaker>, own permit: Permit, start: Instant) {
+    ///         fix ok = time.timeout(5s, fc() { ask_service() }) else false
+    ///         b.lock().report(own permit, ok, start.elapsed())
+    ///     }
+    ///
+    /// There are at most `Rules.trials` such tasks at a time, provided each ends within
+    /// `Rules.open_for`. If the call were made in the request's task, it would be lost when the
+    /// client goes away: a client that asked 20 times a second and left each time got 6000 of 6000
+    /// requests from others refused in ten minutes. Done this way it was 302, 300 of them during
+    /// the first `open_for`.
+    pub fc is_trial(self): bool { self.trial != 0 }
+}
+
+/// Result of `ask`.
+pub type Answer {
+    /// Make the call.
+    | Go(permit: Permit)
+    /// Don't make it; ask again after this long. `0s` if that depends on
+    /// trials in progress.
+    | Refused(retry_after: Duration)
+}
+
+/// Number of parts in the window.
+const PARTS: int = 10
+
+type Trial: Copy {
+    id: int
+    /// When it counts as failed if no result arrives.
+    until: int
+}
+
+pub type Breaker {
+    rules: Rules
+    clock: Steady
+    now_in: State = State.Closed
+    /// Increases with every change of state.
+    turn: int = 0
+    /// The last PARTS parts of the window: which part of time, how many calls, how many failures.
+    /// Part `n` of time is stored at `n % PARTS`.
+    part: [int]
+    calls: [int]
+    failed: [int]
+    /// Length of a part in nanoseconds.
+    step: int
+    /// While open: until when.
+    until: int = 0
+    /// While half open: the trials in progress, oldest first, the number of successful ones, and
+    /// the last number issued.
+    trials: [Trial] = []
+    good: int = 0
+    last_trial: int = 0
+
+    /// Whether a call may be made now. A permit with `is_trial` acts for everyone waiting for the
+    /// service and isn't meant for the request that asked; see there.
+    pub fc ask(mut self, now: Duration): Answer {
+        fix t = self.clock.read(now)
+        self.pass(t)
+        match self.now_in {
+            Closed -> Answer.Go(permit: Permit(turn: self.turn, trial: 0))
+            Open -> Answer.Refused(retry_after: 1ns * (self.until - t))
+            HalfOpen -> {
+                // Successes count too: no more trials than needed.
+                if self.trials.len() + self.good >= self.rules.trials { return Answer.Refused(retry_after: 0s) }
+                self.last_trial += 1
+                self.trials.push(Trial(id: self.last_trial, until: t.saturating_add(self.rules.trial_timeout.to_ns())))
+                Answer.Go(permit: Permit(turn: self.turn, trial: self.last_trial))
+            }
+        }
+    }
+
+    /// Reports how a call ended. `ok` says whether the SERVICE is healthy: `true` if it
+    /// did its job, `false` for "500", "502", "503" and "504", for "429" when the
+    /// program asked too often, and for no response within the time the program allows.
+    /// A response that is only about the request, such as "404", "413" or "422",
+    /// belongs in `cancel`.
+    ///
+    /// Clients must not be able to turn it into a failure. If a client may choose how long to wait,
+    /// that ends its wait but not the call, which runs on to the program's own limit and is
+    /// reported by how it ended then.
+    pub fc report(mut self, own permit: Permit, ok: bool, now: Duration) {
+        fix t = self.clock.read(now)
+        self.pass(t)
+        if permit.turn != self.turn { return }
+        if permit.trial == 0 {
+            self.count(t, ok)
+            return
+        }
+        if !self.end_trial(permit.trial) { return }
+        if !ok {
+            self.open(t)
+            return
+        }
+        self.good += 1
+        if self.good >= self.rules.trials { self.enter(State.Closed) }
+    }
+
+    /// Returns a permit without saying anything about the service: for a call that wasn't made, or
+    /// whose response is only about the request ("404", "422"). It counts neither as a success nor
+    /// as a failure. Don't use it for a call that got no response in time, or nothing would show
+    /// that the service hangs.
+    ///
+    /// For a trial, only use it if the call wasn't made. A cancelled trial makes room for the next
+    /// one, so requests that carry trials and cancel them can hold the breaker half open for as
+    /// long as they like and lock everybody else out.
+    pub fc cancel(mut self, own permit: Permit, now: Duration) {
+        fix t = self.clock.read(now)
+        self.pass(t)
+        if permit.turn == self.turn && permit.trial != 0 { self.end_trial(permit.trial) }
+    }
+
+    /// The state at `now`.
+    pub fc state(mut self, now: Duration): State {
+        fix t = self.clock.read(now)
+        self.pass(t)
+        self.now_in
+    }
+
+    /// The number of finished calls in the window and how many of them failed; `(0, 0)`
+    /// unless it is closed.
+    pub fc counts(mut self, now: Duration): (int, int) {
+        fix t = self.clock.read(now)
+        self.pass(t)
+        self.sums(t)
+    }
+
+    // ------------------------------------------------------------ inside
+
+    /// Applies the state changes that are due to time alone.
+    fc pass(mut self, t: int) {
+        match self.now_in {
+            Closed -> {}
+            Open -> { if t >= self.until { self.enter(State.HalfOpen) } }
+            HalfOpen -> {
+                // All trials have the same timeout, so the oldest expires first.
+                if self.trials.is_empty() || self.trials[0].until > t { return }
+                // It failed back then, not now, and `open_for` may have passed since.
+                self.open(self.trials[0].until)
+                if t >= self.until { self.enter(State.HalfOpen) }
+            }
+        }
+    }
+
+    fc enter(mut self, s: State) {
+        self.now_in = s
+        self.turn += 1
+        self.trials.clear()
+        self.good = 0
+        loop i in 0..PARTS {
+            self.part[i] = -1
+            self.calls[i] = 0
+            self.failed[i] = 0
+        }
+    }
+
+    fc open(mut self, t: int) {
+        self.enter(State.Open)
+        self.until = t.saturating_add(self.rules.open_for.to_ns())
+    }
+
+    fc end_trial(mut self, id: int): bool {
+        loop i in 0..self.trials.len() {
+            if self.trials[i].id == id {
+                self.trials.remove(i)
+                return true
+            }
+        }
+        false
+    }
+
+    fc sums(self, t: int): (int, int) {
+        fix n = t / self.step
+        var calls = 0
+        var failed = 0
+        loop i in 0..PARTS {
+            if self.part[i] >= 0 && self.part[i] > n - PARTS {
+                calls += self.calls[i]
+                failed += self.failed[i]
+            }
+        }
+        (calls, failed)
+    }
+
+    fc count(mut self, t: int, ok: bool) {
+        fix n = t / self.step
+        fix i = n % PARTS
+        if self.part[i] != n {
+            self.part[i] = n
+            self.calls[i] = 0
+            self.failed[i] = 0
+        }
+        self.calls[i] += 1
+        if !ok { self.failed[i] += 1 }
+        fix (calls, failed) = self.sums(t)
+        if calls >= self.rules.min_calls && failed * 100 >= calls * self.rules.failure_percent { self.open(t) }
+    }
+}
+
+fc need(name: str, ok: bool, what: str) ! BreakerError {
+    if !ok { fail BreakerError.BadRule(name: name, what: what) }
+}
+
+fc row(v: int): [int] {
+    var out: [int] = []
+    loop _ in 0..PARTS { out.push(v) }
+    out
+}
+
+/// A closed breaker.
+pub fc breaker(rules: Rules = Rules()): Breaker ! BreakerError {
+    try need("window", rules.window.to_ns() >= PARTS, "below 10ns")
+    try need("min_calls", rules.min_calls >= 1, "below 1")
+    try need("failure_percent", rules.failure_percent in 1..=100, "not from 1 to 100")
+    try need("open_for", rules.open_for.to_ns() > 0, "not above 0s")
+    try need("trials", rules.trials in 1..=1000, "not from 1 to 1000")
+    try need("trial_timeout", rules.trial_timeout.to_ns() > 0, "not above 0s")
+    Breaker(
+        rules: rules.clone(),
+        clock: steady.steady(),
+        part: row(-1),
+        calls: row(0),
+        failed: row(0),
+        step: (rules.window.to_ns() - 1) / PARTS + 1,
+    )
+}

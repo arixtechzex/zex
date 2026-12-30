@@ -1,0 +1,99 @@
+// Operating system threads (spec §32.2).
+
+import core.ptr
+import std.rt.job
+import std.rt.task.{Group, refused}
+
+extern "C" {
+    fc zx_thread_start(f: *u8, group: *u8): *u8
+    fc zx_thread_cpus(): int
+    fc zx_thread_id(): int
+    fc zx_thread_sleep(ns: int)
+}
+
+/// A running thread that will produce a `T` or an error.
+pub type Thread<T> {
+    job: job.Job<T!>
+
+    /// Waits until the thread is done and returns its result. If it panicked, the
+    /// error is `rt.TaskError.Panicked`.
+    pub fc join(own self): T! {
+        fix e = self.job.failure()
+        if e != none { fail e }
+        // SAFETY: it ended without a panic, and nobody has `self` after this
+        unsafe { self.job.take() }
+    }
+
+    pub fc is_done(self): bool { self.job.is_done() }
+    pub fc id(self): int { self.job.id() }
+}
+
+/// Starts a thread that runs `f`.
+@lang("thread.spawn") @at_caller
+pub fc spawn<T>(own f: fc(): T): Thread<T> {
+    start(job.new_as(own f, own fc(own r: T): T! { r }, none), ptr.null<u8>())
+}
+
+// The compiler replaces `spawn` with one of the following where it applies.
+
+/// `spawn` for a closure that can fail.
+@lang("thread.spawn_fallible") @at_caller
+pub fc spawn_fallible<T, E: Error>(own f: fc(): T ! E): Thread<T> {
+    start(job.new_as(own f, own fc(own r: T ! E): T! { fix v = own r else { fail err }; v }, none), ptr.null<u8>())
+}
+
+/// `spawn` inside the closure of a `scope`.
+@lang("thread.spawn_in") @at_caller
+pub fc spawn_in<T>(own f: fc(): T, mut g: Group): Thread<T> {
+    start(job.new_as(own f, own fc(own r: T): T! { r }, none), g.raw)
+}
+
+/// The same for a closure that can fail.
+@lang("thread.spawn_in_fallible") @at_caller
+pub fc spawn_in_fallible<T, E: Error>(own f: fc(): T ! E, mut g: Group): Thread<T> {
+    start(job.new_as(own f, own fc(own r: T ! E): T! { fix v = own r else { fail err }; v }, none), g.raw)
+}
+
+/// The same as a statement of its own: the error goes to the scope.
+@lang("thread.loose") @at_caller
+pub fc loose<T, E: Error>(own f: fc(): T ! E, mut g: Group): Thread<T> {
+    fix to = g.raw
+    fix then = own fc(own r: T!) {
+        fix _ = own r else {
+            refused(to, own err)
+            return
+        }
+    }
+    start(job.new_as(own f, own fc(own r: T ! E): T! { fix v = own r else { fail err }; v }, own then), to)
+}
+
+@at_caller
+fc start<T>(own new: job.Start<T!>, group: *u8): Thread<T> {
+    var s = own new
+    // SAFETY: the runtime gets a function value that nobody else has, and
+    // a group waits for its threads
+    fix id = unsafe { zx_thread_start(s.at(), group) }
+    fix j = unsafe { s.done(id) } else panic("the system does not give another thread")
+    Thread(job: own j)
+}
+
+/// Calls `f`. Threads that `thread.spawn` starts inside the closure may borrow from
+/// outside it: all of them have ended when this returns, even if `f` ends early. The
+/// counterpart for threads of what `group` is for tasks (§30.1).
+// The parser puts the closure in a `group` whose jobs are its threads.
+@lang("thread.scope")
+pub fc scope<T>(f: fc(): T): T { f() }
+
+/// How many processors the program can use.
+// SAFETY: asks the system
+pub fc cpu_count(): int { unsafe { zx_thread_cpus() } }
+
+/// The number of the running thread or task; 0 for the main thread.
+// SAFETY: reads the running context
+pub fc current_id(): int { unsafe { zx_thread_id() } }
+
+/// Puts the whole thread to sleep.
+pub fc sleep(d: Duration) {
+    // SAFETY: only waits
+    unsafe { zx_thread_sleep(d.to_ns()) }
+}

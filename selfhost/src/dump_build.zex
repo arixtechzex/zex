@@ -1,0 +1,319 @@
+// `dump-build`: what a build would run, as text, for comparison with the Rust compiler
+// (`dump_build.rs` in zex_build, which describes the format). Commands that compile, check the
+// stack probes or link are recorded instead of run; the queries that locate the C compiler and the
+// libraries are really run.
+
+import std.env
+import std.proc
+import std.text.{StrBuilder}
+
+import app.build_c
+import app.build_c.{CCode, Options, Pages, Program}
+import app.kept
+import app.objects.{Source}
+import app.options
+import app.outdir
+import app.paths
+import app.sys
+import app.sys.{IoError, Ran}
+import app.target
+import app.target.{Cmd, Runs}
+
+/// A file that exists on every machine and doesn't change while a test runs. We pretend the C
+/// compiler read it in addition to the C file.
+const HEADER: str = "/bin/sh"
+
+/// The commands so far.
+@thread_local static var SAID: [Cmd] = []
+
+/// Records a command, and creates from its arguments what a C compiler could have written.
+type Recorder: Runs {
+    pub fc instead(self, c: Cmd): Ran? {
+        // SAFETY: nobody else holds part of the list while it grows
+        unsafe { SAID.push(c.clone()) }
+        answer(c.args) else {
+            Ran(code: 1, out: "".to_bytes(), err: "error: {err.message()}".to_bytes())
+        }
+    }
+}
+
+fc after(args: [str], flag: str): str? {
+    loop i in 1..args.len() { if args[i - 1] == flag { return args[i] } }
+    none
+}
+
+fc answer(args: [str]): Ran ! IoError {
+    var out = "".to_bytes()
+    fix n = args.len()
+    if n > 1 && args[n - 1] == "-E" {
+        fix c = args[n - 2]
+        fix name = c.replace("\\", "\\\\").replace("\"", "\\\"")
+        fix first = "# 1 \"{name}\"\n".to_bytes()
+        out = sys.joined([first, try sys.read(c), "\n# 1 \"{HEADER}\" 1 3\n".to_bytes()])
+    }
+    fix o = after(args, "-o")
+    if o != none { try put(o, args.filter(fc(a) { !a.contains("/") }).join("\n")) }
+    fix (deps, c) = (after(args, "-MF"), after(args, "-c"))
+    if deps != none && c != none { try put(deps, "o: {c.replace(" ", "\\ ")} {HEADER}\n") }
+    Ran(code: 0, out: out, err: "".to_bytes())
+}
+
+fc put(p: str, text: str) ! IoError {
+    var f = try sys.open(p, sys.WRITE | sys.CREATE | sys.TRUNCATE)
+    try f.write_all(text.to_bytes())
+}
+
+/// Reads the input of a build: for each item `<name> <bytes>`, a newline, the bytes, a newline.
+/// `none` if the file doesn't have this format.
+fc read_input(b: bytes): (Program, Options, [str])? {
+    fix start = "zex build 1\n"
+    if b.len() < start.len() || b.slice(0, start.len()) != start.to_bytes() { return none }
+    var p = Program(files: [], lib_functions: [])
+    var o = Options(
+        release: false,
+        target: none,
+        target_dir: env.get("ZEX_TARGET_DIR") else "",
+        home: kept.home(),
+        name: "",
+        which: "",
+        cflags: [],
+        libs: [],
+        c_code: [],
+        runs: Recorder(),
+    )
+    var libs: [str] = []
+    var file = ""
+    var at = start.len()
+    loop at < b.len() {
+        var end = at
+        loop end < b.len() && b[end] != 10 { end += 1 }
+        fix head = b.slice(at, end).to_str() else { return none }
+        fix cut = head.find(" ") else { return none }
+        fix size = head.slice(cut + 1, head.len()).to_int() else { return none }
+        at = end + 1
+        if size < 0 || at + size >= b.len() { return none }
+        fix v = sys.path_of(b.slice(at, at + size))
+        at += size + 1
+        match head.slice(0, cut) {
+            "release" -> { o.release = true }
+            "target" -> { o.target = v }
+            "name" -> { o.name = v }
+            "which" -> { o.which = v }
+            "flag" -> o.cflags.push(v)
+            "lib" -> libs.push(v)
+            "package" -> o.c_code.push(CCode())
+            "source" -> {
+                if o.c_code.is_empty() { return none }
+                o.c_code[o.c_code.len() - 1].sources.push(v)
+            }
+            "include" -> {
+                if o.c_code.is_empty() { return none }
+                o.c_code[o.c_code.len() - 1].include.push(v)
+            }
+            "ui" -> { o.ui = Pages.Text(c: v) }
+            "bad-ui" -> {
+                fix blank = v.find(" ") else { return none }
+                o.ui = Pages.Bad(code: v.slice(0, blank), message: v.slice(blank + 1, v.len()))
+            }
+            "function" -> p.lib_functions.push(v)
+            "file" -> { file = v }
+            "text" -> p.files.push(Source(name: file, text: v))
+            _ -> { return none }
+        }
+    }
+    (own p, own o, own libs)
+}
+
+/// The text for the input in the file `path`. Exits on an error.
+///
+/// The two directories may come from an earlier build, of this compiler or the Rust one. The text
+/// then says what gets rebuilt, which is nothing if nothing changed.
+pub fc of_input(path: str): str {
+    loop name in ["ZEX_HOME", "ZEX_TARGET_DIR"] {
+        fix dir = env.get(name) else ""
+        if !paths.is_absolute(dir) {
+            stop("`dump-build` needs `{name}`: the absolute path of a directory")
+        }
+    }
+    fix b = sys.read(path) else { stop("cannot read `{sys.shown(path)}`: {err.message()}") }
+    var (p, o, libs) = read_input(b) else {
+        stop("`{sys.shown(path)}` is not the input of a build")
+    }
+    var out = StrBuilder()
+    fix found = target.cc_for(o.target, o.release)
+    fix cc = found else {
+        eprint("error: {err.text}")
+        proc.exit(2)
+    }
+    o.libs = target.find_libs(libs, cc, o.target) else { stop(err.text) }
+    outdir.prepare(mut o) else { stop(err.message()) }
+    out.add(head(o))
+    fix built = made(p, o)
+    // SAFETY: the build is over, and nothing here runs a command
+    unsafe { commands(SAID, o, mut out) }
+    files("<target>", o.cache_dir, mut out)
+    files("<home>/build", paths.join(o.home, "build"), mut out)
+    out.add(if built { "built\n" } else { "not built\n" })
+    out.to_str()
+}
+
+fc stop(what: str): never {
+    eprint("error: {what}")
+    proc.exit(2)
+}
+
+fc made(p: Program, o: Options): bool {
+    build_c.build(p, o) else {
+        eprint("error: {err.message()}")
+        return false
+    }
+    true
+}
+
+/// The C compiler and what was found on the machine.
+fc head(o: Options): str {
+    var s = StrBuilder()
+    line(mut s, "host", target.host())
+    fix cc = target.cc_for(o.target, o.release) else { stop(err.text) }
+    line(mut s, "cc", cc.shown())
+    line(mut s, "version", cc.version)
+    line(mut s, "about", cc.about)
+    line(mut s, "link", cc.link.join(" "))
+    line(mut s, "sdk", cc.sdk else "-")
+    line(mut s, "id", cc.id() else "-")
+    line(mut s, "which", cc.which())
+    line(mut s, "toolchain", cc.toolchain())
+    line(mut s, "variables", kept.env_text())
+    loop l in o.libs { line(mut s, "lib", "{l.name} {sys.shown(l.path)} {l.seen.hash}") }
+    loop n in target.NATIVE { line(mut s, "native", "{n.module} {target.for_target(n, o.target)}") }
+    placed(s.to_str(), o)
+}
+
+fc line(mut s: StrBuilder, k: str, v: str) { s.add("{k} {shown(v)}\n") }
+
+/// On one line.
+fc shown(s: str): str { sys.shown(s).replace("\\", "\\\\").replace("\n", "\\n") }
+
+/// Replaces the two directories by placeholders, and removes newly generated names.
+fc placed(s: str, o: Options): str {
+    no_names(s.replace(sys.shown(o.cache_dir), "<target>").replace(sys.shown(o.home), "<home>"))
+}
+
+/// A command as text, and the variables it sees.
+type Said {
+    text: str
+    vars: [str]
+}
+
+fc commands(all: [Cmd], o: Options, mut out: StrBuilder) {
+    var vars: [str] = []
+    // Those compiled at the same time have no particular order.
+    var now: [Said] = []
+    loop c in all {
+        var s = StrBuilder()
+        s.add("run {shown(c.program)}\n")
+        loop a in c.args { s.add("  {shown(a)}\n") }
+        if c.dir != "" { s.add("in {shown(c.dir)}\n") }
+        var its: [str] = []
+        loop (k, v) in c.env { its.push("{k}={v}") }
+        its.sort()
+        var those = its.map(fc(v) { placed(shown(v), o) })
+        those.push("and no others")
+        fix one = Said(text: placed(s.to_str(), o), vars: own those)
+        if c.args.contains("-MD") {
+            now.push(own one)
+        } else {
+            show(mut out, mut now, mut vars)
+            now.push(own one)
+            show(mut out, mut now, mut vars)
+        }
+    }
+    show(mut out, mut now, mut vars)
+}
+
+/// Prints the commands in `now`, sorted by text, and their variables if they differ from those of
+/// the previous command.
+fc show(mut out: StrBuilder, mut now: [Said], mut vars: [str]) {
+    now.sort_by(fc(a, b) { a.text.compare(b.text) })
+    loop s in now {
+        if s.vars != vars {
+            loop v in s.vars { out.add("env {v}\n") }
+            vars = s.vars.clone()
+        }
+        out.add(s.text)
+    }
+    now = []
+}
+
+/// What is left in a directory: each file with a hash of its contents. Leaves out the stamps of
+/// `target/` and the project's build cache. The list of what was linked names the two directories,
+/// so for that only its presence is printed.
+fc files(name: str, dir: str, mut out: StrBuilder) {
+    var all = sys.list(dir) else { return }
+    all.sort()
+    loop f in all {
+        if f == options.STAMP || f == options.STAMP_LOCK || f == options.PROJECT ||
+                f == options.FRONT {
+            continue
+        }
+        fix (shown_as, path) = ("{name}/{f}", paths.join(dir, f))
+        if sys.is_dir(path) {
+            files(shown_as, path, mut out)
+        } else {
+            fix b = if f == options.LINK { "-" } else { hash_of(path) }
+            out.add("file {shown(shown_as)} {b}\n")
+        }
+    }
+}
+
+fc hash_of(p: str): str {
+    fix b = sys.read(p) else { return "-" }
+    kept.hash(b)
+}
+
+/// Removes the names that are generated anew each time: `.<name>.<24 hex>.tmp`, and the directories
+/// with 32 hex digits in `tmp/`.
+fc no_names(s: str): str {
+    var out = StrBuilder()
+    fix b = s.to_bytes()
+    fix n = b.len()
+    // Everything before `from` is already in `out`.
+    var (from, at) = (0, 0)
+    loop at < n {
+        if !is_hex(b[at].to_int()) {
+            at += 1
+            continue
+        }
+        var end = at
+        loop end < n && is_hex(b[end].to_int()) { end += 1 }
+        fix is_tool = end - at == 24 && at > 0 && b[at - 1] == 46 && end + 4 <= n &&
+            b.slice(end, end + 4) == ".tmp".to_bytes()
+        fix is_temp = end - at == 32 && at >= 5 && b.slice(at - 5, at) == "/tmp/".to_bytes()
+        if is_tool || is_temp {
+            out.add(s.slice(from, at))
+            out.add("*")
+            from = end
+        }
+        at = end
+    }
+    out.add(s.slice(from, n))
+    out.to_str()
+}
+
+fc is_hex(c: int): bool { (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) }
+
+test "names made new are not said" {
+    fix (a, b) = ("0123456789abcdef01234567", "0123456789abcdef0123456789abcdef")
+    assert_eq(no_names("/x/.a.o.{a}.tmp/out"), "/x/.a.o.*.tmp/out")
+    assert_eq(no_names("<home>/tmp/{b}/f"), "<home>/tmp/*/f")
+    assert_eq(no_names("/gen.o/{b}.o -DX={a}"), "/gen.o/{b}.o -DX={a}")
+}
+
+test "the input of a build" {
+    fix text = "zex build 1\nrelease 0\n\nname 1\na\npackage 0\n\nsource 4\n/x.c\nfile 9\nprogram.c\ntext 4\na\nb\n\n"
+    fix all = read_input(text.to_bytes()) else panic("it can be read")
+    assert(all.1.release && all.1.name == "a")
+    assert_eq(all.1.c_code[0].sources.join("|"), "/x.c")
+    assert_eq(all.0.files[0].text, "a\nb\n")
+    assert(read_input("zex build 1\nname 9\na\n".to_bytes()) == none)
+}

@@ -1,0 +1,216 @@
+// Where a client goes when a response says the resource is elsewhere (RFC 9110 §15.4), without I/O.
+// `next` turns the status and `Location` of a response into the next request, and `headers` says
+// which fields of the last request go along.
+//
+//     var at = first.clone()
+//     var done = 0
+//     loop {
+//         reply = send(at, method, fields, content)
+//         fix step = (try redirect.next(at, method, reply, done)) else break
+//         fields = redirect.headers(fields, step)
+//         if !step.content { content = "" }
+//         method = step.method
+//         at = step.url.clone()
+//         done += 1
+//     }
+//
+// (`send` is the caller's; the whole program is in
+// `tests/run/37_9_http_redirect_loop.zex`.)
+//
+// The response comes from a server that may be after the client's secrets, or may want
+// the client to fetch something the server itself can't reach. Only `http:` and
+// `https:` are followed, never from `https:` to `http:` unless `Rules.downgrade` allows
+// it, and at most `Rules.redirects` times. `Authorization`, `Cookie`,
+// `Proxy-Authorization`, `Origin`, `Referer` and the fields in `Rules.secret` only go
+// to the same scheme, host and port.
+//
+// NOT covered here: which addresses belong to a private network. A server that fetches URLs
+// supplied by its users has to check the host of EVERY step, and the address it resolves to,
+// before it connects.
+//
+// Invariants:
+// - A `Step` leads to an `http` or `https` URL with a host, and from `https` to `http` only with
+//   `Rules.downgrade`. A user name in a `Location` is never accepted.
+// - `same_origin` is true only if scheme, host and port are all equal. When in doubt it is false.
+// - No secret goes to another origin. `headers` works on the fields of the last request, so one
+//   that was dropped never comes back.
+// - Nothing `encoded` writes can end up in a host: `std.url` refuses a `%` there.
+
+import std.http
+import std.url
+
+/// What a client is willing to follow.
+pub type Rules {
+    /// Most redirects in a row. With `0` none is followed and the response is
+    /// left to the caller.
+    pub redirects: int = 5
+    /// Whether `https:` may lead to `http:`, which anyone on the way can read.
+    pub downgrade: bool = false
+    /// Further header fields meant for one server only (`X-Api-Key`), in any case. `next` copies
+    /// them into the `Step`.
+    pub secret: [str] = []
+    /// Longest `Location` in bytes; also the limit for the resulting URL.
+    pub bytes: int = 8192
+}
+
+/// Why a redirect was not followed. Text from the server is cut at 64 characters.
+pub type RedirectError: Error {
+    /// More than `Rules.redirects`.
+    | TooMany(most: int)
+    /// A `Location` that isn't a URL.
+    | Location(what: str)
+    /// A destination this client won't go to.
+    | Refused(what: str)
+
+    fc message(self): str {
+        match self {
+            TooMany(most) -> "redirect: more than {most} redirects"
+            Location(what) -> "redirect: a Location that cannot be read: {what}"
+            Refused(what) -> "redirect: refused: {what}"
+        }
+    }
+}
+
+/// The next request.
+pub type Step {
+    pub url: url.Url
+    pub method: str
+    /// Whether to send the last request's content again, if it had any.
+    pub content: bool
+    /// Whether scheme, host and port are the same as in the last request.
+    pub same_origin: bool
+    /// Copy of `Rules.secret`, for `headers`.
+    pub secret: [str]
+}
+
+/// The request to make after `reply`, the response to a `method` request for `from`.
+/// `none` if this response is final: a status other than 301, 302, 303, 307 and 308, no
+/// `Location` or only empty ones, or a response to CONNECT. `done` is the number of
+/// redirects already followed.
+///
+/// 303 turns every method except HEAD into GET. 301 and 302 turn POST into GET, as browsers do
+/// (§15.4.2), and keep the others; 307 and 308 keep all. The fragment of `from` carries over if the
+/// `Location` has none (§10.2.2).
+///
+/// Many servers fail to encode a `Location` properly, and browsers follow it anyway. So
+/// spaces inside it and characters no URL may contain become `%XX` here. After the
+/// authority, `[` and `]` do too (`?a[]=1`), and a `%` without two hex digits becomes `%25`.
+/// In a host all of these are errors. Control bytes and `\`, which some clients treat as
+/// `/`, are errors anywhere.
+pub fc next(from: url.Url, method: str, reply: http.Response, done: int, rules: Rules = Rules()): Step? ! RedirectError {
+    fix status = reply.status
+    if status !in [301, 302, 303, 307, 308] || method == "CONNECT" || rules.redirects <= 0 { return none }
+    fix all = reply.headers.get_all("location")
+    loop v in all {
+        if v != all[0] { fail RedirectError.Location(what: "two that differ") }
+    }
+    if all.is_empty() || all[0] == "" { return none }
+    if done >= rules.redirects { fail RedirectError.TooMany(most: rules.redirects) }
+    if !web(from.scheme) { fail RedirectError.Refused(what: "from a URL that is not http or https") }
+    fix raw = all[0]
+    if raw.len() > rules.bytes { fail RedirectError.Location(what: "more than {rules.bytes} bytes") }
+    fix ref = encoded(raw)
+    fix lim = url.Limits(bytes: rules.bytes)
+    fix told = url.parse(ref, lim) else fail RedirectError.Location(what: err.message())
+    if told.scheme != "" && !web(told.scheme) { fail RedirectError.Refused(what: "to a URL that is not http or https") }
+    if told.userinfo != none { fail RedirectError.Refused(what: "to a URL with a user name") }
+    var to = url.join(from, ref, lim) else fail RedirectError.Location(what: err.message())
+    if from.scheme == "https" && to.scheme == "http" && !rules.downgrade { fail RedirectError.Refused(what: "from https to http") }
+    if to.fragment == none && from.fragment != none {
+        to.fragment = from.fragment
+        fix _ = to.text(lim) else fail RedirectError.Location(what: err.message())
+    }
+    fix get = (status == 303 && method != "GET" && method != "HEAD") || (status <= 302 && method == "POST")
+    fix same = from.scheme == to.scheme && from.host == to.host && port(from) == port(to)
+    fix step: Step? = Step(url: own to, method: if get { "GET" } else { method }, content: !get, same_origin: same, secret: rules.secret.clone())
+    step
+}
+
+/// Selects the header fields that go with `step`. `hs` are the fields of the LAST request, not the
+/// first: what was dropped for one server must not come back for the next. Hop-by-hop fields never
+/// go along (`Connection` and everything it names, `TE`, `Upgrade`...; RFC 9110 §7.6.1). That
+/// includes `Transfer-Encoding` even when `step.content` is set, so state the framing of the content
+/// again, or the server takes it for the next request. A different server doesn't get the secrets,
+/// `Origin`, `Referer` or `Host`. Without the content, everything describing it is dropped
+/// (`Content-*`, digests). Conditions (`If-...`) and `Range` are passed on unchanged: a program that
+/// set them for a copy it holds must remove them, since the new location may use the same tag for
+/// something else. A caller with a cookie jar replaces `Cookie` with what the jar has for the new
+/// location, even on the same server.
+pub fc headers(hs: [http.Header], step: Step): [http.Header] {
+    var hop = ["connection", "keep-alive", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade"]
+    loop h in hs {
+        if h.name.to_lower() != "connection" { continue }
+        loop t in http.split_list(h.value) { hop.push(t.to_lower()) }
+    }
+    var out: [http.Header] = []
+    loop h in hs {
+        fix n = h.name.to_lower()
+        if hop.contains(n) { continue }
+        if !step.same_origin && (n in ["authorization", "cookie", "proxy-authorization", "origin", "referer", "host"] || named(step.secret, n)) { continue }
+        if !step.content && (n.starts_with("content-") || n in ["expect", "digest", "repr-digest", "last-modified"]) { continue }
+        out.push(h.clone())
+    }
+    out
+}
+
+// ------------------------------------------------------------ inside
+
+fc web(scheme: str): bool { scheme == "http" || scheme == "https" }
+
+fc port(u: url.Url): int { u.port else if u.scheme == "https" { 443 } else { 80 } }
+
+fc named(names: [str], n: str): bool {
+    loop s in names {
+        if s.to_lower() == n { return true }
+    }
+    false
+}
+
+/// Encodes as `%XX` the bytes a URL can't contain. `std.url` refuses the result in a host, so no
+/// host turns into another one. `\` and control bytes are left for `std.url` to refuse, and so are
+/// `[`, `]` and a bad `%` in the authority.
+fc encoded(s: str): str {
+    fix b = s.to_bytes()
+    fix hex = "0123456789ABCDEF"
+    fix behind = authority_end(b)
+    var out: [str] = []
+    var from = 0
+    loop i in 0..b.len() {
+        fix c = b[i].to_int()
+        fix odd = c >= 0x80 || c in [0x20, 0x22, 0x3C, 0x3E, 0x5E, 0x60, 0x7B, 0x7C, 0x7D]
+        fix open = i >= behind && (c == 0x5B || c == 0x5D || (c == 0x25 && !(is_hex(b, i + 1) && is_hex(b, i + 2))))
+        if !odd && !open { continue }
+        // Pieces are cut at ASCII bytes, so no character is split.
+        if from < i { out.push(s.slice(from, i)) }
+        out.push("%{hex.slice(c >> 4, (c >> 4) + 1)}{hex.slice(c & 15, (c & 15) + 1)}")
+        from = i + 1
+    }
+    if from == 0 { return s }
+    if from < b.len() { out.push(s.slice(from, b.len())) }
+    out.join("")
+}
+
+/// Where the authority of a reference ends (`//host`, `scheme://host`); 0
+/// if there is none.
+fc authority_end(b: bytes): int {
+    fix at = next_mark(b, 0)
+    if byte_at(b, at) != 0x2F || byte_at(b, at + 1) != 0x2F || (at > 0 && byte_at(b, at - 1) != 0x3A) { return 0 }
+    next_mark(b, at + 2)
+}
+
+/// The first `/`, `?` or `#` at or after `i`, or the end.
+fc next_mark(b: bytes, i: int): int {
+    var k = i
+    loop k < b.len() && byte_at(b, k) !in [0x2F, 0x3F, 0x23] { k += 1 }
+    k
+}
+
+fc byte_at(b: bytes, i: int): int {
+    fix x = b.get(i) else return -1
+    x.to_int()
+}
+
+fc is_hex(b: bytes, i: int): bool {
+    fix c = byte_at(b, i)
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}

@@ -1,0 +1,169 @@
+// Base32 from RFC 4648 (spec §37.4): five bytes as eight characters.
+//
+// `encode` and `decode` use the alphabet of §6 (`A`-`Z`, `2`-`7`),
+// `encode_hex` and `decode_hex` the one of §7 (`0`-`9`, `A`-`V`), which sorts
+// like the bytes; both pad with `=`. Decoding is strict, as in `std.base64`:
+// every byte string has exactly one text, so two readers never see different
+// bytes in the same text.
+//
+// `encode_secret` and `decode_secret` are for the secrets of one-time codes
+// (TOTP, RFC 6238), which people type: they are shown in groups with spaces,
+// often in lowercase, and `otpauth:` links carry them without `=`. Decoding
+// them is looser in these three respects only.
+//
+// Invariants:
+// - For `decode` and `decode_hex` each byte string has one text: it ends in 0, 1, 3, 4 or 6 `=`,
+//   as the length requires, and bits that belong to no byte are 0.
+// - `decode_secret` gives the same bytes for a secret with or without spaces, lowercase and `=`.
+//   A secret therefore has many texts: compare the bytes.
+// - Work grows with the length of the text, and no more memory is requested than it needs.
+
+import alloc.list
+
+/// What is wrong with a text being decoded. `at` counts bytes from 0.
+pub type Base32Error: Error {
+    /// No byte string has a text of this length: with `=` it is a multiple of 8, without
+    /// (`decode_secret`) the remainder is 0, 2, 4, 5 or 7. Spaces skipped by
+    /// `decode_secret` don't count.
+    | BadLength(len: int)
+    /// A byte outside the alphabet, or a `=` where none is allowed.
+    | BadChar(at: int)
+    /// The last character has bits set that belong to no byte. Each byte string has only one text,
+    /// the one where those bits are 0.
+    | NotCanonical(at: int)
+
+    pub fc message(self): str {
+        match self {
+            BadLength(n) -> "base32: a text of length {n} is not base32"
+            BadChar(i) -> "base32: the byte at {i} does not belong there"
+            NotCanonical(i) -> "base32: the character at {i} has bits that belong to no byte"
+        }
+    }
+}
+
+const PLAIN: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+const EXTENDED: str = "0123456789ABCDEFGHIJKLMNOPQRSTUV"
+
+/// How to read a text: with the alphabet of §6, with that of §7, or as a secret.
+const AS_PLAIN: int = 0
+const AS_HEX: int = 1
+const AS_SECRET: int = 2
+
+/// Encodes with the alphabet of §6, padded with `=` to a multiple of 8.
+pub fc encode(data: bytes): str { encoded(data, PLAIN, true) }
+
+/// Encodes with the alphabet of §7 ("base32hex"), padded with `=` to a multiple of 8. The texts
+/// sort like their bytes.
+pub fc encode_hex(data: bytes): str { encoded(data, EXTENDED, true) }
+
+/// Encodes a secret for one-time codes: the alphabet of §6, without `=`.
+pub fc encode_secret(data: bytes): str { encoded(data, PLAIN, false) }
+
+/// Decodes exactly the texts that `encode` produces: uppercase letters, a length that is a
+/// multiple of 8, `=` only at the end and only as many as needed, zero bits after the last byte,
+/// no spaces or line breaks.
+pub fc decode(s: str): bytes! { decoded(s, AS_PLAIN) }
+
+/// Decodes exactly the texts that `encode_hex` produces.
+pub fc decode_hex(s: str): bytes! { decoded(s, AS_HEX) }
+
+/// Decodes a secret for one-time codes. Like `decode`, but lowercase
+/// letters count as uppercase, spaces (U+0020 only) are skipped, and the
+/// `=` can be left out. If there are any, there must be as many as
+/// `decode` requires. An empty secret gives no bytes, so check the length
+/// if you need a key.
+pub fc decode_secret(s: str): bytes! { decoded(s, AS_SECRET) }
+
+/// `=`
+const PAD: u8 = 61
+
+fc encoded(data: bytes, abc: str, pad: bool): str {
+    fix n = data.len()
+    fix a = abc.to_bytes()
+    var out = list.with_room<u8>((n + 4) / 5 * 8)
+    var acc = 0
+    var bits = 0
+    loop i in 0..n {
+        acc = acc * 256 + data[i].to_int()
+        bits += 8
+        loop bits >= 5 {
+            bits -= 5
+            out.push(a[acc >> bits])
+            acc = acc & ((1 << bits) - 1)
+        }
+    }
+    if bits > 0 { out.push(a[acc << (5 - bits)]) }
+    if pad {
+        loop out.len() % 8 != 0 { out.push(PAD) }
+    }
+    // The alphabets and `=` are ASCII, hence valid UTF-8.
+    list.bytes_of(own out).to_str() else panic("base32: the letters are not UTF-8")
+}
+
+fc decoded(s: str, kind: int): bytes! {
+    fix b = s.to_bytes()
+    fix secret = kind == AS_SECRET
+    // Count the characters, and the `=` at their end.
+    var n = 0
+    var pads = 0
+    loop i in 0..b.len() {
+        fix c = b[i].to_int()
+        if secret && c == 32 { continue }
+        n += 1
+        if c == 61 { pads += 1 } else { pads = 0 }
+    }
+    // More than 6 are never needed; any extra ones are reported below as characters that
+    // don't belong there.
+    if pads > 6 { pads = 6 }
+    fix m = n - pads
+    if secret && pads == 0 {
+        fix over = n % 8
+        if over == 1 || over == 3 || over == 6 { fail Base32Error.BadLength(len: n) }
+    } else if n % 8 != 0 {
+        fail Base32Error.BadLength(len: n)
+    }
+    var out = list.with_room<u8>(m / 8 * 5 + 5)
+    var acc = 0
+    var bits = 0
+    var k = 0
+    // Position of the last character that carries bits, and of whatever follows it.
+    var last = 0
+    var i = 0
+    loop i < b.len() {
+        if secret && b[i].to_int() == 32 {
+            i += 1
+            continue
+        }
+        if k == m { break }
+        fix v = value(b[i].to_int(), kind)
+        if v < 0 { fail Base32Error.BadChar(at: i) }
+        acc = acc * 32 + v
+        bits += 5
+        if bits >= 8 {
+            bits -= 8
+            out.push((acc >> bits).to_u8())
+            acc = acc & ((1 << bits) - 1)
+        }
+        last = i
+        k += 1
+        i += 1
+    }
+    // 2 or 5 of them would follow 6 or 3 characters, which no byte string produces.
+    if pads == 2 || pads == 5 { fail Base32Error.BadChar(at: i) }
+    // What remains are the bits after the last byte, at most 4.
+    if acc != 0 { fail Base32Error.NotCanonical(at: last) }
+    list.bytes_of(own out)
+}
+
+/// The value of a character of the alphabet, or -1. `=` has none.
+fc value(c: int, kind: int): int {
+    if kind == AS_HEX {
+        if c >= 48 && c <= 57 { return c - 48 }         // 0-9
+        if c >= 65 && c <= 86 { return c - 55 }         // A-V
+        return -1
+    }
+    if c >= 65 && c <= 90 { return c - 65 }             // A-Z
+    if c >= 50 && c <= 55 { return c - 24 }             // 2-7
+    if kind == AS_SECRET && c >= 97 && c <= 122 { return c - 97 }   // a-z
+    -1
+}

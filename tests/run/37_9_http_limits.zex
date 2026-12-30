@@ -1,0 +1,157 @@
+// Spec §37.4 std.http: each limit, one under and one past. A head cut off at any
+// length is More, never an error, until a byte is wrong or a limit is
+// passed.
+import std.http
+
+fc req(what: str, s: str, lim: http.Limits) {
+    fix r = http.parse_request(s.to_bytes(), limits: lim) else {
+        print("{what}: {err.status()} {err.message()}")
+        return
+    }
+    match r {
+        Done(q, used) -> print("{what}: ok, {q.headers.len()} fields, body {q.body.name()}, used {used}")
+        More -> print("{what}: more")
+    }
+}
+
+fc resp(what: str, s: str, lim: http.Limits) {
+    fix r = http.parse_response(s.to_bytes(), limits: lim) else {
+        print("{what}: {err.status()} {err.message()}")
+        return
+    }
+    match r {
+        Done(p, used) -> print("{what}: ok, {p.headers.len()} fields, used {used}")
+        More -> print("{what}: more")
+    }
+}
+
+fc whole(what: str, s: str, kind: http.Body, closed: bool, lim: http.Limits) {
+    fix g = http.read_content(s.to_bytes(), kind, closed: closed, limits: lim) else {
+        print("{what}: {err.status()} {err.message()}")
+        return
+    }
+    match g {
+        Done(data, used, trailers) -> print("{what}: ok, {data.len()} bytes, used {used}, {trailers.len()} trailers")
+        More(need) -> print("{what}: more {need}")
+    }
+}
+
+/// `s` cut at every length: counts of More, Done and errors, and the first error.
+fc cuts(what: str, s: str) {
+    fix b = s.to_bytes()
+    var more = 0
+    var done = 0
+    var bad = 0
+    var first = ""
+    loop n in 0..(b.len() + 1) {
+        fix r = http.parse_request(b.slice(0, n)) else {
+            if bad == 0 { first = "at {n}: {err.message()}" }
+            bad += 1
+            continue
+        }
+        match r {
+            Done(_, used) -> {
+                done += 1
+                if used != n { bad += 1 }
+            }
+            More -> { more += 1 }
+        }
+    }
+    print("{what}: {b.len() + 1} cuts, {more} more, {done} done, {bad} errors {first}")
+}
+
+fc resp_cuts(what: str, s: str) {
+    fix b = s.to_bytes()
+    var more = 0
+    var done = 0
+    var bad = 0
+    loop n in 0..(b.len() + 1) {
+        fix r = http.parse_response(b.slice(0, n)) else {
+            bad += 1
+            continue
+        }
+        match r {
+            Done(_, _) -> { done += 1 }
+            More -> { more += 1 }
+        }
+    }
+    print("{what}: {b.len() + 1} cuts, {more} more, {done} done, {bad} errors")
+}
+
+fc main() {
+    fix d = http.Limits()
+    print("defaults: line {d.line_bytes}, head {d.head_bytes}, fields {d.headers}, body {d.body_bytes}, chunks {d.chunks}, chunk line {d.chunk_line_bytes}")
+    // line_bytes: the request line, a field line, the status line.
+    fix l20 = http.Limits(line_bytes: 20)
+    req("request line 20", "GET /{"a".repeat(6)} HTTP/1.0\r\n\r\n", l20)
+    req("request line 21", "GET /{"a".repeat(7)} HTTP/1.0\r\n\r\n", l20)
+    req("request line 21, cut", "GET /{"a".repeat(7)} HTTP/1.0", l20)
+    req("request line 22, cut", "GET /{"a".repeat(8)} HTTP/1.0", l20)
+    req("field line 20", "GET / HTTP/1.0\r\nX: {"b".repeat(17)}\r\n\r\n", l20)
+    req("field line 21", "GET / HTTP/1.0\r\nX: {"b".repeat(18)}\r\n\r\n", l20)
+    resp("status line 20", "HTTP/1.1 200 {"c".repeat(7)}\r\n\r\n", l20)
+    resp("status line 21", "HTTP/1.1 200 {"c".repeat(8)}\r\n\r\n", l20)
+    // head_bytes: the whole head with its line ends.
+    fix h40 = http.Limits(head_bytes: 40)
+    req("head 40", "GET / HTTP/1.0\r\nX: {"d".repeat(17)}\r\n\r\n", h40)
+    req("head 41", "GET / HTTP/1.0\r\nX: {"d".repeat(18)}\r\n\r\n", h40)
+    req("head 41, cut", "GET / HTTP/1.0\r\nX: {"d".repeat(18)}\r\n\r", h40)
+    req("head 42, cut", "GET / HTTP/1.0\r\nX: {"d".repeat(19)}\r\n\r", h40)
+    req("empty lines 40", "{"\r\n".repeat(11)}GET / HTTP/1.0\r\n\r\n", h40)
+    req("empty lines 42", "{"\r\n".repeat(12)}GET / HTTP/1.0\r\n\r\n", h40)
+    req("empty lines only, 20 of them", "\r\n".repeat(20), h40)
+    req("empty lines only, 21 of them", "\r\n".repeat(21), h40)
+    // headers: the number of field lines.
+    fix f2 = http.Limits(headers: 2)
+    req("2 fields", "GET / HTTP/1.1\r\nHost: a\r\nX: 1\r\n\r\n", f2)
+    req("3 fields", "GET / HTTP/1.1\r\nHost: a\r\nX: 1\r\nY: 2\r\n\r\n", f2)
+    req("3 fields, cut", "GET / HTTP/1.1\r\nHost: a\r\nX: 1\r\nY", f2)
+    // body_bytes: Content-Length from the head, chunked and until close.
+    fix b10 = http.Limits(body_bytes: 10)
+    req("length 10", "POST / HTTP/1.0\r\nContent-Length: 10\r\n\r\n", b10)
+    req("length 11", "POST / HTTP/1.0\r\nContent-Length: 11\r\n\r\n", b10)
+    req("length 10^18 - 1", "POST / HTTP/1.0\r\nContent-Length: 999999999999999999\r\n\r\n", d)
+    whole("chunked 10", "5\r\n01234\r\n5\r\n56789\r\n0\r\n\r\n", http.Body.Chunked, false, b10)
+    whole("chunked 11", "5\r\n01234\r\n6\r\n56789a\r\n0\r\n\r\n", http.Body.Chunked, false, b10)
+    whole("chunked 11, before its data", "5\r\n01234\r\n6\r\n", http.Body.Chunked, false, b10)
+    whole("until close 10", "0123456789", http.Body.UntilClose, true, b10)
+    whole("until close 11", "0123456789a", http.Body.UntilClose, true, b10)
+    whole("until close 11, open", "0123456789a", http.Body.UntilClose, false, b10)
+    // chunks: the last chunk counts.
+    fix c3 = http.Limits(chunks: 3)
+    whole("3 chunks", "1\r\na\r\n1\r\nb\r\n0\r\n\r\n", http.Body.Chunked, false, c3)
+    whole("4 chunks", "1\r\na\r\n1\r\nb\r\n1\r\nc\r\n0\r\n\r\n", http.Body.Chunked, false, c3)
+    // chunk_line_bytes: size and extensions.
+    fix x8 = http.Limits(chunk_line_bytes: 8)
+    whole("chunk line 8", "1;abcdef\r\na\r\n0\r\n\r\n", http.Body.Chunked, false, x8)
+    whole("chunk line 9", "1;abcdefg\r\na\r\n0\r\n\r\n", http.Body.Chunked, false, x8)
+    whole("chunk line 10, cut", "1;abcdefgh", http.Body.Chunked, false, x8)
+    // An overlong line with a bare CR at the edge: too long is reported first, as it is
+    // when the byte after the CR hasn't arrived yet.
+    loop s in ["1;abcde\rx", "1;abcdef\rx", "1;abcdefg\r", "1;abcdefg\rx", "1;abcdefgh\rx"] { whole("chunk line <{s.replace("\r", "|")}>", s, http.Body.Chunked, false, x8) }
+    loop s in ["0\r\nA: {"e".repeat(17)}\rx", "0\r\nA: {"e".repeat(18)}\rx"] { whole("trailer <{s.replace("\r\n", "|").replace("\r", "|")}>", s, http.Body.Chunked, false, l20) }
+    whole("chunk line, zeros", "{"0".repeat(9)}1\r\na\r\n0\r\n\r\n", http.Body.Chunked, false, x8)
+    // Trailers: the number of fields, a line and the section.
+    whole("2 trailers", "0\r\nA: 1\r\nB: 2\r\n\r\n", http.Body.Chunked, false, f2)
+    whole("3 trailers", "0\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n", http.Body.Chunked, false, f2)
+    whole("trailer line 20", "0\r\nA: {"e".repeat(17)}\r\n\r\n", http.Body.Chunked, false, l20)
+    whole("trailer line 21", "0\r\nA: {"e".repeat(18)}\r\n\r\n", http.Body.Chunked, false, l20)
+    fix t20 = http.Limits(head_bytes: 20)
+    whole("trailers 20", "0\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n", http.Body.Chunked, false, t20)
+    whole("trailers 21", "0\r\nA: 1\r\nB: 2\r\nC: 34\r\n\r\n", http.Body.Chunked, false, t20)
+    // A length over the body reader's own limit, whatever limits the head was read
+    // with: the same answer as for chunks, before any byte has come.
+    whole("length 10, at most 10", "0123456789", http.Body.Length(n: 10), false, b10)
+    whole("length 12, at most 10", "hello world!", http.Body.Length(n: 12), false, b10)
+    whole("length 12, at most 10, nothing came", "", http.Body.Length(n: 12), false, b10)
+    whole("12 in a chunk, at most 10", "c\r\nhello world!\r\n0\r\n\r\n", http.Body.Chunked, false, b10)
+    whole("length -1", "x", http.Body.Length(n: -1), false, b10)
+    // Cut at every length: More until the head is whole.
+    cuts("RFC request", "GET /hello.txt HTTP/1.1\r\nUser-Agent: curl/7.64.1\r\nHost: www.example.com\r\nAccept-Language: en, mi\r\n\r\n")
+    cuts("leading CRLF", "\r\n\r\nPOST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n")
+    resp_cuts("RFC response", "HTTP/1.1 200 OK\r\nDate: Mon, 27 Jul 2009 12:28:53 GMT\r\nContent-Length: 51\r\nContent-Type: text/plain\r\n\r\n")
+    // A wrong line end is found as soon as it comes, a wrong field once its
+    // line is whole.
+    cuts("bare LF", "GET / HTTP/1.1\r\nHost: a\nX: b\r\n\r\n")
+    cuts("bad name", "GET / HTTP/1.1\r\nHost : a\r\n\r\n")
+}

@@ -1,0 +1,64 @@
+// `main` ends while many tasks wait to read with their stacks packed (§28): all are
+// cancelled, their `defer`s and drops run with what is in their frames, and the program
+// ends in order. A `defer` may wait to read once more.
+import std.fs
+import std.net
+import std.proc
+import std.sync.{Atomic}
+import std.time
+
+const TASKS: int = 60
+
+type Seen {
+    there: Atomic<int>
+    defers: Atomic<int>
+    late: Atomic<int>
+    gone: Atomic<int>
+}
+
+/// The last one reports for all.
+type Guard: Drop {
+    room: [int; 16]
+    seen: shared Seen
+    fc drop(mut self) {
+        var t = 0
+        loop x in self.room { t += x }
+        if self.seen.gone.add(t) + t == 16 * TASKS {
+            print("all are gone: {self.seen.defers.load()} defers, {self.seen.late.load()} waited again")
+        }
+    }
+}
+
+/// Holds the far end too, so nothing comes from it and it doesn't close first.
+fc wait(own conn: net.Conn, own far: net.Conn, i: int, seen: shared Seen) ! {
+    var c = own conn
+    fix _far = own far
+    fix _g = Guard(room: [1; 16], seen: seen)
+    fix word = "task {i}"
+    var b: [u8; 8] = [0; 8]
+    defer {
+        if word == "task {i}" { seen.defers.add(1) }
+        if i % 10 == 0 {
+            c.set_read_timeout(2ms)
+            c.read(mut b[..]) else { seen.late.add(1); 0 }
+        }
+    }
+    seen.there.add(1)
+    fix n = try c.read(mut b[..])
+    print("not reached {n}")
+}
+
+fc main() ! {
+    // The runtime starts with the first task; 28_pack_early has a connection from before.
+    try (spawn { }).wait()
+    fix seen = shared Seen(there: Atomic(0), defers: Atomic(0), late: Atomic(0), gone: Atomic(0))
+    fix l = try net.listen("unix:{fs.temp_dir()}/zex-pack-{proc.id()}.sock")
+    loop i in 0..TASKS {
+        fix c = try net.connect(l.addr(), timeout: 5s)
+        fix far = try l.accept()
+        fix _ = spawn wait(own c, own far, i, seen)
+    }
+    loop { if seen.there.load() == TASKS { break }; time.sleep(1ms) }
+    time.sleep(3ms)
+    print("main ends")
+}

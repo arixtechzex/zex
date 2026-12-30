@@ -1,0 +1,266 @@
+// Network connections (spec §37.5). The runtime (runtime/zex_net.c) provides whole
+// operations, each with a time limit.
+
+import alloc.text
+import core.fmt.{Format}
+import core.ptr
+import std.c.{CString, c_char, c_int, c_void}
+import std.io
+import std.io.{Failure, Reader, Writer}
+import std.mem
+
+extern "C" {
+    fc zx_io_listen(host: *c_char, port: c_int, made: *int): c_int
+    fc zx_io_unname(path: *c_char, dev: int, ino: int)
+    fc zx_io_connect(host: *c_char, port: c_int, ns: int): c_int
+    fc zx_io_accept(socket: c_int, ns: int): c_int
+    fc zx_io_read(socket: c_int, to: *u8, n: usize, ns: int): int
+    fc zx_io_write(socket: c_int, from: *u8, n: usize, ns: int): int
+    fc zx_io_close(socket: c_int): c_int
+    fc zx_io_name(socket: c_int, peer: bool, to: *u8, n: usize): int
+    fc zx_io_no_host(e: c_int, to: *u8, n: usize): int
+    fc zx_io_resolve(host: *c_char, e: *c_int): *c_void
+    fc zx_io_next_ip(list: *c_void, to: *u8, n: usize): int
+    fc zx_io_free_ips(list: *c_void)
+}
+
+/// The runtime's value for no limit.
+const FOREVER: int = -1
+/// Errors from here down are about a host name.
+const NO_HOST: int = -100_000
+/// Further errors of `zx_io_listen`, each offset by one of these: the directory of the address
+/// couldn't be locked; another program kept it locked; the file at the address seems to be left
+/// over from a dead program, but can't be removed safely because its file system has no locks.
+const NOT_LOCKED: int = -1000
+const KEPT_LOCKED: int = -2000
+const LEFT_THERE: int = -3000
+
+/// `host:port`, `[v6]:port` or `unix:path` (port -1).
+type Place {
+    host: str
+    port: int
+}
+
+fc place(addr: str): Place! {
+    // C would stop reading there.
+    if addr.contains("\0") { fail error("the address has a zero byte in it") }
+    if addr.starts_with("unix:") { return Place(host: addr.slice(5, addr.len()), port: -1) }
+    var colon = addr.len()
+    fix b = addr.to_bytes()
+    loop colon > 0 && b[colon - 1] != 58 { colon -= 1 }
+    if colon == 0 || addr.ends_with("]") {
+        fail error("the address \"{addr}\" has no port, as in \"{addr}:80\"")
+    }
+    var host = addr.slice(0, colon - 1)
+    if host.starts_with("[") && host.ends_with("]") {
+        host = host.slice(1, host.len() - 1)
+        // Without a host this would mean every address of the machine.
+        if host.is_empty() { fail error("the address \"{addr}\" has nothing in the brackets") }
+    } else if host.contains(":") {
+        fail error("the address \"{addr}\" needs brackets, as in \"[::1]:80\"")
+    }
+    if host.contains("[") || host.contains("]") {
+        fail error("the address \"{addr}\" has a bracket too many")
+    }
+    var port = if colon < addr.len() { 0 } else { -1 }
+    loop i in colon..addr.len() {
+        // Digits only: `to_int` would accept a sign.
+        if b[i] < 48 || b[i] > 57 || port < 0 || port > 65535 { port = -1; break }
+        port = port * 10 + b[i].to_int() - 48
+    }
+    if port < 0 || port > 65535 {
+        fail error("the port of \"{addr}\" is not a number from 0 to 65535")
+    }
+    Place(host: host, port: port)
+}
+
+/// Returns the socket, or turns `e` into an error.
+fc socket(e: c_int, what: str): c_int! {
+    fix n = e.to_int()
+    if n >= 0 { return e }
+    if n > NO_HOST { fail Failure(what: what, code: -n) }
+    var t = text.new_text(0)
+    // SAFETY: there is room for that many bytes
+    unsafe {
+        fix p = t.reserve(256)
+        t.filled(zx_io_no_host(e, p, 256))
+    }
+    fail error("{what}: {t.finish()}")
+}
+
+fc name_of(s: c_int, peer: bool): str {
+    var t = text.new_text(0)
+    // SAFETY: there is room for that many bytes
+    unsafe {
+        fix p = t.reserve(256)
+        fix n = zx_io_name(s, peer, p, 256)
+        t.filled(if n < 0 { 0 } else { n })
+    }
+    t.finish()
+}
+
+/// Waits for connections at an address. Closed when dropped.
+pub type Listener: Drop {
+    number: c_int
+    /// The file of a Unix socket, which is removed along with it, and the file's identity
+    /// (device and inode), because by then the name may belong to another server.
+    file: str
+    dev: int
+    ino: int
+
+    /// The next connection. Waits for as long as it takes.
+    pub fc accept(self): Conn! {
+        // SAFETY: the socket is open
+        fix s = try socket(unsafe { zx_io_accept(self.number, FOREVER) }, "cannot accept a connection")
+        Conn(number: s)
+    }
+
+    /// The address it listens at. With port 0, this has the one the system chose.
+    pub fc addr(self): str { name_of(self.number, false) }
+
+    fc drop(mut self) {
+        // The file first: once the socket is closed, the next server may already have its own.
+        if self.file != "" {
+            // SAFETY: the name outlives the call
+            unsafe { zx_io_unname(self.file.to_cstr().ptr(), self.dev, self.ino) }
+        }
+        // SAFETY: the socket is open, and nothing else closes it
+        unsafe { zx_io_close(self.number) }
+    }
+}
+
+/// Listens at `"0.0.0.0:9000"`, `"[::]:9000"` or `"unix:/tmp/app.sock"`.
+pub fc listen(addr: str): Listener! {
+    fix p = try place(addr)
+    fix name = p.host.to_cstr()
+    var made: [int; 2] = [0; 2]
+    // SAFETY: the name outlives the call, and there is room for two numbers
+    fix e = unsafe { zx_io_listen(name.ptr(), p.port.to_i32(), ptr.of(mut made).cast<int>()) }
+    fix what = "cannot listen at {addr}"
+    fix n = e.to_int()
+    if n <= NOT_LOCKED && n > NO_HOST {
+        // Without the lock, another server could be about to take the same address.
+        fix from = if n <= LEFT_THERE {
+            LEFT_THERE
+        } else if n <= KEPT_LOCKED {
+            KEPT_LOCKED
+        } else {
+            NOT_LOCKED
+        }
+        fix why = if from == LEFT_THERE {
+            "the file seems to be of a program that is gone; it was not removed because its file system has no locks"
+        } else if from == KEPT_LOCKED {
+            "another program is starting there, or keeps the folder locked; try again"
+        } else {
+            "its folder could not be locked"
+        }
+        fail Failure(what: "{what} ({why})", code: from - n)
+    }
+    fix s = try socket(e, what)
+    fix file = if p.port < 0 { p.host } else { "" }
+    Listener(number: s, file: file, dev: made[0], ino: made[1])
+}
+
+/// Connects to an address, which may contain a host name.
+pub fc connect(addr: str, timeout: Duration = 30s): Conn! {
+    fix p = try place(addr)
+    fix name = p.host.to_cstr()
+    // SAFETY: the name outlives the call
+    fix e = unsafe { zx_io_connect(name.ptr(), p.port.to_i32(), limit(timeout)) }
+    Conn(number: try socket(e, "cannot connect to {addr}"))
+}
+
+/// The IPv4 or IPv6 address of a host.
+pub type IpAddr: Eq, Display {
+    text: str
+
+    pub fc is_v6(self): bool { self.text.contains(":") }
+    pub fc to_str(self): str { self.text }
+}
+
+/// The addresses of a host, best one first. If `host` is already an
+/// address, that is the only result.
+pub fc resolve(host: str): [IpAddr]! {
+    if host.contains("\0") { fail error("the name of the host has a zero byte in it") }
+    if host == "" { fail error("the name of the host is empty") }
+    fix name = host.to_cstr()
+    var e: c_int = 0
+    var all: [IpAddr] = []
+    // SAFETY: the name outlives the call, the list lives until the end of the block, and
+    // there is room for as many bytes as the calls may write
+    unsafe {
+        fix list = zx_io_resolve(name.ptr(), ptr.of(mut e))
+        try socket(e, "cannot find {host}")
+        defer zx_io_free_ips(list)
+        loop {
+            var t = text.new_text(0)
+            fix n = zx_io_next_ip(list, t.reserve(64), 64)
+            if n < 0 { break }
+            t.filled(n)
+            fix ip = IpAddr(text: t.finish())
+            if !all.contains(ip) { all.push(own ip) }
+        }
+    }
+    all
+}
+
+fc limit(d: Duration): int { d.to_ns().max(0) }
+
+/// A connection: bytes in both directions. Closed when dropped.
+pub type Conn: Reader, Writer, Format, Drop {
+    number: c_int
+    read_ns: int = FOREVER
+    write_ns: int = FOREVER
+    closed: bool = false
+    failed: Error? = none
+
+    /// Makes a read that waits longer than this fail (`Failure.timed_out`). By default
+    /// reads wait for as long as it takes.
+    pub fc set_read_timeout(mut self, d: Duration) { self.read_ns = limit(d) }
+    /// The same for writes.
+    pub fc set_write_timeout(mut self, d: Duration) { self.write_ns = limit(d) }
+
+    pub fc read(mut self, mut into: SliceMut<u8>): int! {
+        // SAFETY: the slice has room for that many
+        fix n = unsafe { zx_io_read(self.number, into.ptr(), into.len().to_usize(), self.read_ns) }
+        if n < 0 { fail Failure(what: "cannot read from the connection", code: -n) }
+        n
+    }
+
+    pub fc write(mut self, data: Slice<u8>): int! {
+        // SAFETY: the slice has that many bytes
+        fix n = unsafe { zx_io_write(self.number, data.ptr(), data.len().to_usize(), self.write_ns) }
+        if n < 0 { fail Failure(what: "cannot write to the connection", code: -n) }
+        n
+    }
+
+    /// Reports an error from an earlier `put`; nothing else is buffered.
+    pub fc flush(mut self) ! {
+        fix e = mem.take(mut self.failed)
+        if e != none { fail e }
+    }
+
+    pub fc put(mut self, text: str) {
+        if self.failed != none { return }
+        self.write_str(text) else { self.failed = own err }
+    }
+
+    /// The addresses of this end and of the other one.
+    pub fc local_addr(self): str { name_of(self.number, false) }
+    pub fc peer_addr(self): str { name_of(self.number, true) }
+
+    /// Closes the connection and reports any error.
+    pub fc close(own self) ! {
+        var c = own self
+        try c.flush()
+        c.closed = true
+        // SAFETY: the socket is open, and `closed` keeps `drop` from it
+        fix e = unsafe { zx_io_close(c.number) }.to_int()
+        if e < 0 { fail Failure(what: "cannot close the connection", code: -e) }
+    }
+
+    fc drop(mut self) {
+        // SAFETY: the socket is open, and nothing else closes it
+        if !self.closed { unsafe { zx_io_close(self.number) } }
+    }
+}

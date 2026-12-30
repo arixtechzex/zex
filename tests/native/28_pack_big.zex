@@ -1,0 +1,73 @@
+// Stacks with nearly 64 KB in use, which may be packed, beside some with more, which are
+// packed only when shuffling. In both, only a few places are nonzero, and different ones
+// in each wait.
+import std.env
+import std.fs
+import std.net
+import std.proc
+import std.sync.{Atomic}
+import std.time
+
+const TASKS: int = 16
+
+/// Place `at` in case `n`: about `n % 26 + 1` runs of 1 to 20 numbers, zeros between them.
+/// In every fourth case nothing is zero.
+fc want(n: int, at: int): int {
+    fix every = 7000 / (n % 26 + 1)
+    if n % 4 == 3 || (at + n) % every < n % 20 + 1 { at + n + 1 } else { 0 }
+}
+
+fc fill(n: int, mut to: SliceMut<int>) { loop k in 0..to.len() { to.set(k, want(n, k)) } }
+
+/// Waits `rounds` times with `room`, which is in the caller's frame.
+fc waits(mut c: net.Conn, i: int, rounds: int, there: shared Atomic<int>, mut room: SliceMut<int>): int! {
+    var good = 0
+    var b: [u8; 1] = [0]
+    loop r in 0..rounds {
+        fix n = i * 5 + r * 7
+        fill(n, mut room)
+        there.add(1)
+        try c.read_exact(mut b[..])
+        var bad = 0
+        loop k in 0..room.len() { if room.get(k) != want(n, k) { bad += 1 } }
+        if bad == 0 && b[0].to_int() == r + 1 { good += 1 } else { print("{room.len()} of task {i}, round {r}: {bad} places are wrong") }
+    }
+    good
+}
+
+fc under(own conn: net.Conn, i: int, rounds: int, there: shared Atomic<int>): int! {
+    var c = own conn
+    var room: [int; 7000] = [0; 7000]
+    try waits(mut c, i, rounds, there, mut room[..])
+}
+
+fc over(own conn: net.Conn, i: int, rounds: int, there: shared Atomic<int>): int! {
+    var c = own conn
+    var room: [int; 9000] = [0; 9000]
+    try waits(mut c, i, rounds, there, mut room[..])
+}
+
+fc main() ! {
+    // When shuffling, every stack is packed at once. Otherwise it takes up to two seconds,
+    // so there are few rounds.
+    fix shuffled = (env.get("ZEX_RT_CHAOS") else { "0" }) != "0"
+    fix (rounds, pause) = if shuffled { (8, 2ms) } else { (2, 2500ms) }
+    fix l = try net.listen("unix:{fs.temp_dir()}/zex-pack-{proc.id()}.sock")
+    fix there = shared Atomic(0)
+    var fars: [net.Conn] = []
+    var ts: [Task<int>] = []
+    loop i in 0..TASKS {
+        fix c = try net.connect(l.addr(), timeout: 5s)
+        fars.push(try l.accept())
+        ts.push(if i % 4 == 3 { spawn over(own c, i, rounds, there) } else { spawn under(own c, i, rounds, there) })
+    }
+    loop r in 0..rounds {
+        loop { if there.load() == TASKS * (r + 1) { break }; time.sleep(100us) }
+        time.sleep(pause)
+        fix b: [u8; 1] = [(r + 1).to_u8()]
+        loop f in mut fars { try f.write_all(b[..]) }
+    }
+    var good = 0
+    loop t in own ts { if try t.wait() == rounds { good += 1 } }
+    print("good {good}")
+}

@@ -1,0 +1,1217 @@
+// Removes overflow checks that can never fire. Port of `range.rs`.
+//
+// Every integer `+ - *` is checked, but `loop i in 0..xs.len() { a[i + 1] }` cannot overflow, since
+// `i` is less than a length. This pass computes an interval for each local at each program point
+// and drops the check wherever the result is known to fit.
+//
+// Only numeric locals that nobody can write through a pointer are tracked; anything else may be any
+// value of its type. Facts come from constants, lengths, operations on known intervals, branches,
+// and the arguments at all call sites of a function that is only ever called by name.
+//
+// Bounds are 128 bits wide as in Rust, so the sum of any two numbers the language has fits.
+
+import base.wide
+import base.wide.{Wide}
+
+import app.elab
+import app.flow
+import app.inline.{callees_first, code_of, roots}
+import app.ir.{
+    BinOp,
+    Block,
+    BlockId,
+    Callee,
+    Const,
+    Func,
+    FuncId,
+    IntK,
+    LocalId,
+    Module,
+    Operand,
+    Place,
+    Rvalue,
+    Stmt,
+    Terminator,
+    TyId,
+    UnOp,
+}
+import app.limits.{pay}
+import app.sure.{without}
+
+/// Functions that would need more facts than this are left alone.
+const MOST: int = 2_000_000
+
+/// The interval from `lo` to `hi`, inclusive.
+type Span: Copy {
+    lo: Wide
+    hi: Wide
+
+    fc has(self, n: Wide): bool { self.lo <= n && n <= self.hi }
+
+    fc within(self, o: Span): bool { o.lo <= self.lo && self.hi <= o.hi }
+
+    fc both(self, o: Span): Span? {
+        fix s = Span(lo: self.lo.max(o.lo), hi: self.hi.min(o.hi))
+        if s.lo <= s.hi { s } else { none }
+    }
+
+    fc either(self, o: Span): Span { Span(lo: self.lo.min(o.lo), hi: self.hi.max(o.hi)) }
+
+    /// The interval spanned by applying `op` to the corners of two intervals.
+    fc corners(self, o: Span, op: fc(Wide, Wide): Wide): Span {
+        var s = one(op(self.lo, o.lo))
+        s = s.either(one(op(self.lo, o.hi)))
+        s = s.either(one(op(self.hi, o.lo)))
+        s.either(one(op(self.hi, o.hi)))
+    }
+}
+
+fc one(n: Wide): Span { Span(lo: n, hi: n) }
+
+fc ints(lo: int, hi: int): Span { Span(lo: Wide.of(lo), hi: Wide.of(hi)) }
+
+fc type_span(k: IntK): Span {
+    if k.signed() {
+        fix top = wide.ONE.shl(k.bits() - 1)
+        Span(lo: top.neg(), hi: top.sub(wide.ONE))
+    } else {
+        Span(lo: wide.ZERO, hi: wide.ONE.shl(k.bits()).sub(wide.ONE))
+    }
+}
+
+/// All values of a type; `none` if it is not an integer type.
+fc limits_of(m: Module, t: TyId): Span? {
+    match m.ty(t) {
+        Int(k) -> type_span(k)
+        Duration | Size -> type_span(IntK.I64)
+        Char -> type_span(IntK.U32)
+        _ -> none
+    }
+}
+
+fc given(s: Span?, all: Span): Span { if s != none { s } else { all } }
+
+/// The intersection, or `all` if that would be empty.
+fc inside(s: Span, all: Span): Span { given(s.both(all), all) }
+
+pub fc range(mut m: Module) {
+    fix refs = m.funcs.map(fc(f) { called(f) })
+    fix (order, cyclic) = callees_first(refs, fc(_f) { false })
+    var known = Known(
+        rets: m.funcs.map(fc(_f): Span? { none }),
+        args: m.funcs.map(fc(_f): [Span?] { [] }),
+        seen: m.funcs.map(fc(_f) { false }),
+        open: open(m),
+    )
+    loop (i, c) in cyclic.enumerate() { if c { known.open[i] = true } }
+    // What each function returns, for any arguments.
+    loop g in order {
+        m.at(g)
+        if m.funcs[g].blocks.is_empty() || limits_of(m, m.funcs[g].ret_ty()) == none { continue }
+        fix r = gives_back(m, m.funcs[g], known)
+        known.rets[g] = r
+    }
+    // Callers come before callees.
+    var at = order.len()
+    loop at > 0 {
+        at -= 1
+        fix g = order[at]
+        m.at(g)
+        if m.funcs[g].blocks.is_empty() { continue }
+        if !m.funcs[g].blocks.each().any(overflows) &&
+                !refs[g].each().any(fc(h) { takes_numbers(m, m.funcs[h]) }) {
+            continue
+        }
+        var proofs: [(int, BlockId)] = []
+        var calls: [Args] = []
+        if says(m, g, known, mut proofs, mut calls) {
+            loop a in calls { known.call(a) }
+        } else {
+            loop h in refs[g] { known.open[h] = true }
+        }
+        if !proofs.is_empty() {
+            pay(m.funcs[g].weight())
+            without(mut m.funcs[g], proofs)
+        }
+    }
+}
+
+/// Collects the checks in function `g` that never fire and the argument intervals of the calls it
+/// makes. False if that is too much work.
+fc says(m: Module, g: int, known: Known, mut proofs: [(int, BlockId)], mut calls: [Args]): bool {
+    var c = Cx.of(m, m.funcs[g], known)
+    fix args: [Span?] = if known.open[g] { [] } else { known.args[g].clone() }
+    if !c.start(args) { return false }
+    c.proofs(mut proofs, mut calls)
+    true
+}
+
+/// The argument intervals of a call to `f`.
+type Args {
+    f: int
+    spans: [Span?]
+}
+
+/// What functions know about each other.
+type Known {
+    rets: [Span?]
+    /// The union of the argument intervals over the calls seen so far; only if `seen`.
+    args: [[Span?]]
+    seen: [bool]
+    /// Functions that may be called with arbitrary arguments.
+    open: [bool]
+
+    fc call(mut self, a: Args) {
+        if !self.seen[a.f] {
+            self.seen[a.f] = true
+            self.args[a.f] = a.spans.clone()
+            return
+        }
+        loop i in 0..self.args[a.f].len().min(a.spans.len()) {
+            fix x = self.args[a.f][i]
+            fix y = a.spans[i]
+            self.args[a.f][i] = if x != none && y != none { x.either(y) } else { none }
+        }
+    }
+}
+
+fc takes_numbers(m: Module, h: Func): bool {
+    loop i in 1..h.params + 1 { if limits_of(m, h.locals[i].ty) != none { return true } }
+    false
+}
+
+/// The functions a function calls by name.
+fc called(f: Func): [int] {
+    var out: [int] = []
+    loop b in f.blocks {
+        match b.term {
+            Call(c) -> match c.callee {
+                Func(g) -> out.push(g.n)
+                _ -> {}
+            }
+            _ -> {}
+        }
+    }
+    out
+}
+
+/// Functions that are not only called by name: referenced by the module, reachable from C, or used
+/// as a value somewhere.
+fc open(m: Module): [bool] {
+    var open = m.funcs.map(fc(_f) { false })
+    loop g in roots(m) { open[g] = true }
+    loop f in m.funcs {
+        loop b in f.blocks {
+            loop s in b.stmts {
+                match s {
+                    Assign(_, r) -> { loop o in flow.rvalue_operands(r) { note(mut open, o) } }
+                    _ -> {}
+                }
+            }
+            loop o in flow.term_operands(b.term) { note(mut open, o) }
+            match b.term {
+                Call(c) -> match c.callee {
+                    Known(g) -> { open[g.n] = true }
+                    _ -> {}
+                }
+                _ -> {}
+            }
+        }
+    }
+    open
+}
+
+fc note(mut open: [bool], o: Operand) {
+    fix g = code_of(o)
+    if g >= 0 { open[g] = true }
+}
+
+/// Whether a block reports an overflow.
+fc overflows(b: Block): bool {
+    match b.term {
+        Panic(p) -> match p.msg {
+            Const(c, _) -> match c {
+                Str(s) -> s == "integer overflow" && b.stmts.each().all(elab.is_line)
+                _ -> false
+            }
+            _ -> false
+        }
+        _ -> false
+    }
+}
+
+// ---------------------------------------------------------------- operations
+
+/// Bit length of a non-negative number.
+fc bits_of(n: Wide): int { 128 - n.leading_zeros() }
+
+/// The result of an operation as if there were no limits; `none` if
+/// unknown.
+fc arith(op: BinOp, a: Span, b: Span, all: Span): Span? {
+    match op {
+        Add -> Span(lo: a.lo.add(b.lo), hi: a.hi.add(b.hi))
+        Sub -> Span(lo: a.lo.sub(b.hi), hi: a.hi.sub(b.lo))
+        Mul -> a.corners(b, fc(x, y) { x.saturating_mul(y) })
+        Div -> {
+            // Division truncates toward zero, so the extremes are at the corners for each sign.
+            // Division by zero has been ruled out by an earlier check.
+            fix more = b.both(Span(lo: wide.ONE, hi: wide.MAX))
+            fix less = b.both(Span(lo: wide.MIN, hi: wide.ONE.neg()))
+            fix by = fc(s: Span): Span { a.corners(s, fc(x, y) { x.div(y) }) }
+            if more != none && less != none { return by(more).either(by(less)) }
+            if more != none { return by(more) }
+            if less != none { return by(less) }
+            none
+        }
+        Rem -> {
+            // The sign follows `a`.
+            fix most = b.lo.abs().max(b.hi.abs()).sub(wide.ONE)
+            if most.is_neg() { return none }
+            Span(lo: a.lo.clamp(most.neg(), wide.ZERO), hi: a.hi.clamp(wide.ZERO, most))
+        }
+        Shl | Shr -> {
+            fix by = b.both(ints(0, bits_of(all.hi.sub(all.lo)) - 1)) else { return none }
+            if op == BinOp.Shl {
+                a.corners(by, fc(x, n) { x.shl(n.must_int()) })
+            } else {
+                a.corners(by, fc(x, n) { x.shr(n.must_int()) })
+            }
+        }
+        BitAnd -> {
+            fix (x, y) = (!a.lo.is_neg(), !b.lo.is_neg())
+            if x && y { return Span(lo: wide.ZERO, hi: a.hi.min(b.hi)) }
+            if x { return Span(lo: wide.ZERO, hi: a.hi) }
+            if y { return Span(lo: wide.ZERO, hi: b.hi) }
+            none
+        }
+        BitOr | BitXor -> {
+            if a.lo.is_neg() || b.lo.is_neg() { return none }
+            Span(lo: wide.ZERO, hi: wide.ONE.shl(bits_of(a.hi.bit_or(b.hi))).sub(wide.ONE))
+        }
+        _ -> none
+    }
+}
+
+/// Whether the result is guaranteed to fit the type.
+fc fits(op: BinOp, a: Span, b: Span, all: Span): bool {
+    if op == BinOp.Div || op == BinOp.Rem {
+        return all.lo.is_zero() || a.lo > all.lo || !b.has(wide.ONE.neg())
+    }
+    fix s = arith(op, a, b, all) else { return false }
+    s.within(all)
+}
+
+/// String lengths and other quantities without a tighter bound.
+fc lengths(): Span { ints(0, 1152921504606846976) }
+
+/// What a runtime operation returns.
+fc intrinsic(name: str, x: Span?, y: Span?, all: Span): Span {
+    fix (a, b) = (given(x, all), given(y, all))
+    fix s = match name {
+        "int.min" -> Span(lo: a.lo.min(b.lo), hi: a.hi.min(b.hi))
+        "int.max" -> Span(lo: a.lo.max(b.lo), hi: a.hi.max(b.hi))
+        // The minimum value has already been ruled out.
+        "int.abs" -> Span(
+            lo: if a.has(wide.ZERO) { wide.ZERO } else { a.lo.abs().min(a.hi.abs()) },
+            hi: a.lo.abs().max(a.hi.abs()).min(all.hi),
+        )
+        "str.len" | "bytes.len" -> lengths()
+        _ -> all
+    }
+    inside(s, all)
+}
+
+// ------------------------------------------------------------- one function
+
+/// What a local is to this pass.
+type Kind {
+    | Other
+    /// A number.
+    | Number
+    /// The result of a checked operation; the number is field 0.
+    | Pair
+}
+
+/// The intervals of the locals in `live`, in the same order.
+type State = [Span]
+
+/// The statement that last assigned a local.
+type Def: Copy {
+    b: int = -1
+    i: int = 0
+}
+
+/// An outgoing edge: the target, and the intervals there.
+type Way {
+    to: int
+    st: State
+}
+
+view type Cx {
+    m: Module
+    f: Func
+    known: Known
+    /// The terminators, some of which differ from the function's own (`thread`).
+    own terms: [Terminator]
+    /// Whether a local only changes where it is named.
+    own named: [bool]
+    own kind: [Kind]
+    /// The full range of each local.
+    own all: [Span]
+    /// The tracked locals that are live on entry to a block.
+    own live: [[int]]
+    /// Whether a block has been reached, and the intervals on entry.
+    own there: [bool]
+    own ins: [State]
+    /// Blocks in order, each after its predecessors except across back edges.
+    own order: [int]
+    /// The interval of each local at the current point.
+    own now: [Span]
+    /// For a pair: the number assuming it did fit, if that is possible.
+    own fit: [Span?]
+    own def: [Def]
+    /// Saved entries of `now`, for undoing a branch.
+    own old: [(int, Span)]
+
+    fc of(m: Module, f: Func, known: Known): Cx {
+        pay(2 * f.weight() + f.locals.len())
+        var named = named_only(f)
+        var kind: [Kind] = []
+        var all: [Span] = []
+        loop (i, l) in f.locals.enumerate() {
+            fix s = limits_of(m, l.ty)
+            fix p = if s == none { pair_span(m, l.ty) } else { none }
+            fix k = if !named[i] {
+                Kind.Other
+            } else if s != none {
+                Kind.Number
+            } else if p != none {
+                Kind.Pair
+            } else {
+                Kind.Other
+            }
+            kind.push(k)
+            all.push(if s != none { s } else if p != none { p } else { one(wide.ZERO) })
+        }
+        Cx(
+            m: m,
+            f: f,
+            known: known,
+            terms: thread(f, named),
+            named: own named,
+            kind: own kind,
+            now: all.clone(),
+            all: own all,
+            live: f.blocks.map(fc(_b): [int] { [] }),
+            there: f.blocks.map(fc(_b) { false }),
+            ins: f.blocks.map(fc(_b): State { [] }),
+            order: [],
+            fit: f.locals.map(fc(_l): Span? { none }),
+            def: f.locals.map(fc(_l) { Def() }),
+            old: [],
+        )
+    }
+
+    /// Finds what holds on entry to each block. `args` are the argument intervals, as far as known.
+    /// False if that is too much work.
+    fc start(mut self, args: [Span?]): bool {
+        if !self.find_live() { return false }
+        var first: State = []
+        loop l in self.live[0] {
+            var s = self.all[l]
+            if l >= 1 && l <= args.len() {
+                fix a = args[l - 1]
+                if a != none { s = inside(a, s) }
+            }
+            first.push(s)
+        }
+        self.there[0] = true
+        self.ins[0] = own first
+        self.find()
+    }
+
+    /// The tracked local whose number a place is, -1 if none.
+    fc number(self, p: Place): int {
+        fix l = p.root_local() else { return -1 }
+        match self.kind[l.n] {
+            Number -> if p.proj.is_empty() { l.n } else { -1 }
+            Pair -> {
+                fix x = p.proj.get(0) else { return -1 }
+                if p.proj.len() != 1 { return -1 }
+                match x {
+                    Field(0) -> l.n
+                    _ -> -1
+                }
+            }
+            Other -> -1
+        }
+    }
+
+    fc number_of(self, o: Operand): int {
+        match o {
+            Copy(p) | Move(p) -> self.number(p)
+            Const(..) -> -1
+        }
+    }
+
+    /// Computes `live` by going backwards from each use to the assignments.
+    fc find_live(mut self): bool {
+        fix n = self.f.blocks.len()
+        var preds: [[int]] = self.f.blocks.map(fc(_b): [int] { [] })
+        loop b in 0..n { loop (s, _unwind) in flow.edges(self.terms[b]) { preds[s.n].push(b) } }
+        // For each local, the blocks that read it before assigning it and those that assign it.
+        var reads: [[int]] = self.f.locals.map(fc(_l): [int] { [] })
+        var fills: [[int]] = self.f.locals.map(fc(_l): [int] { [] })
+        loop b in 0..n {
+            loop s in self.f.blocks[b].stmts {
+                match s {
+                    Assign(p, r) -> {
+                        loop o in flow.rvalue_operands(r) {
+                            note_read(self.number_of(o), b, mut reads, fills)
+                        }
+                        fix l = p.as_local()
+                        if l != none { fills[l.n].push(b) }
+                    }
+                    _ -> {}
+                }
+            }
+            fix t = self.terms[b]
+            loop o in flow.term_operands(t) { note_read(self.number_of(o), b, mut reads, fills) }
+            if t == Terminator.Return {
+                note_read(self.number(Place.local(LocalId(n: 0))), b, mut reads, fills)
+            }
+        }
+        var total = 0
+        // The last local for which each block was marked live-in, and assigned.
+        var seen = preds.map(fc(_p) { -1 })
+        var made = preds.map(fc(_p) { -1 })
+        loop l in 0..self.f.locals.len() {
+            if self.kind[l] == Kind.Other { continue }
+            loop b in fills[l] { made[b] = l }
+            var work = reads[l].clone()
+            loop {
+                fix b = work.pop() else { break }
+                if seen[b] == l { continue }
+                seen[b] = l
+                pay(1)
+                self.live[b].push(l)
+                total += 1
+                loop p in preds[b] { if made[p] != l { work.push(p) } }
+            }
+            if total > MOST { return false }
+        }
+        true
+    }
+
+    /// Propagates intervals through the function to a fixed point.
+    fc find(mut self): bool {
+        fix n = self.f.blocks.len()
+        self.order = flow.order(n, fc(b) { flow.edges(self.terms[b]) })
+        fix count = self.order.len()
+        var at = self.f.blocks.map(fc(_b) { -1 })
+        loop (i, b) in self.order.enumerate() { at[b] = i }
+        var preds: [[int]] = self.f.blocks.map(fc(_b): [int] { [] })
+        var loops = false
+        loop b in self.order {
+            loop (s, _unwind) in flow.edges(self.terms[b]) {
+                if at[s.n] <= at[b] { loops = true }
+                if (preds[s.n].last() else -1) != b { preds[s.n].push(b) }
+            }
+        }
+        fix steps = self.steps()
+        var times = at.map(fc(_x) { 0 })
+        var queued = self.order.map(fc(_b) { false })
+        queued[0] = true
+        var left = 100 * n + 1000
+        var i = 0
+        loop i < count {
+            if !queued[i] {
+                i += 1
+                continue
+            }
+            queued[i] = false
+            if left == 0 { return false }
+            left -= 1
+            var next = i + 1
+            var ways = self.leave(self.order[i], -1)
+            loop w in own ways {
+                fix Way(s, new) = own w
+                // Only back edges need widening. What grows on the way in is growing in an
+                // enclosing loop.
+                fix round = at[s] <= i
+                var changed = true
+                if !self.there[s] {
+                    self.there[s] = true
+                    self.ins[s] = own new
+                } else {
+                    if round { times[s] += 1 }
+                    changed = false
+                    loop k in 0..new.len() {
+                        fix x = self.ins[s][k]
+                        var z = x.either(new[k])
+                        if z == x { continue }
+                        changed = true
+                        if round && times[s] > 4 {
+                            z = widen(x, z, self.all[self.live[s][k]], steps, times[s] < 40)
+                        }
+                        self.ins[s][k] = z
+                    }
+                }
+                if changed {
+                    queued[at[s]] = true
+                    next = next.min(at[s])
+                }
+            }
+            i = next
+        }
+        // Widening overshoots, so narrow afterwards: the intervals at a loop header are those
+        // coming in joined with those from the back edge.
+        if loops {
+            loop _time in 0..2 { loop i in 1..count { self.narrow_start(self.order[i], preds) } }
+        }
+        true
+    }
+
+    fc narrow_start(mut self, b: int, preds: [[int]]) {
+        if !self.there[b] { return }
+        fix old = self.ins[b].clone()
+        self.there[b] = false
+        var some = false
+        var sum: State = []
+        loop p in preds[b] {
+            if p == b {
+                self.there[b] = true
+                self.ins[b] = old.clone()
+            }
+            var ways = self.leave(p, b)
+            loop w in own ways {
+                fix Way(_to, new) = own w
+                if some {
+                    loop k in 0..new.len() { sum[k] = sum[k].either(new[k]) }
+                } else {
+                    sum = own new
+                }
+                some = true
+            }
+        }
+        self.there[b] = some
+        if some {
+            // The intersection, or the old interval if there is none.
+            loop k in 0..old.len() { sum[k] = given(sum[k].both(old[k]), old[k]) }
+            self.ins[b] = own sum
+        }
+    }
+
+    /// The constants the function compares with, and their neighbours: a loop counter usually stops
+    /// at one of them.
+    fc steps(self): [Wide] {
+        var v = [wide.ZERO]
+        loop b in self.f.blocks {
+            loop s in b.stmts {
+                match s {
+                    Assign(_, r) -> match r {
+                        BinOp(op, x, y) if op.is_cmp() -> {
+                            loop o in [x, y] {
+                                fix n = constant(o) else { continue }
+                                v.push(n.sub(wide.ONE))
+                                v.push(n)
+                                v.push(n.add(wide.ONE))
+                            }
+                        }
+                        _ -> {}
+                    }
+                    _ -> {}
+                }
+            }
+        }
+        v.sort()
+        var out: [Wide] = []
+        loop n in v { if out.is_empty() || out[out.len() - 1] != n { out.push(n) } }
+        out
+    }
+
+    // ------------------------------------------------------------ one block
+
+    /// Adds the edge to `s` with the current intervals if it can be taken and, unless `to` is -1,
+    /// if it leads to `to`. Then undoes what was assumed for it.
+    fc go(mut self, s: BlockId, can: bool, to: int, mut out: [Way]) {
+        if can && (to < 0 || to == s.n) {
+            pay(1 + self.live[s.n].len() / 4)
+            out.push(Way(to: s.n, st: self.live[s.n].map(fc(l) { self.now[l] })))
+        }
+        self.back()
+    }
+
+    /// The edges out of block `b` that can be taken, with the intervals on each. Restricted to
+    /// those leading to `to` unless that is -1.
+    fc leave(mut self, b: int, to: int): [Way] {
+        var out: [Way] = []
+        pay(1 + self.f.blocks[b].stmts.len() / 2 + self.live[b].len() / 8)
+        if !self.run(b) { return out }
+        fix t = self.terms[b]
+        match t {
+            Branch(c, x, y) -> {
+                fix yes = self.assume(b, c, true)
+                self.go(x, yes, to, mut out)
+                fix no = self.assume(b, c, false)
+                self.go(y, no, to, mut out)
+            }
+            Switch(o, cases, other) -> {
+                fix l = self.number_of(o)
+                loop (n, s) in cases.each() {
+                    fix can = l < 0 || self.narrow(b, l, one(n))
+                    self.go(s, can, to, mut out)
+                }
+                var can = true
+                if l >= 0 && cases.len() < 100 {
+                    var s = self.now[l]
+                    loop can && cases.each().any(fc(c) { c.0 == s.lo }) {
+                        s.lo = s.lo.add(wide.ONE)
+                        can = s.lo <= s.hi
+                    }
+                    loop can && cases.each().any(fc(c) { c.0 == s.hi }) {
+                        s.hi = s.hi.sub(wide.ONE)
+                        can = s.lo <= s.hi
+                    }
+                    can = can && self.narrow(b, l, s)
+                }
+                self.go(other, can, to, mut out)
+            }
+            _ -> {
+                loop (s, unwind) in flow.edges(t) {
+                    if unwind {
+                        // Anything may have happened before.
+                        loop k in 0..self.live[s.n].len() {
+                            fix l = self.live[s.n][k]
+                            self.set(l, self.all[l])
+                        }
+                    } else {
+                        match t {
+                            Call(c) -> {
+                                fix l = c.dest.as_local()
+                                if l != none && self.kind[l.n] != Kind.Other {
+                                    self.set(l.n, self.gives(c.callee, c.args, self.all[l.n]))
+                                }
+                            }
+                            _ -> {}
+                        }
+                    }
+                    self.go(s, true, to, mut out)
+                }
+            }
+        }
+        out
+    }
+
+    /// What a call returns.
+    fc gives(self, callee: Callee, args: shared [Operand], all: Span): Span {
+        match callee {
+            Func(g) -> inside(given(self.known.rets[g.n], all), all)
+            Intrinsic(n, _) -> {
+                fix x = args.get(0)
+                fix y = args.get(1)
+                fix a = if x != none { self.value(x) } else { none }
+                fix b = if y != none { self.value(y) } else { none }
+                inside(intrinsic(n, a, b, all), all)
+            }
+            _ -> all
+        }
+    }
+
+    /// Changes `now` until the next `back`.
+    fc set(mut self, l: int, s: Span) {
+        self.old.push((l, self.now[l]))
+        self.now[l] = s
+    }
+
+    fc back(mut self) {
+        loop {
+            fix x = self.old.pop() else { break }
+            self.now[x.0] = x.1
+        }
+    }
+
+    /// Runs the statements of a block. False if the block cannot be reached.
+    fc run(mut self, b: int): bool {
+        if !self.there[b] { return false }
+        loop k in 0..self.live[b].len() { self.now[self.live[b][k]] = self.ins[b][k] }
+        loop i in 0..self.f.blocks[b].stmts.len() {
+            match self.f.blocks[b].stmts[i] {
+                Assign(p, r) -> {
+                    fix l = p.as_local() else { continue }
+                    if self.kind[l.n] != Kind.Other {
+                        fix s = self.result(l.n, r)
+                        self.now[l.n] = s
+                    }
+                    self.def[l.n] = Def(b: b, i: i)
+                }
+                _ -> {}
+            }
+        }
+        true
+    }
+
+    /// The interval of an operand; `none` if it is not a tracked number.
+    fc value(self, o: Operand): Span? {
+        match o {
+            Const(..) -> {
+                fix n = constant(o) else { return none }
+                one(n)
+            }
+            Copy(p) | Move(p) -> {
+                fix l = self.number(p)
+                if l >= 0 { return self.now[l] }
+                fix t = self.m.place_ty(self.f, p) else { return none }
+                limits_of(self.m, t)
+            }
+        }
+    }
+
+    fc value_or(self, o: Operand, all: Span): Span { given(self.value(o), all) }
+
+    fc is_bool(self, o: Operand): bool {
+        fix t = match o {
+            Const(_, t) -> t
+            Copy(p) | Move(p) -> self.m.place_ty(self.f, p) else { return false }
+        }
+        match self.m.ty(t) {
+            Bool -> true
+            _ -> false
+        }
+    }
+
+    /// The interval of local `l` after being assigned `r`.
+    fc result(mut self, l: int, r: Rvalue): Span {
+        fix all = self.all[l]
+        if self.kind[l] == Kind.Pair {
+            match r {
+                CheckedBinOp(op, x, y) -> {
+                    fix s = given(arith(op, self.value_or(x, all), self.value_or(y, all), all), all)
+                    self.fit[l] = s.both(all)
+                    // On overflow, field 0 holds the truncated bits.
+                    return if s.within(all) { s } else { all }
+                }
+                _ -> return all
+            }
+        }
+        fix s = self.simple_result(l, r, all) else { return all }
+        if s.within(all) { s } else { all }
+    }
+
+    fc simple_result(self, l: int, r: Rvalue, all: Span): Span? {
+        match r {
+            Use(o) -> self.value(o)
+            BinOp(op, x, y) -> {
+                fix s = arith(op, self.value_or(x, all), self.value_or(y, all), all) else {
+                    return none
+                }
+                if s.within(all) { return s }
+                // An unchecked step by one belongs to a loop counter, which stops at its limit.
+                fix by = constant(y)
+                fix counts = (op == BinOp.Add || op == BinOp.Sub) && self.number_of(x) == l &&
+                    by != none && by.is(1)
+                if counts { s.both(all) } else { none }
+            }
+            UnOp(op, x) -> {
+                fix a = self.value(x) else { return none }
+                match op {
+                    Neg -> Span(lo: a.hi.neg(), hi: a.lo.neg())
+                    BitNot -> {
+                        fix ends = all.lo.add(all.hi)
+                        Span(lo: ends.sub(a.hi), hi: ends.sub(a.lo))
+                    }
+                    Not -> none
+                }
+            }
+            Cast(x, _) -> {
+                fix s = self.value(x)
+                if s == none && self.is_bool(x) { ints(0, 1) } else { s }
+            }
+            Len(p) -> {
+                fix t = self.m.place_ty(self.f, p) else { return lengths() }
+                match self.m.ty(t) {
+                    Array(_, n) -> one(Wide.of(n))
+                    // The same bound the backend gives the C compiler.
+                    List(t) -> ints(0, 9223372036854775807 / self.m.layout(t).0.max(1))
+                    _ -> lengths()
+                }
+            }
+            _ -> none
+        }
+    }
+
+    // ------------------------------------------------------------- branches
+
+    /// Whether a local still has the value that statement `i` of block `b` read.
+    fc same(self, b: int, l: int, i: int): bool { self.def[l].b != b || self.def[l].i < i }
+
+    /// The statement in block `b` that assigned a local's current value.
+    fc from(self, b: int, l: int): (int, Rvalue)? {
+        fix d = self.def[l]
+        if d.b != b { return none }
+        match self.f.blocks[b].stmts[d.i] {
+            Assign(_, r) -> (d.i, r)
+            _ -> none
+        }
+    }
+
+    /// Applies what a condition at the end of block `b` implies. False if it cannot hold.
+    fc assume(mut self, b: int, c: Operand, yes: bool): bool {
+        fix p: Place = match c {
+            Const(x, _) -> match x {
+                Bool(v) -> return v == yes
+                _ -> return true
+            }
+            Copy(p) | Move(p) -> p
+        }
+        fix l = p.root_local() else { return true }
+        fix d = self.from(b, l.n) else { return true }
+        if !self.named[l.n] { return true }
+        fix (i, r) = d
+        if self.kind[l.n] == Kind.Pair {
+            fix x = p.proj.get(0) else { return true }
+            fix flag = p.proj.len() == 1 && match x {
+                Field(1) -> true
+                _ -> false
+            }
+            fix tested = match r {
+                CheckedBinOp(..) -> true
+                _ -> false
+            }
+            if !flag || !tested { return true }
+            fix fit = self.fit[l.n]
+            if !yes { return if fit != none { self.narrow(b, l.n, fit) } else { false } }
+            return fit == none || fit != self.now[l.n] || self.now[l.n] == self.all[l.n]
+        }
+        if !p.proj.is_empty() { return true }
+        match r {
+            Use(o) -> if self.kept(b, o, i) { self.assume(b, o, yes) } else { true }
+            UnOp(op, o) -> if op == UnOp.Not && self.kept(b, o, i) {
+                self.assume(b, o, !yes)
+            } else {
+                true
+            }
+            BinOp(op, x, y) -> if op.is_cmp() { self.compare(b, i, op, x, y, yes) } else { true }
+            _ -> true
+        }
+    }
+
+    /// Whether an operand of statement `i` is a constant or a local that has not changed since.
+    fc kept(self, b: int, o: Operand, i: int): bool {
+        match o {
+            Const(..) -> true
+            Copy(p) -> {
+                fix l = p.root_local() else { return true }
+                self.same(b, l.n, i)
+            }
+            Move(_) -> false
+        }
+    }
+
+    /// One side of the comparison in statement `i`: the local, if it still has that value, and its
+    /// interval.
+    fc side(self, b: int, i: int, o: Operand): (int, Span?) {
+        fix l = self.number_of(o)
+        if l >= 0 && !self.same(b, l, i) { (-1, self.all[l]) } else { (l, self.value(o)) }
+    }
+
+    /// `assume` for the comparison in statement `i`.
+    fc compare(mut self, b: int, i: int, as_is: BinOp, x: Operand, y: Operand, yes: bool): bool {
+        fix (lx, mx) = self.side(b, i, x)
+        fix (ly, my) = self.side(b, i, y)
+        if mx == none || my == none { return true }
+        fix (sx, sy) = (mx, my)
+        fix op = if yes {
+            as_is
+        } else {
+            match as_is {
+                Lt -> BinOp.Ge
+                Le -> BinOp.Gt
+                Gt -> BinOp.Le
+                Ge -> BinOp.Lt
+                Eq -> BinOp.Ne
+                _ -> BinOp.Eq
+            }
+        }
+        var nx = sy
+        var ny = sx
+        match op {
+            Lt -> {
+                nx = below(sy.hi.sub(wide.ONE))
+                ny = above(sx.lo.add(wide.ONE))
+            }
+            Le -> {
+                nx = below(sy.hi)
+                ny = above(sx.lo)
+            }
+            Gt -> {
+                nx = above(sy.lo.add(wide.ONE))
+                ny = below(sx.hi.sub(wide.ONE))
+            }
+            Ge -> {
+                nx = above(sy.lo)
+                ny = below(sx.hi)
+            }
+            Eq -> {}
+            _ -> {
+                fix wx = without_one(sx, sy) else { return false }
+                fix wy = without_one(sy, sx) else { return false }
+                nx = wx
+                ny = wy
+            }
+        }
+        if sx.both(nx) == none || sy.both(ny) == none { return false }
+        (lx < 0 || self.narrow(b, lx, nx)) && (ly < 0 || self.narrow(b, ly, ny))
+    }
+
+    /// Restricts `l` to `to` at the end of block `b`, along with the locals it was computed from
+    /// there.
+    fc narrow(mut self, b: int, l: int, to: Span): bool {
+        var at = l
+        var most = to
+        loop {
+            fix now = self.now[at]
+            fix s = now.both(most) else { return false }
+            if s == now { return true }
+            self.set(at, s)
+            fix d = self.from(b, at) else { return true }
+            fix o: Operand = match d.1 {
+                Use(o) | Cast(o, _) -> o
+                _ -> return true
+            }
+            fix x = self.number_of(o)
+            if x < 0 || !self.same(b, x, d.0) { return true }
+            fix (was, all, from) = (self.now[x], self.all[at], self.all[x])
+            if was.within(all) {
+                most = s
+            } else if from.hi.sub(from.lo) <= all.hi.sub(all.lo) {
+                // Same width or wider: the number itself, or the one with the same bits.
+                fix size = all.hi.sub(all.lo).add(wide.ONE)
+                var sum: Span? = none
+                loop d in [size.neg(), wide.ZERO, size] {
+                    fix part = Span(lo: s.lo.add(d), hi: s.hi.add(d)).both(was) else { continue }
+                    fix have = sum
+                    sum = if have != none { have.either(part) } else { part }
+                }
+                fix found = sum else { return false }
+                most = found
+            } else {
+                return true
+            }
+            at = x
+        }
+    }
+
+    // ------------------------------------------------------------ what it says
+
+    /// The checks that never fire, and the argument intervals of the calls the function makes.
+    fc proofs(mut self, mut proofs: [(int, BlockId)], mut calls: [Args]) {
+        loop k in 0..self.order.len() {
+            fix b = self.order[k]
+            if !self.run(b) { continue }
+            match self.f.blocks[b].term {
+                Call(c) -> match c.callee {
+                    Func(g) -> calls.push(Args(f: g.n, spans: c.args.map(fc(a) { self.value(a) })))
+                    _ -> {}
+                }
+                Branch(c, x, y) -> {
+                    fix bad = overflows(self.f.blocks[x.n])
+                    if !bad && !overflows(self.f.blocks[y.n]) { continue }
+                    fix ok = if bad { y } else { x }
+                    if self.never(b, c, bad) { proofs.push((b, ok)) }
+                }
+                _ -> {}
+            }
+        }
+    }
+
+    /// Whether `c`, at the end of block `b`, is never `bad`.
+    fc never(mut self, b: int, c: Operand, bad: bool): bool {
+        fix l: int = match c {
+            Copy(p) -> {
+                fix l = p.root_local()
+                if l != none && self.kind[l.n] == Kind.Pair { l.n } else { -1 }
+            }
+            _ -> -1
+        }
+        fix d = if l >= 0 { self.from(b, l) } else { none }
+        if d == none {
+            fix can = self.assume(b, c, bad)
+            self.back()
+            return !can
+        }
+        match d.1 {
+            CheckedBinOp(op, x, y) -> {
+                // The operands may have been changed since.
+                if !self.kept(b, x, d.0) || !self.kept(b, y, d.0) { return false }
+                fix sx = self.value(x) else { return false }
+                fix sy = self.value(y) else { return false }
+                fits(op, sx, sy, self.all[l])
+            }
+            _ -> false
+        }
+    }
+}
+
+/// The interval of the function's results, for any arguments.
+fc gives_back(m: Module, f: Func, known: Known): Span? {
+    var c = Cx.of(m, f, known)
+    if !c.start([]) || c.kind[0] != Kind.Number { return none }
+    var all: Span? = none
+    loop b in 0..f.blocks.len() {
+        if c.terms[b] == Terminator.Return && c.run(b) {
+            fix have = all
+            all = if have != none { have.either(c.now[0]) } else { c.now[0] }
+        }
+    }
+    all
+}
+
+fc note_read(l: int, b: int, mut reads: [[int]], fills: [[int]]) {
+    if l < 0 || (fills[l].last() else -1) == b || (reads[l].last() else -1) == b { return }
+    reads[l].push(b)
+}
+
+fc below(n: Wide): Span { Span(lo: wide.MIN, hi: n) }
+
+fc above(n: Wide): Span { Span(lo: n, hi: wide.MAX) }
+
+/// `a` given that it is not equal to `b`: one end is trimmed if `b` is that single number.
+fc without_one(a: Span, b: Span): Span? {
+    if b.lo != b.hi || !a.has(b.lo) { return a }
+    fix (low, high) = (a.lo == b.lo, a.hi == b.lo)
+    if low && high { return none }
+    if low { return Span(lo: a.lo.add(wide.ONE), hi: a.hi) }
+    if high { return Span(lo: a.lo, hi: a.hi.sub(wide.ONE)) }
+    a
+}
+
+/// Widens `old` toward `new`: goes to the next of `steps` on the way to the limits of the type, or
+/// straight to the limits, so that a loop is not iterated here until its end.
+fc widen(old: Span, new: Span, all: Span, steps: [Wide], try_steps: bool): Span {
+    var lo = old.lo
+    if new.lo < old.lo {
+        lo = all.lo
+        if try_steps { loop n in steps { if n <= new.lo { lo = n } } }
+    }
+    var hi = old.hi
+    if new.hi > old.hi {
+        hi = all.hi
+        if try_steps {
+            loop n in steps {
+                if n >= new.hi {
+                    hi = n
+                    break
+                }
+            }
+        }
+    }
+    Span(lo: lo.max(all.lo), hi: hi.min(all.hi))
+}
+
+fc constant(o: Operand): Wide? {
+    match o {
+        Const(c, _) -> match c {
+            Int(n, _) -> n
+            Duration(n) | Size(n) -> Wide.of(n)
+            Char(c) -> Wide.of(c.to_int())
+            _ -> none
+        }
+        _ -> none
+    }
+}
+
+fc other(mut named: [bool], p: Place) {
+    fix l = p.root_local()
+    if l != none { named[l.n] = false }
+}
+
+/// The locals that change only where they are named and only as a whole, i.e. neither through a
+/// pointer nor in parts. (`own` in Rust.)
+fc named_only(f: Func): [bool] {
+    var named = f.locals.map(fc(_l) { true })
+    loop b in f.blocks {
+        loop s in b.stmts {
+            match s {
+                Assign(p, r) -> {
+                    if !p.proj.is_empty() { other(mut named, p) }
+                    match r {
+                        Ref(q, true) -> other(mut named, q)
+                        _ -> {}
+                    }
+                }
+                Forget(l) | Init(l) -> { named[l.n] = false }
+                Line(..) -> {}
+            }
+        }
+        match b.term {
+            Call(c) -> { if !c.dest.proj.is_empty() { other(mut named, c.dest) } }
+            _ -> {}
+        }
+    }
+    named
+}
+
+/// The range of the number in a pair `(T, bool)`.
+fc pair_span(m: Module, t: TyId): Span? {
+    match m.ty(t) {
+        Tuple(ts) if ts.len() == 2 -> match m.ty(ts[1]) {
+            Bool -> limits_of(m, ts[0])
+            _ -> none
+        }
+        _ -> none
+    }
+}
+
+/// `if a && b` goes through a block that contains nothing but the branch on the result, a local
+/// that every predecessor has just set. For this pass each predecessor branches directly, so that
+/// what `b` implies is not lost at the join. The block still exists in the program; nothing is
+/// proven in it, since it has no statement that says what the local is.
+fc thread(f: Func, named: [bool]): [Terminator] {
+    f.blocks.map(fc(blk) { threaded(f, blk, named) })
+}
+
+fc threaded(f: Func, blk: Block, named: [bool]): Terminator {
+    fix to: int = match blk.term {
+        Goto(to) -> to.n
+        _ -> return blk.term
+    }
+    fix (c, x, y) = match f.blocks[to].term {
+        Branch(c, x, y) -> (c, x, y)
+        _ -> return blk.term
+    }
+    if !f.blocks[to].stmts.each().all(elab.is_line) { return blk.term }
+    fix p: Place = match c {
+        Copy(p) -> p
+        _ -> return blk.term
+    }
+    fix l = p.as_local() else { return blk.term }
+    if !named[l.n] { return blk.term }
+    var i = blk.stmts.len() - 1
+    loop i >= 0 {
+        match blk.stmts[i] {
+            Assign(q, r) if q == p -> {
+                fix v = bool_of(r)
+                if v == none { return f.blocks[to].term }
+                return Terminator.Goto(b: if v { x } else { y })
+            }
+            _ -> {}
+        }
+        i -= 1
+    }
+    blk.term
+}
+
+/// The value of a `true` or `false` constant.
+fc bool_of(r: Rvalue): bool? {
+    match r {
+        Use(o) -> match o {
+            Const(c, _) -> match c {
+                Bool(v) -> v
+                _ -> none
+            }
+            _ -> none
+        }
+        _ -> none
+    }
+}

@@ -1,0 +1,62 @@
+// Values that travel with a task, such as a request id for every log line, without
+// passing it from function to function.
+
+import alloc.block
+import core.atomic.{Atomic}
+import core.ptr
+import core.value
+import std.rt.job
+import std.rt.job.{Gives, Kept}
+
+/// The last number handed out to a `TaskLocal`. A static in `lib/` that isn't a literal
+/// starts out as zeros, no matter what is written here.
+static LAST: Atomic<int> = Atomic(0)
+
+type Holds<T: Send + Clone>: Gives {
+    v: T
+
+    // SAFETY: `get` passes an empty `T?` of the same `TaskLocal`
+    fc give(self, to: *u8) { unsafe { to.cast<T?>().write(self.v.clone()) } }
+}
+
+/// A value that applies while a function runs, to everything it calls and to the tasks
+/// and threads started in it. `static REQUEST: TaskLocal<str> = TaskLocal()`.
+pub type TaskLocal<T: Send + Clone> {
+    // 0 until it first gets a value. It can't be identified by its address, because it may move.
+    id: Atomic<int>
+
+    @lang("init.const")
+    pub fc new(): TaskLocal<T> { TaskLocal(id: Atomic(0)) }
+
+    /// Calls `f`. While it runs, `get()` returns `v`, also in the tasks started in it, for
+    /// as long as they run. A nested `run` has its own value for its own duration.
+    pub fc run<R>(self, own v: T, f: fc(): R): R {
+        var all: (shared Kept)? = shared Kept(job.kept(), self.key(), Holds(v: own v))
+        // SAFETY: tasks may hold the value longer than the current allocator lives; and `all`
+        // is in this frame, which ends after the `defer`
+        unsafe {
+            value.rehome(ptr.of(mut all), block.process())
+            fix was = job.keep(ptr.of(mut all).cast<u8>())
+            defer { fix _mine = job.keep(was) }
+            f()
+        }
+    }
+
+    /// A copy of the value that applies here; `none` outside of every `run`.
+    pub fc get(self): T? {
+        fix id = self.id.load()
+        if id == 0 { return none }
+        fix k = job.kept() else return none
+        var v: T? = none
+        k.copy_to(id, ptr.of(mut v).cast<u8>())
+        v
+    }
+
+    fc key(self): int {
+        if self.id.load() == 0 {
+            // Whoever loses the race uses the winner's number.
+            fix _mine = self.id.compare_swap(0, LAST.add(1) + 1)
+        }
+        self.id.load()
+    }
+}

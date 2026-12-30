@@ -1,0 +1,125 @@
+// std.http.range: every list of 1 to 3 out of 33 ranges for contents of 1 to 5 bytes, against
+// the bytes the list names, one by one: the parts are these bytes and no others, in ascending
+// order, with at least one byte between two of them. And every text of up to 5 characters
+// after `bytes `, as Content-Range, against Python 3 (its regular expressions and the rules of
+// RFC 9110 §14.4); whatever was read with a part and a size is written back as the same text.
+import std.hash
+import std.http
+import std.http.conditional
+import std.http.range
+import std.http.range.{Span}
+
+/// The ranges `a-b`, `a-` and `-n`, with -1 for what is missing.
+fc ranges(): [(int, int)] {
+    var l: [(int, int)] = []
+    loop a in 0..6 {
+        loop b in a..6 { l.push((a, b)) }
+        l.push((a, -1))
+        l.push((-1, a))
+    }
+    l
+}
+
+fc written(r: (int, int)): str {
+    "{if r.0 < 0 { "" } else { "{r.0}" }}-{if r.1 < 0 { "" } else { "{r.1}" }}"
+}
+
+fc names(r: (int, int), size: int, at: int): bool {
+    if r.0 < 0 { return at >= size - r.1 }
+    at >= r.0 && (r.1 < 0 || at <= r.1)
+}
+
+fc right(list: [(int, int)], size: int): bool {
+    var texts: [str] = []
+    loop r in list { texts.push(written(r)) }
+    fix h = http.Headers(list: [http.Header(name: "Range", value: "bytes=" + texts.join(","))])
+    var want: [bool] = []
+    var any = false
+    loop at in 0..size {
+        var named = false
+        loop r in list { named = named || names(r, size, at) }
+        want.push(named)
+        any = any || named
+    }
+    match range.select("GET", h, conditional.Current(), size, 0) {
+        Whole -> false
+        Unsatisfiable -> !any
+        Parts(spans) -> {
+            var got: [bool] = []
+            loop _ in 0..size { got.push(false) }
+            var free = 0
+            loop s in spans {
+                if s.first < free || s.last < s.first || s.last >= size { return false }
+                loop at in s.first..=s.last { got[at] = true }
+                // Leaves out at least one byte.
+                free = s.last + 2
+            }
+            any && got == want
+        }
+    }
+}
+
+fc add(mut crc: hash.Crc32, s: str) {
+    fix b = s.to_bytes()
+    crc.add(b.view())
+    fix end: [u8] = [0]
+    crc.add(end[..])
+}
+
+fc main() {
+    fix all = ranges()
+    fix k = all.len()
+    loop size in 1..=5 {
+        var count = 0
+        var wrong = 0
+        loop a in 0..k {
+            loop b in 0..=k {
+                // `b == k` means a list of one, `c == k` a list of two.
+                loop c in 0..=k {
+                    if b == k && c < k { continue }
+                    var l = [all[a]]
+                    if b < k { l.push(all[b]) }
+                    if c < k { l.push(all[c]) }
+                    count += 1
+                    if !right(l, size) { wrong += 1 }
+                }
+            }
+        }
+        print("{size} bytes: {count} lists of {k} ranges, {wrong} wrong")
+    }
+
+    fix signs = ["0", "1", "9", "-", "/", "*", "a", " "]
+    var crc = hash.Crc32()
+    var count = 0
+    var good = 0
+    var other = 0
+    var texts = 1
+    loop n in 0..=5 {
+        loop v in 0..texts {
+            var s = "bytes "
+            var rest = v
+            loop _ in 0..n {
+                s += signs[rest % 8]
+                rest /= 8
+            }
+            count += 1
+            fix r = range.parse_content_range(s) else {
+                add(mut crc, "no")
+                continue
+            }
+            good += 1
+            fix size = r.size else -1
+            fix span = r.span else {
+                add(mut crc, "* {size}")
+                continue
+            }
+            add(mut crc, "{span.first} {span.last} {size}")
+            if size < 0 { continue }
+            fix again = range.content_range(span, size) else "no"
+            fix same = range.parse_content_range(again) else range.ContentRange()
+            if same.span != r.span || same.size != r.size { other += 1 }
+        }
+        texts *= 8
+    }
+    print("Content-Range: {count}, {good} good, {other} written as another, {crc.value():x}")
+}

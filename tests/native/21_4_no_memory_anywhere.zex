@@ -1,0 +1,272 @@
+// Memory runs out at each request in turn. After every failure the collection
+// must be intact: right contents, right order, still usable, and every
+// element dropped once (§21.4, §37.4).
+import core.ptr
+import std.collections.{BitSet, Deque, Heap, SortedMap}
+import std.hash.{Hasher}
+import std.mem
+import std.mem.{Allocator}
+import std.test
+import std.text.{StrBuilder}
+
+type Fuse: unsafe Allocator {
+    heap: mem.Heap
+    /// Requests still to be granted; negative means no limit.
+    left: Cell<int>
+    blocks: Cell<int>
+
+    fc more(self): bool {
+        fix n = self.left.get()
+        if n == 0 { return false }
+        if n > 0 { self.left.set(n - 1) }
+        true
+    }
+    fc alloc(self, size: usize, align: usize): *u8 {
+        if !self.more() { return ptr.null<u8>() }
+        self.blocks.set(self.blocks.get() + 1)
+        self.heap.alloc(size, align)
+    }
+    unsafe fc resize(self, ptr: *u8, old: usize, new: usize, align: usize): bool {
+        self.more() && self.heap.resize(ptr, old, new, align)
+    }
+    unsafe fc free(self, ptr: *u8, size: usize, align: usize) {
+        self.blocks.set(self.blocks.get() - 1)
+        self.heap.free(ptr, size, align)
+    }
+}
+
+type Count {
+    made: Cell<int>
+    ended: Cell<int>
+}
+
+type Part: Drop, Clone, Ord, Hash {
+    n: int
+    text: shared str
+    of: shared Count
+
+    fc clone(self): Part { part(self.n, self.of) }
+    fc eq(self, o: Part): bool { self.n == o.n }
+    fc compare(self, o: Part): int { self.n - o.n }
+    fc hash(self, mut h: Hasher) { h.add((self.n % 50).to_u64()) }
+    fc drop(mut self) {
+        // There may be no memory left for the text to compare with.
+        with allocator(mem.heap()) {
+            if self.text.to_str() != "part {self.n}" { print("not {self.n}") }
+        }
+        self.of.ended.set(self.of.ended.get() + 1)
+    }
+}
+
+// The `shared` value lives on the heap, so only the collection allocates here.
+fc part(n: int, of: shared Count): Part {
+    of.made.set(of.made.get() + 1)
+    with allocator(mem.heap()) { Part(n: n, text: shared "part {n}", of: of) }
+}
+
+fc same(what: str, xs: [int], len: int) {
+    if xs.len() != len { print("{what}: {len}, but there are {xs.len()}") }
+}
+
+fc rising(what: str, xs: [int]) {
+    loop i in 1..xs.len() {
+        if xs[i - 1] >= xs[i] { print("{what}: {xs[i - 1]} before {xs[i]}") }
+    }
+}
+
+// Each of these uses its collection; the `defer` checks its state on the way out.
+
+fc lists(c: shared Count, f: Fuse) {
+    var xs: [Part] = []
+    defer with allocator(mem.heap()) {
+        f.left.set(-1)
+        same("list", xs.each().map(fc(x) { x.n }).to_list(), xs.len())
+        xs.push(part(1, c))
+        xs.insert(0, part(2, c))
+        xs.remove(0)
+        xs.clear()
+    }
+    loop i in 0..20 { xs.push(part(i * 7 % 20, c)) }
+    xs.insert(3, part(50, c))
+    xs.sort()
+    rising("list", xs.each().map(fc(x) { x.n }).to_list())
+    fix ys = xs.clone()
+    fix _ = xs.filter(fc(x) { x.n % 2 == 0 })
+    fix _ = xs.slice(3, 9)
+    fix _ = xs.map(fc(x) { x.clone() })
+    fix _ = xs.each().chunks(6).to_list()
+    fix _ = xs.each().to_set()
+    loop y in ys { xs.push(y.clone()) }
+    xs.try_reserve(1000) else print("no room")
+}
+
+fc deques(c: shared Count, f: Fuse) {
+    var q = Deque<Part>()
+    defer with allocator(mem.heap()) {
+        f.left.set(-1)
+        same("deque", q.each().map(fc(x) { x.n }).to_list(), q.len())
+        q.push_back(part(1, c))
+        q.push_front(part(2, c))
+        q.pop_back()
+        q.clear()
+    }
+    loop i in 0..20 {
+        q.push_back(part(i, c))
+        q.push_front(part(i + 100, c))
+        if i % 3 == 0 { q.pop_front() }
+    }
+    fix r = q.clone()
+    if r != q { print("deque: not the same") }
+    loop x in own r { if x.n == 5 { break } }
+}
+
+fc heaps(c: shared Count, f: Fuse) {
+    var h = Heap<Part>()
+    defer with allocator(mem.heap()) {
+        f.left.set(-1)
+        same("heap", h.each().map(fc(x) { x.n }).to_list(), h.len())
+        var last = 1000
+        loop {
+            fix x = h.pop() else break
+            if x.n > last { print("heap: {x.n} after {last}") }
+            last = x.n
+        }
+    }
+    loop i in 0..40 { h.push(part(i * 11 % 40, c)) }
+    fix g = h.clone()
+    fix l = g.to_sorted()
+    rising("heap", l.each().map(fc(x) { x.n }).to_list())
+}
+
+fc maps(c: shared Count, f: Fuse) {
+    var m: {Part: Part} = {}
+    defer with allocator(mem.heap()) {
+        f.left.set(-1)
+        same("map", m.keys().map(fc(x) { x.n }).to_list(), m.len())
+        loop (k, v) in m {
+            if k.n != v.n { print("map: {k.n} has {v.n}") }
+            if !m.contains(k) { print("map: {k.n} is lost") }
+        }
+        loop i in 0..40 { m.remove(part(i, c)) }
+        if m.len() != 0 { print("map: {m.len()} left") }
+        m[part(1, c)] = part(1, c)
+    }
+    loop i in 0..40 { m[part(i, c)] = part(i, c) }
+    loop i in 10..30 { m.remove(part(i, c)) }
+    loop i in 0..40 { m[part(i, c)] = part(i, c) }
+    fix n = m.clone()
+    if n != m { print("map: not the same") }
+    loop (k, _) in own n { if k.n == 4 { break } }
+}
+
+fc sets(c: shared Count, f: Fuse) {
+    var s = Set<Part>()
+    defer with allocator(mem.heap()) {
+        f.left.set(-1)
+        var ns: [int] = []
+        loop x in s {
+            ns.push(x.n)
+            if !s.contains(x) { print("set: {x.n} is lost") }
+        }
+        same("set", ns, s.len())
+        loop i in 0..40 { s.remove(part(i, c)) }
+        if s.len() != 0 { print("set: {s.len()} left") }
+        s.add(part(1, c))
+    }
+    loop i in 0..40 { s.add(part(i, c)) }
+    fix t = s.clone()
+    if t != s { print("set: not the same") }
+}
+
+fc sorted(c: shared Count, f: Fuse, down: bool) {
+    var m = SortedMap<Part, Part>()
+    defer with allocator(mem.heap()) {
+        f.left.set(-1)
+        fix ks = m.keys().map(fc(x) { x.n }).to_list()
+        same("sorted map", ks, m.len())
+        rising("sorted map", ks)
+        loop n in ks {
+            fix v = m.get(part(n, c)) else { print("sorted map: {n} is lost"); continue }
+            if v.n != n { print("sorted map: {n} has {v.n}") }
+        }
+        fix a = m.first()
+        if (a != none) != (ks.len() > 0) { print("sorted map: first") }
+        m.set(part(-1, c), part(-1, c))
+        loop n in ks { m.remove(part(n, c)) }
+        fix z = m.pop_last()
+        if z == none || m.len() != 0 || m.pop_first() != none { print("sorted map: {m.len()} left") }
+    }
+    loop i in 0..300 {
+        fix n = if down { 300 - i } else { i * 7 % 300 }
+        m.set(part(n, c), part(n, c))
+    }
+    // Two nodes with few entries left merge again.
+    loop i in 0..300 {
+        if i % 6 != 0 { m.remove(part(i, c)) }
+    }
+    fix n = m.clone()
+    if n != m { print("sorted map: not the same") }
+}
+
+fc others(c: shared Count, f: Fuse) {
+    var b = BitSet()
+    var t = StrBuilder()
+    var n = 0
+    defer with allocator(mem.heap()) {
+        f.left.set(-1)
+        if b.each().count() != b.len() || b.len() != n { print("bits: {b.len()}") }
+        b.add(500)
+        fix s = t.to_str()
+        if s.len() != t.len() { print("text: {s.len()}") }
+        t.add("more")
+    }
+    loop i in 0..30 {
+        b.add(i * 40)
+        n += 1
+        t.add("number {i}, ")
+    }
+    fix _ = b.clone()
+    fix s = t.to_str()
+    fix u = s.split(", ").to_list()
+    fix _ = s.replace("number", "no").to_upper()
+    fix _ = u.join("-").repeat(3)
+}
+
+fc all(kind: int, c: shared Count, f: Fuse) {
+    with allocator(f) {
+        match kind {
+            0 -> lists(c, f)
+            1 -> deques(c, f)
+            2 -> heaps(c, f)
+            3 -> maps(c, f)
+            4 -> sets(c, f)
+            5 -> sorted(c, f, false)
+            6 -> sorted(c, f, true)
+            _ -> others(c, f)
+        }
+    }
+}
+
+fc main() {
+    loop kind in 0..8 {
+        var n = 0
+        loop {
+            // Backstop, so that a broken fuse can't loop forever.
+            if n == 100000 { panic("the fuse never let it end") }
+            fix c = shared Count(made: Cell(0), ended: Cell(0))
+            fix f = Fuse(heap: mem.heap(), left: Cell(n), blocks: Cell(0))
+            fix m = test.expect_panic(fc() {
+                all(kind, c, f)
+                panic("done")
+            })
+            if c.made.get() != c.ended.get() {
+                print("{kind}, {n}: {c.made.get()} made, {c.ended.get()} ended")
+            }
+            if f.blocks.get() != 0 { print("{kind}, {n}: {f.blocks.get()} blocks left") }
+            if m == "done" { break }
+            if m != "out of memory" { print("{kind}, {n}: {m}") }
+            n += 1
+        }
+        print("{kind}: {n > 4}")
+    }
+}

@@ -1,0 +1,504 @@
+// Drop elaboration and block graph cleanup. Port of `elab.rs`.
+//
+// Lowering emits a `drop` for every owner at every scope exit and on every unwind path. The
+// initialization dataflow then decides each one: definitely initialized keeps the drop, definitely
+// moved-out turns it into a jump, and path-dependent gets a drop flag. Afterwards empty jumps are
+// threaded, straight-line blocks merged and unreachable blocks removed.
+//
+// Passes run with the functions taken out of the module, so whatever they ask the module is not
+// about functions. The exception is `quiet`, which is a separate list.
+
+import std.mem
+
+import app.flow
+import app.flow.{INIT, Slots, UNINIT}
+import app.ir.{
+    Block,
+    BlockId,
+    Const,
+    DropTerm,
+    Func,
+    FuncId,
+    LocalDecl,
+    LocalId,
+    LocalKind,
+    Module,
+    Operand,
+    Place,
+    Rvalue,
+    Stmt,
+    Terminator,
+    Ty,
+    TyId,
+}
+import app.last
+import app.limits.{pay}
+
+pub fc elab(mut m: Module) {
+    fix bool_t = m.intern(Ty.Bool)
+    find_quiet(mut m)
+    var funcs: [Func] = []
+    mem.swap(mut funcs, mut m.funcs)
+    var weaks = false
+    loop t in m.tys {
+        match t {
+            Weak(_) -> { weaks = true }
+            _ -> {}
+        }
+    }
+    loop i in 0..funcs.len() {
+        if funcs[i].blocks.is_empty() { continue }
+        m.at(i)
+        pay(2 * funcs[i].weight())
+        packed_parts(m, mut funcs[i])
+        no_unwind(m, mut funcs[i])
+        last.last(m, mut funcs[i], weaks)
+        drops(mut funcs[i])
+        flags(mut funcs[i], bool_t)
+        simplify(mut funcs[i])
+    }
+    m.funcs = own funcs
+}
+
+/// Finds the functions that never panic: start from all of them, remove those that can panic
+/// themselves, then their callers.
+fc find_quiet(mut m: Module) {
+    var quiet: Set<FuncId> = Set()
+    loop (i, f) in m.funcs.enumerate() { if !f.blocks.is_empty() { quiet.add(FuncId(n: i)) } }
+    m.quiet = own quiet
+    var callers: [[int]] = m.funcs.map(fc(_f): [int] { [] })
+    var out = m.funcs.map(fc(_f) { false })
+    var loud: [int] = []
+    loop (i, f) in m.funcs.enumerate() {
+        m.at(i)
+        pay(1 + f.blocks.len() / 2)
+        loop b in f.blocks {
+            fix g: FuncId? = match b.term {
+                Call(c) -> match c.callee {
+                    Func(g) | Known(g) -> g
+                    _ -> none
+                }
+                Drop(d) -> {
+                    fix t = m.place_ty(f, d.place) else TyId(n: -1)
+                    if t.n >= 0 { m.drop_glue(t) } else { none }
+                }
+                _ -> none
+            }
+            if g != none && g.n < callers.len() && (callers[g.n].last() else -1) != i {
+                callers[g.n].push(i)
+            }
+            if !out[i] && m.can_panic(f, b.term) {
+                out[i] = true
+                loud.push(i)
+            }
+        }
+    }
+    loop {
+        fix i = loud.pop() else { break }
+        m.quiet.remove(FuncId(n: i))
+        loop c in callers[i] {
+            if !out[c] {
+                out[c] = true
+                loud.push(c)
+            }
+        }
+    }
+}
+
+/// Lending a part of a `@packed` record lends a copy of it, since a pointer to the part itself
+/// could be misaligned. That is fine: such records only hold plain data, and the checker rejects
+/// `mut` borrows of their parts.
+fc packed_parts(m: Module, mut f: Func) {
+    if !m.adts.each().any(fc(a) { a.layout.packed }) { return }
+    loop b in 0..f.blocks.len() {
+        var i = 0
+        loop i < f.blocks[b].stmts.len() {
+            match f.blocks[b].stmts[i] {
+                Assign(to, r) -> match r {
+                    Ref(p, false) if m.misaligned(f.locals, p) -> {
+                        fix ty = m.place_ty(f, p) else TyId(n: 0)
+                        fix t = LocalId(n: f.locals.len())
+                        f.locals.push(LocalDecl(ty: ty, kind: LocalKind.Plain, name: none))
+                        pay(1 + f.blocks[b].stmts.len() / 64)
+                        f.blocks[b].stmts[i] = Stmt.Assign(
+                            p: to,
+                            r: Rvalue.Ref(p: Place.local(t), m: false),
+                        )
+                        fix copy = Rvalue.Use(o: Operand.Copy(p: p))
+                        f.blocks[b].stmts.insert(i, Stmt.Assign(p: Place.local(t), r: copy))
+                        i += 1
+                    }
+                    _ -> {}
+                }
+                _ -> {}
+            }
+            i += 1
+        }
+    }
+}
+
+/// Drops the unwind edges of terminators that cannot panic.
+fc no_unwind(m: Module, mut f: Func) {
+    loop b in 0..f.blocks.len() {
+        fix t = f.blocks[b].term
+        if unwind_of(t) != none && !m.can_panic(f, t) { f.blocks[b].term = with_unwind(t, none) }
+    }
+}
+
+/// Whether the terminator can carry an unwind edge, set or not.
+pub fc may_unwind(t: Terminator): bool {
+    match t {
+        Call(_) | Drop(_) | Panic(_) -> true
+        _ -> false
+    }
+}
+
+pub fc unwind_of(t: Terminator): BlockId? {
+    match t {
+        Call(c) -> c.unwind
+        Drop(d) -> d.unwind
+        Panic(p) -> p.unwind
+        _ -> none
+    }
+}
+
+/// The same terminator with a different unwind edge.
+pub fc with_unwind(t: Terminator, to: BlockId?): Terminator {
+    match t {
+        Call(c) -> {
+            var x = c
+            x.unwind = to
+            Terminator.Call(c: x)
+        }
+        Drop(d) -> {
+            var x = d
+            x.unwind = to
+            Terminator.Drop(d: x)
+        }
+        Panic(p) -> {
+            var x = p
+            x.unwind = to
+            Terminator.Panic(p: x)
+        }
+        _ -> t
+    }
+}
+
+/// For an unconditional drop of a whole local: the local and the successor.
+fc drop_local(t: Terminator): (LocalId, BlockId)? {
+    match t {
+        Drop(d) if d.flag == none -> {
+            fix l = d.place.as_local() else { return none }
+            (l, d.target)
+        }
+        _ -> none
+    }
+}
+
+/// The locals drop elaboration cares about: those dropped as a whole.
+fc dropped(f: Func): Slots {
+    var want = f.locals.map(fc(_l) { false })
+    loop b in f.blocks {
+        fix d = drop_local(b.term)
+        if d != none { want[d.0.n] = true }
+    }
+    pay(1 + f.blocks.len() / 8)
+    Slots.some(want)
+}
+
+/// Removes drops of values that are definitely gone, and redirects edges that carry a moved-out
+/// value past the drop waiting for it.
+fc drops(mut f: Func) {
+    // Drops are only removed here, so the set of locals stays the same.
+    fix slots = dropped(f)
+    loop _round in 0..64 {
+        fix ins = flow.analyze(f, slots)
+        var changed = false
+        loop b in 0..f.blocks.len() {
+            if !ins.reached[b] { continue }
+            fix t = f.blocks[b].term
+            fix d = drop_local(t)
+            if d != none && flow.before_term_in(f, b, ins.states[b], d.0, slots.of(d.0)) == UNINIT {
+                f.blocks[b].term = Terminator.Goto(b: d.1)
+                changed = true
+                continue
+            }
+            var to: [BlockId] = []
+            var redirected = false
+            loop (s, unwind) in flow.edges(t) {
+                fix past = past_drop(f, b, t, s, unwind, ins, slots)
+                if past != none {
+                    to.push(past)
+                    redirected = true
+                } else {
+                    to.push(s)
+                }
+            }
+            if redirected {
+                // Edges come in the same order as successors.
+                var k = 0
+                f.blocks[b].term = t.map_successors(fc(_s) {
+                    k += 1
+                    to[k - 1]
+                })
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+}
+
+/// An alternative target for the edge from `b` to `s`, if `s` does nothing but drop a value that is
+/// gone on this edge but not on all the others.
+fc past_drop(
+    f: Func,
+    b: int,
+    t: Terminator,
+    s: BlockId,
+    unwind: bool,
+    ins: flow.Flow,
+    slots: Slots,
+): BlockId? {
+    if !no_code(f.blocks[s.n].stmts) { return none }
+    fix d = drop_local(f.blocks[s.n].term) else { return none }
+    fix (l, target) = d
+    fix at = slots.of(l)
+    if !ins.reached[s.n] || (flow.get(ins.states[s.n], at) & INIT) == 0 { return none }
+    fix e = flow.edge_effect(t, unwind)
+    fix out = if e != none && e.0 == l {
+        e.1
+    } else {
+        flow.before_term_in(f, b, ins.states[b], l, at)
+    }
+    if out == UNINIT { target } else { none }
+}
+
+fc set_flag(fl: LocalId, v: bool, bool_t: TyId): Stmt {
+    Stmt.Assign(p: Place.local(fl), r: Rvalue.Use(o: Operand.Const(c: Const.Bool(b: v), t: bool_t)))
+}
+
+/// Gives a drop flag to every owner whose drop may find it moved out.
+fc flags(mut f: Func, bool_t: TyId) {
+    fix slots = dropped(f)
+    fix ins = flow.analyze(f, slots)
+    var need: [LocalId] = []
+    var seen = f.locals.map(fc(_l) { false })
+    loop b in 0..f.blocks.len() {
+        if !ins.reached[b] { continue }
+        fix d = drop_local(f.blocks[b].term)
+        if d == none { continue }
+        fix l = d.0
+        if flow.before_term_in(f, b, ins.states[b], l, slots.of(l)) == (INIT | UNINIT) &&
+                !seen[l.n] {
+            seen[l.n] = true
+            need.push(l)
+        }
+    }
+    if need.is_empty() { return }
+    // For each of them, the blocks that change or drop it.
+    var blocks: [[int]] = f.locals.map(fc(_l): [int] { [] })
+    loop (b, blk) in f.blocks.enumerate() {
+        loop l in changed_in(blk) {
+            if seen[l.n] && (blocks[l.n].last() else -1) != b { blocks[l.n].push(b) }
+        }
+    }
+    var first: [Stmt] = []
+    loop l in need {
+        fix fl = LocalId(n: f.locals.len())
+        f.locals.push(LocalDecl(ty: bool_t, kind: LocalKind.Flag, name: none))
+        first.push(set_flag(fl, l.n >= 1 && l.n <= f.params, bool_t))
+        loop b in blocks[l.n] { flag_block(mut f, b, l, fl, bool_t) }
+    }
+    // The last one goes first.
+    first.reverse()
+    loop s in f.blocks[0].stmts { first.push(s) }
+    f.blocks[0].stmts = own first
+}
+
+/// The locals whose state a block changes, possibly with duplicates.
+fc changed_in(b: Block): [LocalId] {
+    var out: [LocalId] = []
+    loop s in b.stmts {
+        match s {
+            Assign(p, r) -> {
+                loop o in flow.rvalue_operands(r) {
+                    fix l = flow.moved(o)
+                    if l != none { out.push(l) }
+                }
+                fix l = p.as_local()
+                if l != none { out.push(l) }
+            }
+            Forget(l) | Init(l) -> out.push(l)
+            Line(..) -> {}
+        }
+    }
+    loop o in flow.term_operands(b.term) {
+        fix l = flow.moved(o)
+        if l != none { out.push(l) }
+    }
+    loop (_to, unwind) in flow.edges(b.term) {
+        fix e = flow.edge_effect(b.term, unwind)
+        if e != none { out.push(e.0) }
+    }
+    out
+}
+
+/// Keeps the flag `fl` of `l` up to date throughout block `b`.
+fc flag_block(mut f: Func, b: int, l: LocalId, fl: LocalId, bool_t: TyId) {
+    pay(1 + f.blocks[b].stmts.len() / 4)
+    var stmts: [Stmt] = []
+    loop s in f.blocks[b].stmts {
+        stmts.push(s)
+        fix v = flow.stmt_effect_on(s, l)
+        if v != none { stmts.push(set_flag(fl, v == INIT, bool_t)) }
+    }
+    fix t = f.blocks[b].term
+    if flow.term_pre_on(t, l) != none { stmts.push(set_flag(fl, false, bool_t)) }
+    f.blocks[b].stmts = own stmts
+    match t {
+        Drop(d) -> {
+            fix p = d.place.as_local()
+            if p != none && p == l {
+                var x: DropTerm = d
+                x.flag = fl
+                f.blocks[b].term = Terminator.Drop(d: x)
+            }
+        }
+        Call(c) -> {
+            fix to = c.target
+            fix p = c.dest.as_local()
+            if to != none && p != none && p == l {
+                var x = c
+                x.target = BlockId(n: f.blocks.len())
+                f.blocks[b].term = Terminator.Call(c: x)
+                fix cleanup = f.blocks[to.n].cleanup
+                f.blocks.push(Block(
+                    stmts: [set_flag(fl, true, bool_t)],
+                    term: Terminator.Goto(b: to),
+                    cleanup: cleanup,
+                ))
+            }
+        }
+        _ -> {}
+    }
+}
+
+/// Threads empty jumps, merges straight-line blocks and removes unreachable ones. Block 0 stays the
+/// entry.
+pub fc simplify(mut f: Func) {
+    fix n = f.blocks.len()
+    // Thread jumps through empty blocks.
+    pay(1 + n / 4)
+    var fwd: [int] = []
+    loop (b, blk) in f.blocks.enumerate() {
+        fwd.push(match blk.term {
+            Goto(t) if b > 0 && no_code(blk.stmts) -> t.n
+            _ -> b
+        })
+    }
+    fix resolve = fc(s: BlockId): BlockId {
+        var b = s.n
+        var steps = 0
+        loop fwd[b] != b && steps < n {
+            b = fwd[b]
+            steps += 1
+        }
+        pay(steps / 8)
+        BlockId(n: b)
+    }
+    loop b in 0..n { f.blocks[b].term = f.blocks[b].term.map_successors(resolve) }
+    // Unwind edges to a cleanup path that does nothing.
+    loop b in 0..n {
+        fix u = unwind_of(f.blocks[b].term)
+        if u != none && no_code(f.blocks[u.n].stmts) && f.blocks[u.n].term == Terminator.Resume {
+            f.blocks[b].term = with_unwind(f.blocks[b].term, none)
+        }
+    }
+    // Merge a block into its only predecessor if that one just jumps to it.
+    fix reach = reachable(f)
+    var preds = f.blocks.map(fc(_b) { 0 })
+    loop (b, blk) in f.blocks.enumerate() {
+        if reach[b] { loop s in blk.term.successors() { preds[s.n] += 1 } }
+    }
+    loop b in 0..n {
+        if !reach[b] { continue }
+        loop {
+            fix t: int = match f.blocks[b].term {
+                Goto(t) -> t.n
+                _ -> break
+            }
+            if t == 0 || t == b || preds[t] != 1 || f.blocks[t].cleanup != f.blocks[b].cleanup {
+                break
+            }
+            var more: [Stmt] = []
+            mem.swap(mut more, mut f.blocks[t].stmts)
+            loop s in more { f.blocks[b].stmts.push(s) }
+            f.blocks[b].term = f.blocks[t].term
+            f.blocks[t].term = Terminator.Unreachable
+            f.blocks[t].cleanup = false
+        }
+    }
+    renumber(mut f)
+}
+
+/// Removes unreachable blocks and renumbers the rest in order.
+fc renumber(mut f: Func) {
+    fix reach = reachable(f)
+    var map: [int] = []
+    var next = 0
+    loop r in reach {
+        map.push(next)
+        if r { next += 1 }
+    }
+    var old: [Block] = []
+    mem.swap(mut old, mut f.blocks)
+    var b = 0
+    loop blk in own old {
+        if reach[b] {
+            fix term = blk.term.map_successors(fc(s) { BlockId(n: map[s.n]) })
+            f.blocks.push(Block(stmts: one_line_each(blk.stmts), term: term, cleanup: blk.cleanup))
+        }
+        b += 1
+    }
+}
+
+/// Keeps only the last of consecutive line marks.
+fc one_line_each(stmts: [Stmt]): [Stmt] {
+    var out: [Stmt] = []
+    var mark = false
+    loop s in stmts {
+        fix line = is_line(s)
+        if line && mark { out[out.len() - 1] = s } else { out.push(s) }
+        mark = line
+    }
+    out
+}
+
+pub fc is_line(s: Stmt): bool {
+    match s {
+        Line(..) -> true
+        _ -> false
+    }
+}
+
+/// Whether a block has only line marks before its terminator.
+fc no_code(stmts: [Stmt]): bool {
+    loop s in stmts { if !is_line(s) { return false } }
+    true
+}
+
+fc reachable(f: Func): [bool] {
+    var seen = f.blocks.map(fc(_b) { false })
+    var work = [0]
+    seen[0] = true
+    loop {
+        fix b = work.pop() else { break }
+        loop s in f.blocks[b].term.successors() {
+            if !seen[s.n] {
+                seen[s.n] = true
+                work.push(s.n)
+            }
+        }
+    }
+    seen
+}

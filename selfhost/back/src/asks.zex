@@ -1,0 +1,929 @@
+// What the second borrow check asks about types: what a value may hold, what a pointer to one leads
+// to, and where code that has one can store something. Covers the queries on `Cx` in `borrow.rs`,
+// `borrow/hold.rs` and `borrow/gives.rs`.
+//
+// Whatever a type does not tell us counts as "yes". Each `match` here that must not miss a kind of
+// type therefore lists them all.
+
+import app.ir.{
+    AdtId,
+    FieldDef,
+    Fields,
+    Func,
+    FuncId,
+    IntK,
+    LocalDecl,
+    LocalId,
+    Module,
+    Place,
+    Proj,
+    Projs,
+    Root,
+    Ty,
+    TyId,
+    Tys,
+}
+import app.limits.{pay}
+import app.loans.{Cap, Count, Facts, Form, Opens, SOME, Sum, Types, Walk, Way, Ways, Wrong}
+
+/// What code may do with memory it is given (`vals`).
+pub type How {
+    | See
+    | Write
+    | Shut
+    /// Whatever is behind a pointer in it, i.e. memory that is not the value itself.
+    | Behind
+    /// Whatever is behind a `shared`, a `weak` or raw memory in it: memory with other owners as
+    /// well, or with an owner unknown here.
+    | Shared
+}
+
+/// For each interface, whether a value of it may hold a borrow.
+type Known { holds: [bool] }
+
+/// Cached facts about types and functions, plus the errors found.
+pub type Memo {
+    facts: Cell<{TyId: Facts}>
+    may: Cell<{(TyId, TyId): bool}>
+    reach: Cell<{TyId: shared Types}>
+    wants: Cell<{TyId: shared Types}>
+    opens: Cell<{TyId: shared Opens}>
+    /// For each interface, whether a value of it may hold a borrow (`dyn_holds`).
+    dyns: Cell<(shared Known)?>
+    nothing: Cell<{TyId: bool}>
+    holds: Cell<{TyId: bool}>
+    vals: Cell<{(TyId, How): shared Types}>
+    /// How often a generator calls what it is given. Valid once `counted` is set.
+    pub counts: Cell<{FuncId: Count}>
+    pub counted: Cell<bool>
+    pub sums: Cell<{FuncId: shared Sum}>
+    pub errs: Cell<{FuncId: [Wrong]}>
+    pub forms: Cell<{FuncId: shared Form}>
+    pub caps: Cell<{FuncId: shared [Cap]}>
+
+    pub fc new(): Memo {
+        Memo(
+            facts: Cell({}),
+            may: Cell({}),
+            reach: Cell({}),
+            wants: Cell({}),
+            opens: Cell({}),
+            dyns: Cell(none),
+            nothing: Cell({}),
+            holds: Cell({}),
+            vals: Cell({}),
+            counts: Cell({}),
+            counted: Cell(false),
+            sums: Cell({}),
+            errs: Cell({}),
+            forms: Cell({}),
+            caps: Cell({}),
+        )
+    }
+}
+
+pub view type Cx {
+    pub m: Module
+    /// See `borrow.check_with`.
+    pub lenient: bool
+    pub k: Memo
+}
+
+/// The target of a `&T` or a `&mut T`.
+pub fc ptr_to(m: Module, t: TyId): TyId? {
+    match m.ty(t) {
+        Ptr(a, _) -> a
+        _ -> none
+    }
+}
+
+pub fc is_mut_ptr(m: Module, t: TyId): bool {
+    match m.ty(t) {
+        Ptr(_, x) -> x
+        _ -> false
+    }
+}
+
+pub fc is_raw(m: Module, t: TyId): bool {
+    match m.ty(t) {
+        Raw(_) -> true
+        _ -> false
+    }
+}
+
+pub fc is_fn(m: Module, t: TyId): bool {
+    match m.ty(t) {
+        Fn(..) -> true
+        _ -> false
+    }
+}
+
+pub fc tuple_of(m: Module, t: TyId): Tys? {
+    match m.ty(t) {
+        Tuple(ts) -> ts
+        _ -> none
+    }
+}
+
+/// The types of the parts of a `t`, including memory it owns but not what it
+/// borrows.
+pub fc parts(cx: Cx, t: TyId): [TyId] {
+    fix out = parts_of(cx, t)
+    pay(1 + out.len() / 4)
+    out
+}
+
+/// The same, for a walk that does its own accounting.
+fc parts_of(cx: Cx, t: TyId): [TyId] {
+    match cx.m.ty(t) {
+        Tuple(ts) -> ts.map(fc(t) { t })
+        Adt(a) -> cx.m.adts[a.n].kind.parts()
+        Opt(a) | List(a) | Set(a) | Range(a) | Array(a, _) | Shared(a) | Weak(a) | Cell(a) |
+                Box(a) -> [a]
+        Res(a, b) | Map(a, b) -> [a, b]
+        // Raw memory of a library type (`Deque`): what it points to belongs to the value just like
+        // the elements of a list.
+        Raw(a) -> [a]
+        // A borrow is not a part; `facts` and `wants` look behind it.
+        Ptr(..) -> []
+        // Opaque here; `facts` marks them `any`.
+        Fn(..) | Dyn(_) | Seq(..) -> []
+        // No parts, and nothing behind them.
+        FnPtr(..) | CFn(..) | Void | Never | Bool | Char | Int(_) | F32 | F64 | Str | Bytes |
+                Duration | Size -> []
+    }
+}
+
+/// `parts` restricted to where a borrow can be held: with `lenient`, that excludes whatever is
+/// behind a `shared` or a `weak`.
+fc held_parts(cx: Cx, t: TyId): [TyId] {
+    match cx.m.ty(t) {
+        Shared(_) | Weak(_) if cx.lenient -> []
+        _ -> parts(cx, t)
+    }
+}
+
+fc user_drop(cx: Cx, t: TyId): bool {
+    match cx.m.ty(t) {
+        Adt(a) -> cx.m.adts[a.n].user_drop != none
+        _ -> false
+    }
+}
+
+pub fc facts(cx: Cx, t: TyId): Facts {
+    fix have = cx.k.facts.read().get(t)
+    if have != none { return have }
+    var f = Facts(owned: cx.m.needs_drop(t))
+    var droppers: [TyId] = []
+    var walk = Walk.from(t)
+    loop {
+        fix x = walk.next() else { break }
+        match cx.m.ty(x) {
+            Ptr(..) -> { f.refs = true }
+            Seq(..) -> {
+                f.refs = true
+                f.any = true
+            }
+            Fn(..) -> {
+                f.any = true
+                f.fun = true
+            }
+            Dyn(_) -> {
+                f.any = true
+                f.dynv = true
+            }
+            Adt(_) -> { if x != t && user_drop(cx, x) { droppers.push(x) } }
+            // What these hold is in their parts (`parts`, which also follows `*T`). The rest hold
+            // nothing.
+            Tuple(_) | Opt(_) | Res(..) | List(_) | Map(..) | Set(_) | Range(_) | Array(..) |
+                    Shared(_) | Weak(_) | Cell(_) | Box(_) | Raw(_) | FnPtr(..) | CFn(..) | Void |
+                    Never | Bool | Char | Int(_) | F32 | F64 | Str | Bytes | Duration | Size -> {}
+        }
+        walk.add_all(held_parts(cx, x))
+    }
+    if f.owned {
+        var in_it = Walk.from(t)
+        loop {
+            fix x = in_it.next() else { break }
+            match cx.m.ty(x) {
+                Cell(_) -> { if cx.m.needs_drop(x) { f.cell = true } }
+                Tuple(_) | Adt(_) | Opt(_) | Res(..) | Array(..) -> in_it.add_all(parts(cx, x))
+                // Behind a pointer, or no parts at all: not part of the value itself.
+                List(_) | Map(..) | Set(_) | Range(_) | Shared(_) | Weak(_) | Box(_) | Ptr(..) |
+                        Raw(_) | Fn(..) | FnPtr(..) | CFn(..) | Dyn(_) | Seq(..) | Bytes | Void |
+                        Never | Bool | Char | Int(_) | F32 | F64 | Str | Duration | Size -> {}
+            }
+        }
+    }
+    // A function or interface value in it may hold a borrow as well; its type does not
+    // say.
+    f.drop_looks = droppers.each().any(fc(d) { may_borrow(cx, d) }) ||
+        user_drop(cx, t) && may_borrow(cx, t)
+    cx.k.facts.edit()[t] = f
+    f
+}
+
+/// Whether a value of type `t` may hold a borrow: it contains a `&T`, a function value, a sequence,
+/// or an interface value that may (`dyn_holds`).
+fc may_borrow(cx: Cx, t: TyId): bool { borrows_with(cx, t, dyn_holds(cx).holds) }
+
+/// `may_borrow`, with the answer for each interface given by `holds`.
+fc borrows_with(cx: Cx, t: TyId, holds: [bool]): bool {
+    var walk = Walk.from(t)
+    loop {
+        fix x = walk.next() else { return false }
+        pay(1)
+        match cx.m.ty(x) {
+            Ptr(..) | Seq(..) | Fn(..) -> return true
+            Dyn(i) -> { if holds.get(i.n) else true { return true } }
+            _ -> {}
+        }
+        walk.add_all(parts(cx, x))
+    }
+}
+
+/// For each interface, whether a value of it may hold a borrow, i.e. whether any implementing type
+/// may. The vtables list those: a module is the whole program, and every interface value is created
+/// with a vtable. Interface values can contain other interface values, so this is a least fixed
+/// point.
+fc dyn_holds(cx: Cx): shared Known {
+    fix have = cx.k.dyns.get()
+    if have != none { return have }
+    var out = Known(holds: cx.m.ifaces.map(fc(_i) { false }))
+    loop {
+        var more = false
+        loop v in cx.m.vtables {
+            pay(1)
+            if !out.holds[v.iface.n] && borrows_with(cx, v.ty, out.holds) {
+                out.holds[v.iface.n] = true
+                more = true
+            }
+        }
+        if !more { break }
+    }
+    fix r = shared own out
+    cx.k.dyns.set(r)
+    r
+}
+
+/// Whether a value of the type can hold a borrow.
+pub fc carries(cx: Cx, t: TyId): bool {
+    fix f = facts(cx, t)
+    f.refs || f.any
+}
+
+/// Whether a value returned by a call, or taken out of memory owned by a value, can hold a borrow
+/// that its type does not name: a `&T` in it, or a closure.
+pub fc may_hold(cx: Cx, t: TyId): bool {
+    fix f = facts(cx, t)
+    f.refs || f.fun
+}
+
+/// The types that a `&` into a place of type `t` may point to, including what is behind a `&mut` in
+/// it. Meaningless if `any` is set.
+pub fc reach(cx: Cx, t: TyId): shared Types {
+    fix have = cx.k.reach.read().get(t)
+    if have != none { return have }
+    var out = Types.of(t)
+    var work = [t]
+    loop {
+        fix x = work.pop() else { break }
+        var next = parts(cx, x)
+        match cx.m.ty(x) {
+            // Behind a `&mut`, and raw memory of a library type.
+            Ptr(a, true) | Raw(a) -> next.push(a)
+            // The list header created for a view of an array.
+            Array(a, _) -> {
+                fix l = cx.m.ty_map.get(Ty.List(t: a))
+                if l != none { next.push(l) }
+            }
+            Bytes -> {
+                fix b = cx.m.ty_map.get(Ty.Int(k: IntK.U8)) else { continue }
+                fix l = cx.m.ty_map.get(Ty.List(t: b))
+                if l != none { next.push(l) }
+            }
+            _ -> {}
+        }
+        loop p in next { if out.add(p) { work.push(p) } }
+    }
+    pay(out.list.len())
+    fix r: shared Types = shared own out
+    cx.k.reach.edit()[t] = r
+    r
+}
+
+/// Whether a `&` to a `t` gives no way to modify anything, directly or indirectly.
+pub fc tame(cx: Cx, t: TyId): bool {
+    fix r = reach(cx, t)
+    pay(r.list.len() / 4)
+    loop x in r.list {
+        match cx.m.ty(x) {
+            Ptr(_, true) | Fn(..) | Dyn(_) | Seq(..) | Cell(_) -> return false
+            _ -> {}
+        }
+    }
+    true
+}
+
+/// The types that borrows inside a `t` point to.
+pub fc wants(cx: Cx, t: TyId): shared Types {
+    fix have = cx.k.wants.read().get(t)
+    if have != none { return have }
+    var out = Types.new()
+    var walk = Walk.from(t)
+    loop {
+        fix x = walk.next() else { break }
+        walk.add_all(held_parts(cx, x))
+        match cx.m.ty(x) {
+            Ptr(a, _) -> {
+                out.add(a)
+                walk.add(a)
+            }
+            _ -> {}
+        }
+    }
+    fix r: shared Types = shared own out
+    cx.k.wants.edit()[t] = r
+    r
+}
+
+/// Whether there is a `Seq` in a `t` or behind it.
+pub fc has_seq(cx: Cx, t: TyId): bool {
+    var walk = Walk.from(t)
+    loop {
+        fix x = walk.next() else { return false }
+        pay(1)
+        walk.add_all(parts(cx, x))
+        match cx.m.ty(x) {
+            Seq(..) -> return true
+            Ptr(a, _) | Raw(a) -> walk.add(a)
+            // Not walkable, even though we do not look inside: a `Seq` cannot be a field (E0422),
+            // so no interface value contains one, and a closure that captures one is refused when
+            // its own body is checked ("a closure uses the sequence"). Answering "yes" here would
+            // refuse many correct programs, including anything that uses `List.map` or `filter`.
+            Fn(..) | Dyn(_) -> {}
+            // Their parts are visited; the others have none.
+            Tuple(_) | Adt(_) | Opt(_) | Res(..) | List(_) | Map(..) | Set(_) | Range(_) |
+                    Array(..) | Shared(_) | Weak(_) | Cell(_) | Box(_) | FnPtr(..) | CFn(..) |
+                    Void | Never | Bool | Char | Int(_) | F32 | F64 | Str | Bytes | Duration |
+                    Size -> {}
+        }
+    }
+}
+
+/// Where code that is given a `t` can store something. Walks the parts,
+/// everything behind a `&` or `&mut`, and into each `Cell`. Anything opaque (a
+/// library `*T`, a function, an interface value, a sequence) is assumed to lead
+/// anywhere.
+pub fc opens(cx: Cx, t: TyId): shared Opens {
+    fix have = cx.k.opens.read().get(t)
+    if have != none { return have }
+    var o = Opens(kept: [], cell: false, shareds: [], any_shared: false)
+    var shareds: [(TyId, TyId)] = []
+    var walk = Walk.from(t)
+    loop {
+        fix x = walk.next() else { break }
+        pay(1)
+        walk.add_all(parts(cx, x))
+        match cx.m.ty(x) {
+            Ptr(a, true) -> {
+                o.kept.push(a)
+                walk.add(a)
+            }
+            Cell(a) -> {
+                o.kept.push(a)
+                o.cell = true
+            }
+            Ptr(a, false) -> walk.add(a)
+            Shared(a) -> shareds.push((x, a))
+            // Opaque, so it may lead anywhere.
+            Raw(_) | Fn(..) | Dyn(_) | Seq(..) -> {
+                o.kept.push(x)
+                o.cell = true
+                o.any_shared = true
+            }
+            Void | Never | Bool | Char | Int(_) | F32 | F64 | Str | Bytes | Duration | Size |
+                    Tuple(_) | Adt(_) | Opt(_) | Res(..) | List(_) | Map(..) | Set(_) | Range(_) |
+                    Array(..) | Weak(_) | Box(_) | FnPtr(..) | CFn(..) -> {}
+        }
+    }
+    // All values of one `shared` type may be the same memory.
+    loop (x, a) in shareds { if opens_cell(cx, a) { o.shareds.push(x) } }
+    fix r: shared Opens = shared own o
+    cx.k.opens.edit()[t] = r
+    r
+}
+
+/// Whether the contents of a `shared a` have a `Cell` or something opaque in them or behind
+/// them.
+fc opens_cell(cx: Cx, a: TyId): bool {
+    fix have = cx.k.opens.read().get(a)
+    if have != none { return have.cell }
+    var walk = Walk.from(a)
+    loop {
+        fix x = walk.next() else { return false }
+        pay(1)
+        walk.add_all(parts(cx, x))
+        match cx.m.ty(x) {
+            Cell(_) | Raw(_) | Fn(..) | Dyn(_) | Seq(..) -> return true
+            Ptr(b, _) -> walk.add(b)
+            // `parts` covers the rest.
+            Shared(_) | Void | Never | Bool | Char | Int(_) | F32 | F64 | Str | Bytes | Duration |
+                    Size | Tuple(_) | Adt(_) | Opt(_) | Res(..) | List(_) | Map(..) | Set(_) |
+                    Range(_) | Array(..) | Weak(_) | Box(_) | FnPtr(..) | CFn(..) -> {}
+        }
+    }
+}
+
+/// Whether a `t` has a `Cell` or something opaque in it or behind it.
+pub fc has_cell(cx: Cx, t: TyId): bool { opens(cx, t).cell }
+
+/// Whether a callee given a `t` may get unknown code out of it that could keep what the callee
+/// passes to it: a sequence, an interface value, a `*T`, a code pointer, or a function value the
+/// callee may modify (behind a `&mut` or in a `Cell`). A function value passed directly or behind a
+/// `&` keeps none of its borrowed arguments, as the checks of closures and functions ensure. The
+/// one thing it may keep is an `own` function value, which `given` covers.
+pub fc keeps_code(cx: Cx, t: TyId, under_mut: bool): bool {
+    var seen: Set<(TyId, bool)> = Set()
+    seen.add((t, under_mut))
+    var work = [(t, under_mut)]
+    loop {
+        fix (x, mt) = work.pop() else { return false }
+        pay(1)
+        fix next: [(TyId, bool)] = match cx.m.ty(x) {
+            Seq(..) | Dyn(_) | Raw(_) | FnPtr(..) | CFn(..) -> return true
+            Fn(..) -> {
+                if mt { return true }
+                []
+            }
+            Ptr(a, m) -> [(a, mt || m)]
+            Cell(a) -> [(a, true)]
+            Void | Never | Bool | Char | Int(_) | F32 | F64 | Str | Bytes | Duration | Size |
+                    Tuple(_) | Adt(_) | Opt(_) | Res(..) | List(_) | Map(..) | Set(_) | Range(_) |
+                    Array(..) | Shared(_) | Weak(_) | Box(_) -> parts(cx, x).map(fc(p) { (p, mt) })
+        }
+        loop p in next {
+            if !seen.contains(p) {
+                seen.add(p)
+                work.push(p)
+            }
+        }
+    }
+}
+
+/// Whether code given a place of type `t` can get from there to other memory in which to store a
+/// borrow: behind a `&mut` or a `*T`, in a `Cell`, or in a place lent by walking a sequence. A
+/// function value or an interface method keeps none of its borrowed arguments, as the checks of
+/// closures and functions ensure; what it returns is what it leads to. The one thing it may keep is
+/// an `own` function value it is given, which `given` covers.
+pub fc leads_on(cx: Cx, t: TyId): bool {
+    var walk = Walk.from(t)
+    loop {
+        fix x = walk.next() else { return false }
+        pay(1)
+        walk.add_all(parts(cx, x))
+        match cx.m.ty(x) {
+            Ptr(_, true) | Raw(_) | Cell(_) | Seq(..) -> return true
+            Ptr(a, false) -> walk.add(a)
+            Fn(_, r) | FnPtr(_, r) | CFn(_, r) -> walk.add(r)
+            Dyn(i) -> {
+                if i.n >= cx.m.ifaces.len() { return true }
+                loop x in cx.m.ifaces[i.n].methods { walk.add(x.ret) }
+            }
+            Void | Never | Bool | Char | Int(_) | F32 | F64 | Str | Bytes | Duration | Size |
+                    Tuple(_) | Adt(_) | Opt(_) | Res(..) | List(_) | Map(..) | Set(_) | Range(_) |
+                    Array(..) | Shared(_) | Weak(_) | Box(_) -> {}
+        }
+    }
+}
+
+/// Whether a value of type `t` can hold a borrow of a place of type `of`.
+pub fc may(cx: Cx, t: TyId, of: TyId): bool {
+    fix have = cx.k.may.read().get((t, of))
+    if have != none { return have }
+    fix (a, b) = (facts(cx, t), facts(cx, of))
+    fix x = if a.any || b.any {
+        a.any || a.refs
+    } else {
+        fix (w, r) = (wants(cx, t), reach(cx, of))
+        pay(4 + w.list.len() / 2)
+        w.list.each().any(fc(x) { r.has(x) || facts(cx, x).any })
+    }
+    cx.k.may.edit()[(t, of)] = x
+    x
+}
+
+/// Whether a `t` can borrow something inside an `of` itself, as opposed to only what that one
+/// borrows mutably.
+pub fc may_in(cx: Cx, t: TyId, of: TyId): bool {
+    if facts(cx, t).any || facts(cx, of).any { return true }
+    fix w = wants(cx, t)
+    var walk = Walk.from(of)
+    loop {
+        fix x = walk.next() else { return false }
+        pay(1)
+        if w.has(x) { return true }
+        walk.add_all(parts(cx, x))
+        match cx.m.ty(x) {
+            Raw(a) -> walk.add(a)
+            Array(..) | Bytes -> return true
+            _ -> {}
+        }
+    }
+}
+
+/// Whether a `t` can lead to a function or interface value, whose type does not say what it
+/// borrows.
+pub fc leads_to_fn(cx: Cx, t: TyId): bool {
+    facts(cx, t).any || wants(cx, t).list.each().any(fc(x) { facts(cx, x).any })
+}
+
+/// Like `may`, for a parameter of type `of`: includes everything it points to.
+pub fc may_from(cx: Cx, t: TyId, of: TyId): bool {
+    if may(cx, t, of) { return true }
+    fix all = wants(cx, of)
+    pay(all.list.len() / 4)
+    all.list.each().any(fc(x) { may(cx, t, x) })
+}
+
+// ----------------------------------------------------------------- places
+
+/// The type after one projection step, and what the step goes through. `variant` is the one
+/// selected by the previous step, -1 if none.
+fc step(cx: Cx, t: TyId, variant: int, p: Proj): (TyId, Way)? {
+    fix m = cx.m
+    match (p, m.ty(t)) {
+        (Variant(_), _) -> (t, Way.In)
+        (Deref, Ptr(a, false)) -> (a, Way.Read)
+        (Deref, Ptr(a, true)) -> (a, Way.Mut)
+        (Deref, Raw(a)) -> (a, Way.Raw)
+        (Deref, Box(a)) | (Deref, Shared(a)) -> (a, Way.Own)
+        (Deref, Cell(a)) -> (a, Way.Cell)
+        (Index(_), Array(a, _)) | (ConstIndex(_), Array(a, _)) -> (a, Way.In)
+        (Index(_), List(a)) | (ConstIndex(_), List(a)) -> (a, Way.Own)
+        (Index(_), Raw(a)) | (ConstIndex(_), Raw(a)) -> (a, Way.Raw)
+        // See `form.entries`: the keys and the values.
+        (ConstIndex(_), Map(..)) -> (t, Way.In)
+        (Field(i), Tuple(ts)) -> {
+            fix x = ts.get(i) else { return none }
+            (x, Way.In)
+        }
+        (Field(2), Range(_)) -> (m.ty_map[Ty.Bool], Way.In)
+        (Field(_), Range(a)) | (Field(_), Opt(a)) -> (a, Way.In)
+        (Field(_), Res(a, b)) -> (if variant == 1 { b } else { a }, Way.In)
+        (Field(i), Adt(a)) -> field(fields_of(cx, a, variant), i)
+        (Field(i), List(_)) | (Field(i), Map(..)) | (Field(i), Set(_)) -> field(m.colls.get(t), i)
+        _ -> none
+    }
+}
+
+/// The fields of a record or of one variant of a choice.
+pub fc fields_of(cx: Cx, a: AdtId, variant: int): Fields? {
+    match cx.m.adts[a.n].kind {
+        Record(fs) -> fs
+        Choice(vs) -> {
+            if variant < 0 { return none }
+            fix v = vs.get(variant) else { return none }
+            v.fields
+        }
+    }
+}
+
+fc field(fs: Fields?, i: int): (TyId, Way)? {
+    if fs == none { return none }
+    fix f = fs.get(i) else { return none }
+    (f.ty, Way.In)
+}
+
+fc variant_of(p: Proj): int {
+    match p {
+        Variant(v) -> v
+        _ -> -1
+    }
+}
+
+fc root_ty(cx: Cx, f: Func, r: Root): TyId {
+    match r {
+        Local(l) -> f.locals[l.n].ty
+        Global(g) -> cx.m.globals[g.n].ty
+    }
+}
+
+/// What each step of a place goes through.
+pub fc ways(cx: Cx, f: Func, p: Place): Ways {
+    var out: [Way] = []
+    var t = root_ty(cx, f, p.root)
+    var variant = -1
+    loop x in p.proj.each() {
+        fix (n, w) = step(cx, t, variant, x) else { break }
+        t = n
+        out.push(w)
+        variant = variant_of(x)
+    }
+    // The verifier reports what is wrong with such a place.
+    loop out.len() < p.proj.len() { out.push(Way.Raw) }
+    shared own out
+}
+
+/// The type of a place.
+pub fc type_of(cx: Cx, f: Func, p: Place): TyId {
+    var t = root_ty(cx, f, p.root)
+    var variant = -1
+    loop x in p.proj.each() {
+        fix (n, _w) = step(cx, t, variant, x) else { break }
+        t = n
+        variant = variant_of(x)
+    }
+    t
+}
+
+/// The name of a place in messages, where `root` names its starting point.
+pub fc place_name(cx: Cx, f: Func, p: Place, root: str): str {
+    if p.proj.is_empty() { return root }
+    var t = root_ty(cx, f, p.root)
+    var variant = -1
+    var s = ""
+    loop x in p.proj.each() {
+        match (x, cx.m.ty(t)) {
+            (Field(i), Adt(a)) -> {
+                fix fs = fields_of(cx, a, variant)
+                fix d = if fs != none { fs.get(i) } else { none }
+                s = "{s}.{if d != none { d.name } else { "?" }}"
+            }
+            (Field(i), Tuple(_)) -> { s = "{s}.{i}" }
+            (Index(_), _) | (ConstIndex(_), _) -> { s = "{s}[..]" }
+            _ -> {}
+        }
+        fix (n, _w) = step(cx, t, variant, x) else { break }
+        t = n
+        variant = variant_of(x)
+    }
+    if s == "" { return root }
+    if root.ends_with("`") { "{root.slice(0, root.len() - 1)}{s}`" } else { "`{s}` of {root}" }
+}
+
+/// The paths to every `&mut` that a `t` directly holds. Only parts that contain one are
+/// visited: a record of two records of two records and so on, 20 levels deep, has 2^20
+/// leaves.
+pub fc mut_paths(cx: Cx, t: TyId): [Projs] {
+    var holds: {TyId: bool} = {}
+    if !holds_mut(cx, t, mut holds) { return [] }
+    var out: [Projs] = []
+    var work = [(t, Projs.of([]))]
+    loop {
+        fix (t, at) = work.pop() else { return out }
+        match cx.m.ty(t) {
+            Ptr(_, true) -> out.push(at)
+            Tuple(ts) -> {
+                loop (i, x) in ts.enumerate() { on(holds, x, at.plus(Proj.Field(i: i)), mut work) }
+            }
+            Array(a, _) -> on(holds, a, at.plus(Proj.Index(l: SOME)), mut work)
+            Opt(a) -> on(holds, a, of_variant(at, 1, 0), mut work)
+            Res(a, b) -> {
+                on(holds, a, of_variant(at, 0, 0), mut work)
+                on(holds, b, of_variant(at, 1, 0), mut work)
+            }
+            Adt(a) -> match cx.m.adts[a.n].kind {
+                Record(fs) -> {
+                    loop (i, x) in fs.enumerate() {
+                        on(holds, x.ty, at.plus(Proj.Field(i: i)), mut work)
+                    }
+                }
+                Choice(vs) -> {
+                    loop (v, d) in vs.enumerate() {
+                        loop (i, x) in d.fields.enumerate() {
+                            on(holds, x.ty, of_variant(at, v, i), mut work)
+                        }
+                    }
+                }
+            }
+            _ -> {}
+        }
+    }
+}
+
+fc of_variant(at: Projs, v: int, i: int): Projs {
+    at.plus(Proj.Variant(v: v)).plus(Proj.Field(i: i))
+}
+
+fc on(holds: {TyId: bool}, t: TyId, at: Projs, mut work: [(TyId, Projs)]) {
+    if holds.get(t) else true {
+        pay(4)
+        work.push((t, at))
+    }
+}
+
+/// Whether a `t` directly holds a `&mut`, looking where `mut_paths` looks. Visits each type
+/// once.
+fc holds_mut(cx: Cx, t: TyId, mut holds: {TyId: bool}): bool {
+    fix have = holds.get(t)
+    if have != none { return have }
+    pay(1)
+    // A recursive type goes through a `Box`, and `mut_paths` does not look there.
+    holds[t] = false
+    var h = false
+    fix inner: [TyId] = match cx.m.ty(t) {
+        Ptr(_, true) -> {
+            h = true
+            []
+        }
+        Tuple(ts) -> ts.map(fc(t) { t })
+        Array(a, _) | Opt(a) -> [a]
+        Res(a, b) -> [a, b]
+        Adt(a) -> cx.m.adts[a.n].kind.parts()
+        _ -> []
+    }
+    // No early exit: `mut_paths` needs an answer for every part.
+    loop x in inner { if holds_mut(cx, x, mut holds) { h = true } }
+    holds[t] = h
+    h
+}
+
+// ------------------------------------------- where a borrow may stay (hold.rs)
+
+/// Whether a `t` can hold a borrow. Every kind of type is listed; opaque ones count as holding
+/// one.
+pub fc holds(cx: Cx, t: TyId): bool {
+    fix have = cx.k.holds.read().get(t)
+    if have != none { return have }
+    fix x = find_holds(cx, t)
+    cx.k.holds.edit()[t] = x
+    x
+}
+
+fc find_holds(cx: Cx, t: TyId): bool {
+    var walk = Walk.from(t)
+    loop {
+        fix x = walk.next() else { return false }
+        pay(1)
+        match cx.m.ty(x) {
+            Void | Never | Bool | Char | Int(_) | F32 | F64 | Str | Bytes | Duration | Size -> {}
+            // Code only, no environment.
+            FnPtr(..) | CFn(..) -> {}
+            // A borrow, a closure or sequence that may borrow what it uses, or an interface value
+            // whose type says nothing.
+            Ptr(..) | Seq(..) | Fn(..) | Dyn(_) -> return true
+            // With `lenient`, nothing behind these holds a borrow (`borrow.check_with`).
+            Shared(a) | Weak(a) -> { if !cx.lenient { walk.add(a) } }
+            // Raw memory of a `lib/` type, such as the elements of a `Deque`, holds values of that
+            // type. Where the raw pointer itself leads is not followed.
+            Raw(_) | Tuple(_) | Adt(_) | Opt(_) | List(_) | Set(_) | Range(_) | Array(..) |
+                    Cell(_) | Box(_) | Res(..) | Map(..) -> walk.add_all(parts_of(cx, x))
+        }
+    }
+}
+
+/// The types of the values in memory of type `t`, through owned parts, raw memory and borrows.
+/// `See` covers everything that code given such a value can read. `Write` and `Shut` cover what it
+/// can write there, if it may modify the value itself or may only read it: behind a `&mut`, inside
+/// a `Cell`, in raw memory. `Behind` covers what is behind a pointer, a `shared` or raw memory in
+/// it (raw memory may belong to someone else). `Shared` covers what can be written behind a
+/// `shared`, a `weak` or raw memory in it (`others_vals`).
+pub fc vals(cx: Cx, t: TyId, how: How): shared Types {
+    fix have = cx.k.vals.read().get((t, how))
+    if have != none { return have }
+    fix r: shared Types = shared if how == How.Shared {
+        others_vals(cx, t)
+    } else {
+        find_vals(cx, t, how)
+    }
+    cx.k.vals.edit()[(t, how)] = r
+    r
+}
+
+fc find_vals(cx: Cx, t: TyId, how: How): Types {
+    // Paired with whether it is writable; for `Behind`, with whether it is behind a pointer.
+    fix see = how == How.See
+    fix behind = how == How.Behind
+    fix start = (t, see || how == How.Write)
+    var seen: Set<(TyId, bool)> = Set()
+    seen.add(start)
+    var work = [start]
+    var out = Types.new()
+    loop {
+        fix (x, open) = work.pop() else { return out }
+        pay(1)
+        if open || see { out.add(x) }
+        fix next: [(TyId, bool)] = match cx.m.ty(x) {
+            Void | Never | Bool | Char | Int(_) | F32 | F64 | Str | Bytes | Duration | Size |
+                    FnPtr(..) | CFn(..) -> []
+            // A call has no way to name the memory inside a closure, a sequence or an interface
+            // value.
+            Fn(..) | Seq(..) | Dyn(_) -> []
+            Ptr(a, mt) -> [(a, behind || open && mt)]
+            // Memory of a `lib/` type, which its code writes to.
+            Raw(a) -> [(a, true)]
+            Cell(a) -> [(a, open || !behind)]
+            // There are other owners, so only what is in a `Cell` changes.
+            Shared(a) | Weak(a) -> [(a, behind)]
+            Tuple(_) | Adt(_) | Opt(_) | List(_) | Set(_) | Range(_) | Array(..) | Box(_) |
+                    Res(..) | Map(..) -> parts_of(cx, x).map(fc(p) { (p, open) })
+        }
+        loop p in next {
+            // A type already seen as open is not visited again as shut.
+            if !p.1 && seen.contains((p.0, true)) { continue }
+            if !seen.contains(p) {
+                seen.add(p)
+                work.push(p)
+            }
+        }
+    }
+}
+
+/// Where a value is: in the value itself (owned by the callee, not shared),
+/// read-only behind a `shared` or a `weak`, or writable in memory that has other
+/// owners.
+type Stands {
+    | Own
+    | Read
+    | Open
+}
+
+/// `vals` for `Shared`: the types of the values that can be written, inside a `t`, to memory that
+/// may have other owners as well. Memory behind a `shared` or a `weak` is read-only (spec §20.2).
+/// It can only be modified inside a `Cell` (`edit`, `set`), through a `&mut` stored there, or in
+/// raw memory, which is how library code writes. A `Lend<mut T>` of something in there is one of
+/// these cases too: it comes from `edit` or from code given a `&mut` or raw memory. So whatever
+/// is behind a `shared` with none of these on the path does not count, and everything reached
+/// through a `Cell`, a `&mut` or raw memory does. Raw memory always counts as having an unknown
+/// owner.
+fc others_vals(cx: Cx, t: TyId): Types {
+    var seen: Set<(TyId, Stands)> = Set()
+    seen.add((t, Stands.Own))
+    var work = [(t, Stands.Own)]
+    var out = Types.new()
+    loop {
+        fix (x, at) = work.pop() else { return out }
+        pay(1)
+        fix ty = cx.m.ty(x)
+        // The concrete type inside an interface value is unknown, so it may contain a `Cell` or raw
+        // memory.
+        fix hides = match ty {
+            Dyn(_) -> at == Stands.Read
+            _ -> false
+        }
+        if at == Stands.Open || hides { out.add(x) }
+        fix next: [(TyId, Stands)] = match ty {
+            Void | Never | Bool | Char | Int(_) | F32 | F64 | Str | Bytes | Duration | Size |
+                    FnPtr(..) | CFn(..) -> []
+            // As in `vals`: not memory a call can name.
+            Fn(..) | Seq(..) | Dyn(_) -> []
+            Ptr(a, mt) -> [(a, if at == Stands.Read && mt { Stands.Open } else { at })]
+            Raw(a) -> [(a, Stands.Open)]
+            Cell(a) -> [(a, if at == Stands.Own { Stands.Own } else { Stands.Open })]
+            // A handle written there may have been created from anything the code has.
+            Shared(a) | Weak(a) -> [(a, if at == Stands.Open { Stands.Open } else { Stands.Read })]
+            Tuple(_) | Adt(_) | Opt(_) | List(_) | Set(_) | Range(_) | Array(..) | Box(_) |
+                    Res(..) | Map(..) -> parts_of(cx, x).map(fc(p) { (p, at) })
+        }
+        loop p in next {
+            if !seen.contains(p) {
+                seen.add(p)
+                work.push(p)
+            }
+        }
+    }
+}
+
+// ------------------------------- when nothing comes back in an `Error` (gives.rs)
+
+/// Whether `t` is a `T!` whose error is the interface `Error` and whose success value contains
+/// neither code nor a pointer.
+pub fc only_error_opaque(cx: Cx, t: TyId): bool {
+    match cx.m.ty(t) {
+        Res(v, e) -> {
+            fix error = match cx.m.ty(e) {
+                Dyn(i) -> cx.m.ifaces[i.n].name == "Error"
+                _ -> false
+            }
+            error && !carries(cx, v)
+        }
+        _ -> false
+    }
+}
+
+/// Whether nothing that borrows can be taken out of a `t` or anything it leads to: no function, no
+/// sequence, and no interface value that may hold a borrow.
+pub fc hands_nothing(cx: Cx, t: TyId): bool {
+    fix have = cx.k.nothing.read().get(t)
+    if have != none { return have }
+    fix x = find_nothing(cx, t)
+    cx.k.nothing.edit()[t] = x
+    x
+}
+
+fc find_nothing(cx: Cx, t: TyId): bool {
+    fix holds = dyn_holds(cx)
+    var walk = Walk.from(t)
+    loop {
+        fix x = walk.next() else { return true }
+        pay(1)
+        walk.add_all(parts(cx, x))
+        match cx.m.ty(x) {
+            Fn(..) | Seq(..) -> return false
+            Dyn(i) -> { if holds.holds.get(i.n) else true { return false } }
+            Ptr(a, _) | Raw(a) -> walk.add(a)
+            _ -> {}
+        }
+    }
+}

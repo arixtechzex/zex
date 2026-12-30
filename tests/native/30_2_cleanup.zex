@@ -1,0 +1,195 @@
+// The code of a `drop` and of a `defer` runs to its end (spec §17, §30.2, §30.3): a task that
+// is cancelled or out of time leaves at the first place to rest after it.
+import std.mem
+import std.sync.{Atomic, Mutex}
+import std.time
+
+/// Counts, and gets the task cancelled, or over its time, at the first `rest`.
+type Log {
+    n: Atomic<int>
+    asked: Atomic<bool>
+    ask: Channel<int>
+    told: Channel<int>
+
+    fc fresh(): Log {
+        Log(n: Atomic(0), asked: Atomic(false), ask: Channel(), told: Channel())
+    }
+    fc add(self, n: int) { self.n.add(n) }
+    fc load(self): int { self.n.load() }
+    fc rest(self) {
+        if !self.asked.swap(true) {
+            self.ask.send(1) else { }
+            fix _it = self.told.recv()
+        }
+        time.sleep(100us)
+    }
+}
+
+/// Its drop rests twice and counts after that.
+type Slow: Drop {
+    ends: shared Log
+    fc drop(mut self) {
+        self.ends.rest()
+        self.ends.rest()
+        self.ends.add(1)
+    }
+}
+type Pair { a: Slow
+    b: Slow }
+/// Contains one that rests, and rests itself.
+type Outer: Drop {
+    inner: Slow
+    fc drop(mut self) {
+        self.inner.ends.rest()
+        self.inner.ends.add(10)
+    }
+}
+type Room { m: Mutex<int>
+    ends: shared Log
+    fc lend(self): Lend<mut int> {
+        defer {
+            self.ends.rest()
+            self.ends.add(1)
+        }
+        with n = self.m.lock() { yield mut n }
+    }
+}
+
+/// Runs `clean` in a task that is cancelled while it cleans up, and in one that times out
+/// there. Prints the counts: 100 for the end of `clean`, 1000 after a place to rest, 10000
+/// for a timeout, 20000 for a cancelled task.
+fc both(name: str) ! {
+    var said = ""
+    loop by_time in [false, true] {
+        fix ends = shared Log.fresh()
+        group {
+            fix t = spawn {
+                fix run = fc() { clean(name, ends); ends.add(100); time.sleep(1us); ends.add(1000) }
+                if by_time {
+                    time.timeout(2ms, fc(): void! { run() }) else { ends.add(10000) }
+                } else { run() }
+            }
+            fix _asked = ends.ask.recv()
+            if by_time { time.sleep(3ms) } else { t.cancel() }
+            try ends.told.send(1)
+            t.wait() else { ends.add(20000) }
+        }
+        said = "{said} {ends.load()}"
+    }
+    print("{name}:{said}")
+}
+
+fc fail_at_once(_n: Slow)! { fail error("no") }
+
+fc early(ends: shared Log): int {
+    fix _a = Slow(ends: ends)
+    loop i in 0..3 {
+        fix _b = Slow(ends: ends)
+        if i == 1 { return i }
+    }
+    0
+}
+
+// A `time.timeout` inside the drop still applies.
+type Limited: Drop {
+    ends: shared Log
+    fc drop(mut self) {
+        self.ends.rest()
+        time.timeout(1ms, fc(): void! { time.sleep(10s) }) else { self.ends.add(1) }
+        self.ends.rest()
+        self.ends.add(1)
+    }
+}
+
+type Bad: Drop {
+    ends: shared Log
+    fc drop(mut self) {
+        self.ends.rest()
+        self.ends.add(1)
+        if self.ends.load() < 5 { panic("in the drop") }
+    }
+}
+
+/// After a panic in a `drop` the task can be cancelled as before.
+fc after_a_panic() ! {
+    fix ends = shared Log.fresh()
+    ends.asked.store(true)
+    fix t = spawn {
+        fix bad = spawn { fix _b = Bad(ends: ends) }
+        bad.wait() else { print(err.message()) }
+        ends.ask.send(1) else { }
+        time.sleep(10s)
+        ends.add(100)
+    }
+    fix _asked = ends.ask.recv()
+    t.cancel()
+    t.wait() else { print(err.message()) }
+    ends.asked.store(false)
+    fix u = spawn { fix _b = Bad(ends: ends) }
+    fix _again = ends.ask.recv()
+    u.cancel()
+    try ends.told.send(1)
+    u.wait() else { print(err.message()) }
+    print("after a panic: {ends.load()}")
+}
+
+/// What is cleaned up, by name.
+fc clean(name: str, e: shared Log) {
+    match name {
+        "a variable" -> { fix _s = Slow(ends: e) }
+        "a defer" -> { defer { e.rest(); e.add(1) } }
+        "two fields" -> { fix _p = Pair(a: Slow(ends: e), b: Slow(ends: e)) }
+        "a list" -> { fix _l = [Slow(ends: e), Slow(ends: e), Slow(ends: e)] }
+        "a map" -> { fix _m = {1: Slow(ends: e), 2: Slow(ends: e)} }
+        "another value" -> {
+            var s: Slow? = Slow(ends: e)
+            s = none
+            e.add(if s == none { 10 } else { 0 })
+        }
+        "mem.drop" -> {
+            fix s = Slow(ends: e)
+            mem.drop(own s)
+        }
+        "shared" -> { fix _s = shared Slow(ends: e) }
+        "one in the other" -> { fix _o = Outer(inner: Slow(ends: e)) }
+        "defer in a defer" -> {
+            defer {
+                defer { e.rest(); e.add(10) }
+                fix _s = Slow(ends: e)
+            }
+        }
+        "defer with two ways" -> {
+            fix n = e.load()
+            defer { if n == 0 { e.rest() } else { e.add(50) }; e.add(1) }
+        }
+        "return" -> e.add(early(e) * 10)
+        "an error" -> { fail_at_once(Slow(ends: e)) else { e.add(10) } }
+        "a lent place" -> {
+            fix r = Room(m: Mutex(0), ends: e)
+            with n = r.lend() { n += 1 }
+        }
+        "a limit inside" -> { fix _l = Limited(ends: e) }
+        _ -> print("there is no {name}")
+    }
+}
+
+fc main() ! {
+    loop name in [
+        "a variable",
+        "a defer",
+        "two fields",
+        "a list",
+        "a map",
+        "another value",
+        "mem.drop",
+        "shared",
+        "one in the other",
+        "defer in a defer",
+        "defer with two ways",
+        "return",
+        "an error",
+        "a lent place",
+        "a limit inside",
+    ] { try both(name) }
+    try after_a_panic()
+}

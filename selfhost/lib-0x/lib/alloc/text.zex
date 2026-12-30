@@ -1,0 +1,739 @@
+// Putting texts together: `"{a} {b:>8}"`, and how numbers are written
+// (LANGUAGE.md §1.4, §14).
+
+import alloc.block
+import core.count
+import core.ptr
+import core.unicode
+import std.mem
+
+extern "C" {
+    // The shortest decimal that reads back as `v`; `exp`: always with an
+    // exponent. At most `FLOAT_ROOM` bytes.
+    fc zx_float_text(out: *u8, v: f64, single: bool, exp: bool): usize
+    // With `digits` digits after the point. No more than `room` bytes.
+    fc zx_float_fixed(out: *u8, room: usize, v: f64, digits: int, exp: bool): usize
+}
+
+const FLOAT_ROOM: int = 64
+
+/// The bytes of a counted block before those of the text.
+pub const HEAD: int = 8
+
+/// What a `str` and a `bytes` are in memory: where the bytes are, how many,
+/// and the counted block they are in, which is null for constants.
+// AN TOÀN VÌ: `len` is never below 0, and the C compiler is told so when it is read
+// (`zx_len` of `runtime/zex_rt.h`; a debug build tests it). `lib/` makes these values
+// in `unsafe` blocks alone, from a text that is done or from two places in one, the
+// first of them not behind the second.
+pub type Parts { pub ptr: *u8; pub len: int; pub block: *u8 }
+
+/// The block of a text whose bytes belong to something else. Only a `Lend<str>`
+/// or a parameter that is only read may have it: what keeps such a text takes
+/// a copy of it, as `zx_str_retain` sees to.
+const OWNED_BY_OTHERS: usize = 1
+
+/// The `n` bytes at `p`, which are UTF-8, for as long as they stay as they are.
+pub unsafe fc borrowed(p: *u8, n: int): str {
+    mem.transmute<Parts, str>(Parts(ptr: p, len: n, block: ptr.from_addr<u8>(OWNED_BY_OTHERS)))
+}
+
+/// A text to keep with the bytes of `borrowed`.
+@export("zx_text_copy")
+extern "C" fc text_copy(p: *u8, n: usize): *u8 {
+    // AN TOÀN VÌ: there are `n` bytes at `p`, and as many in the block after its head
+    unsafe {
+        fix q = fresh(n.to_int())
+        mem.copy(q.offset(HEAD.to_isize()), p, n)
+        q
+    }
+}
+
+/// A block with one user and room for `n` bytes.
+fc fresh(n: int): *u8 {
+    fix p = block.new_bytes((HEAD + n).to_usize(), 8)
+    // AN TOÀN VÌ: the count is at the start of the block
+    unsafe { p.cast<int>().write(1) }
+    p
+}
+
+/// Moves the `used` bytes of a text to a block with room for `n`. The old one
+/// has room for `old`, and stays where it is when a `str` has bytes of it.
+unsafe fc grow(p: *u8, used: int, old: int, n: int): *u8 {
+    if count.read(p.cast<int>()) == 1 {
+        fix q = block.grow_bytes(p, (HEAD + old).to_usize(), (HEAD + n).to_usize(), 8)
+        if q.is_null() { block.no_memory() }
+        return q
+    }
+    fix q = fresh(n)
+    mem.copy(q.offset(HEAD.to_isize()), p.offset(HEAD.to_isize()), used.to_usize())
+    leave(p)
+    q
+}
+
+/// The block of a `Text`, which may have none yet, with room for `n` bytes.
+// A call, so that what adds a few bytes stays small. It gets no borrow of the
+// `Text`, which can so stay in registers.
+@noinline
+unsafe fc larger(p: *u8, used: int, old: int, fixed: bool, n: int): *u8 {
+    if p.is_null() { return fresh(n) }
+    if !fixed { return grow(p, used, old, n) }
+    fix q = fresh(n)
+    mem.copy(q.offset(HEAD.to_isize()), p.offset(HEAD.to_isize()), used.to_usize())
+    q
+}
+
+/// One user of the block less.
+unsafe fc leave(p: *u8) { if count.lose(p.cast<int>()) { block.free_bytes(p, 8) } }
+
+/// The last `str` or `bytes` with the block `p` is gone.
+@export("zx_text_end")
+extern "C" fc text_end(p: *u8) {
+    // AN TOÀN VÌ: it came from `Text`
+    unsafe { block.free_bytes(p, 8) }
+}
+
+/// A text in the making. Its bytes are already where the `str` has them, so
+/// nothing is copied when it is done.
+pub type Text: Drop {
+    /// Null when there is no room yet.
+    pub block: *u8
+    pub count: int
+    pub room: int
+    /// The block is not of an allocator, and somebody else ends it.
+    pub fixed: bool = false
+
+    /// Where byte `i` goes. Not while there is no block: nothing may be added to null,
+    /// not even 0, so who has no bytes does not ask.
+    @no_overflow
+    fc at(self, i: int): *u8 { self.block.offset((HEAD + i).to_isize()) }
+
+    /// Makes room for `more` bytes more, at least one, and says where they go.
+    /// A text without a block (`room` 0) gets one also for 0 bytes: an offset
+    /// from null is undefined in C.
+    @no_overflow
+    pub fc reserve(mut self, more: int): *u8 {
+        fix n = self.count + more
+        if n > self.room || self.room == 0 { self.make_room(n) }
+        self.at(self.count)
+    }
+
+    /// The same for what the program says: there may be no memory for it.
+    fc reserve_any(mut self, more: int): *u8 {
+        fix n = self.count + more
+        if n > self.room || self.room == 0 { self.make_room(n) }
+        self.at(self.count)
+    }
+
+    fc make_room(mut self, n: int) {
+        fix room = n.max(self.room * 2).max(16)
+        // AN TOÀN VÌ: the block has the size it was made with
+        self.block = unsafe { larger(self.block, self.count, self.room, self.fixed, room) }
+        self.fixed = false
+        self.room = room
+    }
+
+    pub fc len(self): int { self.count }
+
+    /// Says that `n` of the bytes that `reserve` made room for are there.
+    @no_overflow
+    pub unsafe fc filled(mut self, n: int) { self.count += n }
+
+    @no_overflow
+    pub fc add_byte(mut self, b: u8) {
+        fix p = self.reserve(1)
+        // AN TOÀN VÌ: there is room for one byte
+        unsafe { p.write(b) }
+        self.count += 1
+    }
+
+    @no_overflow
+    pub unsafe fc add_bytes(mut self, p: *u8, n: int) {
+        if n == 0 { return }
+        fix q = self.reserve(n)
+        mem.copy(q, p, n.to_usize())
+        self.count += n
+    }
+
+    @lang("text.add")
+    pub fc add(mut self, s: str) {
+        // AN TOÀN VÌ: a text has `len` bytes
+        unsafe { self.add_bytes(s.ptr(), s.len()) }
+    }
+
+    @lang("text.add_char")
+    @no_overflow
+    pub fc add_char(mut self, c: char) {
+        fix p = self.reserve(4)
+        // AN TOÀN VÌ: a character has at most four bytes
+        unsafe { self.count += put_char(p, c) }
+    }
+
+    @lang("text.add_uint")
+    @no_overflow
+    pub fc add_uint(mut self, n: u64) {
+        fix k = width(n)
+        fix p = self.reserve(k)
+        // AN TOÀN VÌ: there is room for `k` bytes
+        unsafe { put_digits(p, k, n) }
+        self.count += k
+    }
+
+    @lang("text.add_int")
+    pub fc add_int(mut self, n: int) {
+        if n < 0 { self.add_byte(45) }
+        self.add_uint(size_of(n))
+    }
+
+    @lang("text.add_float")
+    pub fc add_float(mut self, v: f64, single: bool) { self.add_shortest(v, single, false) }
+
+    @no_overflow
+    fc add_shortest(mut self, v: f64, single: bool, exp: bool) {
+        fix p = self.reserve(FLOAT_ROOM)
+        // AN TOÀN VÌ: there is room for the longest one
+        unsafe { self.count += zx_float_text(p, v, single, exp).to_int() }
+    }
+
+    @lang("text.add_duration")
+    pub fc add_duration(mut self, ns: int) {
+        if ns == 0 { return self.add("0s") }
+        if ns % 86_400_000_000_000 == 0 { return self.in_unit(ns / 86_400_000_000_000, "d") }
+        if ns % 3_600_000_000_000 == 0 { return self.in_unit(ns / 3_600_000_000_000, "h") }
+        if ns % 60_000_000_000 == 0 { return self.in_unit(ns / 60_000_000_000, "m") }
+        if ns % 1_000_000_000 == 0 { return self.in_unit(ns / 1_000_000_000, "s") }
+        if ns % 1_000_000 == 0 { return self.in_unit(ns / 1_000_000, "ms") }
+        if ns % 1000 == 0 { return self.in_unit(ns / 1000, "us") }
+        self.in_unit(ns, "ns")
+    }
+
+    @lang("text.add_size")
+    pub fc add_size(mut self, b: int) {
+        if b == 0 { return self.add("0b") }
+        var (n, k) = (b, 0)
+        loop k < 4 && n % 1024 == 0 {
+            n /= 1024
+            k += 1
+        }
+        self.in_unit(n, if k == 0 { "b" } else if k == 1 { "kb" } else if k == 2 { "mb" }
+            else if k == 3 { "gb" } else { "tb" })
+    }
+
+    fc in_unit(mut self, n: int, unit: str) {
+        self.add_int(n)
+        self.add(unit)
+    }
+
+    /// `s` as it is written in a program, between two `q`.
+    @no_overflow
+    pub fc add_quoted(mut self, s: str, q: u8) {
+        self.add_byte(q)
+        var (done, i) = (0, 0)
+        // AN TOÀN VÌ: `done` and `i` are places in `s`
+        unsafe {
+            loop i < s.len() {
+                fix b = s.ptr().offset(i.to_isize()).read()
+                fix e = escape_of(b, q)
+                if e != 0 {
+                    self.add_bytes(s.ptr().offset(done.to_isize()), i - done)
+                    self.add_byte(92)
+                    self.add_byte(e)
+                    done = i + 1
+                }
+                i += 1
+            }
+            self.add_bytes(s.ptr().offset(done.to_isize()), i - done)
+        }
+        self.add_byte(q)
+    }
+
+    /// The text so far, which is taken out.
+    @lang("text.finish")
+    @no_overflow
+    pub fc finish(mut self): str {
+        fix n = self.count
+        if n == 0 { return "" }
+        // AN TOÀN VÌ: the block goes to the `str`, which has the first count of it
+        unsafe {
+            if self.fixed {
+                self.block = text_copy(self.at(0), n.to_usize())
+                self.room = n
+                self.fixed = false
+            }
+            if self.room - n > n + 32 {
+                self.block = grow(self.block, n, self.room, n)
+            }
+            fix p = Parts(ptr: self.at(0), len: n, block: self.block)
+            self.block = ptr.null<u8>()
+            self.count = 0
+            self.room = 0
+            mem.transmute<Parts, str>(own p)
+        }
+    }
+
+    /// The text so far. The `str` is one more user of the block: what is added
+    /// later is after its bytes. What is on the stack is copied.
+    @no_overflow
+    pub fc so_far(self): str {
+        fix n = self.count
+        // AN TOÀN VÌ: the block has `n` bytes, which do not change while a `str`
+        // has them; only one of an allocator has a count
+        unsafe {
+            if n == 0 { return "" }
+            if self.fixed || self.room - n > n + 32 {
+                var t = new_text(n)
+                t.add_bytes(self.at(0), n)
+                return t.finish()
+            }
+            count.add(self.block.cast<int>())
+            mem.transmute<Parts, str>(Parts(ptr: self.at(0), len: n, block: self.block))
+        }
+    }
+
+    /// Takes everything out, and keeps the block when nobody else has it.
+    pub fc clear(mut self) {
+        self.count = 0
+        // AN TOÀN VÌ: a block has a count unless it is on the stack, where no
+        // `str` has bytes of it
+        unsafe {
+            if self.block.is_null() || self.fixed || count.read(self.block.cast<int>()) == 1 { return }
+            leave(self.block)
+        }
+        self.block = ptr.null<u8>()
+        self.room = 0
+    }
+
+    /// The text so far, until the next one is begun in its place.
+    @lang("text.lent")
+    pub unsafe fc lent(mut self): str {
+        fix n = self.count
+        if n == 0 { return "" }
+        self.count = 0
+        borrowed(self.at(0), n)
+    }
+
+    fc drop(mut self) {
+        // AN TOÀN VÌ: the text is one user of the block
+        unsafe { if !self.block.is_null() && !self.fixed { leave(self.block) } }
+    }
+
+    fc rehome(mut self, to: *block.Record) {
+        // AN TOÀN VÌ: the block has `count` bytes, and the text is one user of
+        // it; one on the stack came from no allocator
+        unsafe {
+            if self.block.is_null() || self.fixed || block.record_of(self.block) == to { return }
+            fix p = copy_to(self.at(0), self.count, to)
+            leave(self.block)
+            self.block = p.block
+            self.room = self.count
+        }
+    }
+}
+
+@lang("text.new")
+pub fc new_text(room: int): Text {
+    if room <= 0 { return Text(block: ptr.null<u8>(), count: 0, room: 0) }
+    Text(block: fresh(room), count: 0, room: room)
+}
+
+/// A text in the `size` bytes at `p`, which go on to the heap when there is no
+/// more room.
+@lang("text.on_stack")
+pub unsafe fc on_stack(p: *u8, size: int): Text {
+    Text(block: p, count: 0, room: size - HEAD, fixed: true)
+}
+
+/// The same, or none when there is no memory left.
+pub fc try_new_text(room: int): Text? {
+    // AN TOÀN VÌ: the current allocator is there
+    fix p = unsafe { block.try_from(block.current(), (HEAD + room).to_usize(), 8) }
+    if p.is_null() { return none }
+    // AN TOÀN VÌ: the count is at the start of the block
+    unsafe { p.cast<int>().write(1) }
+    Text(block: p, count: 0, room: room)
+}
+
+/// `n` bytes at `p` as the parts of a new text in memory of `to`.
+pub unsafe fc copy_to(p: *u8, n: int, to: *block.Record): Parts {
+    fix q = block.from(to, (HEAD + n).to_usize(), 8)
+    q.cast<int>().write(1)
+    fix at = q.offset(HEAD.to_isize())
+    mem.copy(at, p, n.to_usize())
+    Parts(ptr: at, len: n, block: q)
+}
+
+// ------------------------------------------------------------- characters
+
+/// Writes `c` as UTF-8; how many bytes.
+@no_overflow
+pub unsafe fc put_char(p: *u8, c: char): int {
+    fix n = c.to_int()
+    if n < 0x80 {
+        p.write(n.to_u8())
+        return 1
+    }
+    if n < 0x800 {
+        p.write((0xC0 | (n >> 6)).to_u8())
+        p.offset(1).write((0x80 | (n & 0x3F)).to_u8())
+        return 2
+    }
+    if n < 0x10000 {
+        p.write((0xE0 | (n >> 12)).to_u8())
+        p.offset(1).write((0x80 | ((n >> 6) & 0x3F)).to_u8())
+        p.offset(2).write((0x80 | (n & 0x3F)).to_u8())
+        return 3
+    }
+    p.write((0xF0 | (n >> 18)).to_u8())
+    p.offset(1).write((0x80 | ((n >> 12) & 0x3F)).to_u8())
+    p.offset(2).write((0x80 | ((n >> 6) & 0x3F)).to_u8())
+    p.offset(3).write((0x80 | (n & 0x3F)).to_u8())
+    4
+}
+
+/// The letter after `\` when `b` is written with one between two `q`, else 0.
+fc escape_of(b: u8, q: u8): u8 {
+    if b == q || b == 92 { return b }
+    if b >= 32 { return 0 }
+    if b == 10 { return 110 }
+    if b == 13 { return 114 }
+    if b == 9 { return 116 }
+    if b == 0 { return 48 }
+    0
+}
+
+// ---------------------------------------------------------------- numbers
+
+/// The numbers up to 99, two digits each.
+const PAIRS: str = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+/// `n` without its sign.
+fc size_of(n: int): u64 {
+    // AN TOÀN VÌ: both types have 64 bits
+    fix u = unsafe { mem.transmute<int, u64>(n) }
+    // Modulo 2^64, so that the lowest `int` has its size too.
+    fix zero: u64 = 0
+    if n < 0 { zero.wrapping_sub(u) } else { u }
+}
+
+/// How many decimal digits `n` has.
+@no_overflow
+fc width(n: u64): int {
+    var (x, k) = (n, 1)
+    loop {
+        if x < 10 { return k }
+        if x < 100 { return k + 1 }
+        if x < 1000 { return k + 2 }
+        if x < 10000 { return k + 3 }
+        x /= 10000
+        k += 4
+    }
+}
+
+/// Writes `n`, which has `k` digits.
+@no_overflow
+unsafe fc put_digits(p: *u8, k: int, n: u64) {
+    var (x, i) = (n, k)
+    loop x >= 100 {
+        i -= 2
+        mem.copy(p.offset(i.to_isize()), PAIRS.ptr().offset((x % 100 * 2).to_isize()), 2)
+        x /= 100
+    }
+    if x >= 10 {
+        mem.copy(p, PAIRS.ptr().offset((x * 2).to_isize()), 2)
+    } else {
+        p.write(48 + x.to_u8())
+    }
+}
+
+@lang("fmt.uint")
+@no_overflow
+fc show_uint(n: u64): str {
+    if n < 100 {
+        // The small ones are there already.
+        fix i = n.to_int() * 2
+        return if n < 10 { PAIRS.slice(i + 1, i + 2) } else { PAIRS.slice(i, i + 2) }
+    }
+    var t = new_text(width(n))
+    t.add_uint(n)
+    t.finish()
+}
+
+@lang("fmt.int")
+@no_overflow
+fc show_int(n: int): str {
+    if n >= 0 { return show_uint(n.to_u64()) }
+    fix m = size_of(n)
+    var t = new_text(width(m) + 1)
+    t.add_byte(45)
+    t.add_uint(m)
+    t.finish()
+}
+
+fc show_float(v: f64, single: bool): str {
+    var t = new_text(FLOAT_ROOM)
+    t.add_float(v, single)
+    t.finish()
+}
+@lang("fmt.f64") fc show_f64(v: f64): str { show_float(v, false) }
+@lang("fmt.f32") fc show_f32(v: f32): str { show_float(v.to_f64(), true) }
+
+// ----------------------------------------------------------- other values
+
+@lang("fmt.bool") fc show_bool(b: bool): str { if b { "true" } else { "false" } }
+
+/// `nested`: as part of another value, with quotes.
+@lang("fmt.char")
+fc show_char(c: char, nested: bool): str {
+    var t = new_text(4)
+    t.add_char(c)
+    if !nested { return t.finish() }
+    var q = new_text(6)
+    q.add_quoted(t.finish(), 39)
+    q.finish()
+}
+
+@lang("fmt.str") fc show_str(s: str, nested: bool): str { if nested { quoted(s) } else { s } }
+
+@no_overflow
+pub fc quoted(s: str): str {
+    var t = new_text(s.len() + 2)
+    t.add_quoted(s, 34)
+    t.finish()
+}
+
+/// How many characters of a text `shown` keeps.
+const SHOWN_CHARS: int = 64
+
+/// `s`, a text from outside (what a parser, decoder or reader was given, a
+/// key, a path), for a message: at most `SHOWN_CHARS` characters of it, then
+/// `...` when there are more, between double quotes, with `"` and `\` escaped
+/// as `\"` and `\\`, and these characters written `\u{..}`: the controls
+/// U+0000-U+001F, U+007F-U+009F, and those that turn the direction of text
+/// (U+061C, U+200E, U+200F, U+202A-U+202E, U+2066-U+2069), which could change
+/// how a log or a terminal shows what follows.
+///
+/// `written`: `s` is a value as `to_str` writes it inside a collection
+/// (`"a\n"`, `12`, `[1, 2]`): its quotes and escapes are there already, so
+/// none are added and `"` and `\` stay as they are; it is only cut, and the
+/// characters above are written `\u{..}`.
+///
+/// Messages with input in them use this, so a message stays small however big
+/// the input is.
+pub fc shown(s: str, written: bool = false): str {
+    // Most texts are short and plain: they are taken as they are.
+    var n = 0
+    var plain = true
+    loop c in s.chars() {
+        n += 1
+        if n > SHOWN_CHARS || is_hidden(c.to_int()) || !written && (c == '"' || c == '\\') {
+            plain = false
+            break
+        }
+    }
+    if plain { return if written { s } else { "\"{s}\"" } }
+    var parts: [str] = []
+    if !written { parts.push("\"") }
+    n = 0
+    loop c in s.chars() {
+        if n == SHOWN_CHARS {
+            parts.push("...")
+            break
+        }
+        n += 1
+        fix k = c.to_int()
+        if !written && (c == '"' || c == '\\') {
+            parts.push("\\")
+            parts.push(c.to_str())
+        } else if is_hidden(k) {
+            parts.push("\\u\{{k:x}}")
+        } else {
+            parts.push(c.to_str())
+        }
+    }
+    if !written { parts.push("\"") }
+    parts.join("")
+}
+
+/// A character `shown` writes `\u{..}`: a control or one that turns the
+/// direction of text.
+fc is_hidden(k: int): bool {
+    if k < 32 || (k >= 127 && k <= 159) { return true }
+    if k == 0x61C || k == 0x200E || k == 0x200F { return true }
+    (k >= 0x202A && k <= 0x202E) || (k >= 0x2066 && k <= 0x2069)
+}
+
+/// `[1, 2, 255]`
+@lang("fmt.bytes")
+fc show_bytes(b: bytes): str {
+    var t = new_text(b.len() * 5 + 2)
+    t.add_byte(91)
+    loop i in 0..b.len() {
+        if i > 0 { t.add(", ") }
+        t.add_uint(b[i].to_u64())
+    }
+    t.add_byte(93)
+    t.finish()
+}
+
+/// In the largest unit that gives a whole number.
+@lang("fmt.duration")
+fc show_duration(ns: int): str {
+    var t = new_text(24)
+    t.add_duration(ns)
+    t.finish()
+}
+
+@lang("fmt.size")
+fc show_size(b: int): str {
+    var t = new_text(24)
+    t.add_size(b)
+    t.finish()
+}
+
+// --------------------------------------------------------------- `{x:…}`
+
+/// The part after the colon.
+type Spec {
+    fill: char
+    /// `<`, `>`, `^`, or 0 for what is usual for the type.
+    align: int
+    plus: bool
+    zero: bool
+    width: int
+    /// Below zero: not given.
+    digits: int
+    /// `x`, `X`, `b`, `o`, `e` or 0.
+    kind: int
+}
+
+/// `how` has the kind in its lowest byte, then the alignment, then a bit for
+/// `+` and one for `0`.
+fc spec_of(fill: char, how: int, width: int, digits: int): Spec {
+    Spec(
+        fill: fill,
+        kind: how & 255,
+        align: (how >> 8) & 255,
+        plus: how & 65536 != 0,
+        zero: how & 131072 != 0,
+        width: width,
+        digits: digits,
+    )
+}
+
+/// The sign as a byte, or 0.
+fc sign_of(negative: bool, sp: Spec): u8 { if negative { 45 } else if sp.plus { 43 } else { 0 } }
+
+/// Writes `n` times the character at `c`, which has `len` bytes, to `p`.
+unsafe fc put_fill(p: *u8, c: *u8, len: int, n: int) {
+    loop i in 0..n { mem.copy(p.offset((i * len).to_isize()), c, len.to_usize()) }
+}
+
+/// Puts the sign before what was added since `from`, and fills all of it up to
+/// the width.
+fc pad(mut t: Text, from: int, sign: u8, number: bool, sp: Spec) {
+    fix body = t.count - from
+    fix s = if sign == 0 { 0 } else { 1 }
+    var wide = body + s
+    if !number && body > 0 {
+        // AN TOÀN VÌ: `body` bytes were added from there on
+        wide = unsafe { characters(t.at(from), body) }
+    }
+    fix missing = (sp.width - wide).max(0)
+    if missing + s == 0 { return }
+    fix zeros = sp.zero && number
+    var fill: [u8; 4] = [48, 0, 0, 0]
+    fix c = ptr.of(mut fill).cast<u8>()
+    // AN TOÀN VÌ: a character has at most four bytes; room is made for all that
+    // is added before the text and after it
+    unsafe {
+        fix len = if zeros { 1 } else { put_char(c, sp.fill) }
+        fix align = if sp.align != 0 { sp.align } else if number { 62 } else { 60 }
+        fix left = if zeros || align == 62 { missing } else if align == 60 { 0 } else { missing / 2 }
+        fix more = missing * len + s
+        t.reserve_any(more)
+        fix p = t.at(from)
+        fix at = p.offset((left * len + s).to_isize())
+        mem.copy(at, p, body.to_usize())
+        put_fill(at.offset(body.to_isize()), c, len, missing - left)
+        // Zeros go between the sign and the number, other characters before it.
+        put_fill(p.offset((if zeros { s } else { 0 }).to_isize()), c, len, left)
+        if s == 1 { p.offset((if zeros { 0 } else { left * len }).to_isize()).write(sign) }
+        t.count += more
+    }
+}
+
+/// How many characters the `n` bytes at `p` are.
+@no_overflow
+unsafe fc characters(p: *u8, n: int): int {
+    var k = 0
+    loop i in 0..n {
+        if p.offset(i.to_isize()).read() & 0xC0 != 0x80 { k += 1 }
+    }
+    k
+}
+
+/// Adds `n` in base 2, 8 or 16: `bits` bits for a digit.
+fc add_based(mut t: Text, n: u64, bits: u64, letters: u64) {
+    var (k, rest) = (1, n >> bits)
+    loop rest != 0 {
+        k += 1
+        rest = rest >> bits
+    }
+    loop i in (0..k).rev() {
+        fix d = (n >> (i.to_u64() * bits)) & ((1 << bits) - 1)
+        t.add_byte((if d < 10 { 48 + d } else { letters + d - 10 }).to_u8())
+    }
+}
+
+fc spec_number(mut t: Text, negative: bool, n: u64, sp: Spec) {
+    fix from = t.count
+    fix k = sp.kind
+    if k == 120 {
+        add_based(mut t, n, 4, 97)
+    } else if k == 88 {
+        add_based(mut t, n, 4, 65)
+    } else if k == 98 {
+        add_based(mut t, n, 1, 97)
+    } else if k == 111 {
+        add_based(mut t, n, 3, 97)
+    } else {
+        t.add_uint(n)
+    }
+    pad(mut t, from, sign_of(negative, sp), true, sp)
+}
+
+@lang("text.spec_int")
+fc spec_int(mut t: Text, n: int, fill: char, how: int, width: int, digits: int) {
+    spec_number(mut t, n < 0, size_of(n), spec_of(fill, how, width, digits))
+}
+
+@lang("text.spec_uint")
+fc spec_uint(mut t: Text, n: u64, fill: char, how: int, width: int, digits: int) {
+    spec_number(mut t, false, n, spec_of(fill, how, width, digits))
+}
+
+@lang("text.spec_float")
+fc spec_float(mut t: Text, v: f64, single: bool, fill: char, how: int, width: int, digits: int) {
+    fix sp = spec_of(fill, how, width, digits)
+    // `-0.0` and `nan` have no sign.
+    fix a = v.abs()
+    fix finite = a < 1.0 / 0.0
+    fix from = t.count
+    if finite && digits >= 0 {
+        // The largest number has 309 digits before the point.
+        fix room = digits + (if a < 1e15 { 24 } else { 400 })
+        fix p = t.reserve_any(room)
+        // AN TOÀN VÌ: there is room for it
+        unsafe { t.filled(zx_float_fixed(p, room.to_usize(), a, digits, sp.kind == 101).to_int()) }
+    } else {
+        t.add_shortest(a, single, sp.kind == 101 && finite)
+    }
+    pad(mut t, from, sign_of(v < 0.0, sp), true, sp)
+}
+
+@lang("text.spec_str")
+fc spec_str(mut t: Text, s: str, fill: char, how: int, width: int, digits: int) {
+    fix from = t.count
+    t.add(s)
+    pad(mut t, from, 0, false, spec_of(fill, how, width, digits))
+}

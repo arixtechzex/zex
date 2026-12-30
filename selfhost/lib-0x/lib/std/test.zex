@@ -1,0 +1,90 @@
+// The part of `std.test` that is written in Zex (LANGUAGE.md §36).
+
+import alloc.region
+import alloc.text
+import core.ptr
+import std.c.{c_char, c_int}
+
+extern "C" {
+    fc zx_caught(len: *int): *c_char
+    fc zx_caught_free()
+    fc zx_allow_kept()
+    fc zx_temp_dir(to: *u8, n: usize): c_int
+    fc zx_remove_tree(path: *c_char)
+    fc zx_steady_ns(): int
+    fc strlen(p: *c_char): usize
+}
+
+/// Calls `f` and says whether it panicked.
+@lang("test.catch") fc caught(f: fc()): bool
+
+/// The message of the panic that `f` ends with. Panics when there is none.
+@at_caller
+pub fc expect_panic(f: fc()): str {
+    if !caught(f) { panic("expected a panic, and there was none") }
+    var n = 0
+    // AN TOÀN VÌ: the message stays until `zx_caught_free`
+    unsafe {
+        defer zx_caught_free()
+        fix p = zx_caught(ptr.of(mut n))
+        text_of(p.cast<u8>(), n)
+    }
+}
+
+unsafe fc text_of(p: *u8, n: int): str {
+    var t = text.new_text(n)
+    t.add_bytes(p, n)
+    t.finish()
+}
+
+/// The test may leave regions in memory that values outlive (§21.3 rule 3).
+pub fc allow_pinned() {
+    // AN TOÀN VÌ: sets a flag
+    unsafe { zx_allow_kept() }
+}
+
+/// An empty directory that goes with all that is in it.
+pub fc temp_dir(): Lend<str> {
+    var name: [u8; 1024] = [0; 1024]
+    fix at = ptr.of(mut name).cast<u8>()
+    // AN TOÀN VÌ: the name is in the array, with a zero byte after it
+    unsafe {
+        fix e = zx_temp_dir(at, 1024)
+        if e != 0 { panic("cannot make a directory for a test: error {e}") }
+    }
+    defer unsafe { zx_remove_tree(at.cast<c_char>()) }
+    fix path = unsafe { text_of(at, strlen(at.cast<c_char>()).to_int()) }
+    yield path
+}
+
+/// Runs `f` for about a fifth of a second and prints how long a run takes and
+/// what memory it asks for.
+pub fc measure(f: fc()) {
+    var runs = 1
+    loop {
+        fix (blocks, bytes, from) = (asked(false), asked(true), now())
+        loop _ in 0..runs { f() }
+        fix took = now() - from
+        if took > 100_000_000 || runs > 1_000_000_000 {
+            fix each = (asked(false) - blocks) / runs
+            fix size = (asked(true) - bytes) / runs
+            fix time = took.to_f64() / runs.to_f64()
+            print("{time:.1} ns a run, {each} blocks, {size} bytes ({runs} runs)")
+            return
+        }
+        runs *= if took < 1_000_000 { 16 } else { 2 }
+    }
+}
+
+fc now(): int {
+    // AN TOÀN VÌ: reads a clock
+    unsafe { zx_steady_ns() }
+}
+
+fc asked(_bytes: bool): int {
+    // AN TOÀN VÌ: M2 programs have one task
+    const if build.test {
+        unsafe { return if _bytes { region.ASKED_BYTES } else { region.ASKED } }
+    }
+    0
+}

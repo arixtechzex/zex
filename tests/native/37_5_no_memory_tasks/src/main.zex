@@ -1,0 +1,62 @@
+// The system has no memory for sockets for a while, simulated by a `send` in the program's
+// own C: a write keeps retrying within its limits, and can be interrupted (§37.5).
+// No limit promises when a task resumes: a busy machine may keep it waiting for a second (seen
+// on Linux with TSan). So the limits are told apart by their errors and, where those are the
+// same, by a time far below the 30 s of a write without a limit.
+import std.net
+import std.time
+
+extern "C" { fc zx_steady_ns(): int }
+/// Milliseconds of a clock that nobody sets: `time.now_ms` is the time of day, and the
+/// system may move it while the program runs.
+fc now_ms(): int {
+    // SAFETY: reads a clock
+    unsafe { zx_steady_ns() / 1_000_000 }
+}
+extern "C" {
+    fc how_many(): i32
+    fc from_now_on()
+}
+fc serve(own conn: net.Conn) ! {
+    var c = own conn
+    var b: [u8; 100] = [0; 100]
+    loop {
+        fix n = try c.read(mut b[..])
+        if n == 0 { return }
+        try c.write_all(b[0..n])
+    }
+}
+fc main() ! {
+    fix l = try net.listen("127.0.0.1:0")
+    fix a = l.addr()
+    fix s = spawn { serve(own try l.accept()) else {} }
+    fix t = spawn {
+        var c = try net.connect(a)
+        var b: [u8; 100] = [7; 100]
+        loop _ in 0..200 {
+            try c.write_all(b[..])
+            try c.read_exact(mut b[..])
+        }
+        unsafe { from_now_on() }
+        var from = now_ms()
+        c.set_write_timeout(50ms)
+        c.write_all(b[..]) else {
+            fix ms = now_ms() - from
+            print("{err.message()}: {ms < 25_000}")
+            if ms >= 25_000 { eprint("the write with a limit of 50 ms took {ms} ms") }
+        }
+        from = now_ms()
+        c.set_write_timeout(1s)
+        c.write_all(b[..]) else {
+            fix ms = now_ms() - from
+            print("{err.message()}: {ms > 900}")
+            if ms <= 900 { eprint("the write with a limit of 1 s took {ms} ms") }
+        }
+        // The write's own limit is still 1 s, and has a different error.
+        fix u = time.timeout(30ms, fc() { c.write_all(b[..]) })
+        u else { print(err.message()) }
+    }
+    try t.wait()
+    s.wait() else {}
+    print(unsafe { how_many() } > 100)
+}

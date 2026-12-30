@@ -1,0 +1,654 @@
+// `str` and `bytes` (LANGUAGE.md §3, §14, §20.1, §23). The parts of a text
+// are in the block of the text itself: `slice`, `trim`, `split` and `lines`
+// copy nothing.
+//
+// In a function with `@no_overflow` a number is a place in a text that is there
+// or the length of one. What the program says is tested before: `slice`,
+// `repeat`.
+
+import alloc.block
+import alloc.block.{OutOfMemory, Record}
+import alloc.list
+import alloc.text
+import alloc.text.{Parts, Text}
+import core.parse.{Parse}
+import core.ptr
+import core.unicode
+import core.value
+import std.c.{c_char, c_int, c_void}
+import std.mem
+
+extern "C" {
+    fc strlen(s: *c_char): usize
+    fc memchr(p: *c_void, b: c_int, n: usize): *c_void
+    fc memcmp(p: *c_void, q: *c_void, n: usize): c_int
+    // The nearest number; the text has been checked.
+}
+
+// ---------------------------------------------------------- whole texts
+
+/// A copy of `n` bytes, which are UTF-8.
+@lang("str.at")
+pub unsafe fc str_at(p: *u8, n: usize): str {
+    var t = text.new_text(n.to_int())
+    t.add_bytes(p, n.to_int())
+    t.finish()
+}
+
+/// The bytes from `a` to `b`, in the same block.
+@no_overflow
+unsafe fc part(s: str, a: int, b: int): str {
+    fix p = mem.transmute<str, Parts>(s)
+    mem.transmute<Parts, str>(Parts(ptr: p.ptr.offset(a.to_isize()), len: b - a, block: p.block))
+}
+
+/// The counted block the bytes of a text are in.
+@lang("str.block") fc block_of(s: str): *u8
+
+/// The same, but not counted as a user of the block.
+@no_overflow
+fc piece(s: str, a: int, b: int): Parts {
+    Parts(ptr: s.ptr().offset(a.to_isize()), len: b - a, block: block_of(s))
+}
+
+fc as_bytes(s: str): bytes {
+    // AN TOÀN VÌ: the two types are the same in memory
+    unsafe { mem.transmute<str, bytes>(s) }
+}
+
+/// §21.3: the bytes of `s` are copied unless they are with `to` already.
+@lang("str.rehome")
+fc rehome_str(mut s: str, to: *Record) {
+    // AN TOÀN VÌ: the old block goes with `_old`, which takes the place of `s`
+    unsafe {
+        fix p = ptr.of(mut s).cast<Parts>()
+        fix old = p.read()
+        if old.block.is_null() || block.record_of(old.block) == to { return }
+        p.write(text.copy_to(old.ptr, old.len, to))
+        fix _old = mem.transmute<Parts, str>(own old)
+    }
+}
+
+@lang("bytes.rehome")
+fc rehome_bytes(mut b: bytes, to: *Record) {
+    // AN TOÀN VÌ: the two types are the same in memory
+    unsafe { rehome_str(mut ptr.of(mut b).cast<str>().deref(), to) }
+}
+
+@lang("str.concat")
+@no_overflow
+fc concat(a: str, b: str): str {
+    if a.len() == 0 { return b }
+    if b.len() == 0 { return a }
+    var t = text.new_text(a.len() + b.len())
+    t.add(a)
+    t.add(b)
+    t.finish()
+}
+
+@no_overflow
+unsafe fc same(p: *u8, q: *u8, n: int): bool {
+    n == 0 || memcmp(p.cast<c_void>(), q.cast<c_void>(), n.to_usize()) == 0
+}
+
+@no_overflow
+unsafe fc order(p: *u8, n: int, q: *u8, m: int): int {
+    fix k = n.min(m)
+    if k > 0 {
+        fix c = memcmp(p.cast<c_void>(), q.cast<c_void>(), k.to_usize())
+        if c != 0 { return if c < 0 { -1 } else { 1 } }
+    }
+    if n < m { -1 } else if n > m { 1 } else { 0 }
+}
+
+@lang("str.cmp")
+fc order_str(a: str, b: str): int {
+    // AN TOÀN VÌ: a text has `len` bytes
+    unsafe { order(a.ptr(), a.len(), b.ptr(), b.len()) }
+}
+
+@lang("bytes.cmp")
+fc order_bytes(a: bytes, b: bytes): int {
+    // AN TOÀN VÌ: `bytes` has `len` of them
+    unsafe { order(a.ptr(), a.len(), b.ptr(), b.len()) }
+}
+
+/// Eight bytes as a number.
+unsafe fc eight(p: *u8): u64 {
+    var x: u64 = 0
+    mem.copy(ptr.of(mut x).cast<u8>(), p, 8)
+    x
+}
+
+// ---------------------------------------------------------------- UTF-8
+
+/// Whether `n` bytes are UTF-8.
+unsafe fc is_utf8(p: *u8, n: usize): bool { valid(p, n) == n }
+
+/// How many of `n` bytes are UTF-8 from the start: no sequence that is too
+/// long, no surrogate, nothing above U+10FFFF.
+@no_overflow
+unsafe fc valid(p: *u8, n: usize): usize {
+    var i: usize = 0
+    loop i < n {
+        fix q = p.offset(i.to_isize())
+        fix b = q.read()
+        if b < 0x80 {
+            i += 1
+            // Most texts are ASCII for long stretches.
+            loop n - i >= 8 {
+                fix high = eight(p.offset(i.to_isize())) & 0x8080_8080_8080_8080
+                if high != 0 {
+                    i += (high.trailing_zeros() / 8).to_usize()
+                    break
+                }
+                i += 8
+            }
+        } else if b < 0xE0 {
+            if b < 0xC2 || n - i < 2 || !follows(q, 1) { return i }
+            i += 2
+        } else if b < 0xF0 {
+            if n - i < 3 || !follows(q, 1) || !follows(q, 2) { return i }
+            fix c = q.offset(1).read()
+            if b == 0xE0 && c < 0xA0 || b == 0xED && c >= 0xA0 { return i }
+            i += 3
+        } else {
+            if b > 0xF4 || n - i < 4 { return i }
+            if !follows(q, 1) || !follows(q, 2) || !follows(q, 3) { return i }
+            fix c = q.offset(1).read()
+            if b == 0xF0 && c < 0x90 || b == 0xF4 && c >= 0x90 { return i }
+            i += 4
+        }
+    }
+    n
+}
+
+/// Whether byte `i` is one that goes on with a character.
+unsafe fc follows(p: *u8, i: isize): bool { p.offset(i).read() & 0xC0 == 0x80 }
+
+/// `b` as text, with U+FFFD for each piece that is not UTF-8.
+pub fc lossy(b: bytes): str {
+    fix n = b.len().to_usize()
+    var t = text.new_text(b.len())
+    // AN TOÀN VÌ: `i` stays inside of the bytes
+    unsafe {
+        fix p = b.ptr()
+        var i: usize = 0
+        loop {
+            fix k = valid(p.offset(i.to_isize()), n - i)
+            t.add_bytes(p.offset(i.to_isize()), k.to_int())
+            i += k
+            if i == n { break }
+            t.add("\u{FFFD}")
+            i += 1
+            loop i < n && p.offset(i.to_isize()).read() & 0xC0 == 0x80 { i += 1 }
+        }
+    }
+    t.finish()
+}
+
+/// Whether a character begins or the text ends at `i`.
+unsafe fc is_edge(s: str, i: int): bool {
+    i == 0 || i == s.len() || s.ptr().offset(i.to_isize()).read() & 0xC0 != 0x80
+}
+
+/// The character at `i`, which is there.
+@no_overflow
+unsafe fc char_at(s: str, i: int): char {
+    fix p = s.ptr().offset(i.to_isize())
+    fix a = p.read().to_int()
+    if a < 0x80 { return unicode.char_of(a) }
+    fix b = p.offset(1).read().to_int() & 0x3F
+    if a < 0xE0 { return unicode.char_of(((a & 0x1F) << 6) | b) }
+    fix c = p.offset(2).read().to_int() & 0x3F
+    if a < 0xF0 { return unicode.char_of(((a & 0x0F) << 12) | (b << 6) | c) }
+    fix d = p.offset(3).read().to_int() & 0x3F
+    unicode.char_of(((a & 0x07) << 18) | (b << 12) | (c << 6) | d)
+}
+
+/// How many bytes `c` has.
+fc size_of(c: char): int {
+    fix n = c.to_int()
+    if n < 0x80 { 1 } else if n < 0x800 { 2 } else if n < 0x10000 { 3 } else { 4 }
+}
+
+/// Where the character before byte `i` begins.
+@no_overflow
+unsafe fc before(s: str, i: int): int {
+    var k = i - 1
+    loop !is_edge(s, k) { k -= 1 }
+    k
+}
+
+/// Where byte `b` is from byte `from` on, or the length of `s`.
+@no_overflow
+unsafe fc find_byte(s: str, from: int, b: c_int): int {
+    fix p = s.ptr()
+    fix q = memchr(p.offset(from.to_isize()).cast<c_void>(), b, (s.len() - from).to_usize())
+    if q.is_null() { s.len() } else { (q.addr() - p.addr()).to_int() }
+}
+
+@lang("str.next_char")
+@no_overflow
+fc next_char(s: str, mut i: int): char? {
+    if i >= s.len() { return none }
+    // AN TOÀN VÌ: `i` is where a character begins
+    fix c = unsafe { char_at(s, i) }
+    i += size_of(c)
+    c
+}
+
+@lang("str.to_chars")
+fc to_chars(s: str): [char] {
+    var out: [char] = []
+    var i = 0
+    loop {
+        fix c = next_char(s, mut i) else { return out }
+        out.push(c)
+    }
+}
+
+/// Where `b` is in `a` for the first time from byte `from` on, or -1.
+@no_overflow
+fc seek(a: str, from: int, b: str): int {
+    fix (n, m) = (a.len(), b.len())
+    if m == 0 { return from }
+    var i = from
+    // AN TOÀN VÌ: `i + m` is never after the end of `a`
+    unsafe {
+        fix p = a.ptr()
+        fix first = b.ptr().read()
+        fix ones: u64 = 0x0101_0101_0101_0101
+        loop i + m <= n {
+            // It is often near: a separator, say.
+            fix q = p.offset(i.to_isize())
+            if n - i >= 8 {
+                // Bits and no amounts: which of the eight bytes is the first
+                // zero of `x`. Borrows only reach the bytes after it.
+                fix x = eight(q) ^ ones.wrapping_mul(first.to_u64())
+                fix zero = x.wrapping_sub(ones) & ~x & 0x8080_8080_8080_8080
+                if zero == 0 {
+                    i += 8
+                } else {
+                    i += (zero.trailing_zeros() / 8).to_int()
+                    if i + m > n { return -1 }
+                    if m == 1 || same(p.offset(i.to_isize()), b.ptr(), m) { return i }
+                    i += 1
+                    continue
+                }
+            }
+            if i + m > n { return -1 }
+            fix r = p.offset(i.to_isize())
+            fix f = memchr(r.cast<c_void>(), first.to_i32(), (n - m + 1 - i).to_usize())
+            if f.is_null() { return -1 }
+            i = (f.addr() - p.addr()).to_int()
+            if m == 1 || same(f.cast<u8>(), b.ptr(), m) { return i }
+            i += 1
+        }
+    }
+    -1
+}
+
+/// Whether `Σ`, which ends at byte `i`, ends a word: then its small form is
+/// `ς` (Final_Sigma of Unicode).
+@no_overflow
+unsafe fc ends_word(s: str, i: int): bool {
+    var k = i
+    loop k < s.len() {
+        fix c = char_at(s, k)
+        if !unicode.is_passed(c) {
+            if unicode.is_cased(c) { return false }
+            break
+        }
+        k += size_of(c)
+    }
+    k = i - 2
+    loop k > 0 {
+        k = before(s, k)
+        fix c = char_at(s, k)
+        if !unicode.is_passed(c) { return unicode.is_cased(c) }
+    }
+    false
+}
+
+/// `s` as it is compared when capital and small letters are the same: what
+/// its capital letters are as small ones. (Unicode's `CaseFolding.txt` is this,
+/// but for the characters that stand here.)
+pub fc folded(s: str): str {
+    var t = text.new_text(s.len())
+    var i = 0
+    loop {
+        fix c = next_char(s, mut i) else { return t.finish() }
+        fix n = c.to_int()
+        if n < 128 {
+            t.add_char(unicode.lower(c))
+            continue
+        }
+        if n == 0x130 {
+            t.add("i\u{307}")
+            continue
+        }
+        if n == 0x131 {
+            t.add("ı")
+            continue
+        }
+        if n == 0x1E9E {
+            t.add("ss")
+            continue
+        }
+        fix many = unicode.upper_many(c)
+        if many.is_null() {
+            fix u = unicode.upper(c)
+            // In Cherokee it is the capital letters that stay.
+            fix stays = u.to_int() >= 0x13A0 && u.to_int() <= 0x13F5
+            t.add_char(if stays { u } else { unicode.lower(u) })
+            continue
+        }
+        // AN TOÀN VÌ: there are three numbers, of characters or 0
+        unsafe {
+            loop k in 0..3 {
+                fix m = many.offset(k.to_isize()).read().to_int()
+                if m != 0 { t.add_char(unicode.lower(unicode.char_of(m))) }
+            }
+        }
+    }
+}
+
+@lang("str")
+type str: Parse {
+    /// `self` and `t` together, or an error when there is no memory left (§21.4).
+    pub fc try_concat(self, t: str): str ! OutOfMemory {
+        if self.len() == 0 { return t }
+        if t.len() == 0 { return self }
+        var out = text.try_new_text(self.len() + t.len()) else fail OutOfMemory()
+        out.add(self)
+        out.add(t)
+        out.finish()
+    }
+
+    /// How many bytes the text has.
+    @lang("str.len") pub fc len(self): int
+    @lang("str.is_empty") pub fc is_empty(self): bool { self.len() == 0 }
+
+    @lang("str.char_count")
+    @no_overflow
+    pub fc char_count(self): int {
+        var k = 0
+        // AN TOÀN VÌ: a text has `len` bytes
+        unsafe {
+            loop i in 0..self.len() {
+                if self.ptr().offset(i.to_isize()).read() & 0xC0 != 0x80 { k += 1 }
+            }
+        }
+        k
+    }
+
+    @lang("str.contains") pub fc contains(self, s: str): bool { seek(self, 0, s) >= 0 }
+
+    @lang("str.find")
+    pub fc find(self, s: str): int? {
+        fix i = seek(self, 0, s)
+        if i < 0 { none } else { i }
+    }
+
+    @lang("str.starts_with")
+    pub fc starts_with(self, s: str): bool {
+        // AN TOÀN VÌ: both have that many bytes
+        unsafe { s.len() <= self.len() && same(self.ptr(), s.ptr(), s.len()) }
+    }
+
+    @lang("str.ends_with")
+    @no_overflow
+    pub fc ends_with(self, s: str): bool {
+        fix k = self.len() - s.len()
+        // AN TOÀN VÌ: both have that many bytes
+        unsafe { k >= 0 && same(self.ptr().offset(k.to_isize()), s.ptr(), s.len()) }
+    }
+
+    @lang("str.slice")
+    @at_caller
+    pub fc slice(self, start: int, end: int): str {
+        fix n = self.len()
+        if start < 0 || start > end || end > n {
+            block.bad_slice(start, end, n)
+        }
+        // AN TOÀN VÌ: the bounds are in the text
+        unsafe {
+            if !is_edge(self, start) || !is_edge(self, end) {
+                fix bad = if is_edge(self, start) { end } else { start }
+                panic("slice is not on a character boundary: index {bad}")
+            }
+            part(self, start, end)
+        }
+    }
+
+    /// The lines without their ends, each lent.
+    @lang("str.lines")
+    @no_overflow
+    pub fc lines(self): Seq<str> {
+        fix n = self.len()
+        var from = 0
+        loop from < n {
+            // AN TOÀN VÌ: `\n` and `\r` are characters of one byte, and `self`
+            // holds the block as long as a line is lent
+            var to = unsafe { find_byte(self, from, 10) }
+            fix next = to + 1
+            fix cr = to > from && to < n && unsafe { self.ptr().offset((to - 1).to_isize()).read() == 13 }
+            if cr { to -= 1 }
+            var p = piece(self, from, to)
+            yield unsafe { ptr.of(mut p).cast<str>().deref() }
+            from = next
+        }
+    }
+
+    @lang("str.trim")
+    @no_overflow
+    pub fc trim(self): str {
+        var (a, b) = (0, self.len())
+        // AN TOÀN VÌ: `a` and `b` are where characters begin
+        unsafe {
+            loop a < b {
+                fix c = char_at(self, a)
+                if !c.is_whitespace() { break }
+                a += size_of(c)
+            }
+            loop a < b {
+                fix k = before(self, b)
+                if !char_at(self, k).is_whitespace() { break }
+                b = k
+            }
+            part(self, a, b)
+        }
+    }
+
+    /// The pieces between the places where `sep` is, one after the other. Each
+    /// is lent: the text counts one more user only when a piece is kept.
+    @lang("str.split")
+    @at_caller
+    @no_overflow
+    pub fc split(self, sep: str): Seq<str> {
+        if sep.len() == 0 { panic("split: the separator is empty") }
+        var from = 0
+        loop {
+            fix i = seek(self, from, sep)
+            // AN TOÀN VÌ: `sep` is whole characters, and `self` holds the block
+            // as long as the piece is lent
+            var p = piece(self, from, if i < 0 { self.len() } else { i })
+            yield unsafe { ptr.of(mut p).cast<str>().deref() }
+            if i < 0 { return }
+            from = i + sep.len()
+        }
+    }
+
+    @lang("str.replace")
+    @no_overflow
+    pub fc replace(self, from: str, to: str): str {
+        var t = text.new_text(0)
+        var done = 0
+        // AN TOÀN VÌ: `done` and `i` are places in the text
+        unsafe {
+            if from.len() == 0 {
+                // Between all characters, and at both ends.
+                loop done < self.len() {
+                    fix c = char_at(self, done)
+                    t.add(to)
+                    t.add_char(c)
+                    done += size_of(c)
+                }
+                t.add(to)
+                return t.finish()
+            }
+            var i = seek(self, 0, from)
+            if i < 0 { return self }
+            loop i >= 0 {
+                t.add_bytes(self.ptr().offset(done.to_isize()), i - done)
+                t.add(to)
+                done = i + from.len()
+                i = seek(self, done, from)
+            }
+            t.add_bytes(self.ptr().offset(done.to_isize()), self.len() - done)
+        }
+        t.finish()
+    }
+
+    @lang("str.repeat")
+    @at_caller
+    pub fc repeat(self, n: int): str {
+        if n < 0 { panic("repeat count is negative: {n}") }
+        fix k = self.len()
+        if k == 0 || n == 0 { return "" }
+        if n > 0x1_0000_0000 / k { panic("string too long") }
+        var t = text.new_text(k * n)
+        loop _ in 0..n { t.add(self) }
+        t.finish()
+    }
+
+    @lang("str.to_upper")
+    pub fc to_upper(self): str {
+        var t = text.new_text(self.len())
+        var i = 0
+        loop {
+            fix c = next_char(self, mut i) else { return t.finish() }
+            fix many = if c.to_int() < 128 { ptr.null<u32>() } else { unicode.upper_many(c) }
+            if many.is_null() {
+                t.add_char(unicode.upper(c))
+                continue
+            }
+            // AN TOÀN VÌ: there are three numbers, of characters or 0
+            unsafe {
+                loop k in 0..3 {
+                    fix m = many.offset(k.to_isize()).read().to_int()
+                    if m != 0 { t.add_char(unicode.char_of(m)) }
+                }
+            }
+        }
+    }
+
+    @lang("str.to_lower")
+    pub fc to_lower(self): str {
+        var t = text.new_text(self.len())
+        var i = 0
+        loop {
+            fix c = next_char(self, mut i) else { return t.finish() }
+            fix n = c.to_int()
+            if n == 0x130 {
+                t.add("i\u{307}")
+            } else if n == 0x3A3 {
+                // AN TOÀN VÌ: a `Σ` of two bytes ends at `i`
+                t.add(if unsafe { ends_word(self, i) } { "ς" } else { "σ" })
+            } else {
+                t.add_char(unicode.lower(c))
+            }
+        }
+    }
+
+    @lang("str.to_int") pub fc to_int(self): int! { int.parse(self) }
+    @lang("str.to_f64") pub fc to_f64(self): f64! { f64.parse(self) }
+    pub fc parse(s: str): str! { s }
+
+    @lang("str.to_bytes") pub fc to_bytes(self): bytes { as_bytes(self) }
+
+    /// A copy that ends with a zero byte, as C wants it.
+    pub fc to_cstr(self): CString {
+        fix n = self.len().to_usize()
+        // AN TOÀN VÌ: the block has room for the text and the zero after it
+        unsafe {
+            loop i in 0..n {
+                fix b = self.ptr().offset(i.to_isize()).read()
+                assert(b != 0, "a text with a zero byte has no C form")
+            }
+            fix p = block.new_bytes(n + 1, 1)
+            mem.copy(p, self.ptr(), n)
+            p.offset(n.to_isize()).write(0)
+            CString(data: p.cast<c_char>())
+        }
+    }
+
+    /// Copies a text of C and checks that it is UTF-8.
+    pub unsafe fc from_cstr(p: *c_char): str! {
+        fix n = strlen(p)
+        if !is_utf8(p.cast<u8>(), n) { fail error("bytes are not valid UTF-8") }
+        str_at(p.cast<u8>(), n)
+    }
+}
+
+@lang("bytes")
+type bytes {
+    @lang("bytes.len") pub fc len(self): int
+    @lang("bytes.is_empty") pub fc is_empty(self): bool { self.len() == 0 }
+
+    @lang("bytes.get")
+    pub fc get(self, i: int): u8? {
+        if i < 0 || i >= self.len() { return none }
+        // AN TOÀN VÌ: `i` is an index
+        unsafe { self.ptr().offset(i.to_isize()).read() }
+    }
+
+    @lang("bytes.slice")
+    @at_caller
+    @no_overflow
+    pub fc slice(self, start: int, end: int): bytes {
+        fix n = self.len()
+        if start < 0 || start > end || end > n {
+            block.bad_slice(start, end, n)
+        }
+        // AN TOÀN VÌ: the bounds are in the block
+        unsafe {
+            fix p = mem.transmute<bytes, Parts>(self)
+            fix q = Parts(ptr: p.ptr.offset(start.to_isize()), len: end - start, block: p.block)
+            mem.transmute<Parts, bytes>(own q)
+        }
+    }
+
+    @lang("bytes.to_str")
+    pub fc to_str(self): str! {
+        // AN TOÀN VÌ: the bytes are checked first
+        unsafe {
+            if !is_utf8(self.ptr(), self.len().to_usize()) {
+                fail error("bytes are not valid UTF-8")
+            }
+            mem.transmute<bytes, str>(self)
+        }
+    }
+}
+
+/// A text that ends with a zero byte, in memory of its own.
+pub type CString: Drop {
+    data: *c_char
+
+    fc rehome(mut self, to: *Record) {
+        // AN TOÀN VÌ: the block has the bytes up to the zero byte
+        unsafe {
+            fix p = self.data.cast<u8>()
+            self.data = block.move_block(p, strlen(self.data) + 1, 1, to).cast<c_char>()
+        }
+    }
+
+    /// Valid as long as the `CString` is.
+    pub fc ptr(self): *c_char { self.data }
+
+    fc drop(mut self) {
+        // AN TOÀN VÌ: `data` is a block and nothing else frees it
+        unsafe { block.free_block(self.data) }
+    }
+}

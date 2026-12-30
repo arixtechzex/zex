@@ -1,0 +1,399 @@
+// The stable text form of ZIR (`zex build --emit zir`).
+
+import std.env
+import std.text.{StrBuilder}
+
+import base.say
+
+import app.ctypes.{file_of}
+import app.ir.{
+    BlockId,
+    Callee,
+    Const,
+    Data,
+    Fields,
+    Func,
+    Module,
+    Operand,
+    Place,
+    Rvalue,
+    Terminator,
+    TyId,
+}
+
+/// The program as text. Library declarations are left out except for the names of the functions
+/// that are called; `lib` includes everything. Called `print` in Rust, but that name is taken in
+/// the language.
+pub fc module(m: Module, lib: bool): str {
+    var out = StrBuilder()
+    loop (i, a) in m.adts.enumerate() {
+        if a.lib && !lib { continue }
+        out.add("type adt{i} {a.name} = ")
+        match a.kind {
+            Record(fs) -> out.add("\{{fields(m, fs)}}")
+            Choice(vs) -> {
+                loop (k, v) in vs.enumerate() {
+                    if k > 0 { out.add(" | ") }
+                    out.add("{v.name}={v.value.to_str()}")
+                    if !v.fields.is_empty() { out.add(" \{{fields(m, v.fields)}}") }
+                }
+            }
+        }
+        if a.layout.c { out.add(" repr(c)") }
+        fix int = a.layout.int
+        if int != none { out.add(" repr({int.name()})") }
+        if a.layout.packed { out.add(" packed") }
+        fix align = a.layout.align
+        if align != none { out.add(" align {align}") }
+        if a.own_clone { out.add(" clone") }
+        fix d = a.user_drop
+        if d != none { out.add(" drop {m.funcs[d.n].name}") }
+        out.add("\n")
+    }
+    loop (i, d) in m.ifaces.enumerate() {
+        // Only the library requests memory through an interface.
+        if d.name == "Allocator" && !lib && !m.vtables.each().any(fc(v) { v.iface.n == i }) {
+            continue
+        }
+        out.add("interface iface{i} {d.name} \{")
+        loop (k, x) in d.methods.enumerate() {
+            if k > 0 { out.add("; ") }
+            fix me = match x.recv {
+                Mut -> "&mut self"
+                Read | Own -> "&self"
+            }
+            out.add("{x.name}({me}")
+            loop t in x.params.each() { out.add(", {m.ty_name(t)}") }
+            out.add(") -> {m.ty_name(x.ret)}")
+        }
+        out.add("}\n")
+    }
+    loop (i, v) in m.vtables.enumerate() {
+        fix ms = v.methods.map(fc(f) { m.funcs[f.n].name }).join(", ")
+        fix free = m.funcs[v.free.n].name
+        out.add(
+            "vtable vt{i} {m.ty_name(v.ty)} as {m.ifaces[v.iface.n].name} = [{ms}] free {free}\n",
+        )
+    }
+    loop (i, g) in m.globals.enumerate() {
+        if g.lib && !lib { continue }
+        out.add("global ")
+        if g.per_thread { out.add("thread_local ") }
+        if g.mutable { out.add("var ") }
+        out.add("g{i} {g.name}: {m.ty_name(g.ty)}")
+        fix align = g.align
+        if align != none { out.add(" align {align}") }
+        fix d = g.data
+        if d != none {
+            out.add(" = ")
+            data(m, d, g.ty, mut out)
+        }
+        out.add("\n")
+    }
+    loop (i, c) in m.cfuncs.enumerate() {
+        if c.lib && !lib { continue }
+        var ps = c.params.map(fc(t) { m.ty_name(t) })
+        if c.variadic { ps.push("...") }
+        out.add("extern c{i} {c.name}({ps.join(", ")}) -> {m.ty_name(c.ret)}")
+        fix n = c.link
+        if n != none && n != c.name { out.add(" link {say.quoted(n)}") }
+        fix f = c.body
+        if f != none { out.add(" = {m.funcs[f.n].name}") }
+        out.add("\n")
+    }
+    loop l in m.links { out.add("link {say.quoted(l)}\n") }
+    loop (what, f) in [("main", m.main), ("start", m.start), ("init", m.init), ("keep", m.keep)] {
+        if f != none { out.add("{what} {m.funcs[f.n].name}\n") }
+    }
+    loop t in m.tests {
+        out.add("test {say.quoted(t.name)} in {t.module} = {m.funcs[t.func.n].name}")
+        fix s = t.skip
+        if s != none { out.add(" skip {say.quoted(s)}") }
+        out.add("\n")
+    }
+    var shown = StrBuilder()
+    var called: Set<int> = Set()
+    loop f in m.funcs {
+        if !lib && f.is_lib() { continue }
+        loop b in f.blocks {
+            match b.term {
+                Call(c) -> match c.callee {
+                    Func(g) -> called.add(g.n)
+                    _ -> {}
+                }
+                _ -> {}
+            }
+        }
+        shown.add("\n")
+        print_func(m, f, true, mut shown)
+    }
+    loop (i, f) in m.funcs.enumerate() {
+        if !lib && f.is_lib() && called.contains(i) { print_func(m, f, false, mut out) }
+    }
+    out.add(shown.to_str())
+    out.to_str()
+}
+
+fc fields(m: Module, fs: Fields): str { fs.map(fc(f) { "{f.name}: {m.ty_name(f.ty)}" }).join(", ") }
+
+pub fc print_func(m: Module, f: Func, body: bool, mut out: StrBuilder) {
+    fix kind = match f.kind {
+        User -> "fn"
+        Test -> "test fn"
+        Closure -> "closure fn"
+        Body -> "body fn"
+        Generator -> "generator fn"
+        Glue -> "glue fn"
+    }
+    fix hint = match f.hint {
+        None -> ""
+        Inline -> "inline "
+        Noinline -> "noinline "
+        Cold -> "cold "
+    }
+    var params: [str] = []
+    loop i in 1..f.params + 1 { params.push("_{i}: {m.ty_name(f.locals[i].ty)}") }
+    fix ps = params.join(", ")
+    fix ret = m.ty_name(f.ret_ty())
+    if !body {
+        fix fresh = if f.fresh { "fresh " } else { "" }
+        fix pure = if f.pure { "pure " } else { "" }
+        out.add("lib {pure}{hint}{kind} {f.name}({ps}) -> {fresh}{ret}\n")
+        return
+    }
+    fix loc = if f.loc == "" { "" } else { "  // {f.loc}" }
+    out.add("{hint}{kind} {f.name}({ps}) -> {ret} \{{loc}\n")
+    loop (i, l) in f.locals.enumerate() {
+        fix kind = match l.kind {
+            Ret -> "ret"
+            Owner -> "own"
+            Plain -> "let"
+            Flag -> "flag"
+        }
+        out.add("    {kind} _{i}: {m.ty_name(l.ty)}")
+        fix n = l.name
+        if n != none { out.add("  // {n}") }
+        out.add("\n")
+    }
+    fix own_file = file_of(f.loc)
+    loop (i, b) in f.blocks.enumerate() {
+        out.add("  bb{i}{if b.cleanup { " (cleanup)" } else { "" }}:\n")
+        loop s in b.stmts {
+            match s {
+                Assign(p, r) -> out.add("    {place(p)} = {rvalue(m, r)}\n")
+                Forget(l) -> out.add("    forget _{l.n}\n")
+                Init(l) -> out.add("    init _{l.n}\n")
+                Line(file, n) -> {
+                    fix name = m.files[file]
+                    if name == own_file {
+                        out.add("    line {n}\n")
+                    } else {
+                        out.add("    line \"{name}:{n}\"\n")
+                    }
+                }
+            }
+        }
+        out.add("    {term(m, b.term)}\n")
+    }
+    out.add("}\n")
+}
+
+pub fc place(p: Place): str {
+    fix root = match p.root {
+        Local(l) -> "_{l.n}"
+        Global(g) -> "g{g.n}"
+    }
+    if p.proj.is_empty() { return root }
+    var s = StrBuilder()
+    s.add(root)
+    loop pr in p.proj.each() {
+        match pr {
+            Field(i) -> s.add(".{i}")
+            Variant(v) -> s.add("@{v}")
+            Index(l) -> s.add("[_{l.n}]")
+            ConstIndex(k) -> s.add("[{k}]")
+            Deref -> s.add(".*")
+        }
+    }
+    s.to_str()
+}
+
+fc data_list(m: Module, ds: shared [Data], t: TyId, mut out: StrBuilder) {
+    loop (i, d) in ds.enumerate() {
+        if i > 0 { out.add(", ") }
+        data(m, d, t, mut out)
+    }
+}
+
+fc data(m: Module, d: Data, t: TyId, mut out: StrBuilder) {
+    match d {
+        One(c) -> out.add(konst(m, c, t))
+        Many(ds) -> {
+            out.add("[")
+            data_list(m, ds, t, mut out)
+            out.add("]")
+        }
+        Repeat(x) -> {
+            out.add("[")
+            data(m, x.it(), t, mut out)
+            out.add("; ..]")
+        }
+        Fields(ds) -> {
+            out.add("\{")
+            data_list(m, ds, t, mut out)
+            out.add("}")
+        }
+        Variant(v, ds) -> {
+            out.add("variant {v} \{")
+            data_list(m, ds, t, mut out)
+            out.add("}")
+        }
+        Opt(none) -> out.add("none")
+        Opt(x) -> {
+            out.add("some(")
+            data(m, x.it(), t, mut out)
+            out.add(")")
+        }
+        Addr(n) -> out.add("address {n}")
+    }
+}
+
+pub fc konst(m: Module, c: Const, t: TyId): str {
+    match c {
+        Void -> "void"
+        Bool(b) -> if b { "true" } else { "false" }
+        Char(c) -> say.quoted_char(c)
+        Int(v, k) -> "{v.to_str()}_{k.name()}"
+        Float(x, single) -> "{say.float_debug(x)}_{if single { "f32" } else { "f64" }}"
+        Str(s) -> say.quoted(s)
+        Bytes(b) -> "b{say.quoted(say.lossy(b))}"
+        Duration(n) -> "{n}ns"
+        Size(n) -> "{n}B"
+        CFunc(c) -> "extern {m.cfuncs[c.n].name}"
+        CStr(s) -> "c{say.quoted(s)}"
+        Func(f) -> "fn {m.funcs[f.n].name}: {m.ty_name(t)}"
+    }
+}
+
+pub fc operand(m: Module, o: Operand): str {
+    match o {
+        Copy(p) -> "copy {place(p)}"
+        Move(p) -> "move {place(p)}"
+        Const(c, t) -> konst(m, c, t)
+    }
+}
+
+fc ops(m: Module, os: shared [Operand]): str { os.map(fc(o) { operand(m, o) }).join(", ") }
+
+pub fc rvalue(m: Module, r: Rvalue): str {
+    match r {
+        Use(o) -> operand(m, o)
+        Retain(p) -> "retain {place(p)}"
+        Ref(p, mt) -> "&{if mt { "mut " } else { "" }}{place(p)}"
+        BinOp(op, a, b) -> "{op.name()}({operand(m, a)}, {operand(m, b)})"
+        CheckedBinOp(op, a, b) -> "checked_{op.name()}({operand(m, a)}, {operand(m, b)})"
+        UnOp(op, a) -> {
+            fix n = match op {
+                Neg -> "neg"
+                Not -> "not"
+                BitNot -> "bitnot"
+            }
+            "{n}({operand(m, a)})"
+        }
+        Cast(a, t) -> "cast({operand(m, a)}) as {m.ty_name(t)}"
+        Aggregate(k, os) -> match k {
+            Tuple -> "({ops(m, os)})"
+            Adt(a, none) -> "{m.adts[a.n].name} \{{ops(m, os)}}"
+            Adt(a, v) -> {
+                fix d = m.adts[a.n]
+                fix name = match d.kind {
+                    Choice(vs) -> vs[v].name
+                    Record(_) -> "{v}"
+                }
+                "{d.name}.{name} \{{ops(m, os)}}"
+            }
+            Opt -> if os.is_empty() { "none" } else { "some({ops(m, os)})" }
+            Res(err) -> if err { "err({ops(m, os)})" } else { "ok({ops(m, os)})" }
+            Range -> "range({ops(m, os)})"
+            Array -> "[{ops(m, os)}]"
+            Coll -> "coll({ops(m, os)})"
+        }
+        Discriminant(p) -> "discriminant({place(p)})"
+        Len(p) -> "len({place(p)})"
+        BoxNew(b, o) -> "box({operand(m, o)} in {operand(m, b)})"
+        MakeDyn(o, v) -> "dyn({operand(m, o)}, vt{v.n})"
+        DynIs(p, v) -> "{place(p)} is vt{v.n}"
+        DynData(p, v) -> "data({place(p)} as vt{v.n})"
+        MakeFn(
+            c,
+            e,
+            owned,
+        ) -> "{if owned { "own " } else { "" }}fn({operand(m, c)}, {operand(m, e)})"
+        SharedNew(b, o) -> "shared({operand(m, o)} in {operand(m, b)})"
+    }
+}
+
+fc callee(m: Module, c: Callee): str {
+    match c {
+        Func(f) -> m.funcs[f.n].name
+        Intrinsic(n, ts) -> {
+            if ts.is_empty() {
+                "intrinsic {n}"
+            } else {
+                "intrinsic {n}<{ts.map(fc(t) { m.ty_name(t) }).join(", ")}>"
+            }
+        }
+        C(c) -> "extern {m.cfuncs[c.n].name}"
+        CValue -> "extern value"
+        Value -> "value"
+        Known(f) -> "value {m.funcs[f.n].name}"
+        Virtual(i, k) -> "virtual {m.ifaces[i.n].name}.{m.ifaces[i.n].methods[k].name}"
+    }
+}
+
+fc unwind(u: BlockId?): str { if u != none { ", unwind bb{u.n}" } else { "" } }
+
+pub fc term(m: Module, t: Terminator): str {
+    match t {
+        Goto(b) -> "goto bb{b.n}"
+        Branch(c, a, b) -> "branch {operand(m, c)} [bb{a.n}, bb{b.n}]"
+        Switch(v, cs, d) -> {
+            fix cases = cs.map(fc(c) { "{c.0.to_str()}: bb{c.1.n}" }).join(", ")
+            "switch {operand(m, v)} [{cases}, else: bb{d.n}]"
+        }
+        Call(c) -> {
+            fix target = c.target
+            fix to = if target != none { "bb{target.n}" } else { "noreturn" }
+            "{place(c.dest)} = call {callee(m, c.callee)}({ops(m, c.args)}) -> [{to}{unwind(c.unwind)}]"
+        }
+        Drop(d) -> {
+            fix flag = d.flag
+            fix f = if flag != none { " if _{flag.n}" } else { "" }
+            "drop {place(d.place)}{f} -> [bb{d.target.n}{unwind(d.unwind)}]"
+        }
+        Return -> "return"
+        Panic(p) -> {
+            fix never_said = if p.never_said { "never " } else { "" }
+            "{never_said}panic({operand(m, p.msg)}) at {say.quoted(p.loc)}{unwind(p.unwind)}"
+        }
+        Resume -> "resume"
+        Unreachable -> "unreachable"
+    }
+}
+
+/// The module including what `module` leaves out: the functions that never panic, where functions
+/// are declared, and the number of types.
+pub fc state(m: Module): str {
+    var o = StrBuilder()
+    o.add(module(m, true))
+    o.add("quiet")
+    var quiet: [int] = []
+    loop f in m.quiet { quiet.push(f.n) }
+    quiet.sort()
+    loop f in quiet { o.add(" {f}") }
+    o.add("\nspans")
+    loop s in m.spans { o.add(" {s.lo}:{s.hi}") }
+    o.add("\ntypes {m.tys.len()}\n")
+    if env.get("ZIR_TYPES") != none { loop (i, t) in m.tys.enumerate() { o.add("  {i} {t}\n") } }
+    o.to_str()
+}

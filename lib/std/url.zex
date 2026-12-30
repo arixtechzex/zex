@@ -1,0 +1,684 @@
+// URLs, RFC 3986 (spec §37.4). `url.parse(s)` splits a URI reference into its parts
+// and validates each one. `url.encode(s)` percent-encodes a string and
+// `url.decode(s)` reverses it. `url.query(s)` reads the pairs of a query the way
+// HTML forms send them (`+` is a space there, and only there).
+// `url.join(base, ref)` resolves a link.
+//
+// Input is untrusted: its size and the number of query pairs are limited
+// (`Limits`), and bad input is an error, never a panic. Decoded text
+// must be UTF-8 and by default can't contain control characters, since
+// `%00` or `%0A` in a URL is how a NUL or a line break gets into a file
+// name or a header.
+//
+// Invariants:
+// - Every part of a `Url` from `parse` contains only bytes allowed there: no control byte, no
+//   space, no `\`, no delimiter that would end the part, and two hex digits after each `%`.
+// - `scheme` and `host` are lower case, `port` is 0 to 65535 or none. Without `authority` there
+//   is no user, host or port.
+// - `parse` reads the output of `text` as exactly the same parts; `text` checks this itself.
+// - If `ref` has a path, the path that `join` builds has no `.` or `..` segment, `%2e` forms
+//   included. Every result of `join` can be written by `text`.
+// - `decode` undoes `%XX` once and returns UTF-8. `host` is a string, not an address: `a.test.`
+//   and `a.test`, or `::1` and `0:0:0:0:0:0:0:1`, name the same host but compare unequal.
+
+import alloc.list
+
+/// Limits for one call.
+pub type Limits {
+    /// Longest input in bytes: a URL, an encoded string or a query.
+    pub bytes: int = 8192
+    /// Most pairs in a query (non-empty pieces between `&`).
+    pub pairs: int = 1000
+    /// Whether decoded text may contain control characters (U+0000 to U+001F and U+007F).
+    /// Refused by default.
+    pub controls: bool = false
+}
+
+/// What is wrong with the input. `at` is the byte offset, from 0. The message never
+/// copies the input.
+pub type UrlError: Error {
+    | Syntax(at: int, what: str)
+    | TooBig(what: str)
+    /// From `Url.text`: a URL with these parts would be read as a different one.
+    | Parts(what: str)
+
+    fc message(self): str {
+        match self {
+            Syntax(at, what) -> "url: {what} at byte {at}"
+            TooBig(what) -> "url: too big: {what}"
+            Parts(what) -> "url: these parts make no URL: {what}"
+        }
+    }
+}
+
+/// The parts of a URI reference (RFC 3986 §4.1). Path, query and fragment are kept percent-encoded,
+/// as they were written; use `decode` for their text. If you assemble the parts yourself, get the
+/// URL from `text()`, which fails when they would form a different one. `"{u}"` can only print
+/// `<invalid url>` in that case.
+pub type Url {
+    /// Lower case; `""` for a relative reference (`/a?b`).
+    pub scheme: str
+    /// Whether there is an authority (`//` after the scheme).
+    pub authority: bool = false
+    /// What precedes the `@` in the authority, if there is one. `text` and `"{u}"`
+    /// write it out, password included, so remove it before logging a URL. In an
+    /// untrusted URL treat it as an error (RFC 9110 §4.2.4):
+    /// `http://good.test@evil.test/` is a URL of `evil.test`.
+    pub userinfo: str? = none
+    /// Lower case; an IPv6 address comes without its `[ ]`. A host whose last
+    /// label is a number, decimal or `0x`, must be an IPv4 address (four decimal
+    /// numbers up to 255, no leading zeros), because systems read `0177.1`,
+    /// `0x7f.1` and `2130706433` as 127.0.0.1. `%` is refused in a host, since
+    /// anyone decoding it later would see a different host. Empty only without an
+    /// authority, and in `file:///x`.
+    pub host: str = ""
+    /// 0 to 65535; `none` if absent or empty (`host:`).
+    pub port: int? = none
+    pub path: str = ""
+    /// Without the `?`; `none` if there is no `?`.
+    pub query: str? = none
+    /// Without the `#`; `none` if there is no `#`.
+    pub fragment: str? = none
+
+    /// Writes the URL. The result is parsed once more, and it is an error if any
+    /// part would come back different, so `parse` always reads it as exactly
+    /// these parts. That way no part can end early (a path with `?`, a host with
+    /// `/`, a CR LF), `Url(scheme: "", path: "//evil.test/x")` isn't written as
+    /// another host, and a relative path isn't written as a scheme
+    /// (`javascript:x`).
+    pub fc text(self, limits: Limits = Limits()): str ! UrlError {
+        var b: [str] = []
+        if self.scheme != "" {
+            b.push(self.scheme)
+            b.push(":")
+        }
+        if self.authority {
+            b.push("//")
+            fix u = self.userinfo
+            if u != none {
+                b.push(u)
+                b.push("@")
+            }
+            if self.host.contains(":") {
+                b.push("[")
+                b.push(self.host)
+                b.push("]")
+            } else {
+                b.push(self.host)
+            }
+            fix p = self.port
+            if p != none { b.push(":{p}") }
+        }
+        b.push(self.path)
+        fix q = self.query
+        if q != none {
+            b.push("?")
+            b.push(q)
+        }
+        fix f = self.fragment
+        if f != none {
+            b.push("#")
+            b.push(f)
+        }
+        fix s = b.join("")
+        fix back = parse(s, limits) else {
+            fail match err {
+                Syntax(_, what) -> UrlError.Parts(what: what)
+                TooBig(what) -> UrlError.TooBig(what: what)
+                Parts(what) -> UrlError.Parts(what: what)
+            }
+        }
+        fix part = self.differs(back)
+        if part != "" { fail UrlError.Parts(what: "the {part} would be read as something else") }
+        s
+    }
+
+    /// For `Display`, which can't report an error: the output of `text` at any length, or
+    /// `<invalid url>` if `text` refuses. `parse` never accepts that string as a URL. When sending
+    /// or storing a URL, use `text`, which reports the failure.
+    pub fc to_str(self): str { self.text(limits: Limits(bytes: 0x7FFF_FFFF_FFFF_FFFF)) else "<invalid url>" }
+
+    /// The name of the first part that differs in `o`, or `""`.
+    fc differs(self, o: Url): str {
+        if self.scheme != o.scheme { return "scheme" }
+        if self.authority != o.authority { return "path" }
+        if self.userinfo != o.userinfo { return "user information" }
+        if self.host != o.host { return "host" }
+        if self.port != o.port { return "port" }
+        if self.path != o.path { return "path" }
+        if self.query != o.query { return "query" }
+        if self.fragment != o.fragment { return "fragment" }
+        ""
+    }
+}
+
+/// Parses a URI reference: `scheme://userinfo@host:port/path?query#fragment`, or a
+/// relative one (`/path?query`, `path`, `//host/path`). Only bytes a URL may contain
+/// are accepted (RFC 3986 §2): no spaces, no control bytes, nothing outside ASCII
+/// (encode those first). Each part may only hold the characters its rule allows,
+/// with two hex digits after every `%`. IPv6 hosts are validated (RFC 4291 text
+/// form); a zone (`%25`) and IPvFuture (`[v1.x]`) are refused. Dot segments (`..`)
+/// are kept as they are.
+///
+/// `http`, `https`, `ws` and `wss` need `//` and a host (RFC 9110 §4.2.1), and an empty host is
+/// only accepted after `file:`. RFC 3986 allows `http:///evil.test/`, `http:evil.test/` and
+/// `///evil.test/`, but browsers go to evil.test for each of them, so code that took them for local
+/// URLs would send a user there.
+pub fc parse(s: str, limits: Limits = Limits()): Url ! UrlError {
+    if s.len() > limits.bytes { fail UrlError.TooBig(what: "more than {limits.bytes} bytes") }
+    fix b = s.to_bytes()
+    fix n = s.len()
+    // Check every byte first, so a bad one is reported as such wherever it is.
+    var i = 0
+    loop i < n {
+        fix c = byte_at(b, i)
+        if c < 0x20 || c == 0x7F { fail UrlError.Syntax(at: i, what: "a control byte") }
+        if c == 0x20 { fail UrlError.Syntax(at: i, what: "a space") }
+        if c >= 0x80 { fail UrlError.Syntax(at: i, what: "a byte outside ASCII") }
+        if !in_url(c) { fail UrlError.Syntax(at: i, what: "a character that a URL cannot have") }
+        i += 1
+    }
+    // Fragment, then query.
+    var end = n
+    var u = Url(scheme: "")
+    fix hash = find_byte(b, 0, n, 35)
+    if hash >= 0 {
+        try check(b, hash + 1, n, PART_QF)
+        u.fragment = s.slice(hash + 1, n)
+        end = hash
+    }
+    fix ask = find_byte(b, 0, end, 63)
+    if ask >= 0 {
+        try check(b, ask + 1, end, PART_QF)
+        u.query = s.slice(ask + 1, end)
+        end = ask
+    }
+    // Scheme: a `:` before any `/`.
+    var start = 0
+    var k = 0
+    loop k < end && byte_at(b, k) != 58 && byte_at(b, k) != 47 { k += 1 }
+    if k < end && byte_at(b, k) == 58 {
+        if k == 0 { fail UrlError.Syntax(at: 0, what: "an empty scheme") }
+        if !is_alpha(byte_at(b, 0)) { fail UrlError.Syntax(at: 0, what: "a scheme that does not start with a letter") }
+        var j = 1
+        loop j < k {
+            fix c = byte_at(b, j)
+            if !(is_alpha(c) || is_digit(c) || c == 43 || c == 45 || c == 46) { fail UrlError.Syntax(at: j, what: "a scheme that is not valid") }
+            j += 1
+        }
+        u.scheme = lower(b, 0, k)
+        start = k + 1
+    }
+    // Authority.
+    fix web = u.scheme == "http" || u.scheme == "https" || u.scheme == "ws" || u.scheme == "wss"
+    if end - start >= 2 && byte_at(b, start) == 47 && byte_at(b, start + 1) == 47 {
+        u.authority = true
+        fix from = start + 2
+        var to = find_byte(b, from, end, 47)
+        if to < 0 { to = end }
+        try authority(s, b, from, to, mut u)
+        if u.host == "" && u.scheme != "file" { fail UrlError.Syntax(at: from, what: "an empty host") }
+        start = to
+    } else if web {
+        fail UrlError.Syntax(at: start, what: "no `//` and host after the scheme")
+    }
+    try check(b, start, end, PART_PATH)
+    u.path = s.slice(start, end)
+    u
+}
+
+/// Resolves the reference `ref` against the page `base`, as for a link or a
+/// `Location` header (RFC 3986 §5.2, without the exception for old parsers):
+/// `../x` from `http://a/b/c/d` is `http://a/b/x`. `base` needs a scheme;
+/// its fragment is ignored. `.` and `..` segments are removed, including the
+/// equivalent `%2e` forms (§6.2.2.2). More `..` than there are segments
+/// stops at the root.
+///
+/// But a `ref` without a path (`""`, `?q`, `#f`) takes the path of `base` as is, dots included
+/// (§5.2.2). If you check how a path starts, say for `/pub/` in `/pub/../adm`, remove the dots
+/// first: `join(u, u.to_str())`.
+///
+/// An untrusted `ref` can lead anywhere: to another host (`//evil.test/`) or another scheme
+/// (`javascript:x`). Check `scheme` and `host` of the result, never the text of `ref`. Every
+/// result can be written by `text`. Anything that would be read as a different URL, such as the
+/// path `//evil.test` without a host, is an error, and so is a `ref` that `parse` refuses: a
+/// space, a `\`, `http:x`.
+pub fc join(base: Url, ref: str, limits: Limits = Limits()): Url ! UrlError {
+    if base.scheme == "" { fail UrlError.Parts(what: "a base without a scheme") }
+    fix r = try parse(ref, limits)
+    var u = r.clone()
+    if r.scheme != "" {
+        u.path = without_dots(r.path)
+    } else {
+        u.scheme = base.scheme
+        if r.authority {
+            u.path = without_dots(r.path)
+        } else {
+            u.authority = base.authority
+            u.userinfo = base.userinfo
+            u.host = base.host
+            u.port = base.port
+            if r.path == "" {
+                u.path = base.path
+                if r.query == none { u.query = base.query }
+            } else if r.path.starts_with("/") {
+                u.path = without_dots(r.path)
+            } else {
+                u.path = without_dots("{folder(base)}{r.path}")
+            }
+        }
+    }
+    fix _ = try u.text(limits: limits)
+    u
+}
+
+/// Percent-encodes every byte of `s` except the unreserved ones (`A`–`Z`,
+/// `a`–`z`, `0`–`9`, `-`, `.`, `_`, `~`), with upper-case hex digits. The
+/// result can't end the part of the URL it is put in, and `decode`
+/// returns `s` again.
+///
+/// There is one thing it can't prevent. A path segment `.` or `..` keeps its
+/// meaning (`%2E%2E` is read as `..` too), so `"/users/{url.encode(id)}/delete"`
+/// with the id `..` becomes `/delete`. Use `segment` for untrusted text in a path,
+/// it refuses these two.
+pub fc encode(s: str): str {
+    fix b = s.to_bytes()
+    fix hex = HEX.to_bytes()
+    var out: [u8] = []
+    loop i in 0..b.len() {
+        fix c = b[i].to_int()
+        if is_unreserved(c) {
+            out.push(b[i])
+        } else {
+            out.push(37)
+            out.push(hex[c >> 4])
+            out.push(hex[c & 15])
+        }
+    }
+    text_of(own out)
+}
+
+/// Encodes `s` as a single path segment, like `encode`. `.` and `..` are errors,
+/// because they are path steps however they are written, and so is `""`, which would
+/// drop the segment.
+pub fc segment(s: str): str ! UrlError {
+    if s == "" { fail UrlError.Parts(what: "an empty segment of a path") }
+    if s == "." || s == ".." { fail UrlError.Parts(what: "a segment of a path that is `{s}`") }
+    encode(s)
+}
+
+/// Undoes percent-encoding: `%` and two hex digits (either case) is that
+/// byte; everything else is kept, `+` included. Fails on a `%` without two
+/// hex digits, on bytes that aren't UTF-8 once decoded, and on control
+/// characters unless `limits.controls`.
+pub fc decode(s: str, limits: Limits = Limits()): str ! UrlError {
+    if s.len() > limits.bytes { fail UrlError.TooBig(what: "more than {limits.bytes} bytes") }
+    unescape(s.to_bytes(), 0, s.len(), false, limits)
+}
+
+/// Parses a query, `a=1&b=x+y`, as `application/x-www-form-urlencoded`.
+/// Pairs are separated by `&` (not `;`), the name ends at the first `=`,
+/// `+` is a space and `%XX` a byte, decoded like `decode` does. A pair
+/// without `=` has the value `""`, and empty pieces (`a=1&&b=2`) are
+/// skipped. If a name occurs more than once, the FIRST value wins;
+/// `query_all` returns them all.
+///
+/// One leading `?` is skipped, for strings cut off a URL by hand. `Url.query` doesn't
+/// include it. If that string itself starts with `?` (`http://h/??a=1`), a browser
+/// takes the `?` as part of the first name, but this doesn't. Where the two must
+/// agree, pass `"?{q}"`.
+pub fc query(s: str, limits: Limits = Limits()): {str: str} ! UrlError {
+    fix all = try query_all(s, limits)
+    var out: {str: str} = {}
+    loop (k, v) in all {
+        if !out.contains(k) { out[k] = v }
+    }
+    out
+}
+
+/// All pairs of a query, in order, repeated names included;
+/// see `query`.
+pub fc query_all(s: str, limits: Limits = Limits()): [(str, str)] ! UrlError {
+    if s.len() > limits.bytes { fail UrlError.TooBig(what: "more than {limits.bytes} bytes") }
+    fix b = s.to_bytes()
+    fix n = s.len()
+    var out: [(str, str)] = []
+    var i = if n > 0 && byte_at(b, 0) == 63 { 1 } else { 0 }
+    loop i <= n {
+        var j = find_byte(b, i, n, 38)
+        if j < 0 { j = n }
+        if j > i {
+            if out.len() >= limits.pairs { fail UrlError.TooBig(what: "more than {limits.pairs} pairs") }
+            fix eq = find_byte(b, i, j, 61)
+            fix k = if eq < 0 { try unescape(b, i, j, true, limits) } else { try unescape(b, i, eq, true, limits) }
+            fix v = if eq < 0 { "" } else { try unescape(b, eq + 1, j, true, limits) }
+            out.push((k, v))
+        }
+        i = j + 1
+    }
+    out
+}
+
+// ------------------------------------------------------------ inside
+
+/// The path of `base` up to its last `/` (RFC 3986 §5.2.3).
+fc folder(base: Url): str {
+    if base.authority && base.path == "" { return "/" }
+    fix b = base.path.to_bytes()
+    var i = b.len()
+    loop i > 0 && byte_at(b, i - 1) != 47 { i -= 1 }
+    base.path.slice(0, i)
+}
+
+/// Removes the `.` and `..` segments of `path` (RFC 3986 §5.2.4).
+fc without_dots(path: str): str {
+    fix b = path.to_bytes()
+    fix n = b.len()
+    // Each piece is a segment with the `/` before it.
+    var out: [str] = []
+    var i = 0
+    loop i < n {
+        fix slash = byte_at(b, i) == 47
+        fix from = if slash { i + 1 } else { i }
+        var to = find_byte(b, from, n, 47)
+        if to < 0 { to = n }
+        fix k = dots(b, from, to)
+        if k == 0 {
+            out.push(path.slice(i, to))
+            i = to
+        } else if !slash {
+            // Before the first `/`: drop it together with the `/` after it.
+            i = to + 1
+        } else {
+            if k == 2 { fix _ = out.pop() }
+            if to == n { out.push("/") }
+            i = to
+        }
+    }
+    out.join("")
+}
+
+/// 1 if `b[from..to]` is `.`, 2 if it is `..`, with each dot plain or `%2e`; else 0.
+fc dots(b: bytes, from: int, to: int): int {
+    var i = from
+    var k = 0
+    loop i < to {
+        if byte_at(b, i) == 46 {
+            i += 1
+        } else if byte_at(b, i) == 37 && byte_at(b, i + 1) == 50 && (byte_at(b, i + 2) == 101 || byte_at(b, i + 2) == 69) {
+            i += 3
+        } else {
+            return 0
+        }
+        k += 1
+    }
+    if k <= 2 { k } else { 0 }
+}
+
+const HEX: str = "0123456789ABCDEF"
+
+/// Selects what a part may contain besides unreserved characters and `%XX`.
+const PART_PATH: int = 0
+const PART_QF: int = 1
+const PART_USER: int = 2
+const PART_HOST: int = 3
+
+fc byte_at(b: bytes, i: int): int {
+    fix x = b.get(i) else return -1
+    x.to_int()
+}
+
+/// The first `c` in `b[from..to]`, or -1.
+fc find_byte(b: bytes, from: int, to: int, c: int): int {
+    var i = from
+    loop i < to {
+        if byte_at(b, i) == c { return i }
+        i += 1
+    }
+    -1
+}
+
+fc is_alpha(c: int): bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+fc is_digit(c: int): bool { c >= 48 && c <= 57 }
+
+fc is_hex(c: int): bool { is_digit(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) }
+
+fc hex_value(c: int): int {
+    if is_digit(c) { return c - 48 }
+    if c >= 97 { return c - 87 }
+    c - 55
+}
+
+fc is_unreserved(c: int): bool { is_alpha(c) || is_digit(c) || c == 45 || c == 46 || c == 95 || c == 126 }
+
+/// `!$&'()*+,;=`
+fc is_sub_delim(c: int): bool {
+    c == 33 || c == 36 || c == 38 || c == 39 || c == 40 || c == 41 || c == 42 || c == 43 || c == 44 || c == 59 || c == 61
+}
+
+/// A byte allowed somewhere in a URL: unreserved, sub-delims, gen-delims
+/// (`:/?#[]@`) and `%`.
+fc in_url(c: int): bool {
+    is_unreserved(c) || is_sub_delim(c) || c == 58 || c == 47 || c == 63 || c == 35 || c == 91 || c == 93 || c == 64 || c == 37
+}
+
+/// Checks that `b[from..to]` contains only what `part` allows, with two hex digits after every
+/// `%`, inside the part.
+fc check(b: bytes, from: int, to: int, part: int) ! UrlError {
+    var i = from
+    loop i < to {
+        fix c = byte_at(b, i)
+        if c == 37 {
+            if i + 3 > to { fail UrlError.Syntax(at: i, what: "a % cut off") }
+            if !is_hex(byte_at(b, i + 1)) || !is_hex(byte_at(b, i + 2)) { fail UrlError.Syntax(at: i, what: "a % without two hex digits") }
+            i += 3
+            continue
+        }
+        var ok = is_unreserved(c) || is_sub_delim(c)
+        if part == PART_PATH { ok = ok || c == 58 || c == 64 || c == 47 }
+        if part == PART_QF { ok = ok || c == 58 || c == 64 || c == 47 || c == 63 }
+        if part == PART_USER { ok = ok || c == 58 }
+        if !ok {
+            fix what = if c == 91 || c == 93 { "a [ or ] outside an IPv6 host" } else if c == 64 { "a second @" } else if c == 35 { "a second #" } else { "a character that this part of a URL cannot have" }
+            fail UrlError.Syntax(at: i, what: what)
+        }
+        i += 1
+    }
+}
+
+/// `b[from..to]` with ASCII letters lower-cased.
+fc lower(b: bytes, from: int, to: int): str {
+    var out: [u8] = []
+    loop i in from..to {
+        fix c = b[i]
+        out.push(if c >= 65 && c <= 90 { c + 32 } else { c })
+    }
+    text_of(own out)
+}
+
+/// `b` as a string; it is ASCII or made of whole characters.
+fc text_of(own b: [u8]): str {
+    list.bytes_of(own b).to_str() else panic("url: the text written is not UTF-8")
+}
+
+/// Parses the authority `b[from..to]`: `userinfo@host:port`.
+fc authority(s: str, b: bytes, from: int, to: int, mut u: Url) ! UrlError {
+    var h = from
+    fix sign = find_byte(b, from, to, 64)
+    if sign >= 0 {
+        try check(b, from, sign, PART_USER)
+        u.userinfo = s.slice(from, sign)
+        h = sign + 1
+    }
+    var colon = -1
+    if h < to && byte_at(b, h) == 91 {
+        fix close = find_byte(b, h, to, 93)
+        if close < 0 { fail UrlError.Syntax(at: h, what: "an IPv6 host without ]") }
+        if close + 1 < to && byte_at(b, close + 1) != 58 { fail UrlError.Syntax(at: close + 1, what: "something after an IPv6 host that is not a port") }
+        if close - h > 1 && (byte_at(b, h + 1) == 118 || byte_at(b, h + 1) == 86) { fail UrlError.Syntax(at: h + 1, what: "an IPvFuture host, which is not supported") }
+        if !ipv6(b, h + 1, close) { fail UrlError.Syntax(at: h + 1, what: "an IPv6 address that is not valid") }
+        u.host = lower(b, h + 1, close)
+        if close + 1 < to { colon = close + 1 }
+    } else {
+        colon = find_byte(b, h, to, 58)
+        fix hend = if colon < 0 { to } else { colon }
+        fix pct = find_byte(b, h, hend, 37)
+        if pct >= 0 { fail UrlError.Syntax(at: pct, what: "a % in a host") }
+        try check(b, h, hend, PART_HOST)
+        if h == hend && (sign >= 0 || colon >= 0) { fail UrlError.Syntax(at: h, what: "an empty host") }
+        if ends_in_number(b, h, hend) && !ipv4(b, h, hend) { fail UrlError.Syntax(at: h, what: "a host that ends in a number and is not an IPv4 address") }
+        u.host = lower(b, h, hend)
+    }
+    if colon >= 0 {
+        var port = 0
+        var i = colon + 1
+        loop i < to {
+            fix c = byte_at(b, i)
+            if !is_digit(c) { fail UrlError.Syntax(at: i, what: "a port that is not a number") }
+            port = port * 10 + (c - 48)
+            if port > 65535 { fail UrlError.Syntax(at: colon + 1, what: "a port out of range (more than 65535)") }
+            i += 1
+        }
+        if colon + 1 < to { u.port = port }
+    }
+}
+
+/// Whether the last label (ignoring one trailing dot) is all digits, or `0x`
+/// and hex digits.
+fc ends_in_number(b: bytes, from: int, to: int): bool {
+    fix end = if to > from && byte_at(b, to - 1) == 46 { to - 1 } else { to }
+    var start = end
+    loop start > from && byte_at(b, start - 1) != 46 { start -= 1 }
+    if start == end { return false }
+    fix x = byte_at(b, start + 1)
+    fix hex = end - start >= 2 && byte_at(b, start) == 48 && (x == 120 || x == 88)
+    var i = if hex { start + 2 } else { start }
+    loop i < end {
+        fix c = byte_at(b, i)
+        if !(if hex { is_hex(c) } else { is_digit(c) }) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Four numbers 0 to 255 separated by dots, without leading zeros.
+fc ipv4(b: bytes, from: int, to: int): bool {
+    var parts = 0
+    var i = from
+    loop {
+        var v = 0
+        var digits = 0
+        fix first = i
+        loop i < to && is_digit(byte_at(b, i)) {
+            v = v * 10 + (byte_at(b, i) - 48)
+            digits += 1
+            if digits > 3 { return false }
+            i += 1
+        }
+        if digits == 0 || v > 255 { return false }
+        if digits > 1 && byte_at(b, first) == 48 { return false }
+        parts += 1
+        if i == to { break }
+        if byte_at(b, i) != 46 || parts == 4 { return false }
+        i += 1
+    }
+    parts == 4
+}
+
+/// RFC 4291 §2.2: eight groups of 1 to 4 hex digits, one `::` for one or more zero groups, and
+/// optionally an IPv4 address for the last two groups.
+fc ipv6(b: bytes, from: int, to: int): bool {
+    if to - from < 2 { return false }
+    var groups = 0
+    var dbl = false
+    var i = from
+    if byte_at(b, i) == 58 {
+        if byte_at(b, i + 1) != 58 { return false }
+        dbl = true
+        i += 2
+        if i == to { return true }
+    }
+    loop {
+        var j = i
+        loop j < to && is_hex(byte_at(b, j)) { j += 1 }
+        if j < to && byte_at(b, j) == 46 {
+            if !ipv4(b, i, to) { return false }
+            groups += 2
+            break
+        }
+        if j == i || j - i > 4 { return false }
+        groups += 1
+        if groups > 8 { return false }
+        i = j
+        if i == to { break }
+        if byte_at(b, i) != 58 { return false }
+        i += 1
+        if i < to && byte_at(b, i) == 58 {
+            if dbl { return false }
+            dbl = true
+            i += 1
+            if i == to { break }
+        } else if i == to {
+            return false
+        }
+    }
+    if dbl { groups <= 7 } else { groups == 8 }
+}
+
+/// Decodes `b[from..to]`: `%XX` is a byte, and `+` a space if `plus`. The
+/// bytes must be UTF-8, and control characters are refused unless
+/// `lim.controls`.
+fc unescape(b: bytes, from: int, to: int, plus: bool, lim: Limits): str ! UrlError {
+    var raw: [u8] = []
+    var i = from
+    loop i < to {
+        fix c = byte_at(b, i)
+        if c == 37 {
+            if i + 3 > to { fail UrlError.Syntax(at: i, what: "a % cut off") }
+            fix h = byte_at(b, i + 1)
+            fix l = byte_at(b, i + 2)
+            if !is_hex(h) || !is_hex(l) { fail UrlError.Syntax(at: i, what: "a % without two hex digits") }
+            raw.push((hex_value(h) * 16 + hex_value(l)).to_u8())
+            i += 3
+        } else {
+            raw.push(if c == 43 && plus { 32 } else { b[i] })
+            i += 1
+        }
+    }
+    // Work out where a decoded byte came from only on failure.
+    fix n = raw.len()
+    var k = 0
+    loop k < n {
+        fix x = raw[k].to_int()
+        if x < 0x80 {
+            if !lim.controls && (x < 0x20 || x == 0x7F) { fail UrlError.Syntax(at: source(b, from, k), what: "a control character") }
+            k += 1
+            continue
+        }
+        // How many bytes follow, and the range for the second one (RFC 3629 §4). This excludes
+        // overlong forms, surrogates and anything above U+10FFFF.
+        fix more = if x >= 0xC2 && x <= 0xDF { 1 } else if x >= 0xE0 && x <= 0xEF { 2 } else if x >= 0xF0 && x <= 0xF4 { 3 } else { 0 }
+        if more == 0 { fail UrlError.Syntax(at: source(b, from, k), what: "decoded bytes that are not UTF-8") }
+        if k + more >= n { fail UrlError.Syntax(at: source(b, from, k), what: "decoded bytes that are not UTF-8 (a character cut off)") }
+        var low = if x == 0xE0 { 0xA0 } else if x == 0xF0 { 0x90 } else { 0x80 }
+        var high = if x == 0xED { 0x9F } else if x == 0xF4 { 0x8F } else { 0xBF }
+        loop m in 1..=more {
+            fix y = raw[k + m].to_int()
+            if y < low || y > high { fail UrlError.Syntax(at: source(b, from, k), what: "decoded bytes that are not UTF-8") }
+            low = 0x80
+            high = 0xBF
+        }
+        k += more + 1
+    }
+    fix out = list.bytes_of(own raw)
+    fix t = out.to_str() else fail UrlError.Syntax(at: from, what: "decoded bytes that are not UTF-8")
+    t
+}
+
+/// The offset in `b` that decoded byte `k` came from, for text starting at `from`.
+fc source(b: bytes, from: int, k: int): int {
+    var i = from
+    loop _ in 0..k { i += if byte_at(b, i) == 37 { 3 } else { 1 } }
+    i
+}

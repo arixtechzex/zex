@@ -1,0 +1,1180 @@
+// Lexer (spec §1, Appendix A.1).
+//
+// Always emits `Newline` tokens, merging consecutive blank lines into one; the parser decides which
+// newlines end a statement.
+
+import std.mem
+import std.text.{StrBuilder}
+
+import app.chars
+import app.diag
+import app.diag.{Diags}
+import app.extras.{Comment, CommentKind, Place}
+import app.limits
+import app.num
+import app.num.{U128}
+import app.span.{FileId, Span}
+import app.token.{Align, FmtKind, FormatSpec, Kw, StrPiece, Tok, Token}
+
+/// Lexes a whole file.
+pub fc lex(src: str, file: FileId, mut diags: Diags): [Token] {
+    var none_kept: [Comment] = []
+    lex_all(src, file, mut diags, false, mut none_kept)
+}
+
+/// Lexes a whole file and records its comments if wanted.
+pub fc lex_all(
+    src: str,
+    file: FileId,
+    mut diags: Diags,
+    keep: bool,
+    mut comments: [Comment],
+): [Token] {
+    var lx = Lexer(
+        src: src,
+        b: src.to_bytes(),
+        base: 0,
+        file: file,
+        nested: 0,
+        keep: keep,
+        diags: diag.no_diags(),
+    )
+    mem.swap(mut lx.diags, mut diags)
+    mem.swap(mut lx.comments, mut comments)
+    lx.run()
+    mem.swap(mut lx.diags, mut diags)
+    mem.swap(mut lx.comments, mut comments)
+    lx.out.push(Token(tok: Tok.Eof, span: Span(file: file, lo: src.len(), hi: src.len())))
+    fix Lexer(out: out, ..) = own lx
+    out
+}
+
+/// Lexes the expression part of an interpolation. `base` is the source offset of `src`, and
+/// `nested` the number of strings around it.
+fc lex_fragment(src: str, base: int, file: FileId, nested: int, mut diags: Diags): [Token] {
+    var lx = Lexer(
+        src: src,
+        b: src.to_bytes(),
+        base: base,
+        file: file,
+        nested: nested,
+        keep: false,
+        diags: diag.no_diags(),
+    )
+    mem.swap(mut lx.diags, mut diags)
+    lx.run()
+    mem.swap(mut lx.diags, mut diags)
+    lx.out.push(Token(
+        tok: Tok.Eof,
+        span: Span(file: file, lo: base + src.len(), hi: base + src.len()),
+    ))
+    fix Lexer(out: out, ..) = own lx
+    out
+}
+
+/// How much a file's tokens count towards the budgets of the phases (`limits`): their bytes,
+/// without comments and whitespace, which cause no work. A long token (a string, a name) counts as
+/// `limits.LONG_NAME` bytes plus one for each further that many, since a long string is data and
+/// not code to check.
+pub fc code_bytes(toks: [Token]): int {
+    var sum = 0
+    loop t in toks {
+        match t.tok {
+            Newline | Eof -> {}
+            _ -> {
+                fix n = (t.span.hi - t.span.lo).max(0)
+                sum += n.min(limits.LONG_NAME) + (n - limits.LONG_NAME).max(0) / limits.LONG_NAME
+            }
+        }
+    }
+    sum
+}
+
+/// Whether the code of an interpolation starts with a closure (`fc(`, `own fc(`) or contains a
+/// function type (`x as fc()`): the `: T` after either would be taken for the start of the
+/// format.
+fc has_fc(code: str): bool {
+    if starts_closure(code) { return true }
+    fix b = code.to_bytes()
+    loop i in 0..b.len() {
+        // `f` and `c` are never part of a multi-byte character.
+        if b[i] != 102 || i + 1 >= b.len() || b[i + 1] != 99 { continue }
+        if i > 0 && is_ident_continue(chars.char_at(b, chars.before(b, i))) { continue }
+        fix rest = code.slice(i + 2, code.len())
+        if !starts_ident_continue(rest) && chars.trim_start(rest).starts_with("(") { return true }
+    }
+    false
+}
+
+/// Whether the code of an interpolation starts with a closure: `fc(` or `own fc(`.
+fc starts_closure(of: str): bool {
+    var code = chars.trim_start(of)
+    if code.starts_with("own") {
+        fix rest = code.slice(3, code.len())
+        fix after = chars.trim_start(rest)
+        if after.len() < rest.len() { code = after }
+    }
+    code.starts_with("fc") && !starts_ident_continue(code.slice(2, code.len()))
+}
+
+fc starts_ident_continue(s: str): bool {
+    !s.is_empty() && is_ident_continue(chars.char_at(s.to_bytes(), 0))
+}
+
+pub fc is_ident_start(c: char): bool { c == '_' || c.is_alpha() }
+
+pub fc is_ident_continue(c: char): bool { c == '_' || c.is_alpha() || chars.is_numeric(c) }
+
+/// How deeply strings may nest in interpolations (E0210). Each one is read again for every level
+/// around it.
+const MAX_STRINGS: int = 64
+
+/// A character of a string body with its absolute source offset.
+type SChar: Copy {
+    c: char
+    pos: int
+}
+
+type Lexer {
+    src: str
+    /// The bytes of `src`.
+    b: bytes
+    base: int
+    file: FileId
+    pos: int = 0
+    /// How many strings' `{ }` this is inside of.
+    nested: int
+    out: [Token] = []
+    diags: Diags
+    /// Whether comments are recorded.
+    keep: bool
+    comments: [Comment] = []
+    /// While skipping an interpolation: how many nested strings are
+    /// open.
+    strings: int = 0
+
+    fc span(self, lo: int, hi: int): Span {
+        Span(file: self.file, lo: self.base + lo, hi: self.base + hi)
+    }
+
+    fc peek(self): char? {
+        if self.pos >= self.b.len() { return none }
+        chars.char_at(self.b, self.pos)
+    }
+
+    /// The byte `n` positions after the next one; -1 past the end.
+    fc byte(self, n: int): int {
+        fix x = self.b.get(self.pos + n) else return -1
+        x.to_int()
+    }
+
+    fc bump(mut self): char? {
+        fix c = self.peek() else return none
+        self.pos += chars.width(c)
+        c
+    }
+
+    /// Whether `s` comes next.
+    fc starts(self, s: str): bool {
+        fix t = s.to_bytes()
+        loop i in 0..t.len() {
+            if self.byte(i) != t[i].to_int() { return false }
+        }
+        true
+    }
+
+    fc push(mut self, tok: Tok, lo: int) {
+        self.out.push(Token(tok: tok, span: self.span(lo, self.pos)))
+    }
+
+    fc last_tok(self): Tok {
+        if self.out.is_empty() { return Tok.Eof }
+        self.out[self.out.len() - 1].tok
+    }
+
+    fc push_newline(mut self, lo: int, hi: int) {
+        if self.last_tok() == Tok.Newline { return }
+        self.out.push(Token(tok: Tok.Newline, span: self.span(lo, hi)))
+    }
+
+    fc prev_is_dot(self): bool {
+        match self.last_tok() {
+            Dot | QDot -> true
+            _ -> false
+        }
+    }
+
+    fc run(mut self) {
+        loop {
+            fix c = self.peek() else { break }
+            fix lo = self.pos
+            match c {
+                '\n' -> {
+                    self.bump()
+                    self.push_newline(lo, self.pos)
+                }
+                ' ' | '\t' | '\r' | '\u{feff}' -> self.bump()
+                '/' if self.byte(1) == 47 -> self.line_comment(lo)
+                '/' if self.byte(1) == 42 -> self.block_comment(lo)
+                '0'..='9' -> self.number()
+                '"' -> self.string(lo, false)
+                '\'' -> self.char_lit()
+                'r' if self.byte(1) == 34 -> {
+                    self.bump()
+                    self.string(lo, true)
+                }
+                'c' if self.byte(1) == 34 -> {
+                    self.bump()
+                    self.c_string(lo)
+                }
+                _ if is_ident_start(c) -> {
+                    self.ident_chars()
+                    fix text = self.src.slice(lo, self.pos)
+                    fix kw = Kw.from_word(text)
+                    self.push(if kw != none { Tok.Kw(k: kw) } else { Tok.Ident(name: text) }, lo)
+                }
+                _ -> self.punct()
+            }
+        }
+    }
+
+    /// Skips characters that can be part of a name.
+    fc ident_chars(mut self) {
+        loop {
+            fix c = self.peek() else { break }
+            if !is_ident_continue(c) { break }
+            self.pos += chars.width(c)
+        }
+    }
+
+    fc line_comment(mut self, lo: int) {
+        self.pos = self.line_end()
+        fix text = self.src.slice(lo, self.pos)
+        fix doc = text.starts_with("///") && !text.starts_with("////")
+        self.comment(
+            if doc { CommentKind.Doc } else { CommentKind.Line },
+            lo,
+            lo + chars.trim_end_of(text, 13).len(),
+        )
+    }
+
+    /// The position of the next newline, or the end.
+    fc line_end(self): int {
+        var i = self.pos
+        loop i < self.b.len() && self.b[i] != 10 { i += 1 }
+        i
+    }
+
+    fc block_comment(mut self, lo: int) {
+        self.pos += 2
+        var saw_newline = false
+        loop {
+            if self.byte(0) == 42 && self.byte(1) == 47 {
+                self.pos += 2
+                break
+            }
+            fix c = self.bump() else {
+                self.diags.error("E0107", self.span(lo, lo + 2), "this comment is never closed")
+                break
+            }
+            if c == '\n' { saw_newline = true }
+        }
+        self.comment(CommentKind.Block, lo, self.pos)
+        if saw_newline { self.push_newline(lo, self.pos) }
+    }
+
+    fc comment(mut self, kind: CommentKind, lo: int, hi: int) {
+        if !self.keep { return }
+        // Stop at the first non-blank: a line may contain a great many comments.
+        var i = lo
+        var before = true
+        loop i > 0 {
+            i = chars.before(self.b, i)
+            fix c = chars.char_at(self.b, i)
+            if !is_blank(c) {
+                before = c == '\n'
+                break
+            }
+        }
+        var k = hi
+        var after = true
+        loop k < self.b.len() {
+            fix c = chars.char_at(self.b, k)
+            if !is_blank(c) {
+                after = c == '\n'
+                break
+            }
+            k += chars.width(c)
+        }
+        fix place = if before && after {
+            Place.Alone
+        } else if after {
+            Place.End
+        } else {
+            Place.Inside
+        }
+        self.comments.push(Comment(span: self.span(lo, hi), kind: kind, place: place))
+    }
+
+    fc punct(mut self) {
+        fix lo = self.pos
+        // `!in` is one token when `!` touches `in` and no identifier character follows.
+        if self.starts("!in") {
+            if !starts_ident_continue(self.src.slice(lo + 3, self.src.len())) {
+                self.pos += 3
+                self.push(Tok.NotIn, lo)
+                return
+            }
+        }
+        fix found = punct_of(self.byte(0), self.byte(1), self.byte(2))
+        if found != none {
+            self.pos += found.1
+            self.push(found.0, lo)
+            return
+        }
+        fix c = self.bump() else '?'
+        self.diags.error(
+            "E0101",
+            self.span(lo, self.pos),
+            "unexpected character `{chars.escape_debug(c)}`",
+        )
+    }
+
+    // ---------------------------------------------------------------- numbers
+
+    fc is_digit_at(self, n: int): bool {
+        fix b = self.byte(n)
+        b >= 48 && b <= 57
+    }
+
+    fc too_large(mut self, lo: int) {
+        self.diags.error("E0113", self.span(lo, self.pos), "number literal is too large")
+    }
+
+    fc number(mut self) {
+        fix lo = self.pos
+        // Tuple index after `.`: digits only.
+        if self.prev_is_dot() {
+            loop self.is_digit_at(0) { self.pos += 1 }
+            fix v = num.parse(self.src.slice(lo, self.pos), 10) else U128.of(0)
+            self.push(Tok.Int(v: v), lo)
+            return
+        }
+        fix radix = if self.starts("0x") {
+            16
+        } else if self.starts("0b") {
+            2
+        } else if self.starts("0o") {
+            8
+        } else {
+            10
+        }
+        if radix != 10 {
+            self.radix_number(lo, radix)
+            return
+        }
+        var int_digits = StrBuilder()
+        var bad_underscore = false
+        self.decimal_digits(mut int_digits, mut bad_underscore)
+        var frac_digits = StrBuilder()
+        var is_float = false
+        if self.byte(0) == 46 && self.is_digit_at(1) {
+            self.pos += 1
+            is_float = true
+            self.decimal_digits(mut frac_digits, mut bad_underscore)
+        }
+        var exp = 0
+        var has_exp = false
+        if self.byte(0) == 101 || self.byte(0) == 69 {
+            fix sign = self.byte(1) == 43 || self.byte(1) == 45
+            if self.is_digit_at(1) || (sign && self.is_digit_at(2)) {
+                self.pos += 1
+                var neg = false
+                if sign {
+                    neg = self.byte(0) == 45
+                    self.pos += 1
+                }
+                var ed = StrBuilder()
+                self.decimal_digits(mut ed, mut bad_underscore)
+                exp = (ed.to_str().to_int() else 100_000).min(100_000)
+                if neg { exp = -exp }
+                has_exp = true
+                is_float = true
+            }
+        }
+        fix num_end = self.pos
+        // Unit suffix.
+        fix c = self.peek()
+        if c != none && is_ident_start(c) { self.ident_chars() }
+        fix suffix = self.src.slice(num_end, self.pos)
+        if bad_underscore {
+            self.diags.error("E0104", self.span(lo, num_end), "`_` must stand between digits")
+        }
+        fix whole = int_digits.to_str()
+        fix frac = frac_digits.to_str()
+        if !suffix.is_empty() {
+            self.unit_literal(lo, num_end, whole, frac, exp, suffix)
+            return
+        }
+        if is_float {
+            fix point = if frac.is_empty() { "" } else { ".{frac}" }
+            fix tail = if has_exp { "e{exp}" } else { "" }
+            fix v = f64.parse("{whole}{point}{tail}") else 0.0
+            if v > 1.7976931348623157e308 { self.too_large(lo) }
+            self.push(Tok.Float(v: v), lo)
+        } else {
+            fix v = num.parse(whole, 10) else {
+                self.too_large(lo)
+                self.push(Tok.Int(v: U128.of(0)), lo)
+                return
+            }
+            self.push(Tok.Int(v: v), lo)
+        }
+    }
+
+    /// `0x...`, `0b...`, `0o...`.
+    fc radix_number(mut self, lo: int, radix: int) {
+        self.pos += 2
+        fix start = self.pos
+        var ok = true
+        var digits = StrBuilder()
+        loop {
+            fix c = self.byte(0)
+            if c == 95 {
+                self.pos += 1
+                continue
+            }
+            fix d = num.digit(c)
+            if d > 35 { break }
+            if d >= radix { ok = false }
+            digits.add(self.src.slice(self.pos, self.pos + 1))
+            self.pos += 1
+        }
+        if digits.len() == 0 || !ok || self.src.slice(start, self.pos).ends_with("_") {
+            self.diags.error("E0104", self.span(lo, self.pos), "invalid base-{radix} literal")
+            self.push(Tok.Int(v: U128.of(0)), lo)
+            return
+        }
+        fix v = num.parse(digits.to_str(), radix) else {
+            self.too_large(lo)
+            self.push(Tok.Int(v: U128.of(0)), lo)
+            return
+        }
+        self.push(Tok.Int(v: v), lo)
+    }
+
+    fc decimal_digits(mut self, mut out: StrBuilder, mut bad: bool) {
+        fix start = self.pos
+        loop {
+            if self.is_digit_at(0) {
+                out.add(self.src.slice(self.pos, self.pos + 1))
+            } else if self.byte(0) == 95 {
+                if self.pos == start || !self.is_digit_at(1) { bad = true }
+            } else {
+                break
+            }
+            self.pos += 1
+        }
+    }
+
+    fc unit_literal(mut self, lo: int, num_end: int, whole: str, frac: str, exp: int, suffix: str) {
+        // The value of the unit, as two factors below 2^32.
+        fix (m1, m2, is_duration): (u64, u64, bool) = match suffix {
+            "ns" -> (1, 1, true)
+            "us" -> (1_000, 1, true)
+            "ms" -> (1_000_000, 1, true)
+            "s" -> (1_000_000_000, 1, true)
+            "m" -> (1_000_000_000, 60, true)
+            "h" -> (1_000_000_000, 3_600, true)
+            "d" -> (1_000_000_000, 86_400, true)
+            "b" -> (1, 1, false)
+            "kb" -> (1024, 1, false)
+            "mb" -> (1_048_576, 1, false)
+            "gb" -> (1_073_741_824, 1, false)
+            "tb" -> (1_073_741_824, 1024, false)
+            _ -> {
+                self.diags.error(
+                    "E0105",
+                    self.span(num_end, self.pos),
+                    "unknown unit suffix `{suffix}`",
+                )
+                self.push(Tok.Int(v: U128.of(0)), lo)
+                return
+            }
+        }
+        // value = mantissa * 10^(exp - frac.len()) * m1 * m2, must be a whole number.
+        fix scale = exp - frac.len()
+        fix v = scaled(whole + frac, m1, m2, scale)
+        fix n = match v {
+            Fits(n) -> n
+            TooLarge -> {
+                self.diags.error(
+                    "E0113",
+                    self.span(lo, self.pos),
+                    "unit literal does not fit in 64 bits",
+                )
+                0
+            }
+            NotWhole -> {
+                fix unit = if is_duration { "nanoseconds" } else { "bytes" }
+                self.diags.error(
+                    "E0106",
+                    self.span(lo, self.pos),
+                    "this value is not a whole number of {unit}",
+                )
+                0
+            }
+        }
+        self.push(if is_duration { Tok.Duration(v: n) } else { Tok.Size(v: n) }, lo)
+    }
+
+    // ------------------------------------------------------- chars and strings
+
+    /// Reads one escape after `\` (already consumed). Returns the character.
+    fc escape(mut self, cs: [SChar], mut i: int, esc_pos: int): char? {
+        if i >= cs.len() { return none }
+        fix c = cs[i].c
+        i += 1
+        match c {
+            'n' -> '\n'
+            'r' -> '\r'
+            't' -> '\t'
+            '\\' -> '\\'
+            '"' -> '"'
+            '\'' -> '\''
+            '0' -> '\0'
+            '{' -> '{'
+            'u' -> {
+                if i >= cs.len() || cs[i].c != '{' {
+                    self.bad_escape(esc_pos, cs, i)
+                    return '\u{fffd}'
+                }
+                i += 1
+                var hex = StrBuilder()
+                loop i < cs.len() && cs[i].c != '}' {
+                    hex.add_char(cs[i].c)
+                    i += 1
+                }
+                if i >= cs.len() {
+                    self.bad_escape(esc_pos, cs, i)
+                    return '\u{fffd}'
+                }
+                i += 1
+                hex_char(hex.to_str()) else {
+                    self.bad_escape(esc_pos, cs, i)
+                    '\u{fffd}'
+                }
+            }
+            _ -> {
+                self.bad_escape(esc_pos, cs, i)
+                '\u{fffd}'
+            }
+        }
+    }
+
+    fc bad_escape(mut self, esc_pos: int, cs: [SChar], i: int) {
+        fix hi = if i < cs.len() {
+            cs[i].pos
+        } else if cs.len() > 0 {
+            cs[cs.len() - 1].pos + chars.width(cs[cs.len() - 1].c)
+        } else {
+            esc_pos + 1
+        }
+        self.diags.error(
+            "E0103",
+            Span(file: self.file, lo: esc_pos, hi: hi.max(esc_pos + 1)),
+            "invalid escape sequence",
+        )
+    }
+
+    /// Moves the next character, which must exist, into `cs`.
+    fc take(mut self, mut cs: [SChar], c: char) {
+        cs.push(SChar(c: c, pos: self.base + self.pos))
+        self.pos += chars.width(c)
+    }
+
+    fc char_lit(mut self) {
+        fix lo = self.pos
+        self.bump() // '
+        var cs: [SChar] = []
+        // Collect until the closing quote or the end of line.
+        loop {
+            fix c = self.peek() else { break }
+            if c == '\n' { break }
+            if c == '\'' && !cs.is_empty() && !ends_with_backslash(cs) { break }
+            self.take(mut cs, c)
+        }
+        if self.byte(0) != 39 {
+            self.diags.error("E0108", self.span(lo, self.pos), "character literal is never closed")
+            self.push(Tok.Char(c: '\u{fffd}'), lo)
+            return
+        }
+        self.bump()
+        var i = 0
+        var value: char? = none
+        var count = 0
+        loop i < cs.len() {
+            fix sc = cs[i]
+            i += 1
+            count += 1
+            fix ch: char? = if sc.c == '\\' { self.escape(cs, mut i, sc.pos) } else { sc.c }
+            if value == none { value = ch }
+        }
+        if count != 1 {
+            self.diags.error(
+                "E0108",
+                self.span(lo, self.pos),
+                "a character literal holds exactly one character",
+            )
+        }
+        self.push(Tok.Char(c: value else '\u{fffd}'), lo)
+    }
+
+    fc c_string(mut self, lo: int) {
+        self.bump() // "
+        var text = StrBuilder()
+        loop {
+            // The end of the text is an error, like the end of the line.
+            fix c = self.bump() else '\n'
+            if c == '\n' {
+                self.diags.error("E0102", self.span(lo, self.pos), "string literal is never closed")
+                break
+            }
+            if c == '"' { break }
+            fix ch: char? = if c == '\\' { self.bump() } else { c }
+            if ch != none { text.add_char(ch) }
+        }
+        self.push(Tok.CStr(text: text.to_str()), lo)
+    }
+
+    /// `lo` points at `"`, or at the `r` of a raw string, which is already consumed.
+    fc string(mut self, lo: int, raw: bool) {
+        if self.nested >= limits.TEXT_IN_TEXT {
+            self.diags.error(
+                "E0210",
+                self.span(lo, self.pos + 1),
+                "nesting of texts is too deep here",
+            )
+            // The rest is inside this string.
+            self.pos = self.b.len()
+            self.push(Tok.Str(pieces: shared []), lo)
+            return
+        }
+        if self.starts("\"\"\"") {
+            self.multiline_string(lo, raw)
+            return
+        }
+        self.bump() // "
+        var cs: [SChar] = []
+        var closed = false
+        // Scan to the closing quote, skipping over interpolations.
+        loop {
+            fix c = self.peek() else { break }
+            if c == '\n' { break }
+            if c == '"' {
+                self.pos += 1
+                closed = true
+                break
+            }
+            self.take(mut cs, c)
+            if !raw {
+                if c == '\\' {
+                    fix n = self.peek()
+                    if n != none && n != '\n' { self.take(mut cs, n) }
+                } else if c == '{' {
+                    // Skip a whole interpolation, including nested strings.
+                    self.skip_interp(mut cs)
+                }
+            }
+        }
+        if self.strings > MAX_STRINGS {
+            self.strings = 0
+            self.diags.error(
+                "E0210",
+                self.span(lo, lo + 1),
+                "too many strings inside of one another",
+            )
+            self.push(Tok.Str(pieces: shared []), lo)
+            return
+        }
+        if !closed {
+            self.diags.error(
+                "E0102",
+                self.span(lo, (lo + 1).max(self.pos)),
+                "string literal is never closed",
+            )
+        }
+        fix pieces = self.string_body(cs, raw)
+        self.push(Tok.Str(pieces: shared own pieces), lo)
+    }
+
+    /// Consumes source characters of an interpolation (after its `{`) up to and
+    /// including the matching `}`, appending them to `cs`.
+    fc skip_interp(mut self, mut cs: [SChar]) {
+        var depth = 1
+        loop {
+            fix c = self.peek() else { return }
+            if c == '\n' { return }
+            self.take(mut cs, c)
+            match c {
+                '{' | '(' | '[' -> { depth += 1 }
+                '}' | ')' | ']' -> {
+                    depth -= 1
+                    if depth == 0 { return }
+                }
+                '"' -> {
+                    self.strings += 1
+                    if self.strings > MAX_STRINGS {
+                        // To the end of the line, where all callers stop.
+                        self.pos = self.line_end()
+                        return
+                    }
+                    self.skip_nested_string(mut cs)
+                    if self.strings <= MAX_STRINGS { self.strings -= 1 }
+                }
+                '\'' -> self.skip_char_lit(mut cs)
+                _ -> {}
+            }
+        }
+    }
+
+    /// A character literal in an interpolation: up to the closing quote.
+    fc skip_char_lit(mut self, mut cs: [SChar]) {
+        var n = 0
+        loop {
+            fix c = self.peek() else { break }
+            if c == '\n' || n > 12 { break }
+            self.take(mut cs, c)
+            n += 1
+            if c == '\\' {
+                fix c3 = self.peek()
+                if c3 != none { self.take(mut cs, c3) }
+            } else if c == '\'' {
+                break
+            }
+        }
+    }
+
+    fc skip_nested_string(mut self, mut cs: [SChar]) {
+        loop {
+            fix c = self.peek() else { return }
+            if c == '\n' { return }
+            self.take(mut cs, c)
+            match c {
+                '\\' -> {
+                    fix n = self.peek()
+                    if n != none { self.take(mut cs, n) }
+                }
+                '"' -> return
+                '{' -> self.skip_interp(mut cs)
+                _ -> {}
+            }
+        }
+    }
+
+    fc multiline_string(mut self, lo: int, raw: bool) {
+        self.pos += 3
+        // A newline must follow the opening quotes.
+        fix first = self.pos
+        self.pos = self.line_end()
+        if !self.src.slice(first, self.pos).trim().is_empty() {
+            self.diags.error(
+                "E0109",
+                self.span(lo, self.pos),
+                "a newline must follow the opening `\"\"\"`",
+            )
+        }
+        if self.byte(0) != 10 {
+            self.diags.error("E0102", self.span(lo, self.pos), "string literal is never closed")
+            self.push(Tok.Str(pieces: shared []), lo)
+            return
+        }
+        self.pos += 1
+        // Collect lines until a line that is whitespace + `"""`.
+        fix total = self.src.len()
+        var lines: [(int, str)] = []
+        var closing: str? = none
+        loop self.pos < total {
+            fix line_start = self.pos
+            fix line_end = self.line_end()
+            fix line = self.src.slice(line_start, line_end)
+            fix blank = blanks(line)
+            fix trimmed = line.slice(blank, line.len())
+            if trimmed.starts_with("\"\"\"") {
+                closing = line.slice(0, blank)
+                self.pos = line_start + blank + 3
+                break
+            }
+            if trimmed.contains("\"\"\"") {
+                self.diags.error(
+                    "E0109",
+                    self.span(line_start, line_end),
+                    "the closing `\"\"\"` must stand on its own line",
+                )
+            }
+            lines.push((line_start, line))
+            self.pos = (line_end + 1).min(total)
+            if line_end == total { break }
+        }
+        fix margin = closing else {
+            self.diags.error("E0102", self.span(lo, lo + 3), "multi-line string is never closed")
+            self.push(Tok.Str(pieces: shared []), lo)
+            return
+        }
+        var cs: [SChar] = []
+        loop idx in 0..lines.len() {
+            fix (start, full) = lines[idx]
+            fix line = chars.trim_end_of(full, 13)
+            var body_off = margin.len()
+            if !line.starts_with(margin) {
+                if line.trim().is_empty() {
+                    body_off = line.len()
+                } else {
+                    self.diags.error(
+                        "E0110",
+                        self.span(start, start + line.len()),
+                        "this line is indented less than the closing `\"\"\"`",
+                    )
+                    body_off = line.len() - chars.trim_start(line).len()
+                }
+            }
+            if idx > 0 { cs.push(SChar(c: '\n', pos: self.base + start - 1)) }
+            fix b = line.to_bytes()
+            loop body_off < b.len() {
+                fix c = chars.char_at(b, body_off)
+                cs.push(SChar(c: c, pos: self.base + start + body_off))
+                body_off += chars.width(c)
+            }
+        }
+        fix pieces = self.string_body(cs, raw)
+        self.push(Tok.Str(pieces: shared own pieces), lo)
+    }
+
+    /// Turns the characters between the quotes into string and interpolation pieces.
+    fc string_body(mut self, cs: [SChar], raw: bool): [StrPiece] {
+        var pieces: [StrPiece] = []
+        var text = StrBuilder()
+        var i = 0
+        loop i < cs.len() {
+            fix sc = cs[i]
+            i += 1
+            if !raw && sc.c == '\\' {
+                fix c = self.escape(cs, mut i, sc.pos)
+                if c != none { text.add_char(c) } else { self.bad_escape(sc.pos, cs, i) }
+            } else if !raw && sc.c == '{' {
+                if text.len() > 0 {
+                    pieces.push(StrPiece.Text(text: text.to_str()))
+                    text.clear()
+                }
+                pieces.push(self.interpolation(cs, mut i, sc.pos))
+            } else {
+                text.add_char(sc.c)
+            }
+        }
+        if text.len() > 0 || pieces.is_empty() { pieces.push(StrPiece.Text(text: text.to_str())) }
+        pieces
+    }
+
+    /// Parses `{expr[:fmt]}`; `i` is just after `{`.
+    fc interpolation(mut self, cs: [SChar], mut i: int, open_pos: int): StrPiece {
+        fix start = i
+        var depth = 0
+        var j = start
+        // -1: not found.
+        var colon = -1
+        var close = -1
+        loop j < cs.len() {
+            match cs[j].c {
+                '(' | '[' | '{' -> { depth += 1 }
+                ')' | ']' -> { depth -= 1 }
+                '}' -> {
+                    if depth == 0 {
+                        close = j
+                        break
+                    }
+                    depth -= 1
+                }
+                ':' if depth == 0 && colon < 0 -> { colon = j }
+                '"' -> {
+                    // skip nested string (with its own interpolations)
+                    j += 1
+                    var d = 0
+                    loop j < cs.len() {
+                        fix c2 = cs[j].c
+                        if c2 == '\\' {
+                            j += 2
+                            continue
+                        }
+                        if c2 == '{' {
+                            d += 1
+                        } else if c2 == '}' && d > 0 {
+                            d -= 1
+                        } else if c2 == '"' && d == 0 {
+                            break
+                        }
+                        j += 1
+                    }
+                }
+                '\'' -> {
+                    j += 1
+                    loop j < cs.len() && cs[j].c != '\'' {
+                        if cs[j].c == '\\' { j += 1 }
+                        j += 1
+                    }
+                }
+                _ -> {}
+            }
+            j += 1
+        }
+        if close < 0 {
+            self.diags.error(
+                "E0112",
+                Span(file: self.file, lo: open_pos, hi: open_pos + 1),
+                "this interpolation is never closed with `}`",
+            )
+            i = cs.len()
+            return StrPiece.Text(text: "")
+        }
+        fix expr_src = text_of(cs, start, if colon >= 0 { colon } else { close })
+        // `start` and `colon` are not after `close`, which exists.
+        fix expr_base = cs[start].pos
+        fix span = Span(file: self.file, lo: open_pos, hi: cs[close].pos + 1)
+        if expr_src.trim().is_empty() { self.diags.error("E0112", span, "empty interpolation") }
+        fix tokens = lex_fragment(expr_src, expr_base, self.file, self.nested + 1, mut self.diags)
+        var format: FormatSpec? = none
+        if colon >= 0 {
+            fix spec = text_of(cs, colon + 1, close)
+            fix sspan = Span(file: self.file, lo: cs[colon].pos, hi: cs[close].pos)
+            format = self.format_spec(spec, sspan, has_fc(expr_src))
+        }
+        i = close + 1
+        StrPiece.Interp(tokens: shared own tokens, format: format, span: span)
+    }
+
+    /// The format after the first `:` of an interpolation. `closure`: the code before it contains a
+    /// closure or function type, whose `: T` was taken for that `:`.
+    fc format_spec(mut self, spec: str, span: Span, closure: bool): FormatSpec {
+        fix (fs, k, bad) = scan_format_spec(spec, span)
+        if bad == none && k == spec.char_count() { return fs }
+        var d = diag.an_error("E0111", span, bad else "invalid format specification `{spec}`")
+        if closure {
+            d.help = "the first `:` of an interpolation starts its format, also the `: T` of a closure or a function type; put it in parentheses: `\{(fc(x): int \{ x })(1)}`"
+        }
+        self.diags.push(own d)
+        fs
+    }
+}
+
+fc is_blank(c: char): bool { c == ' ' || c == '\t' || c == '\r' || c == '\u{feff}' }
+
+/// The number of leading spaces and tabs of a line.
+fc blanks(line: str): int {
+    fix b = line.to_bytes()
+    var i = 0
+    loop i < b.len() && (b[i] == 32 || b[i] == 9) { i += 1 }
+    i
+}
+
+/// The token starting with these three bytes, and how many of them it uses.
+fc punct_of(a: int, b: int, c: int): (Tok, int)? {
+    // With or without a following `=`.
+    fix eq = b == 61
+    match a {
+        46 -> if b == 46 && c == 46 {
+            (Tok.Ellipsis, 3)
+        } else if b == 46 && c == 61 {
+            (Tok.DotDotEq, 3)
+        } else if b == 46 {
+            (Tok.DotDot, 2)
+        } else {
+            (Tok.Dot, 1)
+        }
+        60 -> if b == 60 && c == 61 {
+            (Tok.ShlEq, 3)
+        } else if eq {
+            (Tok.Le, 2)
+        } else if b == 60 {
+            (Tok.Shl, 2)
+        } else {
+            (Tok.Lt, 1)
+        }
+        62 -> if b == 62 && c == 61 {
+            (Tok.ShrEq, 3)
+        } else if eq {
+            (Tok.Ge, 2)
+        } else if b == 62 {
+            (Tok.Shr, 2)
+        } else {
+            (Tok.Gt, 1)
+        }
+        61 -> if b == 62 { (Tok.FatArrow, 2) } else if eq { (Tok.EqEq, 2) } else { (Tok.Assign, 1) }
+        45 -> if b == 62 { (Tok.Arrow, 2) } else if eq { (Tok.MinusEq, 2) } else { (Tok.Minus, 1) }
+        38 -> if b == 38 { (Tok.AndAnd, 2) } else if eq { (Tok.AmpEq, 2) } else { (Tok.Amp, 1) }
+        124 -> if b == 124 { (Tok.OrOr, 2) } else if eq { (Tok.PipeEq, 2) } else { (Tok.Pipe, 1) }
+        33 -> if eq { (Tok.Ne, 2) } else { (Tok.Bang, 1) }
+        63 -> if b == 46 { (Tok.QDot, 2) } else { (Tok.Question, 1) }
+        43 -> if eq { (Tok.PlusEq, 2) } else { (Tok.Plus, 1) }
+        42 -> if eq { (Tok.StarEq, 2) } else { (Tok.Star, 1) }
+        47 -> if eq { (Tok.SlashEq, 2) } else { (Tok.Slash, 1) }
+        37 -> if eq { (Tok.PercentEq, 2) } else { (Tok.Percent, 1) }
+        94 -> if eq { (Tok.CaretEq, 2) } else { (Tok.Caret, 1) }
+        40 -> (Tok.LParen, 1)
+        41 -> (Tok.RParen, 1)
+        91 -> (Tok.LBracket, 1)
+        93 -> (Tok.RBracket, 1)
+        123 -> (Tok.LBrace, 1)
+        125 -> (Tok.RBrace, 1)
+        44 -> (Tok.Comma, 1)
+        58 -> (Tok.Colon, 1)
+        59 -> (Tok.Semi, 1)
+        64 -> (Tok.At, 1)
+        126 -> (Tok.Tilde, 1)
+        _ -> none
+    }
+}
+
+type Scaled {
+    | Fits(n: int)
+    | TooLarge
+    | NotWhole
+}
+
+/// `digits * m1 * m2 * 10^scale`.
+fc scaled(digits: str, m1: u64, m2: u64, scale: int): Scaled {
+    fix mantissa = num.parse(digits, 10) else return Scaled.TooLarge
+    fix once = mantissa.mul_add(m1, 0) else return Scaled.TooLarge
+    var v = once.mul_add(m2, 0) else return Scaled.TooLarge
+    if scale >= 0 {
+        loop _ in 0..scale {
+            v = v.mul_add(10, 0) else return Scaled.TooLarge
+        }
+    } else {
+        loop _ in 0..-scale {
+            fix (q, r) = v.div_rem(10)
+            if r != 0 { return Scaled.NotWhole }
+            v = q
+        }
+    }
+    fix n = v.to_int() else return Scaled.TooLarge
+    Scaled.Fits(n: n)
+}
+
+/// The character for the digits in `\u{...}`: at most six, with an optional `+` in front, which the
+/// Rust compiler accepts too.
+fc hex_char(s: str): char? {
+    if s.is_empty() || s.len() > 6 { return none }
+    fix digits = if s.len() > 1 && s.starts_with("+") { s.slice(1, s.len()) } else { s }
+    fix b = digits.to_bytes()
+    var n = 0
+    loop i in 0..b.len() {
+        fix d = num.digit(b[i].to_int())
+        if d >= 16 { return none }
+        n = n * 16 + d
+    }
+    n.to_char()
+}
+
+/// Whether the text ends in an odd number of backslashes.
+fc ends_with_backslash(cs: [SChar]): bool {
+    var n = 0
+    loop n < cs.len() && cs[cs.len() - 1 - n].c == '\\' { n += 1 }
+    n % 2 == 1
+}
+
+fc text_of(cs: [SChar], from: int, to: int): str {
+    var s = StrBuilder()
+    loop i in from..to { s.add_char(cs[i].c) }
+    s.to_str()
+}
+
+fc align_of(c: char): Align? {
+    match c {
+        '<' -> Align.Left
+        '>' -> Align.Right
+        '^' -> Align.Center
+        _ -> none
+    }
+}
+
+/// The digits starting at `k`; moves `k` past them.
+fc digits_at(cs: [char], mut k: int): str {
+    var s = StrBuilder()
+    loop k < cs.len() && cs[k].is_digit() {
+        s.add_char(cs[k])
+        k += 1
+    }
+    s.to_str()
+}
+
+/// The width or precision of a format, at most 10000.
+fc count_of(digits: str): int? {
+    fix n = digits.to_int() else return none
+    if n <= 10_000 { n } else { none }
+}
+
+/// Reads a format spec, without the `:`. Also returns how many characters were understood, and an
+/// error if the digits after `.` are missing.
+fc scan_format_spec(spec: str, span: Span): (FormatSpec, int, str?) {
+    fix cs = spec.chars().to_list()
+    var fs = FormatSpec(
+        fill: ' ',
+        align: none,
+        plus: false,
+        zero: false,
+        width: none,
+        precision: none,
+        kind: none,
+        span: span,
+    )
+    var k = 0
+    var bad: str? = none
+    if cs.len() >= 2 && align_of(cs[1]) != none {
+        fs.fill = cs[0]
+        fs.align = align_of(cs[1])
+        k = 2
+    } else if !cs.is_empty() && align_of(cs[0]) != none {
+        fs.align = align_of(cs[0])
+        k = 1
+    }
+    if k < cs.len() && cs[k] == '+' {
+        fs.plus = true
+        k += 1
+    }
+    if k < cs.len() && cs[k] == '0' {
+        fs.zero = true
+        k += 1
+    }
+    fix w = digits_at(cs, mut k)
+    fs.width = count_of(w)
+    if fs.width == none && !w.is_empty() { bad = "a format has a width of at most 10000" }
+    if k < cs.len() && cs[k] == '.' {
+        k += 1
+        fix p = digits_at(cs, mut k)
+        fs.precision = count_of(p)
+        if p.is_empty() {
+            bad = "expected digits after `.` in format"
+        } else if fs.precision == none {
+            bad = "a format has at most 10000 digits after the point"
+        }
+    }
+    if k < cs.len() {
+        fs.kind = match cs[k] {
+            'x' -> FmtKind.LowerHex
+            'X' -> FmtKind.UpperHex
+            'b' -> FmtKind.Binary
+            'o' -> FmtKind.Octal
+            'e' -> FmtKind.Exp
+            _ -> none
+        }
+        if fs.kind != none { k += 1 }
+    }
+    (fs, k, bad)
+}
+
+/// The format spec in `text`, such as `:>8.2`; `none` if it isn't one.
+pub fc parse_format_spec(text: str): FormatSpec? {
+    if !text.starts_with(":") { return none }
+    fix spec = text.slice(1, text.len())
+    fix (fs, k, bad) = scan_format_spec(spec, Span(file: FileId(n: 0), lo: 0, hi: 0))
+    if k == spec.char_count() && bad == none { fs } else { none }
+}

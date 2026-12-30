@@ -1,0 +1,71 @@
+// A task reads lines from standard input while its worker is handed to another thread again
+// and again, since the other tasks there compute for long (§32.1): every line must arrive.
+// The program feeds its own standard input.
+import core.ptr
+import std.c.{c_int}
+import std.io
+import std.proc
+import std.rt
+import std.sync.{Atomic}
+import std.thread
+import std.time
+
+extern "C" {
+    fc pipe(ends: *c_int): c_int
+    fc dup2(from: c_int, to: c_int): c_int
+    fc write(file: c_int, from: *u8, n: usize): isize
+    fc zx_steady_ns(): int
+}
+
+const LINES: int = 20
+
+fc now(): int { unsafe { zx_steady_ns() } }
+fc compute(ms: int) { fix end = now() + ms * 1_000_000; loop now() < end { } }
+
+fc main() {
+    var ends: [c_int; 2] = [0; 2]
+    // SAFETY: room for two numbers
+    fix e = unsafe { pipe(ptr.of(mut ends).cast<c_int>()) }
+    if e != 0 || unsafe { dup2(ends[0], 0) } != 0 { print("no pipe"); return }
+    fix to = ends[1]
+    fix asks = shared Atomic(0)
+    fix got = shared Atomic(0)
+    fix over = shared Atomic(false)
+    // A line comes 2 ms after somebody asked for it.
+    fix (a, g) = (asks.clone(), got.clone())
+    fix _w = thread.spawn(own fc() {
+        loop i in 1..LINES + 1 {
+            var ms = 0
+            loop a.load() < i {
+                thread.sleep(1ms)
+                ms += 1
+                if ms > 4000 { print("line {g.load() + 1} never came"); proc.exit(3) }
+            }
+            thread.sleep(2ms)
+            var line: [u8; 2] = [120, 10]
+            // SAFETY: two bytes
+            fix _n = unsafe { write(to, ptr.of(mut line).cast<u8>(), 2) }
+        }
+        var ms = 0
+        loop g.load() < LINES { thread.sleep(1ms); ms += 1; if ms > 4000 { print("line {g.load() + 1} never came"); proc.exit(3) } }
+    })
+    // Three for each worker, so that each has one that computes and one that is ready.
+    var ts: [Task<void>] = []
+    loop _ in 0..3 * rt.workers() {
+        fix o = over.clone()
+        ts.push(spawn { loop !o.load() { compute(3); rt.yield_now() } })
+    }
+    fix (a2, g2) = (asks.clone(), got.clone())
+    fix reads = spawn {
+        loop i in 1..LINES + 1 {
+            a2.store(i)
+            fix l = io.read_line() else "the end"
+            if l != "x" { print("line {i}: {l}") }
+            g2.store(i)
+        }
+    }
+    reads.wait() else { print(err.message()) }
+    over.store(true)
+    loop t in own ts { t.wait() else { } }
+    print("{got.load()} lines")
+}

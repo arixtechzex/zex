@@ -1,0 +1,853 @@
+// `List<T>` (LANGUAGE.md §14, §21).
+//
+// In a function with `@no_overflow` a number is an index that was tested there,
+// or at most `count` or `room`. Those only grow in `reserve` and `try_reserve`,
+// which get what the program says, such as a capacity, and test every step.
+
+import alloc.block
+import alloc.block.{OutOfMemory, Record, Rooted}
+import alloc.text
+import core.ptr
+import core.value
+import std.hash.{Hasher}
+import std.mem
+
+@lang("List")
+type List<T>: Drop {
+    /// Never null: an empty list without room has the address `[]` gives it.
+    data: *T
+    /// From 0 to `room`, and the block has room for so many values: no more than
+    /// the memory of the machine. A release build tells the C compiler so when the
+    /// count is read (`zx_count` of `runtime/zex_rt.h`), and a debug build tests it.
+    // AN TOÀN VÌ: only this file writes `count`. It puts 0 there, what `reserve` or
+    // `with_room` has made room for, or the count less what was taken out after a
+    // test that there was as much.
+    count: int
+    room: int
+
+    @lang("list.len") pub fc len(self): int
+    @lang("list.is_empty") pub fc is_empty(self): bool { self.count == 0 }
+
+    /// Where element `i` is, for `i` up to `room`.
+    fc at(self, i: int): *T { self.data.offset(i.to_isize()) }
+
+    /// Makes room for `more` elements more.
+    fc reserve(mut self, more: int) {
+        fix n = self.count + more
+        if n <= self.room { return }
+        fix room = n.max(self.room * 2).max(4)
+        // AN TOÀN VÌ: the block has room for `self.room` values
+        self.data = unsafe { block.grow_block(self.data, self.room, room) }
+        self.room = room
+    }
+
+    /// The elements, one after the other (§18.2).
+    pub fc each(self): Seq<T> {
+        loop x in self { yield x }
+    }
+
+    /// The elements, to be changed in place.
+    pub fc each_mut(mut self): Seq<mut T> {
+        loop x in mut self { yield mut x }
+    }
+
+    /// An empty list in memory of `a`, also what it needs later (§21.2).
+    pub fc in<A: Rooted>(a: A): [T] {
+        // AN TOÀN VÌ: the record is there as long as `a`
+        List(data: unsafe { block.empty_in<T>(a.record()) }, count: 0, room: 0)
+    }
+
+    /// The forms that say when there is no memory left (§21.4).
+    pub fc try_with_capacity(n: int): [T] ! OutOfMemory {
+        var xs = with_room<T>(0)
+        try xs.try_reserve(n)
+        xs
+    }
+
+    pub fc try_reserve(mut self, more: int) ! OutOfMemory {
+        fix n = self.count.checked_add(more) else fail OutOfMemory()
+        if n <= self.room { return }
+        fix room = n.max(self.room.saturating_mul(2)).max(4)
+        // AN TOÀN VÌ: the block has room for `self.room` values
+        fix p = unsafe { block.try_grow_block(self.data, self.room, room) }
+        if p.is_null() { fail OutOfMemory() }
+        self.data = p
+        self.room = room
+    }
+
+    pub fc try_push(mut self, own v: T) ! OutOfMemory {
+        try self.try_reserve(1)
+        self.push(own v)
+    }
+
+    @at_caller
+    pub fc try_insert(mut self, i: int, own v: T) ! OutOfMemory {
+        try self.try_reserve(1)
+        self.insert(i, own v)
+    }
+
+    fc rehome(mut self, to: *Record) {
+        // AN TOÀN VÌ: the list has `count` elements, and the block room for them
+        unsafe {
+            block.rehome_all(self.data, self.count, to)
+            fix size = mem.size_of<T>() * self.count.to_usize()
+            fix p = block.move_block(self.data.cast<u8>(), size, mem.align_of<T>(), to).cast<T>()
+            if p != self.data { self.room = self.count }
+            self.data = p
+        }
+    }
+
+    @lang("list.push")
+    @no_overflow
+    pub fc push(mut self, own v: T) {
+        if self.count == self.room { self.reserve(1) }
+        // AN TOÀN VÌ: there is room after the last element
+        unsafe { self.at(self.count).write(own v) }
+        self.count += 1
+    }
+
+    @lang("list.pop")
+    @no_overflow
+    pub fc pop(mut self): T? {
+        if self.count == 0 { return none }
+        self.count -= 1
+        // AN TOÀN VÌ: the element is no longer one of the list's
+        unsafe { self.at(self.count).read() }
+    }
+
+    @lang("list.get")
+    pub fc get(self, i: int): T? {
+        if i < 0 || i >= self.count { return none }
+        // AN TOÀN VÌ: `i` is an index of the list
+        unsafe { value.copy<T>(self.at(i).deref()) }
+    }
+
+    @lang("list.first") pub fc first(self): T? { self.get(0) }
+    @no_overflow
+    @lang("list.last") pub fc last(self): T? { self.get(self.count - 1) }
+
+    @lang("list.insert")
+    @at_caller
+    @no_overflow
+    pub fc insert(mut self, i: int, own v: T) {
+        fix n = self.count
+        if i < 0 || i > n { block.bad_index(i, n) }
+        if n == self.room { self.reserve(1) }
+        // AN TOÀN VÌ: there is room for one more; the elements from `i` on move up
+        unsafe {
+            mem.copy(self.at(i + 1), self.at(i), (n - i).to_usize())
+            self.at(i).write(own v)
+        }
+        self.count += 1
+    }
+
+    @lang("list.remove")
+    @at_caller
+    @no_overflow
+    pub fc remove(mut self, i: int): T {
+        fix n = self.count
+        if i < 0 || i >= n { block.bad_index(i, n) }
+        // AN TOÀN VÌ: the element is taken out and the ones after it close the gap
+        unsafe {
+            fix v = self.at(i).read()
+            mem.copy(self.at(i), self.at(i + 1), (n - i - 1).to_usize())
+            self.count -= 1
+            v
+        }
+    }
+
+    @lang("list.clear")
+    pub fc clear(mut self) {
+        fix n = self.count
+        self.count = 0
+        // AN TOÀN VÌ: the elements are no longer the list's
+        unsafe { block.destroy_all(self.data, n) }
+    }
+
+    /// The elements `i` and `j` change places.
+    @lang("list.swap")
+    @at_caller
+    pub fc swap(mut self, i: int, j: int) {
+        fix n = self.count
+        if i < 0 || i >= n { block.bad_index(i, n) }
+        if j < 0 || j >= n { block.bad_index(j, n) }
+        // AN TOÀN VÌ: both are indexes of the list; nothing is lost or there twice
+        // in the end
+        unsafe {
+            fix (p, q) = (self.at(i), self.at(j))
+            fix x = p.read()
+            mem.copy(p, q, 1)
+            q.write(own x)
+        }
+    }
+
+    @lang("list.reverse")
+    @no_overflow
+    pub fc reverse(mut self) {
+        var (i, j) = (0, self.count - 1)
+        loop i < j {
+            // AN TOÀN VÌ: both are indexes of the list, and not the same one
+            unsafe {
+                fix (p, q) = (self.at(i), self.at(j))
+                fix x = p.read()
+                mem.copy(p, q, 1)
+                q.write(own x)
+            }
+            i += 1
+            j -= 1
+        }
+    }
+
+    @lang("list.contains")
+    pub fc contains(self, v: T): bool {
+        // AN TOÀN VÌ: the list has `count` elements
+        unsafe { any_equal(self.data, self.count, v) }
+    }
+
+    @lang("list.sort")
+    pub fc sort(mut self) {
+        sort_all<T, 1>(mut self, fc(_a, _b) { 0 })
+    }
+
+    @lang("list.sort_by")
+    pub fc sort_by(mut self, f: fc(T, T): int) {
+        sort_all<T, 0>(mut self, f)
+    }
+
+    @lang("list.slice")
+    @at_caller
+    @no_overflow
+    pub fc slice(self, start: int, end: int): [T] {
+        fix n = self.count
+        if start < 0 || end < start || end > n {
+            block.bad_slice(start, end, n)
+        }
+        // AN TOÀN VÌ: the part lies within the list
+        unsafe { copy_of(self.at(start), end - start) }
+    }
+
+    @lang("list.map")
+    pub fc map<U>(self, f: fc(T): U): [U] {
+        var out: [U] = []
+        out.reserve(self.count)
+        loop x in self { out.push(f(x)) }
+        out
+    }
+
+    @lang("list.filter")
+    pub fc filter(self, f: fc(T): bool): [T] {
+        var out: [T] = []
+        loop x in self {
+            if f(x) { out.push(value.copy(x)) }
+        }
+        out
+    }
+
+    @lang("list.fold")
+    pub fc fold<A>(self, own init: A, f: fc(A, T): A): A {
+        var acc = own init
+        loop x in self { acc = f(acc, x) }
+        acc
+    }
+
+    /// Only for a `List<str>`.
+    @lang("list.join")
+    pub fc join(self, sep: str): str {
+        var out = text.new_text(0)
+        fix p = self.data.cast<str>()
+        loop i in 0..self.count {
+            if i > 0 { out.add(sep) }
+            // AN TOÀN VÌ: `T` is `str`
+            unsafe { out.add(p.offset(i.to_isize()).deref()) }
+        }
+        out.finish()
+    }
+
+    @lang("list.to_str")
+    pub fc to_str(self): str {
+        // AN TOÀN VÌ: the list has `count` elements
+        unsafe { show_all(self.data, self.count) }
+    }
+
+    @lang("list.eq")
+    pub fc eq(self, other: [T]): bool {
+        // AN TOÀN VÌ: both have `count` elements
+        self.count == other.count && unsafe { equal(self.data, other.data, self.count) }
+    }
+
+    @lang("list.compare")
+    pub fc compare(self, other: [T]): int {
+        // AN TOÀN VÌ: each has as many elements as it says
+        unsafe { order(self.data, self.count, other.data, other.count) }
+    }
+
+    @lang("list.clone")
+    pub fc clone(self): [T] {
+        // AN TOÀN VÌ: the list has `count` elements
+        unsafe { copy_of(self.data, self.count) }
+    }
+
+    fc drop(mut self) {
+        // AN TOÀN VÌ: the list owns the elements and the block
+        unsafe {
+            defer { block.free_block(self.data) }
+            block.destroy_all(self.data, self.count)
+        }
+    }
+}
+
+/// An empty list with room for `n` elements.
+@lang("list.with_room")
+pub fc with_room<T>(n: int): [T] {
+    var l: [T] = []
+    l.reserve(n)
+    l
+}
+
+/// A list of copies of `n` values in a row.
+@lang("list.copy_of")
+@no_overflow
+unsafe fc copy_of<T>(p: *T, n: int): [T] {
+    var l: [T] = []
+    l.reserve(n)
+    if value.needs_drop<T>() {
+        loop i in 0..n { l.push(value.copy(p.offset(i.to_isize()).deref())) }
+    } else {
+        mem.copy(l.data, p, n.to_usize())
+        l.count = n
+    }
+    l
+}
+
+/// `n` zeros.
+pub fc zeros(n: int): [u8] {
+    var l = with_room<u8>(n)
+    // AN TOÀN VÌ: there is room for `n` bytes, and all are set
+    unsafe { mem.set(l.ptr(), 0, n.to_usize()) }
+    l.count = n
+    l
+}
+
+/// Takes the elements from `i` on out of `l`.
+pub fc split_off<T>(mut l: [T], i: int): [T] {
+    fix n = l.count - i
+    var out = with_room<T>(n)
+    // AN TOÀN VÌ: the elements go over to the other list
+    unsafe { mem.copy(out.data, l.at(i), n.to_usize()) }
+    l.count = i
+    out.count = n
+    out
+}
+
+/// Moves the elements of `from` to the end of `l`.
+pub fc append_all<T>(mut l: [T], mut from: [T]) {
+    l.reserve(from.count)
+    // AN TOÀN VÌ: there is room, and the elements go over to `l`
+    unsafe { mem.copy(l.at(l.count), from.data, from.count.to_usize()) }
+    l.count += from.count
+    from.count = 0
+}
+
+/// Adds copies of the bytes of `n` values that need no drop.
+@no_overflow
+pub unsafe fc append<T>(mut l: [T], p: *T, n: int) {
+    l.reserve(n)
+    mem.copy(l.at(l.count), p, n.to_usize())
+    l.count += n
+}
+
+// Elements in a row: the parts of lists and fixed arrays.
+
+@lang("array.contains")
+unsafe fc any_equal<T>(p: *T, n: int, v: T): bool {
+    loop i in 0..n {
+        if value.eq(p.offset(i.to_isize()).deref(), v) { return true }
+    }
+    false
+}
+
+@lang("array.eq")
+unsafe fc equal<T>(p: *T, q: *T, n: int): bool {
+    loop i in 0..n {
+        fix k = i.to_isize()
+        if !value.eq(p.offset(k).deref(), q.offset(k).deref()) { return false }
+    }
+    true
+}
+
+@lang("array.hash")
+unsafe fc hash_all<T>(p: *T, n: int, mut h: Hasher) {
+    h.add(n.to_u64())
+    loop i in 0..n { value.feed(p.offset(i.to_isize()).deref(), mut h) }
+}
+
+@lang("array.compare")
+unsafe fc order<T>(p: *T, n: int, q: *T, m: int): int {
+    loop i in 0..n.min(m) {
+        fix k = i.to_isize()
+        fix c = value.cmp(p.offset(k).deref(), q.offset(k).deref())
+        if c != 0 { return c }
+    }
+    if n < m { -1 } else if n > m { 1 } else { 0 }
+}
+
+@lang("array.to_str")
+unsafe fc show_all<T>(p: *T, n: int): str {
+    var out = text.new_text(0)
+    out.add("[")
+    loop i in 0..n {
+        if i > 0 { out.add(", ") }
+        out.add(value.show(p.offset(i.to_isize()).deref()))
+    }
+    out.add("]")
+    out.finish()
+}
+
+/// Copies `n` values to a place that has none.
+@lang("array.copy")
+@no_overflow
+unsafe fc copy_all<T>(to: *T, from: *T, n: int) {
+    var i = 0
+    defer {
+        if i < n { block.destroy_all(to, i) }
+    }
+    loop i < n {
+        fix k = i.to_isize()
+        to.offset(k).write(value.copy(from.offset(k).deref()))
+        i += 1
+    }
+}
+
+/// Puts `n` copies of `v` in a place that has no values.
+@lang("array.fill")
+@no_overflow
+unsafe fc fill<T>(to: *T, n: int, v: T) {
+    var i = 0
+    defer {
+        if i < n { block.destroy_all(to, i) }
+    }
+    loop i < n {
+        to.offset(i.to_isize()).write(value.copy(v))
+        i += 1
+    }
+}
+
+/// `[v; n]` of a long array `A` of values that need a `drop` (rule 45 of M2):
+/// one loop, not `n` copies in the code. The values are made by `fill` in a
+/// block of the heap that holds no value yet, and the block is given to the
+/// caller, which moves the array out of it once and gives the block back. When
+/// a copy fails, `fill` ends those it made, and the block is given back here.
+@lang("array.repeat")
+unsafe fc repeat<A, T>(n: int, v: T): *u8 {
+    fix p = block.new_bytes(mem.size_of<A>(), mem.align_of<A>())
+    var made = false
+    // AN TOÀN VÌ: `p` is the block made here; until `fill` is done, nobody else has it
+    defer { if !made { block.free_bytes(p, mem.align_of<A>()) } }
+    // AN TOÀN VÌ: the block has room for `A`, which is `n` values `T` in a row
+    fill(p.cast<T>(), n, v)
+    made = true
+    p
+}
+
+// Sorting: a stable quick sort that puts each half into a second room and back.
+//
+// `f` is code of the program. It may panic, it may be no order at all, and when
+// a value holds a `Cell`, it may change that value. So whenever it is called,
+// each value is in the list, `f` gets the value that is there and no copy of its
+// bytes, and no copy that was made before is used after. A value that needs no
+// drop holds no `Cell`: few of those are sorted by value, others by address.
+//
+// Which of two values comes first is a guess for the processor. So there are no
+// jumps that depend on it: what is picked is an address. And each value is
+// compared to one that is the same for all, so that the memory of many of them
+// can come at once.
+
+/// Up to here a list is sorted where it is.
+const TINY: int = 12
+/// Up to here the values are sorted in fours that are merged.
+const FEW: int = 32
+/// The same for values that are sorted by address, which is not moving them.
+const FEW_FAR: int = 64
+
+@no_overflow
+fc sort_all<T, const OWN: int>(mut l: [T], f: fc(T, T): int) {
+    var n = l.count
+    // AN TOÀN VÌ: the list has `n` values and the room as many; what is in the
+    // room is never dropped
+    unsafe {
+        // Two `if`, not one with `&&`: what is in an `if` that is known to be false is
+        // not made, and a `T` of `sort_by` may have no `==` at all.
+        if OWN == 1 {
+            if value.is_float<T>() {
+                if rising(l.data, n) { return }
+                n = numbers_first(l.data, n)
+            }
+        }
+        if n <= TINY {
+            sort_tiny<T, OWN>(l.data, n, f)
+            return
+        }
+        if sorted<T, OWN>(l.data, n, f) { return }
+        var most = 0
+        loop n >> most != 0 { most += 1 }
+        if value.needs_drop<T>() {
+            fix align = mem.align_of<T>().max(mem.align_of<*T>())
+            fix both = mem.size_of<*T>() * (FEW_FAR * 2).to_usize()
+            fix far = block.new_bytes(both + mem.size_of<T>() * n.to_usize(), align).cast<*T>()
+            defer block.free_bytes(far.cast<u8>(), align)
+            fix room = far.offset((FEW_FAR * 2).to_isize()).cast<T>()
+            quick_sort<T, OWN>(l.data, n, room, far, most * 2, f)
+        } else {
+            fix room = block.new_block<T>(n.max(FEW * 2))
+            defer block.free_block(room)
+            quick_sort<T, OWN>(l.data, n, room, ptr.null<*T>(), most * 2, f)
+        }
+    }
+}
+
+/// Moves the NaNs of the `n` floats at `v` behind the numbers, in the order they
+/// have: that is where `compare` puts them. How many numbers there are: for
+/// those `<` is the order, one test where `compare` needs two.
+@no_overflow
+unsafe fc numbers_first<T>(v: *T, n: int): int {
+    // Most lists have none. A NaN is not even equal to itself.
+    var nans = 0
+    loop i in 0..n {
+        fix x = v.offset(i.to_isize())
+        nans += if value.eq(x.deref(), x.deref()) { 0 } else { 1 }
+    }
+    if nans == 0 { return n }
+    fix room = block.new_block<T>(nans)
+    defer block.free_block(room)
+    var (low, high) = (0, 0)
+    loop i in 0..n {
+        fix x = v.offset(i.to_isize())
+        if value.eq(x.deref(), x.deref()) {
+            v.offset(low.to_isize()).write(x.read())
+            low += 1
+        } else {
+            room.offset(high.to_isize()).write(x.read())
+            high += 1
+        }
+    }
+    mem.copy(v.offset(low.to_isize()), room, nans.to_usize())
+    low
+}
+
+/// Whether the `n` floats at `v` are in order and all numbers.
+unsafe fc rising<T>(v: *T, n: int): bool {
+    if n < 2 { return true }
+    loop i in 1..n {
+        fix x = v.offset(i.to_isize())
+        // Not `!below(x, x.offset(-1))`: that holds for a NaN too.
+        if !below(x.offset(-1), x) && !value.eq(x.offset(-1).deref(), x.deref()) { return false }
+    }
+    true
+}
+
+/// `a < b` of two floats that are numbers.
+unsafe fc below<T>(a: *T, b: *T): bool {
+    if mem.size_of<T>() == 8 {
+        a.cast<f64>().read() < b.cast<f64>().read()
+    } else {
+        a.cast<f32>().read() < b.cast<f32>().read()
+    }
+}
+
+/// Sorts the `n` values at `v` where they are.
+@no_overflow
+unsafe fc sort_tiny<T, const OWN: int>(v: *T, n: int, f: fc(T, T): int) {
+    loop i in 1..n {
+        fix x = v.offset(i.to_isize())
+        var j = i
+        loop j > 0 && before<T, T, OWN, false>(x, v.offset((j - 1).to_isize()), f) { j -= 1 }
+        if j == i { continue }
+        fix at = v.offset(j.to_isize())
+        fix one = x.read()
+        mem.copy(at.offset(1), at, (i - j).to_usize())
+        at.write(own one)
+    }
+}
+
+/// Sorts the `count` values at `at`; `room` is for as many, and for `FEW * 2`
+/// when values need no drop. Else `far` is for `FEW_FAR * 2` addresses.
+@no_overflow
+unsafe fc quick_sort<T, const OWN: int>(at: *T, count: int, room: *T, far: **T, depth: int, f: fc(T, T): int) {
+    var (v, n, most) = (at, count, depth)
+    fix few = if value.needs_drop<T>() { FEW_FAR } else { FEW }
+    loop n > few {
+        // The middles were all bad: merging is never slow.
+        if most == 0 {
+            merge_sort<T, OWN>(v, n, room, f)
+            return
+        }
+        most -= 1
+        fix k = n / 8
+        fix m = middle<T, OWN>(v, v.offset((k * 4).to_isize()), v.offset((k * 7).to_isize()), k, f)
+        fix low = split<T, OWN>(v, n, room, m, false, f)
+        if low == 0 {
+            // Nothing is below `m`: what is not above it is equal.
+            fix same = split<T, OWN>(v, n, room, m, true, f)
+            v = v.offset(same.to_isize())
+            n -= same
+            continue
+        }
+        quick_sort<T, OWN>(v.offset(low.to_isize()), n - low, room, far, most, f)
+        n = low
+    }
+    if value.needs_drop<T>() {
+        merge_far<T, OWN>(v, n, room, far, far.offset(FEW_FAR.to_isize()), f)
+        return
+    }
+    fours<T, T, OWN, false>(v, n, room, f)
+    fix sorted = merge_all<T, T, OWN, false>(room, room.offset(FEW.to_isize()), n, f)
+    mem.copy(v, sorted, n.to_usize())
+}
+
+/// One of the values at `a`, `b` and `c`, about in the middle of all; there
+/// are `n` values from each on.
+@no_overflow
+unsafe fc middle<T, const OWN: int>(a: *T, b: *T, c: *T, n: int, f: fc(T, T): int): *T {
+    if n >= 8 {
+        fix k = n / 8
+        fix (s, t) = ((k * 4).to_isize(), (k * 7).to_isize())
+        return middle<T, OWN>(
+            middle<T, OWN>(a, a.offset(s), a.offset(t), k, f),
+            middle<T, OWN>(b, b.offset(s), b.offset(t), k, f),
+            middle<T, OWN>(c, c.offset(s), c.offset(t), k, f),
+            0,
+            f,
+        )
+    }
+    fix x = before<T, T, OWN, false>(a, b, f)
+    if x != before<T, T, OWN, false>(a, c, f) { return a }
+    if x == before<T, T, OWN, false>(b, c, f) { b } else { c }
+}
+
+/// Puts the values below the one at `m` first, or with `same` those that are
+/// not above it; how many they are.
+@no_overflow
+unsafe fc split<T, const OWN: int>(v: *T, n: int, room: *T, m: *T, same: bool, f: fc(T, T): int): int {
+    // The others are at the end of the room, the last one first.
+    var (low, end) = (0, room.offset(n.to_isize()))
+    // The value at `m` is not compared to itself, but to those after it too: it
+    // goes over at the end, to `to_m`.
+    fix after = v.offset(n.to_isize())
+    var (x, stop, to_m) = (v, m, room)
+    loop {
+        loop x != stop {
+            fix first = if same { !before<T, T, OWN, false>(m, x, f) } else { before<T, T, OWN, false>(x, m, f) }
+            end = end.offset(-1)
+            mem.copy((if first { room } else { end }).offset(low.to_isize()), x, 1)
+            low += if first { 1 } else { 0 }
+            x = x.offset(1)
+        }
+        if stop == after { break }
+        end = end.offset(-1)
+        to_m = (if same { room } else { end }).offset(low.to_isize())
+        low += if same { 1 } else { 0 }
+        x = m.offset(1)
+        stop = after
+    }
+    mem.copy(to_m, m, 1)
+    mem.copy(v, room, low.to_usize())
+    fix last = room.offset((n - 1).to_isize())
+    loop i in low..n { mem.copy(v.offset(i.to_isize()), last.offset((low - i).to_isize()), 1) }
+    low
+}
+
+/// Sorts the `n` values at `v` without a bad case; `room` is for as many.
+@no_overflow
+unsafe fc merge_sort<T, const OWN: int>(v: *T, n: int, room: *T, f: fc(T, T): int) {
+    fix a = block.new_block<*T>(n)
+    defer block.free_block(a)
+    fix b = block.new_block<*T>(n)
+    defer block.free_block(b)
+    merge_far<T, OWN>(v, n, room, a, b, f)
+}
+
+/// The same with `a` and `b`, each with room for `n` addresses. The values stay
+/// where they are until their order is known.
+@no_overflow
+unsafe fc merge_far<T, const OWN: int>(v: *T, n: int, room: *T, a: **T, b: **T, f: fc(T, T): int) {
+    loop i in 0..n { b.offset(i.to_isize()).write(v.offset(i.to_isize())) }
+    fours<T, *T, OWN, true>(b, n, a, f)
+    fix sorted = merge_all<T, *T, OWN, true>(a, b, n, f)
+    loop i in 0..n { mem.copy(room.offset(i.to_isize()), sorted.offset(i.to_isize()).read(), 1) }
+    mem.copy(v, room, n.to_usize())
+}
+
+// Below, an `E` is a value of `T`, or with `FAR` its address.
+
+/// The `n` values at `v` to `to`, each four of them in order.
+@no_overflow
+unsafe fc fours<T, E, const OWN: int, const FAR: bool>(v: *E, n: int, to: *E, f: fc(T, T): int) {
+    fix whole = n - n % 4
+    var lo = 0
+    loop lo < whole {
+        sort_four<T, E, OWN, FAR>(v.offset(lo.to_isize()), to.offset(lo.to_isize()), f)
+        lo += 4
+    }
+    insert_sort<T, E, OWN, FAR>(v.offset(lo.to_isize()), to.offset(lo.to_isize()), n - lo, f)
+}
+
+/// Merges the fours at `a`; where the result is, at `a` or at `b`.
+@no_overflow
+unsafe fc merge_all<T, E, const OWN: int, const FAR: bool>(a: *E, b: *E, n: int, f: fc(T, T): int): *E {
+    var (from, to, width) = (a, b, 4)
+    loop width < n {
+        merge_runs<T, E, OWN, FAR>(from, to, n, width, f)
+        mem.swap(mut from, mut to)
+        width *= 2
+    }
+    from
+}
+
+unsafe fc sorted<T, const OWN: int>(p: *T, n: int, f: fc(T, T): int): bool {
+    loop i in 1..n {
+        fix x = p.offset(i.to_isize())
+        if before<T, T, OWN, false>(x, x.offset(-1), f) { return false }
+    }
+    true
+}
+
+/// Whether the value at `x` has to come before the one at `y`. With `OWN` 1
+/// that is the order of `T`, else `f` says it. Floats are numbers there
+/// (`numbers_first`).
+unsafe fc before<T, E, const OWN: int, const FAR: bool>(x: *E, y: *E, f: fc(T, T): int): bool {
+    fix a = if FAR { x.cast<*T>().read() } else { x.cast<T>() }
+    fix b = if FAR { y.cast<*T>().read() } else { y.cast<T>() }
+    if OWN == 1 {
+        if value.is_float<T>() { below(a, b) } else { value.cmp(a.deref(), b.deref()) < 0 }
+    } else {
+        f(a.deref(), b.deref()) < 0
+    }
+}
+
+/// The four values at `v`, in order, to `to`.
+unsafe fc sort_four<T, E, const OWN: int, const FAR: bool>(v: *E, to: *E, f: fc(T, T): int) {
+    fix (v1, v2, v3) = (v.offset(1), v.offset(2), v.offset(3))
+    fix (s, t) = (before<T, E, OWN, FAR>(v1, v, f), before<T, E, OWN, FAR>(v3, v2, f))
+    // a <= b and c <= d
+    fix (a, b) = (if s { v1 } else { v }, if s { v } else { v1 })
+    fix (c, d) = (if t { v3 } else { v2 }, if t { v2 } else { v3 })
+    fix (low, high) = (before<T, E, OWN, FAR>(c, a, f), before<T, E, OWN, FAR>(d, b, f))
+    fix x = if low { a } else if high { c } else { b }
+    fix y = if high { d } else if low { b } else { c }
+    fix turn = before<T, E, OWN, FAR>(y, x, f)
+    mem.copy(to, if low { c } else { a }, 1)
+    mem.copy(to.offset(1), if turn { y } else { x }, 1)
+    mem.copy(to.offset(2), if turn { x } else { y }, 1)
+    mem.copy(to.offset(3), if high { b } else { d }, 1)
+}
+
+/// The `n` values at `v`, in order, to `to`.
+@no_overflow
+unsafe fc insert_sort<T, E, const OWN: int, const FAR: bool>(v: *E, to: *E, n: int, f: fc(T, T): int) {
+    loop i in 0..n {
+        fix x = v.offset(i.to_isize())
+        var j = i
+        loop j > 0 && before<T, E, OWN, FAR>(x, to.offset((j - 1).to_isize()), f) { j -= 1 }
+        fix at = to.offset(j.to_isize())
+        mem.copy(at.offset(1), at, (i - j).to_usize())
+        mem.copy(at, x, 1)
+    }
+}
+
+/// Merges neighbouring sorted runs of `width` values.
+@no_overflow
+unsafe fc merge_runs<T, E, const OWN: int, const FAR: bool>(from: *E, to: *E, n: int, width: int, f: fc(T, T): int) {
+    var lo = 0
+    loop lo < n {
+        fix mid = n.min(lo + width)
+        fix hi = n.min(mid + width)
+        fix (p, q) = (from.offset(lo.to_isize()), to.offset(lo.to_isize()))
+        fix right = from.offset(mid.to_isize())
+        if mid == hi || !before<T, E, OWN, FAR>(right, right.offset(-1), f) {
+            mem.copy(q, p, (hi - lo).to_usize())
+        } else if hi - mid < width || !merge_both_ends<T, E, OWN, FAR>(p, q, width, f) {
+            merge<T, E, OWN, FAR>(p, mid - lo, hi - mid, q, f)
+        }
+        lo = hi
+    }
+}
+
+/// Merges two runs of `width` values each, from both ends at once. False when
+/// `f` is no order: then what is at `to` is no use.
+@no_overflow
+unsafe fc merge_both_ends<T, E, const OWN: int, const FAR: bool>(from: *E, to: *E, width: int, f: fc(T, T): int): bool {
+    fix w = width.to_isize()
+    // The next value of each run, and what is after the next one from the other
+    // end. No pointer leaves its block, not even for a moment.
+    var (i, j) = (from, from.offset(w))
+    var (x, y) = (from.offset(w), from.offset(w * 2))
+    var (low, high) = (to, to.offset(w * 2))
+    loop _ in 0..width {
+        fix right = before<T, E, OWN, FAR>(j, i, f)
+        mem.copy(low, if right { j } else { i }, 1)
+        j = j.offset(if right { 1 } else { 0 })
+        i = i.offset(if right { 0 } else { 1 })
+        low = low.offset(1)
+        fix left = before<T, E, OWN, FAR>(y.offset(-1), x.offset(-1), f)
+        high = high.offset(-1)
+        mem.copy(high, (if left { x } else { y }).offset(-1), 1)
+        x = x.offset(if left { -1 } else { 0 })
+        y = y.offset(if left { 0 } else { -1 })
+    }
+    i == x && j == y
+}
+
+/// Merges a run of `m` values and the run of `n` values after it.
+@no_overflow
+unsafe fc merge<T, E, const OWN: int, const FAR: bool>(from: *E, m: int, n: int, to: *E, f: fc(T, T): int) {
+    var (i, j, k) = (0, 0, 0)
+    fix next = from.offset(m.to_isize())
+    loop i < m && j < n {
+        fix (x, y) = (from.offset(i.to_isize()), next.offset(j.to_isize()))
+        fix right = before<T, E, OWN, FAR>(y, x, f)
+        mem.copy(to.offset(k.to_isize()), if right { y } else { x }, 1)
+        if right { j += 1 } else { i += 1 }
+        k += 1
+    }
+    mem.copy(to.offset(k.to_isize()), from.offset(i.to_isize()), (m - i).to_usize())
+    k += m - i
+    mem.copy(to.offset(k.to_isize()), next.offset(j.to_isize()), (n - j).to_usize())
+}
+
+/// A list that gives its elements away: `loop x in own xs` (§18.3).
+type Drain<T>: Drop {
+    data: *T
+    at: int
+    count: int
+    room: int
+
+    @lang("list.drain_more") fc more(self): bool { self.at < self.count }
+
+    /// The next element, when there is one.
+    @lang("list.drain_next")
+    @no_overflow
+    fc next(mut self): T {
+        fix p = self.data.offset(self.at.to_isize())
+        self.at += 1
+        // AN TOÀN VÌ: an element is given away once
+        unsafe { p.read() }
+    }
+
+    fc drop(mut self) {
+        // AN TOÀN VÌ: what was not given away is still there
+        unsafe {
+            defer { block.free_block(self.data) }
+            block.destroy_all(self.data.offset(self.at.to_isize()), self.count - self.at)
+        }
+    }
+}
+
+@lang("list.drain")
+fc drain<T>(mut l: [T]): Drain<T> {
+    fix d = Drain<T>(data: l.data, at: 0, count: l.count, room: l.room)
+    var none_left: [T] = []
+    l.data = none_left.data
+    l.count = 0
+    l.room = 0
+    d
+}

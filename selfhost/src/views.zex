@@ -1,0 +1,272 @@
+// Applies rules 1 and 4 of spec §19 to the program's concrete types. Port of zex_zir's `views.rs`,
+// which has the rationale.
+//
+// A view may only be inside another view, `T?`, `T!`, a tuple, a `Seq`, the parameters and result
+// of a function type, or behind a ZIR borrow. This is checked for every type of the module after
+// generics are expanded. Inside any other type a view is an error (E0727), and so is any case not
+// listed here.
+//
+// Two kinds of owners are checked where they are created, not by type: an `own fc` (`MakeFn` of a
+// box) and an owned interface value (`MakeDyn` of a box). A view anywhere in what goes into the box
+// is E0726 at the function creating it, and the box itself is not reported again.
+
+import back.ir.{AdtId, Module, Operand, Rvalue, Stmt, Ty, TyId}
+import back.limits.{pay}
+
+import app.diag
+import app.diag.{Diagnostic}
+import app.span
+import app.span.{Span}
+
+/// No type, as stored in the memo.
+const NO_TYPE: TyId = TyId(n: -1)
+
+fc at_start(): Span { Span(file: span.FileId(n: 0), lo: 0, hi: 0) }
+
+/// Where function `f` is declared.
+fc place(m: Module, f: int): Span {
+    fix s = m.spans.get(f) else { return at_start() }
+    Span(file: span.FileId(n: s.file), lo: s.lo, hi: s.hi)
+}
+
+fc fields_of(m: Module, a: AdtId): [TyId] { m.adts[a.n].kind.parts() }
+
+/// The types that contain a view where none is allowed, each once, with that view.
+fc wrong(m: Module): [(TyId, TyId)] {
+    var carry: {TyId: TyId} = {}
+    var out: [(TyId, TyId)] = []
+    loop i in 0..m.tys.len() {
+        fix t = TyId(n: i)
+        fix inside: [TyId] = match m.ty(t) {
+            List(a) | Set(a) | Range(a) | Array(a, _) | Shared(a) | Weak(a) | Cell(a) | Raw(a) |
+                    Box(a) -> [a]
+            Map(a, b) -> [a, b]
+            Adt(a) -> {
+                if m.adts[a.n].view { continue }
+                fields_of(m, a)
+            }
+            // Types that may contain a view, or that hold no value of their component types.
+            Void | Never | Bool | Char | Int(_) | F32 | F64 | Str | Bytes | Duration | Size |
+                    Tuple(_) | Opt(_) | Res(..) | Ptr(..) | Seq(..) | Fn(..) | FnPtr(..) | CFn(..) |
+                    Dyn(_) -> continue
+        }
+        pay(1 + inside.len())
+        loop a in inside {
+            fix v = carries(m, a, mut carry)
+            if v != NO_TYPE {
+                out.push((t, v))
+                break
+            }
+        }
+    }
+    out
+}
+
+/// The view that a value of type `t` is, or contains in an allowed place: in `T?`, `T!`, a tuple, a
+/// `Seq` or behind a borrow.
+fc carries(m: Module, t: TyId, mut memo: {TyId: TyId}): TyId {
+    fix have = memo.get(t)
+    if have != none { return have }
+    // A recursive type is not a view because of itself.
+    memo[t] = NO_TYPE
+    pay(1)
+    fix r = match m.ty(t) {
+        Adt(a) if m.adts[a.n].view -> t
+        Opt(a) | Ptr(a, _) | Seq(a, _) -> carries(m, a, mut memo)
+        Res(a, b) -> first_that(m, [a, b], mut memo)
+        Tuple(ts) -> first_that(m, ts.map(fc(x) { x }), mut memo)
+        // `wrong` checks for a view inside any of these; a function type or an interface value
+        // holds none.
+        Adt(_) | List(_) | Set(_) | Range(_) | Array(..) | Shared(_) | Weak(_) | Cell(_) | Raw(_) |
+                Box(_) | Map(..) | Void | Never | Bool | Char | Int(_) | F32 | F64 | Str | Bytes |
+                Duration | Size | Fn(..) | FnPtr(..) | CFn(..) | Dyn(_) -> NO_TYPE
+    }
+    memo[t] = r
+    r
+}
+
+fc first_that(m: Module, ts: [TyId], mut memo: {TyId: TyId}): TyId {
+    loop x in ts {
+        fix r = carries(m, x, mut memo)
+        if r != NO_TYPE { return r }
+    }
+    NO_TYPE
+}
+
+/// Whether type `t` contains type `w`, as a value or behind a pointer.
+fc has(m: Module, t: TyId, w: TyId, mut seen: {TyId: bool}): bool {
+    fix have = seen.get(t)
+    if have != none { return have }
+    seen[t] = false
+    pay(1)
+    var r = t == w
+    if !r {
+        loop x in parts(m, t) {
+            if has(m, x, w, mut seen) {
+                r = true
+                break
+            }
+        }
+    }
+    seen[t] = r
+    r
+}
+
+/// The types held by a value of type `t`: its fields and elements, and what it points to. Function
+/// types and interface values hold none that matter here.
+fc parts(m: Module, t: TyId): [TyId] {
+    match m.ty(t) {
+        Tuple(ts) -> ts.map(fc(x) { x })
+        Adt(a) -> fields_of(m, a)
+        Opt(a) | List(a) | Set(a) | Range(a) | Array(a, _) | Shared(a) | Weak(a) | Cell(a) |
+                Ptr(a, _) | Raw(a) | Box(a) | Seq(a, _) -> [a]
+        Res(a, b) | Map(a, b) -> [a, b]
+        Void | Never | Bool | Char | Int(_) | F32 | F64 | Str | Bytes | Duration | Size | Fn(..) |
+                FnPtr(..) | CFn(..) | Dyn(_) -> []
+    }
+}
+
+/// A view anywhere in a value of type `t`: itself, in its fields, behind its pointers, or in its
+/// elements.
+fc view_in(m: Module, t: TyId, mut memo: {TyId: TyId}): TyId {
+    fix have = memo.get(t)
+    if have != none { return have }
+    memo[t] = NO_TYPE
+    pay(1)
+    match m.ty(t) {
+        Adt(a) if m.adts[a.n].view -> {
+            memo[t] = t
+            return t
+        }
+        _ -> {}
+    }
+    var r = NO_TYPE
+    loop x in parts(m, t) {
+        r = view_in(m, x, mut memo)
+        if r != NO_TYPE { break }
+    }
+    memo[t] = r
+    r
+}
+
+/// E0726 for each `own fc` and each owned interface value created from a box that contains a view,
+/// once per box type. Adds the reported box types to `said`.
+fc owners(m: Module, mut said: Set<TyId>, mut out: [Diagnostic]) {
+    var memo: {TyId: TyId} = {}
+    loop (i, f) in m.funcs.enumerate() {
+        loop b in f.blocks {
+            pay(1 + b.stmts.len())
+            loop s in b.stmts {
+                fix r = match s {
+                    Assign(_, r) -> r
+                    _ -> continue
+                }
+                fix (o, is_fn) = match r {
+                    MakeFn(_, o, true) -> (o, true)
+                    MakeDyn(o, _) -> (o, false)
+                    _ -> continue
+                }
+                // Just a pointer: the interface value borrows its data.
+                fix t = match o {
+                    Copy(p) | Move(p) -> m.place_ty(f, p) else { continue }
+                    Const(_, t) -> t
+                }
+                fix x = match m.ty(t) {
+                    Box(x) -> x
+                    _ -> continue
+                }
+                fix v = view_in(m, x, mut memo)
+                if v == NO_TYPE || said.contains(t) { continue }
+                said.add(t)
+                fix name = m.ty_name(v)
+                if is_fn {
+                    out.push(
+                        diag
+                            .an_error("E0726", place(m, i), "`own fc` cannot take a view ({name})")
+                            .with_note("an `own fc` may live longer than what the view is of (§19)")
+                            .with_help(
+                                "make the view inside the closure, or write `fc` without `own`",
+                            ),
+                    )
+                } else {
+                    out.push(
+                        diag
+                            .an_error(
+                                "E0726",
+                                place(m, i),
+                                "an interface value cannot own a view ({name})",
+                            )
+                            .with_help("a parameter of an interface type without `own` borrows it"),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// E0727 for each static with a view anywhere in its type, whatever contains it: a tuple, `T?` and
+/// `T!` may only hold one as a local value (spec §19), and a static lives as long as the program.
+/// `statics` has the location of each declaration.
+fc in_statics(m: Module, statics: [Span], mut out: [Diagnostic]) {
+    var memo: {TyId: TyId} = {}
+    loop (i, g) in m.globals.enumerate() {
+        fix v = view_in(m, g.ty, mut memo)
+        if v == NO_TYPE { continue }
+        fix at = statics.get(i) else at_start()
+        out.push(
+            diag
+                .an_error(
+                    "E0727",
+                    at,
+                    "{m.ty_name(v)} is a view type: the static `{g.name}` cannot hold it",
+                )
+                .with_help(
+                    "a view is only in a local value (§19); keep what it borrows from instead",
+                ),
+        )
+    }
+}
+
+/// Where a value of type `t` occurs: in a function, preferring the program over the library, else
+/// at the declaration of a type with such a field.
+fc seen_at(m: Module, t: TyId, adts: [Span]): Span {
+    var seen: {TyId: bool} = {}
+    loop lib in [false, true] {
+        loop (i, f) in m.funcs.enumerate() {
+            if f.lib != lib { continue }
+            loop l in f.locals { if has(m, l.ty, t, mut seen) { return place(m, i) } }
+        }
+    }
+    loop i in 0..m.adts.len() {
+        loop x in m.adts[i].kind.parts() {
+            if has(m, x, t, mut seen) {
+                if i < adts.len() { return adts[i] }
+                break
+            }
+        }
+    }
+    at_start()
+}
+
+/// E0727 for each type in `m` that contains a view where none is allowed. `adts` has the location
+/// of each record or choice declaration. Preceded by the E0726 errors from `owners`; a box reported
+/// there is not reported again.
+pub fc check(m: Module, adts: [Span], statics: [Span]): [Diagnostic] {
+    var said: Set<TyId> = Set()
+    var out: [Diagnostic] = []
+    owners(m, mut said, mut out)
+    in_statics(m, statics, mut out)
+    loop (t, v) in wrong(m) {
+        if said.contains(t) { continue }
+        out.push(
+            diag
+                .an_error(
+                    "E0727",
+                    seen_at(m, t, adts),
+                    "{m.ty_name(v)} is a view type: it cannot be in `{m.ty_name(t)}`",
+                )
+                .with_help("a view is only in another view, `T?`, `T!`, a tuple, a function type, `Lend` or `Seq` (§19); keep what it borrows from instead"),
+        )
+    }
+    out
+}

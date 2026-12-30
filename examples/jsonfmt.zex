@@ -1,0 +1,150 @@
+// Checks JSON (RFC 8259) and prints it in a readable form:
+//
+//   $ echo '{"users":[{"name":"An"},{"name":"Vy"}],"n":1.10}' | zex run jsonfmt.zex
+// `-c` prints it on one line without blanks. Strings and numbers are kept as written.
+// If the input is not valid JSON, it says where, and the exit code is 1.
+import std.env
+import std.io
+import std.proc
+import std.test
+
+/// How deep arrays and objects may be nested. `value` recurses for each level.
+const DEEPEST = 200
+
+type Formatter {
+    text: str
+    b: bytes
+    compact: bool
+    at: int = 0
+    out: [str] = []
+
+    /// An error at the current position.
+    fc wrong(self, what: str): Error {
+        fix lines = self.text.slice(0, self.at).split("\n").to_list()
+        fix column = lines[lines.len() - 1].char_count() + 1
+        error("line {lines.len()}, column {column}: {what}")
+    }
+
+    /// The current byte as a character. All punctuation in JSON is ASCII.
+    fc here(self): char { (self.b.get(self.at) else 0).to_char() else ' ' }
+
+    /// Skips blanks, then takes the next character if it is `c`.
+    fc take(mut self, c: char): bool {
+        loop self.here() in [' ', '\t', '\n', '\r'] { self.at += 1 }
+        if self.here() != c { return false }
+        self.at += 1
+        true
+    }
+
+    fc new_line(mut self, depth: int) {
+        if !self.compact { self.out.push("\n{"  ".repeat(depth)}") }
+    }
+
+    fc value(mut self, depth: int) ! {
+        if depth > DEEPEST { fail self.wrong("too many arrays and objects in each other") }
+        if self.take('[') { return self.many("[", ']', depth) }
+        if self.take('{') { return self.many("\{", '}', depth) }
+        if self.take('"') { return self.string() }
+        fix from = self.at
+        loop self.here().to_str() in "+-.0123456789aeflnrstuE" { self.at += 1 }
+        fix word = self.text.slice(from, self.at)
+        if word !in ["null", "true", "false"] && !is_number(word) {
+            self.at = from
+            fail self.wrong("a value is missing here")
+        }
+        self.out.push(word)
+    }
+
+    /// The rest of an array or an object, up to and including `end`.
+    fc many(mut self, start: str, end: char, depth: int) ! {
+        self.out.push(start)
+        var first = true
+        loop !self.take(end) {
+            if !first && !self.take(',') { fail self.wrong("a , or a {end} is missing here") }
+            if !first { self.out.push(",") }
+            first = false
+            self.new_line(depth + 1)
+            if end == '}' {
+                if !self.take('"') { fail self.wrong("a name in quotes is missing here") }
+                try self.string()
+                if !self.take(':') { fail self.wrong("a : is missing here") }
+                self.out.push(if self.compact { ":" } else { ": " })
+            }
+            try self.value(depth + 1)
+        }
+        if !first { self.new_line(depth) }
+        self.out.push(end.to_str())
+    }
+
+    /// The rest of a string, after its opening quote.
+    fc string(mut self) ! {
+        fix from = self.at - 1
+        loop {
+            fix c = self.here()
+            if c < ' ' { fail self.wrong("a text ends too early") }
+            self.at += 1
+            if c == '"' { break }
+            if c != '\\' { continue }
+            fix digits = if self.here() == 'u' { 4 } else { 0 }
+            if self.here() !in ['"', '\\', '/', 'b', 'f', 'n', 'r', 't', 'u'] {
+                fail self.wrong("nothing is written like this after a \\")
+            }
+            self.at += 1
+            loop _ in 0..digits {
+                if self.here().to_str() !in "0123456789abcdefABCDEF" {
+                    fail self.wrong("four digits of base 16 belong here")
+                }
+                self.at += 1
+            }
+        }
+        self.out.push(self.text.slice(from, self.at))
+    }
+}
+
+/// Accepts `-0.5e+3`, but not `01`, `.5` or `1.`.
+fc is_number(s: str): bool {
+    fix whole = s.replace("E", "e").split("e").first() else ""
+    fix digits = if whole.starts_with("-") { whole.slice(1, whole.len()) } else { whole }
+    if digits.starts_with("0") && digits.len() > 1 && !digits.starts_with("0.") { return false }
+    if digits.is_empty() || digits.starts_with(".") || digits.ends_with(".") { return false }
+    s.to_f64() else return false
+    true
+}
+
+fc format(text: str, compact: bool): str! {
+    var f = Formatter(text: text, b: text.to_bytes(), compact: compact)
+    try f.value(0)
+    if f.take(' ') || f.at < f.b.len() { fail f.wrong("there is something after the end") }
+    f.out.join("")
+}
+
+fc main() {
+    fix args = env.args()
+    if !args.is_empty() && args != ["-c"] {
+        eprint("usage: jsonfmt [-c] < file.json")
+        proc.exit(2)
+    }
+    var lines: [str] = []
+    loop { lines.push(io.read_line() else break) }
+    fix out = format(lines.join("\n"), !args.is_empty()) else {
+        eprint("jsonfmt: {err.message()}")
+        proc.exit(1)
+    }
+    print(out)
+}
+
+test "written again" {
+    fix text = "\{\"a\" : [1, -2.50e+3, \{}, [ ]], \"\\u00e9\\\"é\": null }"
+    assert_eq(try format(text, true), text.replace(" ", ""))
+    assert_eq(try format("[1,\{\"a\":true}]", false), "[\n  1,\n  \{\n    \"a\": true\n  }\n]")
+}
+
+test "where it is wrong" {
+    fix e = test.expect_fail(format("[1,\n  é]", true))
+    assert_eq(e.message(), "line 2, column 3: a value is missing here")
+    fix wrong = "|[|[1|[1,]|[1 2]|[,1]|[1}|\{1:2}|\{'a'}|\{'a':1,}|'|'\n'|'\\x'|'\\u12'|tru|1 1"
+    fix numbers = "01|-01|.5|1.|1.e3|+1|-|--1|1e|inf|²"
+    loop text in "{wrong}|{numbers}|{"[".repeat(100_000)}".replace("'", "\"").split("|") {
+        fix _ = test.expect_fail(format(text, true))
+    }
+}

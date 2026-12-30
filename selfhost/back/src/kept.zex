@@ -1,0 +1,443 @@
+// A value that holds a borrow must not be stored in memory that outlives what it borrows
+// from. Port of the second half of `borrow/hold.rs`; the questions about types are in
+// `asks.zex`.
+//
+// Where views may be stored is decided from types alone (`views.rs`). This module
+// covers what types cannot express: a borrowing closure, a live `Seq` or `Lend`.
+//
+// Longer-lived memory is always reached through a pointer. A value can get there in three ways that
+// the rest of the check does not see:
+//
+//  - A call whose body is not checked for what it stores (a `lib/` function writing through raw
+//    pointers, a function value, an interface method, a runtime operation) may store what it is
+//    given, and any call what a closure moved into it holds, wherever a `&mut` argument
+//    leads, or a `&` leading to a `Cell`, at any depth.
+//  - A write through a raw pointer that the compiler derived from a local, such as the elements of
+//    a list literal: the local then holds what is written.
+//  - A write behind a `shared`, a `weak` or raw memory, and whatever a call may store there. Such
+//    memory may have other owners and live forever, so any borrow in it is an error.
+//
+// From then on, what the memory holds is tracked like any other loan: if the owner of the borrowed
+// value goes away first, the error is reported there.
+
+import app.asks.{How, facts, has_cell, holds, is_raw, parts, vals}
+import app.ir.{Callee, LocalId, Operand, Place, Proj, Ty, TyId}
+import app.limits.{pay}
+import app.loans.{Acc, At, Ids, Kind, NO_LOAN, PARAM, State, Step, Types, Walk, Way, has_deref}
+import app.track.{Flow, From, local_name}
+
+/// Whether the callee may store its arguments wherever an argument leads, because its body is not
+/// checked for what it stores.
+pub fc open_call(s: Flow, c: Callee): bool {
+    match c {
+        Func(g) | Known(g) -> s.cx.m.funcs[g.n].is_lib()
+        C(_) | CValue -> false
+        Intrinsic(..) | Value | Virtual(..) -> true
+    }
+}
+
+/// Whether a value of type `e` may hold loan `x`. What is behind a `shared` or `weak` in it is
+/// unknown here, so the answer for that is yes.
+fc holds_loan(s: Flow, e: TyId, x: int): bool { holds(s.cx, e) && s.can(e, x) }
+
+/// Those of the types that can hold a borrow, except `but`.
+fc holding(s: Flow, all: shared Types, but: TyId?): Types {
+    pay(1 + all.list.len() / 8)
+    var out = Types.new()
+    loop e in all.list { if (but == none || but != e) && holds(s.cx, e) { out.add(e) } }
+    out
+}
+
+/// Where a call may store its arguments: behind pointer `l` or, if there is none, in memory with
+/// several owners. Argument `but` is excluded. Also lists the types that may be written there.
+type Goal {
+    but: int
+    l: LocalId?
+    w: Types
+}
+
+/// What a call may keep. An open callee (`open_call`) may store whatever any argument holds; any
+/// callee may store what a function or interface value moved into it holds. It goes into the memory
+/// reached, at any depth, by each `&mut` argument and each `&` to a `Cell` or raw memory, if the
+/// types there fit something the argument holds. An error if that memory is reached through a
+/// parameter or has other owners (`keep_behind`).
+pub fc kept_by_open_call(s: Flow, step: Step, at: At, mut st: State, brought: [Ids], look: bool) {
+    if !step.call { return }
+    if look { given_to_code(s, step, at, brought) }
+    fix m = s.cx.m
+    fix in_lib = s.form.f.is_lib()
+    var to: [Goal] = []
+    loop (i, op) in step.ops.enumerate() {
+        fix l = op.place.as_local()
+        fix (a, mt) = match m.ty(op.ty) {
+            Ptr(a, mt) if l != none -> (a, mt)
+            _ -> {
+                // An argument that leads to memory with other owners: a `shared` or `weak` handle,
+                // or raw memory.
+                fix w = holding(s, vals(s.cx, op.ty, How.Shared), none)
+                if !w.list.is_empty() { to.push(Goal(but: i, l: none, w: own w)) }
+                continue
+            }
+        }
+        // Only values that can hold a borrow matter.
+        fix w = holding(s, vals(s.cx, op.ty, How.Write), op.ty)
+        if !w.list.is_empty() { to.push(Goal(but: i, l: l, w: own w)) }
+        // The callee may write a `shared` or a `weak` made from its arguments there, as
+        // for the result below. A body in `lib/` is not asked this itself; its callers
+        // are.
+        if !in_lib && (mt || has_cell(s.cx, a)) {
+            fix w = behind_shared(s, a)
+            if !w.list.is_empty() { to.push(Goal(but: i, l: none, w: own w)) }
+        }
+    }
+    // The result: a `shared` that the callee creates from its arguments is memory with several
+    // owners. As with the pointers above, a body in `lib/` leaves this to its callers, because
+    // whatever it creates and stores only leaves it through its result and through its
+    // arguments.
+    fix dest = step.dest
+    if dest != none && !in_lib {
+        fix w = behind_shared(s, dest.ty)
+        if !w.list.is_empty() { to.push(Goal(but: -1, l: none, w: own w)) }
+    }
+    loop goal in to {
+        // We do not know what is inside an interface value that can be written there, so it may be
+        // a closure. It cannot be a view: a view never becomes an owned interface value (E0726).
+        fix dyn_w = goal.w.list.each().any(fc(e) { is_dyn(s, e) })
+        var h = Ids()
+        var h_dyn = Ids()
+        loop (j, op) in step.ops.enumerate() {
+            // What the pointer itself brings is in that memory already.
+            if j == goal.but { continue }
+            // A callee whose body is checked only keeps what function values moved into it hold.
+            fix any = facts(s.cx, op.ty).any
+            if !step.open && !(op.acc == Acc.Move && any) { continue }
+            // The rest of a statement, given to a generator. Its code has no name for it and can
+            // only continue with it (`yield`); see `given_back`.
+            if s.goes_on(op.place) { continue }
+            fix have = vals(s.cx, op.ty, How.See)
+            pay(1 + have.list.len() / 8 + brought[j].v.len() / 4)
+            // The types that may go there, and whether one is no function or interface value.
+            var both: [(TyId, bool)] = []
+            loop e in have.list {
+                if goal.w.has(e) || dyn_w && any && holds(s.cx, e) {
+                    both.push((e, !is_code(s, e)))
+                }
+            }
+            if both.is_empty() { continue }
+            // A function or interface value holds only what went into one (`fn_part`, see `given`),
+            // not what the value it was taken from borrows: an `own fc` field moved out of a view
+            // brings none of the view's loans. Only that part can be kept.
+            fix fp = s.fn_part(brought[j])
+            loop x in brought[j].v {
+                fix in_fn = fp.has(x)
+                if !step.open && !in_fn { continue }
+                if both.each().any(fc(e) { (in_fn || e.1) && holds_loan(s, e.0, x) }) {
+                    h.add(x)
+                    // A closure there may be kept anywhere it can reach.
+                    if dyn_w && any { h_dyn.add(x) }
+                }
+            }
+        }
+        if h.is_empty() { continue }
+        fix l = goal.l
+        if l == none {
+            if look { goes_to_others(s, at, goal.w, h) }
+            continue
+        }
+        fix (params, others) = keep_behind(s, l, goal.w, h, mut st)
+        if look {
+            goes_into_params(s, at, goal.w, h, params)
+            if others {
+                goes_to_others(s, at, goal.w, h)
+            } else if !h_dyn.is_empty() {
+                goes_to_others(s, at, goal.w, h_dyn)
+            }
+        }
+    }
+}
+
+fc is_dyn(s: Flow, t: TyId): bool {
+    match s.cx.m.ty(t) {
+        Dyn(_) -> true
+        _ -> false
+    }
+}
+
+/// Whether it is a function or interface value.
+fc is_code(s: Flow, t: TyId): bool {
+    match s.cx.m.ty(t) {
+        Fn(..) | Dyn(_) -> true
+        _ -> false
+    }
+}
+
+/// The types that can hold a borrow behind a `shared` or a `weak` owned by a `t`, since a callee
+/// may have created that one. A pointer or raw memory in it leads to memory that already existed.
+fc behind_shared(s: Flow, t: TyId): Types {
+    var out = Types.new()
+    var walk = Walk.from(t)
+    loop {
+        fix x = walk.next() else { return out }
+        match s.cx.m.ty(x) {
+            Shared(a) | Weak(a) -> {
+                fix v = vals(s.cx, a, How.See)
+                pay(1 + v.list.len() / 8)
+                loop e in v.list { if holds(s.cx, e) { out.add(e) } }
+            }
+            _ -> {}
+        }
+        walk.add_all(parts(s.cx, x))
+    }
+}
+
+/// For a call that has a function, a sequence or an interface value among its arguments,
+/// possibly behind a `shared` or a `weak`, or as the callee. That code may keep a
+/// function or interface value it is given to own, and its body does not answer for what
+/// the value borrows (`lent`). We cannot see where it keeps it, so assume memory with
+/// other owners.
+fc given_to_code(s: Flow, step: Step, at: At, brought: [Ids]) {
+    var opaque: [int] = []
+    loop (i, op) in step.ops.enumerate() {
+        fix v = vals(s.cx, op.ty, How.See)
+        pay(1 + v.list.len() / 8)
+        fix code = v.list.each().any(fc(e) {
+            match s.cx.m.ty(e) {
+                Fn(..) | Seq(..) | Dyn(_) -> true
+                _ -> false
+            }
+        })
+        if code { opaque.push(i) }
+    }
+    if opaque.is_empty() { return }
+    loop (j, op) in step.ops.enumerate() {
+        if op.acc != Acc.Move || !opaque.each().any(fc(i) { i != j }) || !facts(s.cx, op.ty).any {
+            continue
+        }
+        if s.goes_on(op.place) { continue }
+        fix h = s.fn_part(brought[j])
+        if h.is_empty() { continue }
+        var w = Types.new()
+        loop e in vals(s.cx, op.ty, How.See).list { if is_code(s, e) { w.add(e) } }
+        goes_to_others(s, at, w, h)
+    }
+}
+
+/// Whether memory of type `t`, viewed as `how`, can hold a value of a type in `w`.
+fc meets(s: Flow, t: TyId, how: How, w: Types): bool {
+    fix v = vals(s.cx, t, how)
+    pay(1 + v.list.len() / 8)
+    v.list.each().any(fc(e) { w.has(e) })
+}
+
+/// Adds `h` to every local whose memory pointer `l` reaches, at any depth: through mutable loans,
+/// and through read loans of memory with a `Cell` or raw memory in it, wherever a type in `w` can
+/// be written. Returns the parameters that lead there and whether memory with other owners was
+/// reached: a global, or something behind a `shared` or `weak` (other handles to it have no loan to
+/// follow). Such memory lives as long as its last owner, and no loan here tells how long that is.
+fc keep_behind(s: Flow, l: LocalId, w: Types, h: Ids, mut st: State): ([int], bool) {
+    var seen: Set<LocalId> = Set()
+    seen.add(l)
+    var work = [l]
+    var params: [int] = []
+    var others = false
+    loop {
+        fix x = work.pop() else { break }
+        fix all = s.held(x, st)
+        loop y in all.v {
+            if y >= PARAM {
+                // What a parameter points to is not this function's; a value it is given to own
+                // is.
+                if !params.contains(y) && meets(s, s.form.f.locals[y - PARAM].ty, How.Behind, w) {
+                    params.push(y)
+                }
+                continue
+            }
+            fix loan = s.d.loans[y]
+            // Through a read loan, only a `Cell` or raw memory can change.
+            fix write = match loan.kind {
+                Mut -> true
+                Read -> meets(s, loan.ty, How.Shut, w)
+                Bytes -> false
+            }
+            if !write { continue }
+            fix r = loan.place.root_local()
+            if r == none {
+                others = true
+                continue
+            }
+            if meets(s, s.form.f.locals[r.n].ty, How.Shared, w) { others = true }
+            if !seen.contains(r) {
+                seen.add(r)
+                if meets(s, loan.ty, How.See, w) { s.keep_in(r, h, mut st) }
+                work.push(r)
+            }
+        }
+    }
+    (own params, others)
+}
+
+/// Whether this function is responsible for `x` going into memory it does not own. A parameter
+/// whose type has no pointer brings no such borrow: a closure in it is checked where it is created.
+/// A parameter whose raw memory holds borrows does.
+fc lent(s: Flow, x: int): bool {
+    if x < PARAM { return true }
+    fix of = s.form.f.locals[x - PARAM].ty
+    fix f = facts(s.cx, of)
+    f.refs || !f.any && holds(s.cx, of)
+}
+
+/// Stores `h` behind the parameters `to`: an error unless it is the parameter's own.
+fc goes_into_params(s: Flow, at: At, w: Types, h: Ids, to: [int]) {
+    loop q in to {
+        loop x in h.v {
+            if s.is_own(x, q) || !lent(s, x) { continue }
+            if w.list.each().any(fc(e) { holds_loan(s, e, x) }) {
+                fix name = local_name(s.form, LocalId(n: q - PARAM))
+                s.error(at, "a value that borrows {s.what(x)} goes into what {name} points to", x)
+                return
+            }
+        }
+    }
+}
+
+/// A write through a place. If the path goes behind a `shared`, a `weak` or raw memory, what is
+/// written there may have other owners and outlive every loan here. The same goes for a path
+/// through a pointer that leads there (`keep_behind`), such as one from `edit` on a `Cell` behind a
+/// `shared`. An error for any borrow this function is responsible for.
+pub fc written_for_others(s: Flow, p: Place, t: TyId, h: Ids, at: At, st: State) {
+    fix m = s.cx.m
+    if !holds(s.cx, t) { return }
+    var behind = false
+    var k = 0
+    loop x in p.proj.each() {
+        if x == Proj.Deref {
+            pay(1)
+            // Unknown type: assume the worst.
+            fix b = m.place_ty(s.form.f, Place(root: p.root, proj: p.proj.first(k)))
+                else TyId(n: -1)
+            if b.n < 0 || is_shared(s, b) { behind = true }
+        }
+        k += 1
+    }
+    fix w = Types.of(t)
+    // A body in `lib/` writes to its raw memory through such pointers. Its callers check where that
+    // leads, as for `kept_by_raw`.
+    if !behind && !s.form.f.is_lib() && has_deref(p.proj) {
+        fix l = p.root_local()
+        if l != none {
+            var next = st.copy()
+            fix (_params, others) = keep_behind(s, l, w, h, mut next)
+            behind = others
+        }
+    }
+    if behind { goes_to_others(s, at, w, h) }
+}
+
+fc is_shared(s: Flow, t: TyId): bool {
+    match s.cx.m.ty(t) {
+        Shared(_) | Weak(_) | Raw(_) -> true
+        _ -> false
+    }
+}
+
+/// Memory with several owners when it is first filled: a `shared` created from a value
+/// (`Rvalue.SharedNew`). A `weak` can only come from a `shared`, and later writes go through
+/// `written_for_others`.
+pub fc made_for_others(s: Flow, t: TyId, h: Ids, at: At) {
+    fix of = match s.cx.m.ty(t) {
+        Shared(a) -> a
+        _ -> t
+    }
+    // Checked even with `lenient`: here the borrow comes from what the value is made of, not from
+    // the assumption that such memory may hold one.
+    if holds(s.cx, of) { say_others(s, at, Types.of(of), h) }
+}
+
+/// Stores `h` in memory with other owners. An error for any borrow, except that `lenient` turns
+/// this check off.
+fc goes_to_others(s: Flow, at: At, w: Types, h: Ids) {
+    if !s.cx.lenient { say_others(s, at, w, h) }
+}
+
+fc say_others(s: Flow, at: At, w: Types, h: Ids) {
+    loop x in h.v {
+        if !lent(s, x) { continue }
+        if w.list.each().any(fc(e) { holds_loan(s, e, x) }) {
+            fix where_to = "(behind `shared`, `weak`, raw memory, an interface value or a global)"
+            s.error(
+                at,
+                "a value that borrows {s.what(x)} goes into memory that others may own too {where_to}",
+                x,
+            )
+            return
+        }
+    }
+}
+
+/// For each local that is a raw pointer and not a parameter: the place it is copied from, if it is
+/// assigned exactly once, whole, that way. A write through it writes to a part of the local, which
+/// `Form.d` counts as another value.
+fc raw_from(mut s: Flow): shared {LocalId: From} {
+    fix have = s.d.raw_from
+    if have != none { return have }
+    fix form = s.form
+    fix f = form.f
+    pay(f.weight())
+    var out: {LocalId: From} = {}
+    loop b in f.blocks {
+        loop x in b.stmts {
+            fix (p, r) = match x {
+                Assign(p, r) -> (p, r)
+                _ -> continue
+            }
+            fix l = p.as_local() else { continue }
+            if l.n <= f.params || !is_raw(s.cx.m, f.locals[l.n].ty) { continue }
+            fix q = match r {
+                Use(Copy(q)) | Use(Move(q)) | Cast(Copy(q), _) | Cast(Move(q), _) -> q
+                _ -> none
+            }
+            fix again = out.contains(l)
+            out[l] = From(p: if again { none } else { q })
+        }
+        match b.term {
+            Call(c) -> {
+                fix l = c.dest.as_local() else { continue }
+                if l.n > f.params && is_raw(s.cx.m, f.locals[l.n].ty) { out[l] = From(p: none) }
+            }
+            _ -> {}
+        }
+    }
+    fix r: shared {LocalId: From} = shared own out
+    s.d.raw_from = r
+    r
+}
+
+/// A write through a raw pointer: the local that the compiler derived the pointer from holds what
+/// is written. In user code, a pointer of unknown origin is an error if what is written holds a
+/// borrow.
+pub fc kept_by_raw(mut s: Flow, p: Place, h: Ids, mut st: State, at: At, look: bool) {
+    if h.is_empty() || s.form.f.is_lib() { return }
+    var l = p.root_local() else { return }
+    fix from = raw_from(mut s)
+    loop _i in 0..from.len() + 1 {
+        pay(1)
+        fix w = from.get(l) else { break }
+        fix q = w.p else { break }
+        fix r = q.root_local() else { break }
+        if q.proj.is_empty() && from.contains(r) {
+            l = r
+            continue
+        }
+        if has_deref(q.proj) { break }
+        // Part of an owner, such as a list header.
+        s.keep_in(r, h, mut st)
+        return
+    }
+    if look {
+        s.error(
+            at,
+            "a value that borrows {s.what(h.v[0])} is written where a raw pointer leads",
+            h.v[0],
+        )
+    }
+}

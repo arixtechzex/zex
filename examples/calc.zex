@@ -1,0 +1,150 @@
+// A calculator: `zex run calc.zex -- "2 * (3 + 4) ^ 2"`.
+// Without arguments it reads stdin line by line; `ans` is the last answer:
+//
+//   $ printf '2.5 * 4\nsqrt(ans + 6)\n' | zex run calc.zex
+//
+// It knows + - * / % ^ ( ) pi e sqrt ln. The exit code is 1 if any line had an error.
+import std.env
+import std.io
+import std.math
+import std.proc
+import std.test
+
+/// The longest line in bytes. The parser recurses for each bracket and sign, so it needs a limit.
+const LONGEST = 1000
+
+type Expr {
+    | Num(value: f64)
+    | Ans
+    | Neg(of: Expr)
+    | Call(name: str, of: Expr)
+    | Both(op: char, left: Expr, right: Expr)
+
+    fc value(self, ans: f64): f64! {
+        match self {
+            Num(v) -> v
+            Ans -> ans
+            Neg(x) -> -(try x.value(ans))
+            Call(name, x) -> {
+                fix v = try x.value(ans)
+                match name {
+                    "sqrt" -> v.sqrt()
+                    "ln" -> math.ln(v)
+                    _ -> fail error("there is no function {name}")
+                }
+            }
+            Both(op, l, r) -> {
+                fix (a, b) = (try l.value(ans), try r.value(ans))
+                match op {
+                    '+' -> a + b
+                    '-' -> a - b
+                    '*' -> a * b
+                    '^' -> math.pow(a, b)
+                    _ if b == 0.0 -> fail error("division by zero")
+                    '/' -> a / b
+                    _ -> a % b
+                }
+            }
+        }
+    }
+}
+
+type Parser {
+    /// The part that is not parsed yet.
+    rest: str
+
+    /// Takes characters from the front as long as `f` is true for them.
+    fc run_of(mut self, f: fc(char): bool): str {
+        fix taken = self.rest.chars().take_while(f).map(fc(c) { c.to_str() }).join("")
+        self.rest = self.rest.slice(taken.len(), self.rest.len())
+        taken
+    }
+
+    /// Takes the next character after any blanks, if it is one of `any`.
+    fc sign(mut self, any: str): char? {
+        self.rest = self.rest.trim()
+        fix c = try self.rest.chars().first()
+        if c.to_str() !in any { return none }
+        self.rest = self.rest.slice(1, self.rest.len())
+        c
+    }
+
+    fc sum(mut self): Expr! {
+        var left = try self.product()
+        loop {
+            fix op = self.sign("+-") else { return left }
+            left = Expr.Both(op: op, left: own left, right: try self.product())
+        }
+    }
+
+    fc product(mut self): Expr! {
+        var left = try self.power()
+        loop {
+            fix op = self.sign("*/%") else { return left }
+            left = Expr.Both(op: op, left: own left, right: try self.power())
+        }
+    }
+
+    /// `^` groups to the right and binds tighter than a leading `-`: `-2 ^ 2` is -4.
+    fc power(mut self): Expr! {
+        if self.sign("-") != none { return Expr.Neg(of: try self.power()) }
+        fix base = try self.atom()
+        if self.sign("^") == none { return base }
+        Expr.Both(op: '^', left: own base, right: try self.power())
+    }
+
+    fc atom(mut self): Expr! {
+        if self.sign("(") != none { return self.closed() }
+        fix digits = self.run_of(fc(c) { c.is_digit() || c == '.' })
+        if digits != "" { return Expr.Num(value: try digits.to_f64()) }
+        match self.run_of(fc(c) { c.is_alpha() }) {
+            "" -> fail error("a number is missing")
+            "pi" -> Expr.Num(value: math.pi)
+            "e" -> Expr.Num(value: math.e)
+            "ans" -> Expr.Ans
+            name if self.sign("(") != none -> Expr.Call(name: name, of: try self.closed())
+            name -> fail error("nothing has the name {name}")
+        }
+    }
+
+    fc closed(mut self): Expr! {
+        fix inside = try self.sum()
+        if self.sign(")") != none { inside } else { fail error("a ) is missing") }
+    }
+}
+
+fc work_out(line: str, ans: f64): f64! {
+    if line.len() > LONGEST { fail error("the line is too long") }
+    var p = Parser(rest: line)
+    fix e = try p.sum()
+    if p.rest.trim() == "" { e.value(ans) } else { fail error("something is left over at the end") }
+}
+
+fc main() {
+    fix args = env.args()
+    var (ans, at, bad) = (0.0, 0, false)
+    loop args.is_empty() || at == 0 {
+        fix line = if args.is_empty() { io.read_line() else break } else { args.join(" ") }
+        at += 1
+        if line.trim().is_empty() { continue }
+        ans = work_out(line, ans) else {
+            eprint("calc: line {at}: {err.message()}")
+            bad = true
+            continue
+        }
+        print(ans)
+    }
+    if bad { proc.exit(1) }
+}
+
+test "what binds first" {
+    assert_eq(try work_out("1 + (1 + 2) * 3", 0.0), 10.0)
+    assert_eq(try work_out("-2 ^ 3 ^ 2", 0.0), -512.0)
+    assert_eq(try work_out("10 - 4 - sqrt(ans)", 9.0), 3.0)
+}
+
+test "what is wrong is an error" {
+    loop line in "|1 +|(1|1 2|1..2|1 / 0|x|tan(1)|2 $ 3|{"-".repeat(1000)}1".split("|") {
+        fix _ = test.expect_fail(work_out(line, 0.0))
+    }
+}

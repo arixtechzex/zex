@@ -1,0 +1,136 @@
+// `SyncMap`: a map for many tasks at the same time.
+import std.mem
+import std.sync.{Atomic, SyncMap}
+import std.time
+
+type Tok: Drop, Clone {
+    n: int
+    alive: shared Atomic<int>
+    fc drop(mut self) { self.alive.sub(1) }
+    fc clone(self): Tok { tok(self.n, self.alive) }
+}
+fc tok(n: int, alive: shared Atomic<int>): Tok { alive.add(1); Tok(n: n, alive: alive) }
+
+fc alone() {
+    fix m = SyncMap<str, int>()
+    print("{m.len()} {m.is_empty()} {m.get("a") == none}")
+    m.set("a", 1)
+    m.set("b", 2)
+    m.set("a", 3)
+    print("{m.get("a") else 0} {m.get("b") else 0} {m.len()} {m.contains("b")} {m.contains("c")}")
+    print("{m.remove("a") else 0} {m.remove("a") == none} {m.len()}")
+    m.update("n", 10, fc(mut v) { v += 1 })
+    m.update("n", 10, fc(mut v) { v += 1 })
+    print("{m.get("n") else 0} {m.get_or_set("n", fc() { 5 })} {m.get_or_set("new", fc() { 5 })} {m.get("new") else 0}")
+    loop i in 0..1000 { m.set("k{i}", i) }
+    m.retain(fc(k, v) { k.starts_with("k") && v % 10 == 0 })
+    fix all = m.to_map()
+    var sum = 0
+    loop (k, v) in all { if k == "k{v}" { sum += v } }
+    print("{m.len()} {all.len()} {sum}")
+    m.clear()
+    print(m.len())
+}
+
+// Nothing is lost: each key counts everything that was added to it.
+fc together() ! {
+    fix m = shared SyncMap<int, int>()
+    fix made = shared Atomic(0)
+    var ts: [Task<int>] = []
+    loop t in 0..16 {
+        ts.push(spawn {
+            var bad = 0
+            loop i in 0..500 {
+                m.update(i % 50, 0, fc(mut v) { v += 1 })
+                fix one = m.get_or_set(1000 + i % 20, fc() { made.add(1); time.sleep(1us); i % 20 })
+                if one != i % 20 { bad += 1 }
+                m.set(10000 + t * 1000 + i, i)
+                if (m.remove(10000 + t * 1000 + i) else -1) != i { bad += 1 }
+            }
+            bad
+        })
+    }
+    var bad = 0
+    loop t in own ts { bad += try t.wait() }
+    loop i in 0..50 { if (m.get(i) else 0) != 160 { bad += 1 } }
+    print("together: bad {bad}, made {made.load()}, {m.len()}")
+}
+
+// One task ends while it waits for the lock, another panics while it holds it.
+fc left() ! {
+    fix m = shared SyncMap<str, int>()
+    fix held = shared Atomic(false)
+    fix go = shared Atomic(false)
+    fix slow = spawn {
+        m.update("x", 1, fc(mut v) {
+            v = 2
+            held.store(true)
+            loop !go.load() { time.sleep(1ms) }
+            v = 3
+        })
+    }
+    loop !held.load() { time.sleep(1ms) }
+    fix waits = spawn { m.get("x") else 0 }
+    print(time.timeout(1ms, fc(): int! { m.get("x") else 0 }) else { print(err.message()); -1 })
+    waits.cancel()
+    waits.wait() else { print(err.message()); 0 }
+    go.store(true)
+    try slow.wait()
+    print(m.get("x") else 0)
+    fix bad = spawn { m.update("x", 1, fc(mut v) { v = 4; panic("in the middle") }) }
+    bad.wait() else { print(err.message()) }
+    fix none_made = spawn { m.get_or_set("y", fc(): int { panic("no value") }) }
+    none_made.wait() else { print(err.message()); 0 }
+    print("{m.get("x") else 0} {m.get("y") == none}")
+}
+
+// Each value is dropped once, and what was made in an arena outlives it.
+fc owned() {
+    fix alive = shared Atomic(0)
+    {
+        fix m = SyncMap<str, Tok>()
+        fix lists = SyncMap<str, [str]>()
+        var a = mem.Arena(mem.heap())
+        with allocator(a) {
+            loop i in 0..300 { m.set("key {i % 100}", tok(i, alive)) }
+            m.update("in the arena", tok(0, alive), fc(mut t) { t.n = 7 })
+            print(m.get_or_set("made", fc() { tok(8, alive) }).n)
+            lists.update("xs", [], fc(mut l) { loop i in 0..50 { l.push("{i}") } })
+        }
+        fix t = m.get("in the arena") else tok(0, alive)
+        print((lists.get("xs") else []).len())
+        print("{m.len()} {t.n} {(m.get("key 42") else tok(0, alive)).n} {alive.load()}")
+        m.retain(fc(_k, v) { v.n >= 250 })
+        print("{m.len()} {alive.load()}")
+    }
+    print("alive {alive.load()}")
+}
+
+// Dropping a removed value asks the same map, or the same `Watch`.
+type Asks: Clone, Drop {
+    m: shared SyncMap<int, int>
+    other: (shared SyncMap<int, Asks>)?
+    fc clone(self): Asks { Asks(m: self.m, other: self.other) }
+    fc drop(mut self) {
+        fix other = self.other else return
+        self.m.update(0, 0, fc(mut n) { n += 1 })
+        fix _n = other.len()
+    }
+}
+fc asked() {
+    fix m = shared SyncMap<int, Asks>()
+    fix n = shared SyncMap<int, int>()
+    loop i in 0..200 { m.set(i % 100, Asks(m: n, other: m)) }
+    fix _one = m.remove(1)
+    m.retain(fc(k, _v) { k % 2 == 0 })
+    m.clear()
+    print("asked: {m.len()} {n.get(0) else 0}")
+}
+
+fc main() ! {
+    asked()
+    alone()
+    try together()
+    try left()
+    owned()
+}

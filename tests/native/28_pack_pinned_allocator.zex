@@ -1,0 +1,61 @@
+// A task waits to read from a connection inside `with allocator(...)` while another task frees
+// the last block from that allocator (§21.2). The allocator and the runtime's record of it are
+// on the waiting task's stack, which has to stay where it is meanwhile.
+import std.mem
+import std.net
+import std.sync.{Atomic}
+import std.time
+
+/// Counts blocks given and returned; both counters belong to the task that has it.
+type Counted: unsafe mem.Allocator {
+    given: Atomic<int>
+    back: Atomic<int>
+
+    fc alloc(self, size: usize, align: usize): *u8 {
+        self.given.add(1)
+        mem.heap().alloc(size, align)
+    }
+    unsafe fc resize(self, _p: *u8, _old: usize, _new: usize, _align: usize): bool { false }
+    unsafe fc free(self, p: *u8, size: usize, align: usize) {
+        self.back.add(1)
+        mem.heap().free(p, size, align)
+    }
+}
+
+/// Holds the last handle in `hold` (as a parameter it would live to the end) and drops it
+/// while the other task waits to read.
+fc last(own hold: [shared Atomic<int>], own conn: net.Conn): int! {
+    var (far, had) = (own conn, own hold)
+    var n = 0
+    time.sleep(2ms)
+    {
+        fix mine = had.remove(0)
+        n = mine.add(1) + 1
+    }
+    time.sleep(1ms)
+    try far.write_str("done")
+    n
+}
+
+fc parent(l: shared net.Listener) ! {
+    var (sum, all) = (0, 0)
+    loop _ in 0..12 {
+        fix a = try net.connect(l.addr(), timeout: 5s)
+        fix b = try l.accept()
+        var c = own a
+        fix m = Counted(given: Atomic(0), back: Atomic(0))
+        with allocator(m) {
+            fix t = spawn last([shared Atomic(4)], own b)
+            var got: [u8; 4] = [0; 4]
+            try c.read_exact(mut got[..])
+            sum += try t.wait()
+        }
+        if m.given.load() > 0 && m.given.load() == m.back.load() { all += 1 }
+    }
+    print("{sum}, all back {all}")
+}
+
+fc main() ! {
+    fix l = shared (try net.listen("127.0.0.1:0"))
+    try (spawn parent(l)).wait()
+}

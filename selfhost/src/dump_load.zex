@@ -1,0 +1,188 @@
+// The output of the `zex.toml` reader and the loader as text, for comparison with the Rust compiler
+// (`zex dump-manifest`, `zex dump-modules`, compiler/zex_cli/src/dump_load.rs).
+
+import std.text.{StrBuilder}
+
+import app.build.{BuildCfg}
+import app.diag
+import app.diag.{Diags}
+import app.dump
+import app.limits
+import app.loader
+import app.loader.{LoadMode, Loaded, Package}
+import app.manifest
+import app.manifest.{Dependency, GitRef, Manifest, Placed, Source, Ui}
+import app.program.{ModRef}
+import app.span
+import app.span.{FileId, SourceFile, SourceMap, Span}
+import app.sys
+import app.toml
+
+/// The full contents of a `zex.toml`. Only reads that file, without checking that what it names
+/// exists.
+pub fc of_manifest(path: str): str {
+    var o = StrBuilder()
+    dump.ascii(mut o, "== {path}\n")
+    fix b = sys.read(path) else {
+        o.add("unreadable\n")
+        return o.to_str()
+    }
+    fix source = b.to_str() else {
+        o.add("unreadable\n")
+        return o.to_str()
+    }
+    if source.len() > limits.MANIFEST_BYTES {
+        o.add("too large\n")
+        return o.to_str()
+    }
+    var sm = span.source_map()
+    fix file = sm.add(path, toml.stars(source))
+    var diags = diag.no_diags()
+    fix m = manifest.read(source, file, mut diags)
+    of(mut o, m)
+    said(mut o, diags, sm)
+    o.to_str()
+}
+
+fc place(mut o: StrBuilder, s: Span) { o.add(" {s.lo}..{s.hi}") }
+
+fc quoted(mut o: StrBuilder, s: str) {
+    o.add(" ")
+    dump.text(mut o, s)
+}
+
+/// A line with a name and a string.
+pub fc line(mut o: StrBuilder, what: str, s: str) {
+    o.add(what)
+    quoted(mut o, s)
+    o.add("\n")
+}
+
+fc placed(mut o: StrBuilder, what: str, x: Placed) {
+    o.add(what)
+    quoted(mut o, x.text)
+    place(mut o, x.span)
+    o.add("\n")
+}
+
+fc of(mut o: StrBuilder, m: Manifest) {
+    placed(mut o, "name", Placed(text: m.name, span: m.name_span))
+    placed(mut o, "version", Placed(text: m.version.to_str(), span: m.version_span))
+    o.add("tier {m.tier.name()} deny_unsafe {m.deny_unsafe} abort {m.abort}\n")
+    loop (f, on) in m.features { line(mut o, "feature {on}", f) }
+    loop f in m.feature_table {
+        o.add("table")
+        quoted(mut o, f.name)
+        o.add(":")
+        loop i in 0..f.more.len() { quoted(mut o, f.more[i]) }
+        o.add("\n")
+    }
+    loop d in m.dependencies { dependency(mut o, d) }
+    loop l in m.libs { line(mut o, "lib", l) }
+    loop f in m.c_sources { placed(mut o, "c_source", f) }
+    loop f in m.c_include { placed(mut o, "c_include", f) }
+    fix ui = m.ui
+    if ui != none { of_ui(mut o, ui) }
+    loop (k, v) in m.bundle { placed(mut o, "bundle {k}", v) }
+}
+
+fc of_ui(mut o: StrBuilder, ui: Ui) {
+    placed(mut o, "ui dir", ui.dir)
+    loop x in ui.open { placed(mut o, "ui open", x) }
+    loop x in ui.connect { placed(mut o, "ui connect", x) }
+    loop x in ui.img { placed(mut o, "ui img", x) }
+}
+
+fc dependency(mut o: StrBuilder, d: Dependency) {
+    o.add("dependency")
+    quoted(mut o, d.name)
+    place(mut o, d.name_span)
+    match d.source {
+        Git(url, at) -> {
+            o.add(" git")
+            quoted(mut o, url)
+            fix (what, name) = match at {
+                Tag(n) -> ("tag", n)
+                Rev(n) -> ("rev", n)
+            }
+            o.add(" {what}")
+            quoted(mut o, name)
+        }
+        Path(p) -> {
+            o.add(" path")
+            quoted(mut o, p)
+        }
+    }
+    o.add(" optional {d.optional} dev {d.dev}")
+    place(mut o, d.span)
+    loop f in d.features { quoted(mut o, f) }
+    o.add("\n")
+}
+
+pub fc said(mut o: StrBuilder, diags: Diags, sm: SourceMap) {
+    said_in(mut o, diags, fc(f) { sm.file(f) })
+}
+
+/// The same, with the files coming from `file`.
+pub fc said_in(mut o: StrBuilder, diags: Diags, file: fc(FileId): shared SourceFile) {
+    o.add("-- diagnostics\n")
+    // As reported, not sorted by location, because the order is part of the comparison.
+    loop d in diags.list { dump.ascii(mut o, d.render_at(file(d.span.file))) }
+    if diags.more > 0 { o.add("{diags.more} more\n") }
+}
+
+/// The modules of the program or package `target`, without its
+/// dependencies.
+pub fc of_modules(target: str, mode: LoadMode, cfg: BuildCfg): str {
+    var o = StrBuilder()
+    dump.ascii(mut o, "== {target}\n")
+    fix package = loader.open_package(target) else {
+        match err {
+            Msg(m) -> line(mut o, "not opened", m)
+            Said(sm, diags) -> said(mut o, diags, sm)
+        }
+        return o.to_str()
+    }
+    fix (l, diags) = loader.load_program(target, package, loader.from_disk(), mode, cfg) else {
+        line(mut o, "not loaded", err.msg)
+        return o.to_str()
+    }
+    loop i in 0..l.modules.len() { module(mut o, l, i) }
+    o.add("roots {numbers(l.roots)}\n")
+    o.add("tests {numbers(l.test_modules)}\n")
+    o.add("ids {l.next_id} code {l.sm.code()} c_char_unsigned {l.c_char_unsigned}\n")
+    said(mut o, diags, l.sm)
+    o.to_str()
+}
+
+fc numbers(xs: [int]): str { xs.map(fc(x) { "{x}" }).join(" ") }
+
+fc module(mut o: StrBuilder, l: Loaded, i: int) {
+    o.add("module {i}")
+    quoted(mut o, l.modules[i].name)
+    o.add(" lib {l.modules[i].is_lib} prelude {l.modules[i].is_prelude}")
+    o.add(" theirs {l.theirs[i]} tier {l.modules[i].tier.name()}\n  file {l.modules[i].ast.file.n}")
+    quoted(mut o, l.sm.file(l.modules[i].ast.file).name)
+    quoted(mut o, l.modules[i].path)
+    fix n = l.modules[i].ast.items.len()
+    o.add("\n  code {l.modules[i].ast.code} items {n}")
+    // The first and last node id within an item.
+    if n > 0 {
+        o.add(" from {l.modules[i].ast.items[0].id.n} to {l.modules[i].ast.items[n - 1].id.n}")
+    }
+    o.add("\n")
+    loop s in l.modules[i].only_tests {
+        o.add("  only_tests")
+        place(mut o, s)
+        o.add("\n")
+    }
+    loop (item, to) in l.imports[i] {
+        o.add("  import {item}")
+        match to {
+            none -> o.add(" none")
+            User(m) -> o.add(" module {m}")
+            Std(name) -> o.add(" std {name}")
+        }
+        o.add("\n")
+    }
+}

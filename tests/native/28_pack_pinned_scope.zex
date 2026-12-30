@@ -1,0 +1,66 @@
+// 28_pack_pinned_group with threads: a task waits to read from a connection in a
+// `thread.scope` while a thread of the scope reads and changes its variables.
+import std.net
+import std.sync.{Atomic}
+import std.thread
+import std.time
+
+fc sum(xs: Slice<int>): int { var t = 0; loop x in xs { t += x }; t }
+
+fc pair(l: net.Listener): (net.Conn, net.Conn)! {
+    fix a = try net.connect(l.addr(), timeout: 5s)
+    fix b = try l.accept()
+    (own a, own b)
+}
+
+fc work(mut xs: SliceMut<int>, table: Slice<int>, want: int): int {
+    var bad = 0
+    loop k in 0..30 {
+        if k % 10 == 0 { thread.sleep(200us) }
+        loop i in 0..xs.len() { xs.set(i, xs.get(i) + 1) }
+        if sum(table) != want { bad += 1 }
+    }
+    bad
+}
+
+/// Wakes the reader at the other end each time the scope's thread is done with it.
+fc wakes(own conn: net.Conn, done: shared Atomic<int>, times: int) ! {
+    var far = own conn
+    loop i in 1..=times {
+        loop { if done.load() >= i { break }; time.sleep(50us) }
+        try far.write_str("done")
+    }
+}
+
+fc parent(own mine: net.Conn, own far: net.Conn) ! {
+    var c = own mine
+    fix done = shared Atomic(0)
+    fix waker = spawn wakes(own far, done, 12)
+    var table: [int; 40] = [3; 40]
+    table[7] = 4
+    var xs: [int; 24] = [0; 24]
+    var (bad, got) = (0, 0)
+    loop _ in 0..12 {
+        thread.scope(fc() {
+            fix t = thread.spawn(fc() {
+                fix b = work(mut xs[..], table[..], 121)
+                done.add(1)
+                b
+            })
+            var b: [u8; 4] = [0; 4]
+            c.read_exact(mut b[..]) else { print(err.message()) }
+            got += b[3].to_int()
+            bad += t.join() else 1000
+        })
+    }
+    try waker.wait()
+    print("scope: {sum(xs[..])} {got}, bad {bad}")
+}
+
+fc main() ! {
+    // The runtime starts with the first task; 28_pack_early has a connection from before.
+    try (spawn { }).wait()
+    fix l = try net.listen("127.0.0.1:0")
+    fix (a, b) = try pair(l)
+    try (spawn parent(own a, own b)).wait()
+}

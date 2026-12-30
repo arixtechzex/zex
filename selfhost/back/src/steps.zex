@@ -1,0 +1,439 @@
+// Liveness, and the effect of each statement and terminator: the places it takes values from or
+// looks at, the loans it creates and the place it fills. Port of "last uses" and "steps" of `Flow`
+// in `borrow.rs`. Loans are numbered in the order they are created here.
+
+import app.asks.{carries, facts, is_raw, mut_paths, type_of, ways}
+import app.flow.{edges, order_of, rvalue_operands, rvalue_places, term_operands}
+import app.ir.{
+    Callee,
+    FuncKind,
+    LocalId,
+    LocalKind,
+    Operand,
+    Place,
+    Projs,
+    Rvalue,
+    Stmt,
+    Terminator,
+}
+import app.kept.{open_call}
+import app.limits.{pay}
+import app.loans.{
+    Acc,
+    At,
+    Bits,
+    Dest,
+    Dropped,
+    Kind,
+    NO_LOAN,
+    Op,
+    Spot,
+    Step,
+    Way,
+    all_in,
+    has_deref,
+    place_of,
+    taken_twice,
+}
+import app.track.{Flow}
+
+// ------------------------------------------------------------ last uses
+
+fc uses(s: Flow, p: Place, mut live: Bits) {
+    fix l = p.root_local() else { return }
+    fix n = s.d.num[l.n]
+    if n >= 0 { live.add(n) }
+}
+
+fc uses_of(s: Flow, o: Operand, mut live: Bits) {
+    fix p = place_of(o)
+    if p != none { uses(s, p, mut live) }
+}
+
+/// The effect of a statement on liveness, going backwards.
+fc back_stmt(s: Flow, x: Stmt, mut live: Bits) {
+    match x {
+        Assign(p, r) -> {
+            if idle(s, p, r, live) { return }
+            back_def(s, p, mut live)
+            loop q in rvalue_places(r) { uses(s, q, mut live) }
+            loop o in rvalue_operands(r) { uses_of(s, o, mut live) }
+        }
+        Forget(_) | Init(_) | Line(..) -> {}
+    }
+}
+
+/// Whether a statement only passes on a borrow that nobody uses.
+fc idle(s: Flow, p: Place, r: Rvalue, live: Bits): bool {
+    fix l = p.as_local() else { return false }
+    fix n = s.d.num[l.n]
+    if n < 0 || live.has(n) { return false }
+    match r {
+        Ref(q, _) -> !has_deref(q.proj)
+        Use(_) | Aggregate(..) | MakeFn(..) | MakeDyn(..) | Cast(..) -> rvalue_operands(r)
+            .each()
+            .all(fc(o) {
+                match o {
+                    Copy(q) -> !has_deref(q.proj)
+                    Move(_) -> false
+                    Const(..) -> true
+                }
+            })
+        _ -> false
+    }
+}
+
+fc back_def(s: Flow, p: Place, mut live: Bits) {
+    fix l = p.as_local()
+    if l != none {
+        fix n = s.d.num[l.n]
+        if n >= 0 { live.remove(n) }
+    } else if has_deref(p.proj) {
+        uses(s, p, mut live)
+    }
+}
+
+/// What is live after the terminator of block `b`.
+fc after_term(s: Flow, b: int): Bits {
+    var live = Bits()
+    fix t = s.form.f.blocks[b].term
+    loop (to, unwind) in edges(t) {
+        pay(1 + s.d.live_in[to.n].w.len() / 16)
+        match t {
+            Call(c) if !unwind -> {
+                var there = s.d.live_in[to.n].clone()
+                back_def(s, c.dest, mut there)
+                live.join(there)
+            }
+            _ -> live.join(s.d.live_in[to.n])
+        }
+    }
+    match t {
+        Return if s.body() -> {
+            // The body may run again.
+            live.join(s.d.live_in[0])
+            loop i in s.form.outer..s.d.num.len() { if s.d.num[i] >= 0 { live.add(s.d.num[i]) } }
+        }
+        _ -> {}
+    }
+    live
+}
+
+fc back_term(s: Flow, b: int, mut live: Bits) {
+    fix t = s.form.f.blocks[b].term
+    loop o in term_operands(t) { uses_of(s, o, mut live) }
+    match t {
+        Return -> { if s.d.num[0] >= 0 { live.add(s.d.num[0]) } }
+        Drop(d) -> {
+            fix l = d.place.as_local()
+            fix is_view = l != none && s.form.views.contains(l)
+            if is_view || has_deref(d.place.proj) ||
+                    facts(s.cx, type_of(s.cx, s.form.f, d.place)).drop_looks {
+                uses(s, d.place, mut live)
+            }
+        }
+        _ -> {}
+    }
+}
+
+/// Computes the locals that are live on entry to each block.
+pub fc find_live(mut s: Flow) {
+    fix form = s.form
+    fix f = form.f
+    pay(f.blocks.len())
+    s.d.live_in = f.blocks.map(fc(_b) { Bits() })
+    var order = order_of(f)
+    order.reverse()
+    loop {
+        var grew = false
+        loop b in order {
+            pay(1 + f.blocks[b].stmts.len() / 2)
+            var live = after_term(s, b)
+            back_term(s, b, mut live)
+            var i = f.blocks[b].stmts.len()
+            loop i > 0 {
+                i -= 1
+                back_stmt(s, f.blocks[b].stmts[i], mut live)
+            }
+            if s.d.live_in[b].join(live) { grew = true }
+        }
+        if !grew { return }
+    }
+}
+
+/// What is live after each statement of block `b`, and after its terminator.
+pub fc lives(s: Flow, b: int): [Bits] {
+    fix n = s.form.f.blocks[b].stmts.len()
+    pay(1 + n)
+    var live = after_term(s, b)
+    var out = [live.clone()]
+    back_term(s, b, mut live)
+    var i = n
+    loop i > 0 {
+        i -= 1
+        pay(live.w.len() / 16)
+        out.push(live.clone())
+        back_stmt(s, s.form.f.blocks[b].stmts[i], mut live)
+    }
+    out.reverse()
+    out
+}
+
+// ---------------------------------------------------------------- steps
+
+/// `op` creates loan `x`, if there is one.
+fc makes(mut op: Op, x: int) { if x != NO_LOAN { op.new.push(x) } }
+
+/// An operand. `after` are the locals used later; `twice` means the same step takes the local once
+/// more.
+fc operand(mut s: Flow, o: Operand, at: At, after: Bits, twice: bool): Op? {
+    fix (p, moves) = match o {
+        Copy(p) -> (p, false)
+        Move(p) -> (p, true)
+        Const(..) -> return none
+    }
+    var op = s.op(p, if moves { Acc.Move } else { Acc.Look }, false)
+    fix fs = facts(s.cx, op.ty)
+    op.flows = (fs.refs || fs.any || fs.owned || is_raw(s.cx.m, op.ty)) && !op.raw
+    if moves || !op.flows { return op }
+    fix l = p.root_local()
+    if fs.owned {
+        fix own_bytes = l != none && s.form.f.locals[l.n].kind == LocalKind.Plain && all_in(op.ways)
+        op.acc = Acc.Lend
+        if fs.cell && !op.raw {
+            fix m = "copies {s.place_name(p)}, whose `Cell` can be changed in both"
+            s.d.never.push((at, m))
+        }
+        if !own_bytes { makes(mut op, s.loan(p, Kind.Bytes, at)) }
+    }
+    if fs.refs {
+        fix again = l == none || twice || !p.proj.is_empty() || s.d.num[l.n] < 0 ||
+            after.has(s.d.num[l.n])
+        // A library raw pointer that counts as a borrow (`Form.entries`) need not be the only one.
+        fix raw = l != none && s.form.entries.contains(l)
+        loop path in mut_paths(s.cx, op.ty) {
+            var q = p
+            loop x in path.each() { q = q.plus(x) }
+            q = q.deref()
+            if again {
+                makes(mut op, s.loan(q, Kind.Mut, at))
+            } else if !raw {
+                op.on.push(Spot(place: q, ways: ways(s.cx, s.form.f, q)))
+            }
+        }
+    }
+    op
+}
+
+pub fc make_steps(mut s: Flow): [[Step]] {
+    fix form = s.form
+    var out: [[Step]] = []
+    loop (b, blk) in form.f.blocks.enumerate() {
+        fix later = lives(s, b)
+        var v: [Step] = []
+        loop (i, x) in blk.stmts.enumerate() { v.push(stmt_step(mut s, x, (b, i), later[i])) }
+        fix n = blk.stmts.len()
+        v.push(term_step(mut s, blk.term, (b, n), later[n]))
+        out.push(own v)
+    }
+    out
+}
+
+fc set_dest(s: Flow, mut st: Step, p: Place) {
+    fix t = type_of(s.cx, s.form.f, p)
+    fix fs = facts(s.cx, t)
+    fix l = p.as_local()
+    fix plain = l != none && s.form.f.locals[l.n].kind == LocalKind.Plain
+    st.bytes = fs.owned && plain && !st.call && st.ops.each().any(fc(o) { o.acc == Acc.Lend })
+    st.is_view = l != none && s.form.views.contains(l)
+    // A call result holds the borrows its type names. A closure returned by a call is handled in
+    // `borrow.do_step`.
+    st.holds = fs.refs || fs.any && !st.call || st.bytes || st.raw_head || st.is_view
+    st.dest = Dest(place: p, ways: ways(s.cx, s.form.f, p), ty: t)
+}
+
+fc stmt_step(mut s: Flow, x: Stmt, at: At, after: Bits): Step {
+    var st = Step()
+    fix (p, r) = match x {
+        Assign(p, r) -> (p, r)
+        Forget(l) -> {
+            st.ends = l
+            return st
+        }
+        Init(_) | Line(..) -> return st
+    }
+    if idle(s, p, r, after) { return st }
+    fix l = p.as_local()
+    match r {
+        Ref(q, m) -> st.ops.push(ref_op(mut s, l, q, m, at))
+        Retain(q) -> {
+            var op = s.op(q, Acc.Look, true)
+            // A copy holds whatever a function value inside it borrows.
+            op.flows = carries(s.cx, op.ty) && !op.raw
+            st.ops.push(own op)
+        }
+        Discriminant(q) | Len(q) | DynIs(q, _) -> st.ops.push(s.op(q, Acc.Look, false))
+        DynData(q, _) -> {
+            var op = s.op(q, Acc.Lend, true)
+            op.flows = !op.raw
+            if op.flows { makes(mut op, s.loan(q, Kind.Read, at)) }
+            st.ops.push(own op)
+        }
+        BinOp(..) | CheckedBinOp(..) | UnOp(..) -> {
+            loop o in rvalue_operands(r) {
+                fix q = place_of(o)
+                if q != none { st.ops.push(s.op(q, Acc.Look, false)) }
+            }
+        }
+        _ -> value_step(mut s, mut st, p, r, at, after)
+    }
+    set_dest(s, mut st, p)
+    st
+}
+
+/// `l = &q` or `l = &mut q`.
+fc ref_op(mut s: Flow, l: LocalId?, q: Place, m: bool, at: At): Op {
+    fix cap = if l != none { s.form.env_ptrs.get(l) } else { none }
+    fix elems = if l != none { s.form.elems.get(l) } else { none }
+    var op = if cap != none {
+        s.op(q, if cap.changed { Acc.LendMut } else { Acc.Lend }, cap.used)
+    } else if elems != none {
+        s.op(q, Acc.Look, elems)
+    } else if l != none && s.form.ends.contains(l) {
+        s.op(q, Acc.Look, false)
+    } else {
+        fix quiet = l != none && s.form.quiet.contains(l)
+        s.op(q, if m && !quiet { Acc.LendMut } else { Acc.Lend }, true)
+    }
+    if op.raw { op.flows = false }
+    if !op.flows { return op }
+    fix id = s.loan(q, if op.acc == Acc.LendMut { Kind.Mut } else { Kind.Read }, at)
+    // Both ways to get at an array: to read its elements and to modify them.
+    if elems else false {
+        fix twin = s.loan(q, Kind.Mut, at)
+        if id != NO_LOAN { s.d.loans[id].twin = twin }
+    }
+    if id != NO_LOAN {
+        s.d.loans[id].waits = l != none && s.form.f.locals[l.n].name == none
+        op.new.push(id)
+    }
+    op
+}
+
+/// A value built from others.
+fc value_step(mut s: Flow, mut st: Step, p: Place, r: Rvalue, at: At, after: Bits) {
+    fix l = p.as_local()
+    var coll = false
+    var cast = false
+    // What goes into an `own fc` or an owned interface value, which can then travel to places whose
+    // types do not mention a borrow.
+    var keeps: Operand? = none
+    match r {
+        Cast(..) -> { cast = true }
+        Aggregate(Coll, _) -> { coll = true }
+        MakeFn(_, o, owned) -> {
+            st.makes_fn = true
+            if owned { keeps = o }
+        }
+        MakeDyn(o, _) -> {
+            st.makes_fn = true
+            keeps = o
+        }
+        SharedNew(..) -> { st.shares = true }
+        _ -> {}
+    }
+    st.raw_head = cast || coll
+    fix q = place_in(keeps)
+    if q != none {
+        fix t = type_of(s.cx, s.form.f, q)
+        fix boxed = match s.cx.m.ty(t) {
+            Box(_) -> true
+            _ -> false
+        }
+        if boxed && facts(s.cx, t).refs {
+            fix m = "{s.place_name(p)} keeps a borrow for good"
+            s.d.never.push((at, m))
+        }
+        // A closure that borrows has the same type as one that does not, so what the value holds is
+        // checked too.
+        st.keeps = boxed
+    }
+    take(mut s, mut st, rvalue_operands(r), at, after)
+    if l != none && s.form.quiet.contains(l) {
+        loop i in 0..st.ops.len() {
+            loop k in 0..st.ops[i].new.len() { st.ops[i].new[k] = s.tamed(st.ops[i].new[k]) }
+        }
+    }
+    if l != none && s.form.entries.contains(l) {
+        st.is_view = true
+    } else if cast {
+        // A number, or a pointer that is not tracked, unless it is the address of an array.
+        loop i in 0..st.ops.len() {
+            fix from = st.ops[i].place.as_local()
+            if from == none || !(s.form.elems.get(from) else false) { st.ops[i].flows = false }
+            st.ops[i].new = []
+        }
+    } else if !coll {
+        no_raw(s, mut st)
+    }
+}
+
+/// A raw pointer contributes nothing to the result.
+fc no_raw(s: Flow, mut st: Step) {
+    loop i in 0..st.ops.len() { if is_raw(s.cx.m, st.ops[i].ty) { st.ops[i].flows = false } }
+}
+
+fc take(mut s: Flow, mut st: Step, os: [Operand], at: At, after: Bits) {
+    fix twice = taken_twice(os)
+    loop (i, o) in os.enumerate() {
+        fix op = operand(mut s, o, at, after, twice[i])
+        if op != none { st.ops.push(own op) }
+    }
+}
+
+fc term_step(mut s: Flow, t: Terminator, at: At, after: Bits): Step {
+    var st = Step(term: true)
+    match t {
+        Call(c) -> {
+            st.call = true
+            st.open = open_call(s, c.callee)
+            take(mut s, mut st, term_operands(t), at, after)
+            no_raw(s, mut st)
+            var up = false
+            match c.callee {
+                Value -> { st.fn_value = true }
+                Known(g) -> { st.fn_value = s.cx.m.funcs[g.n].kind == FuncKind.Closure }
+                Intrinsic(n, _) -> { st.raw_head = n == "bytes.ptr" }
+                Virtual(i, k) -> { up = s.cx.m.ifaces[i.n].methods[k].up }
+                _ -> {}
+            }
+            set_dest(s, mut st, c.dest)
+            if up { st.holds = true }
+        }
+        Drop(d) -> {
+            // A closure that borrows its captures owns nothing. It stays usable until its place is
+            // assigned a new value.
+            fix l = d.place.as_local()
+            if l != none && s.form.lent_fns.contains(l) { return st }
+            fix looks = facts(s.cx, type_of(s.cx, s.form.f, d.place)).drop_looks
+            st.drops = Dropped(place: d.place, ways: ways(s.cx, s.form.f, d.place), looks: looks)
+        }
+        Branch(o, _, _) | Switch(o, _, _) -> {
+            fix q = place_of(o)
+            if q != none { st.ops.push(s.op(q, Acc.Look, false)) }
+        }
+        Panic(x) -> {
+            fix q = place_of(x.msg)
+            if q != none { st.ops.push(s.op(q, Acc.Move, false)) }
+        }
+        Return -> { st.ret = true }
+        Goto(_) | Resume | Unreachable -> {}
+    }
+    st
+}
+
+/// The place read or moved by an operand, unless the operand is missing or a constant.
+fc place_in(o: Operand?): Place? {
+    fix x = o else { return none }
+    place_of(x)
+}

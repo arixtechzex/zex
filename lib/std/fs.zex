@@ -1,0 +1,545 @@
+// Files and directories (spec §37.5). A path is a `str`.
+
+import alloc.list.{append_all}
+import alloc.text
+import core.fmt.{Format}
+import core.ptr
+import std.c.{CString, c_char, c_int, c_void}
+import std.env
+import std.io
+import std.io.{Failure, Reader, Writer}
+import std.mem
+import std.path
+
+extern "C" {
+    fc zx_close(file: c_int)
+    fc zx_read(file: c_int, to: *u8, n: usize): isize
+    fc zx_write(file: c_int, from: *u8, n: usize): c_int
+    fc zx_os_open(path: *c_char, how: c_int, mode: u32): c_int
+    fc zx_os_seek(file: c_int, to: int, from_here: bool): int
+    fc zx_os_sync(file: c_int): c_int
+    fc zx_os_lock(file: c_int, on: bool): c_int
+    fc zx_os_info(path: *c_char, of_link: bool, to: *int): c_int
+    fc zx_os_file_info(file: c_int, to: *int): c_int
+    fc zx_os_set_mode(file: c_int, mode: u32): c_int
+    fc zx_os_real(path: *c_char, to: *u8, n: usize): c_int
+    fc zx_os_make_dir(path: *c_char): c_int
+    fc zx_os_remove(path: *c_char): c_int
+    fc zx_os_remove_all(path: *c_char): c_int
+    fc zx_os_rename(from: *c_char, to: *c_char): c_int
+    fc zx_os_dir_open(path: *c_char, e: *c_int): *c_void
+    fc zx_os_dir_next(dir: *c_void, e: *c_int, kind: *c_int): *u8
+    fc zx_os_dir_close(dir: *c_void)
+    fc zx_random(p: *u8, n: usize)
+    fc strlen(p: *u8): usize
+}
+
+// Flags for `zx_os_open`.
+const READ: int = 1
+const WRITE: int = 2
+const APPEND: int = 4
+const CREATE: int = 8
+const TRUNCATE: int = 16
+const NEW: int = 32
+
+/// The path as a C string. A zero byte would cut it short.
+fc named(p: str, what: str): CString! {
+    if p.contains("\0") { fail error("{what}: the name has a zero byte") }
+    p.to_cstr()
+}
+
+/// Fails if `e` is an error.
+fc check(e: c_int, what: str) ! {
+    if e < 0 { fail Failure(what: what, code: -e.to_int()) }
+}
+
+// ------------------------------------------------------------------ files
+
+/// An open file. Closed when dropped.
+pub type File: Reader, Writer, Format, Drop {
+    number: c_int
+    /// Its name in error messages.
+    path: str
+    failed: Error? = none
+
+    pub fc read(mut self, mut into: SliceMut<u8>): int! {
+        // SAFETY: the slice has room for that many
+        fix n = unsafe { zx_read(self.number, into.ptr(), into.len().to_usize()).to_int() }
+        if n < 0 { fail Failure(what: "cannot read {text.shown(self.path)}", code: -n) }
+        n
+    }
+
+    pub fc write(mut self, data: Slice<u8>): int! {
+        // SAFETY: the slice has that many bytes
+        fix e = unsafe { zx_write(self.number, data.ptr(), data.len().to_usize()) }
+        if e < 0 { fail Failure(what: "cannot write {text.shown(self.path)}", code: -e.to_int()) }
+        data.len()
+    }
+
+    /// Reports an error from an earlier `put`; nothing else is buffered.
+    pub fc flush(mut self) ! {
+        fix e = mem.take(mut self.failed)
+        if e != none { fail e }
+    }
+
+    /// Writes a string. Errors are reported by `flush`.
+    pub fc put(mut self, text: str) {
+        if self.failed != none { return }
+        self.write_str(text) else { self.failed = own err }
+    }
+
+    /// Moves the position of the next read or write to byte `pos`.
+    pub fc seek(mut self, pos: int) ! {
+        if pos < 0 { fail error("cannot seek in {text.shown(self.path)}: {pos} is below zero") }
+        // SAFETY: the file is open
+        fix n = unsafe { zx_os_seek(self.number, pos, false) }
+        if n < 0 { fail Failure(what: "cannot seek in {text.shown(self.path)}", code: -n) }
+    }
+
+    pub fc position(self): int! {
+        // SAFETY: the file is open
+        fix n = unsafe { zx_os_seek(self.number, 0, true) }
+        if n < 0 {
+            fail Failure(what: "cannot find the place in {text.shown(self.path)}", code: -n)
+        }
+        n
+    }
+
+    pub fc size(self): int! { (try self.info()).size }
+
+    pub fc info(self): FileInfo! {
+        var of: [int; 6] = [0; 6]
+        // SAFETY: there is room for six numbers
+        fix e = unsafe { zx_os_file_info(self.number, ptr.of(mut of).cast<int>()) }
+        try check(e, "cannot look at {text.shown(self.path)}")
+        info_of(of)
+    }
+
+    /// Returns once everything written is on the disk.
+    pub fc sync(mut self) ! {
+        try self.flush()
+        // SAFETY: the file is open
+        try check(unsafe { zx_os_sync(self.number) }, "cannot write {text.shown(self.path)}")
+    }
+
+    /// Keeps out other processes that lock the file too, for as long as the loan
+    /// lasts: `with f.lock() { ... }`.
+    pub fc lock(self): Lend<void>! {
+        // SAFETY: the file is open
+        try check(unsafe { zx_os_lock(self.number, true) }, "cannot lock {text.shown(self.path)}")
+        defer unsafe { zx_os_lock(self.number, false) }
+        yield
+    }
+
+    fc drop(mut self) {
+        // SAFETY: the file is open, and nothing else closes it
+        unsafe { zx_close(self.number) }
+    }
+}
+
+fc open_how(p: str, how: int, mode: u32, what: str): File! {
+    fix name = try named(p, what)
+    // SAFETY: the name outlives the call
+    fix n = unsafe { zx_os_open(name.ptr(), how.to_i32(), mode) }
+    try check(n, what)
+    File(number: n, path: p)
+}
+
+/// Opens a file for reading.
+pub fc open(path: str): File! { open_how(path, READ, 0o666, "cannot open {text.shown(path)}") }
+
+/// Creates a file for writing, or truncates an existing one.
+pub fc create(path: str): File! {
+    open_how(path, WRITE | CREATE | TRUNCATE, 0o666, "cannot create {text.shown(path)}")
+}
+
+/// Opens a file in the given modes; needs at least one of `read`, `write` and `append`.
+pub fc open_with(
+    path: str,
+    read: bool = false,
+    write: bool = false,
+    append: bool = false,
+    create: bool = false,
+    truncate: bool = false,
+): File! {
+    if !read && !write && !append {
+        fail error("cannot open {text.shown(path)}: neither to read nor to write")
+    }
+    if (create || truncate) && !write && !append {
+        fail error(
+            "cannot open {text.shown(path)}: `create` and `truncate` need `write` or `append`",
+        )
+    }
+    var how = 0
+    if read { how |= READ }
+    if write { how |= WRITE }
+    if append { how |= APPEND }
+    if create { how |= CREATE }
+    if truncate { how |= TRUNCATE }
+    open_how(path, how, 0o666, "cannot open {text.shown(path)}")
+}
+
+// ------------------------------------------------------------ whole files
+
+pub fc read(path: str): bytes! { io.read_bytes(path) }
+pub fc read_str(path: str): str! { io.read_file(path) }
+pub fc write(path: str, data: Slice<u8>) ! { try io.write_bytes(path, data) }
+pub fc write_str(path: str, s: str) ! { try io.write_file(path, s) }
+
+pub fc append_str(path: str, s: str) ! {
+    var f = try open_how(path, APPEND | CREATE, 0o666, "cannot write {text.shown(path)}")
+    try f.write_str(s)
+}
+
+/// Replaces the contents of the file. Readers see either all of the old bytes or all
+/// of the new ones, even if the machine goes down in between.
+pub fc write_atomic(path: str, data: Slice<u8>) ! {
+    // A symbolic link stays a link; the file it points to is replaced.
+    fix to = if is_link(path) { try real(path) } else { path }
+    fix from = "{to}.{unlike()}.tmp"
+    put_new(from, to, data) else {
+        remove(from) else {}
+        fail Failed(what: "cannot write {text.shown(path)}", why: own err)
+    }
+}
+
+/// An error with the larger operation it broke.
+type Failed: Error {
+    what: str
+    why: Error
+
+    fc message(self): str { "{self.what}: {self.why.message()}" }
+}
+
+fc put_new(from: str, to: str, data: Slice<u8>) ! {
+    var f = try open_how(from, WRITE | NEW, 0o666, "cannot make {text.shown(from)}")
+    fix old = info(to) else none_there()
+    if old.mode >= 0 {
+        // SAFETY: the file is open
+        unsafe { zx_os_set_mode(f.number, old.mode.to_u32()) }
+    }
+    try f.write_all(data)
+    try f.sync()
+    try rename(from, to)
+}
+
+fc none_there(): FileInfo { FileInfo(size: 0, kind: Kind.Other, modified_ms: 0, mode: -1) }
+
+fc is_link(p: str): bool {
+    fix i = link_info(p) else { return false }
+    i.kind == Kind.Link
+}
+
+/// The path of the actual file, with symbolic links resolved.
+fc real(p: str): str! {
+    fix what = "cannot find {text.shown(p)}"
+    fix name = try named(p, what)
+    var t = text.new_text(0)
+    // SAFETY: there is room for that many bytes
+    unsafe {
+        fix n = zx_os_real(name.ptr(), t.reserve(4096), 4096)
+        try check(n, what)
+        t.filled(n.to_int())
+    }
+    try t.finish().to_bytes().to_str()
+}
+
+/// The absolute path of `p`, seen from the current directory,
+/// normalized. Doesn't touch the disk.
+pub fc absolute(p: str): str! {
+    if path.is_absolute(p) { return path.normalize(p) }
+    path.absolute(p, try env.cwd())
+}
+
+/// A random name that won't collide.
+fc unlike(): str {
+    var n: u64 = 0
+    // SAFETY: there is room for 8 bytes
+    unsafe { zx_random(ptr.of(mut n).cast<u8>(), 8) }
+    "{n:016x}"
+}
+
+// ------------------------------------------------------------- what is there
+
+pub type Kind: Copy {
+    | File
+    | Dir
+    | Link
+    /// A pipe, a socket or a device.
+    | Other
+}
+
+pub type FileInfo {
+    pub size: int
+    pub kind: Kind
+    /// When the contents last changed, in milliseconds since 1970.
+    pub modified_ms: int
+    /// The permissions, such as `0o644`.
+    pub mode: int
+}
+
+fc kind_of(n: int): Kind {
+    match n {
+        0 -> Kind.File
+        1 -> Kind.Dir
+        2 -> Kind.Link
+        _ -> Kind.Other
+    }
+}
+
+fc info_of(of: [int; 6]): FileInfo {
+    FileInfo(size: of[1], kind: kind_of(of[0]), modified_ms: of[2], mode: of[3])
+}
+
+fc look(p: str, of_link: bool): FileInfo! { info_of(try look_at(p, of_link)) }
+
+fc look_at(p: str, of_link: bool): [int; 6]! {
+    fix what = "cannot look at {text.shown(p)}"
+    fix name = try named(p, what)
+    var of: [int; 6] = [0; 6]
+    // SAFETY: the name outlives the call, and there is room for the result
+    try check(unsafe { zx_os_info(name.ptr(), of_link, ptr.of(mut of).cast<int>()) }, what)
+    of
+}
+
+/// Whether something exists at `path`. A dangling link counts as nothing.
+pub fc exists(path: str): bool {
+    look(path, false) else { return false }
+    true
+}
+
+/// Describes what is at `path`, following symbolic links.
+pub fc info(path: str): FileInfo! { look(path, false) }
+
+/// The same, but for a symbolic link itself.
+pub fc link_info(path: str): FileInfo! { look(path, true) }
+
+// ------------------------------------------------------------ directories
+
+pub type DirEntry {
+    /// The directory's path joined with the name.
+    pub path: str
+    pub name: str
+    /// `Link` for a symbolic link, no matter where it points.
+    pub kind: Kind
+}
+
+/// A name in a directory that isn't valid UTF-8. Such a file can't be opened
+/// here, because paths are strings.
+pub type BadName: Error {
+    pub dir: str
+    pub name: bytes
+
+    pub fc message(self): str {
+        var t = text.new_text(0)
+        loop i in 0..self.name.len() {
+            fix b = self.name.get(i) else 0
+            if b >= 32 && b < 127 { t.add_byte(b) } else { t.add("\\x{b:02x}") }
+        }
+        "a name in {text.shown(self.dir)} is not valid UTF-8: {t.finish()}"
+    }
+}
+
+/// An open directory.
+type Dir: Drop {
+    at: *c_void
+    path: str
+
+    fc next(mut self): DirEntry?! {
+        var (e, kind): (c_int, c_int) = (0, 0)
+        // SAFETY: the directory is open; the name is copied right away
+        unsafe {
+            fix p = zx_os_dir_next(self.at, ptr.of(mut e), ptr.of(mut kind))
+            if e < 0 {
+                fail Failure(what: "cannot list {text.shown(self.path)}", code: -e.to_int())
+            }
+            if p.is_null() { return none }
+            var t = text.new_text(0)
+            t.add_bytes(p, strlen(p).to_int())
+            fix n = t.finish().to_bytes()
+            fix name = n.to_str() else { fail BadName(dir: self.path, name: n) }
+            fix x: DirEntry? = DirEntry(
+                path: if self.path == "." { name } else { path.join(self.path, name) },
+                name: name,
+                kind: kind_of(kind.to_int()),
+            )
+            x
+        }
+    }
+
+    fc drop(mut self) {
+        // SAFETY: the directory is open, and nothing else closes it
+        unsafe { zx_os_dir_close(self.at) }
+    }
+}
+
+fc open_dir(p: str): Dir! {
+    fix what = "cannot list {text.shown(p)}"
+    fix name = try named(p, what)
+    var e: c_int = 0
+    // SAFETY: the name outlives the call
+    fix at = unsafe { zx_os_dir_open(name.ptr(), ptr.of(mut e)) }
+    try check(e, what)
+    Dir(at: at, path: p)
+}
+
+/// The contents of a directory, sorted by name. A name that isn't valid UTF-8 is an
+/// error; `walk` can carry on past one.
+pub fc list(path: str): [DirEntry]! {
+    var d = try open_dir(path)
+    var out: [DirEntry] = []
+    loop {
+        fix x = (try d.next()) else { break }
+        out.push(own x)
+    }
+    out.sort_by(fc(a, b) { a.name.compare(b.name) })
+    out
+}
+
+/// Everything below a directory, each directory before its contents. Doesn't
+/// follow symbolic links. Whatever can't be read shows up as an error in its
+/// place, and the loop can go on after it.
+pub fc walk(path: str): Seq<own DirEntry!> {
+    // A stack: the next entry is at the end.
+    var todo: [DirEntry] = []
+    var bad: [Error] = []
+    below(path, mut todo, mut bad)
+    loop {
+        loop {
+            fix e = bad.pop() else { break }
+            yield failed(own e)
+        }
+        fix x = todo.pop() else { break }
+        fix dir = if x.kind == Kind.Dir { x.path } else { "" }
+        yield own x
+        if dir != "" { below(dir, mut todo, mut bad) }
+    }
+}
+
+/// The next entry; errors on the way to it go to `bad`.
+fc step(mut d: Dir, mut bad: [Error]): DirEntry? {
+    loop {
+        return d.next() else {
+            fix on = (err as BadName) != none
+            bad.push(own err)
+            if on { continue }
+            none
+        }
+    }
+}
+
+fc failed(own e: Error): DirEntry! { fail e }
+
+/// Pushes the contents of a directory to `todo`, first name last.
+fc below(dir: str, mut todo: [DirEntry], mut bad: [Error]) {
+    var d = open_dir(dir) else {
+        bad.push(own err)
+        return
+    }
+    var out: [DirEntry] = []
+    loop {
+        fix x = step(mut d, mut bad) else { break }
+        out.push(own x)
+    }
+    bad.reverse()
+    out.sort_by(fc(a, b) { b.name.compare(a.name) })
+    append_all(mut todo, mut out)
+}
+
+pub fc make_dir(path: str) ! {
+    fix what = "cannot make the directory {text.shown(path)}"
+    fix name = try named(path, what)
+    // SAFETY: the name outlives the call
+    try check(unsafe { zx_os_make_dir(name.ptr()) }, what)
+}
+
+/// Creates the directory along with any missing parents.
+pub fc make_dirs(p: str) ! {
+    make_dir(p) else {
+        fix e = err as Failure
+        if e == none { fail err }
+        if e.exists() {
+            fix i = try info(p)
+            if i.kind == Kind.Dir { return }
+            fail err
+        }
+        if !e.not_found() { fail err }
+        fix up = path.parent(p) else { fail err }
+        try make_dirs(up)
+        // Someone else may have created it in the meantime.
+        make_dir(p) else {
+            fix i = info(p) else { fail err }
+            if i.kind != Kind.Dir {
+                fail error("cannot make the directory {text.shown(p)}: a file is there")
+            }
+        }
+    }
+}
+
+/// Removes a file, a symbolic link or an empty directory.
+pub fc remove(path: str) ! {
+    fix what = "cannot remove {text.shown(path)}"
+    fix name = try named(path, what)
+    // SAFETY: the name outlives the call
+    try check(unsafe { zx_os_remove(name.ptr()) }, what)
+}
+
+/// Removes whatever is at `path`, recursively. A symbolic link is removed, not its
+/// target. Not an error if nothing is there.
+pub fc remove_all(path: str) ! {
+    fix what = "cannot remove {text.shown(path)}"
+    fix name = try named(path, what)
+    // SAFETY: the name outlives the call
+    try check(unsafe { zx_os_remove_all(name.ptr()) }, what)
+}
+
+/// Renames a file, replacing any file that already has the new name.
+pub fc rename(from: str, to: str) ! {
+    fix what = "cannot rename {text.shown(from)} to {text.shown(to)}"
+    fix (a, b) = (try named(from, what), try named(to, what))
+    // SAFETY: the names outlive the call
+    try check(unsafe { zx_os_rename(a.ptr(), b.ptr()) }, what)
+}
+
+/// Copies the contents of a file and its permissions.
+pub fc copy(from: str, to: str) ! {
+    var a = try open(from)
+    fix i = try a.info()
+    if i.kind == Kind.Dir { fail error("cannot copy {text.shown(from)}: it is a directory") }
+    if same(from, to) {
+        fail error("cannot copy {text.shown(from)} to {text.shown(to)}: they are the same file")
+    }
+    var b = try open_how(
+        to,
+        WRITE | CREATE | TRUNCATE,
+        i.mode.to_u32(),
+        "cannot write {text.shown(to)}",
+    )
+    try io.copy(mut a, mut b)
+}
+
+fc same(a: str, b: str): bool {
+    fix x = look_at(a, false) else { return false }
+    fix y = look_at(b, false) else { return false }
+    x[4] == y[4] && x[5] == y[5]
+}
+
+/// The system's directory for temporary files.
+pub fc temp_dir(): str {
+    fix d = env.get("TMPDIR") else "/tmp"
+    if d == "" { "/tmp" } else { path.normalize(d) }
+}
+
+/// A new file for reading and writing that nobody else can see; it
+/// is gone once it is closed.
+pub fc temp_file(): File! {
+    fix p = path.join(temp_dir(), "zex-{unlike()}")
+    fix f = try open_how(
+        p,
+        READ | WRITE | NEW,
+        0o600,
+        "cannot make a file in {text.shown(temp_dir())}",
+    )
+    try remove(p)
+    f
+}

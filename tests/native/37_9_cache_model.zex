@@ -1,0 +1,245 @@
+// std.cache against a model, for EVERY sequence of up to 4 calls on 3 keys, with room for
+// 2 values, 1 absence and 1 load. (Keys are interchangeable, so of sequences that differ only
+// in their names one is run: a key comes only after those before it.) What must hold:
+//
+// - a value returned is the last one that was set, has not expired, and nobody removed it;
+// - an unexpired entry that is lost was evicted, and no more are lost than `Stats.evicted`;
+// - something is evicted only when as many others as the limit may be there;
+// - of those who ask for a key while it is being loaded, only the first is told to load;
+// - a ticket counts once, and not after its key was set, removed or loaded by another;
+// - the limits hold, and the weight is that of what is there.
+import std.cache
+import std.cache.{Cache, Limits, Ticket}
+
+const NONE: int = 0
+const VALUE: int = 1
+const ABSENT: int = 2
+const LOAD: int = 3
+/// Calls: 6 for each key, and 7 others.
+const CALLS: int = 25
+const KEYS: [str] = ["a", "b", "c"]
+
+type Known: Copy {
+    kind: int = 0
+    value: int = 0
+    until: int = 0
+    load: int = 0
+}
+
+type Held {
+    ticket: Ticket
+    key: int
+    load: int
+}
+
+type World {
+    c: Cache<int>
+    now: int = 0
+    known: [Known]
+    held: [Held] = []
+    loads: int = 0
+    /// Live entries that were asked for and not there.
+    lost: int = 0
+    /// How often something may have been evicted.
+    pushes: int = 0
+    wrong: str = ""
+
+    fc bad(mut self, what: str) { if self.wrong == "" { self.wrong = what } }
+
+    fc at(self): Duration { 1s * self.now }
+
+    fc live(self, k: int): Known {
+        if self.known[k].until > self.now { self.known[k] } else { Known() }
+    }
+
+    fc others(self, k: int, kind: int): int {
+        var n = 0
+        loop i in 0..3 { if i != k && self.live(i).kind == kind { n += 1 } }
+        n
+    }
+
+    fc put(mut self, k: int, kind: int, value: int) {
+        if self.others(k, kind) >= (if kind == VALUE { 2 } else { 1 }) { self.pushes += 1 }
+        self.known[k] = Known(kind: kind, value: value, until: self.now + 2)
+    }
+
+    /// `k` was asked for and the cache knew nothing of it.
+    fc missed(mut self, k: int) {
+        fix kind = self.live(k).kind
+        if kind == VALUE || kind == ABSENT {
+            self.lost += 1
+            self.known[k] = Known()
+        }
+    }
+
+    fc get(mut self, k: int) {
+        fix m = self.live(k)
+        match self.c.get(KEYS[k], self.at()) {
+            Hit(value) -> {
+                if m.kind != VALUE || m.value != value { self.bad("get gave {value}") }
+            }
+            Absent -> { if m.kind != ABSENT { self.bad("get: absent") } }
+            Miss -> self.missed(k)
+        }
+    }
+
+    fc begin(mut self, k: int) {
+        fix m = self.live(k)
+        match own self.c.begin(KEYS[k], self.at()) {
+            Hit(value) -> {
+                if m.kind != VALUE || m.value != value { self.bad("begin gave {value}") }
+            }
+            Absent -> { if m.kind != ABSENT { self.bad("begin: absent") } }
+            Wait(at_most) -> {
+                if m.kind != LOAD || at_most != 1s * (m.until - self.now) {
+                    self.bad("told to wait")
+                }
+            }
+            Load(ticket) -> {
+                if m.kind == LOAD { self.bad("two loads of a key") }
+                self.missed(k)
+                fix room = self.others(k, LOAD) == 0
+                if ticket.is_shared() != room { self.bad("a load is shared: {ticket.is_shared()}") }
+                self.loads += 1
+                if room { self.known[k] = Known(kind: LOAD, until: self.now + 2, load: self.loads) }
+                self.held.push(Held(ticket: own ticket, key: k, load: self.loads))
+            }
+        }
+    }
+
+    /// Ends the load of the ticket at `i` in one of three ways.
+    fc end(mut self, i: int, how: int, value: int) {
+        if i < 0 || i >= self.held.len() { return }
+        fix h = self.held.remove(i)
+        fix k = h.key
+        fix m = self.known[k]
+        fix counts = m.kind == LOAD && m.load == h.load
+        if how == 0 {
+            self.c.give_up(h.ticket.clone())
+            if counts { self.known[k] = Known() }
+            return
+        }
+        fix kept = if how == 1 {
+            self.c.finish(h.ticket.clone(), value, self.at(), 2s)
+        } else {
+            self.c.finish_absent(h.ticket.clone(), self.at(), 2s)
+        }
+        if kept && !counts { self.bad("a ticket that does not count was taken") }
+        // An expired one may still be there.
+        if !kept && counts && m.until > self.now { self.bad("a ticket that counts was refused") }
+        if kept {
+            self.put(k, if how == 1 { VALUE } else { ABSENT }, value)
+        } else if counts {
+            self.known[k] = Known()
+        }
+    }
+
+    fc remove(mut self, k: int) {
+        fix m = self.known[k]
+        fix was = self.c.remove(KEYS[k])
+        fix entry = m.kind == VALUE || m.kind == ABSENT
+        if was && !entry { self.bad("remove: something was known") }
+        if !was && entry && m.until > self.now { self.lost += 1 }
+        self.known[k] = Known()
+    }
+
+    fc call(mut self, op: int, step: int) {
+        if op < 18 {
+            fix k = op / 6
+            match op % 6 {
+                0 -> {
+                    if self.c.set(KEYS[k], step, self.at(), 2s) {
+                        self.put(k, VALUE, step)
+                    } else {
+                        self.bad("set refused")
+                    }
+                }
+                1 -> {
+                    if self.c.set_absent(KEYS[k], self.at(), 2s) {
+                        self.put(k, ABSENT, 0)
+                    } else {
+                        self.bad("set_absent refused")
+                    }
+                }
+                2 -> self.get(k)
+                3 -> self.begin(k)
+                4 -> self.remove(k)
+                _ -> {
+                    if self.c.set(KEYS[k], step, self.at(), 0s) {
+                        self.bad("a time of 0 was taken")
+                    } else {
+                        self.known[k] = Known()
+                    }
+                }
+            }
+            return
+        }
+        match op {
+            18 -> { self.now += 1 }
+            19 -> { self.now += 2 }
+            20 -> { fix _ = self.c.sweep(self.at()) }
+            21 -> self.end(0, 1, step)
+            22 -> self.end(self.held.len() - 1, 1, step)
+            23 -> self.end(self.held.len() - 1, 2, step)
+            _ -> self.end(self.held.len() - 1, 0, step)
+        }
+    }
+
+    fc finish(mut self) {
+        if self.c.len() > 2 { self.bad("{self.c.len()} values") }
+        // Each weighs 1, and its key 1.
+        if self.c.weight() != 2 * self.c.len() {
+            self.bad("weight {self.c.weight()} of {self.c.len()} values")
+        }
+        fix evicted = self.c.stats().evicted
+        if evicted > self.pushes { self.bad("{evicted} pushed out, though there was room") }
+        loop k in 0..3 { self.get(k) }
+        if self.lost > evicted { self.bad("{self.lost} lost, {evicted} pushed out") }
+    }
+}
+
+/// Whether the keys first appear in order.
+fc in_order(ops: [int]): bool {
+    var most = 0
+    loop op in ops {
+        if op >= 18 { continue }
+        if op / 6 > most { return false }
+        if op / 6 == most { most += 1 }
+    }
+    true
+}
+
+fc main() {
+    var red = 0
+    var pushed = 0
+    loop n in 1..=4 {
+        var ops: [int] = []
+        loop _ in 0..n { ops.push(0) }
+        var played = 0
+        loop {
+            if in_order(ops) {
+                played += 1
+                var w = World(
+                    c: cache.cache<int>(Limits(entries: 2, absent: 1, loads: 1, load_timeout: 2s)),
+                    known: [Known(), Known(), Known()],
+                )
+                loop (i, op) in ops.enumerate() { w.call(op, i + 1) }
+                w.finish()
+                if w.c.stats().evicted > 0 { pushed += 1 }
+                if w.wrong != "" {
+                    red += 1
+                    if red <= 5 { print("{ops}: {w.wrong}") }
+                }
+            }
+            var i = n - 1
+            loop i >= 0 && ops[i] == CALLS - 1 {
+                ops[i] = 0
+                i -= 1
+            }
+            if i < 0 { break }
+            ops[i] += 1
+        }
+        print("{n} calls: {played} sequences")
+    }
+    print("{pushed} of them pushed something out, {red} wrong")
+}

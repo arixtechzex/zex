@@ -1,0 +1,583 @@
+// The names zex uses in the output directory. Whatever removes files there (a stamp that doesn't
+// match, `zex clean`) only removes these names, in directories with these names. Everything else
+// stays, because zex didn't create it. Port of zex_build's `names.rs`; the names themselves are in
+// `options.zex`.
+
+import app.options
+import app.options.{Trouble}
+import app.paths
+import app.sys
+import app.target
+import app.trust
+
+/// The kinds of directories in the output directory.
+pub type Dir: Copy, Eq {
+    /// `target/` itself.
+    | Target
+    /// `target/<machine>/`.
+    | Machine
+    /// `debug/` or `release/`.
+    | Profile
+    /// `gen.c/`: a directory for each program, and their lock files.
+    | GenC
+    /// `gen.c/<program>.<16 hex>/`: the C files of one program.
+    | Gen
+    /// `gen.o/`: the objects.
+    | Objects
+    /// `pgo/`: a directory for each build with `--pgo` while it runs.
+    | Pgo
+    /// `pgo/<program>.<24 hex>/`.
+    | Run
+    /// `counts/` of a run: the counters written by clang.
+    | Counts
+    /// `counting/` and `done/` of a run: objects and the counters written by gcc.
+    | Parts
+    /// A directory zex creates for a single call of a tool, next to the final location of its
+    /// output, with a name `trust.beside` derives from that file (`trust.tool_dir`). Holds what the
+    /// tool wrote.
+    | Tool
+}
+
+/// What a name says zex created: a file, or a directory of some kind.
+pub type Named: Copy, Eq {
+    | File
+    | Folder(d: Dir)
+}
+
+/// The directories of a profile that zex reads from.
+pub const MADE: [(str, Dir); 3] = [
+    (options.GEN_C, Dir.GenC),
+    (options.GEN_O, Dir.Objects),
+    (options.PGO, Dir.Pgo),
+]
+
+const GEN_FIXED: [str; 6] = [
+    options.RT_H,
+    options.RT_C,
+    options.OS_C,
+    options.LOCK,
+    options.LINK,
+    options.FRONT,
+]
+
+/// The files and directories of a `--pgo` run.
+const EXIT_C: str = "exit.c"
+const RUN_FILES: [str; 5] = ["before", "exe", EXIT_C, "exit.o", "all.profdata"]
+
+/// The suffix of a program's test log.
+const LOG: str = "log"
+
+/// Where a test program records what its tests did, next to the program in the profile's directory:
+/// `trust.beside` applied to `<program>.log`.
+pub fc test_log(exe: str): str {
+    fix name = paths.file_name(exe) else ""
+    trust.beside(paths.with_file_name(exe, "{name}.{LOG}"))
+}
+
+/// Whether `name` is the name of a temporary cache.
+pub fc is_temp(name: str): bool {
+    if !name.starts_with(options.TEMP_PREFIX) { return false }
+    hex_any(name.slice(options.TEMP_PREFIX.len(), name.len()), 32)
+}
+
+// ------------------------------------------------------------- parts of names
+
+/// `n` lowercase hexadecimal digits.
+fc hex(s: str, n: int): bool {
+    fix b = s.to_bytes()
+    if b.len() != n { return false }
+    loop i in 0..n {
+        match b[i].to_int() {
+            48..=57 | 97..=102 -> {}
+            _ -> { return false }
+        }
+    }
+    true
+}
+
+/// `n` hexadecimal digits in either case: `is_ascii_hexdigit`.
+pub fc hex_any(s: str, n: int): bool {
+    fix b = s.to_bytes()
+    if b.len() != n { return false }
+    loop i in 0..n {
+        match b[i].to_int() {
+            48..=57 | 65..=70 | 97..=102 -> {}
+            _ -> { return false }
+        }
+    }
+    true
+}
+
+/// One or more digits and nothing else.
+fc digits(s: str): bool {
+    fix b = s.to_bytes()
+    loop i in 0..b.len() { if b[i] < 48 || b[i] > 57 { return false } }
+    b.len() > 0
+}
+
+/// Letters, digits and `_`; may be empty.
+fc word(s: str): bool {
+    fix b = s.to_bytes()
+    loop i in 0..b.len() {
+        match b[i].to_int() {
+            48..=57 | 65..=90 | 97..=122 | 95 -> {}
+            _ -> { return false }
+        }
+    }
+    true
+}
+
+/// `rsplit_once` for a single-byte character.
+fc cut_last(s: str, at: u8): (str, str)? {
+    fix b = s.to_bytes()
+    var i = b.len() - 1
+    loop i >= 0 && b[i] != at { i -= 1 }
+    if i < 0 { none } else { (s.slice(0, i), s.slice(i + 1, s.len())) }
+}
+
+fc without_start(s: str, start: str): str? {
+    if s.starts_with(start) { s.slice(start.len(), s.len()) } else { none }
+}
+
+fc without_end(s: str, end: str): str? {
+    if s.ends_with(end) { s.slice(0, s.len() - end.len()) } else { none }
+}
+
+/// `<program>.<n hex>`: returns the program.
+fc with_hex(name: str, n: int): str? {
+    fix (p, h) = cut_last(name, 46) else { return none }
+    if p != "" && hex(h, n) { p } else { none }
+}
+
+/// Whether a C file is named by the C generator or belongs to the runtime.
+pub fc generated(name: str): bool {
+    fix stem = without_end(name, ".c") else { return false }
+    c_stem(stem)
+}
+
+fc c_stem(stem: str): bool {
+    match stem {
+        "program" | "zex_rt" | "zex_os" -> { return true }
+        _ -> {}
+    }
+    fix common = without_start(stem, "common_")
+    if common != none && digits(common) { return true }
+    fix m = without_start(stem, "m_") else { return false }
+    fix (base, h) = cut_last(m, 95) else { return false }
+    hex(h, 8) && word(base)
+}
+
+/// Whether a file in a program's directory belongs to the library's native code
+/// (`target.NATIVE`).
+fc of_native(name: str): bool {
+    loop n in target.NATIVE {
+        if name == n.source.0 || name == n.header.0 || name == n.app { return true }
+    }
+    false
+}
+
+/// Whether `name` is one that a tool writes in a `Dir.Tool` directory.
+fc of_tool(name: str): bool {
+    name == options.TOOL_OUT || name.starts_with("out-") || name.starts_with("out.")
+}
+
+fc is_profile(name: str): bool {
+    loop p in options.PROFILES { if p == name { return true } }
+    false
+}
+
+fc is_machine(name: str): bool {
+    loop n in target.NAMES { if n == name { return true } }
+    false
+}
+
+// ------------------------------------------------------------ whose names
+
+/// What is known about the programs in a directory being swept, in order to recognize their
+/// names.
+type Known {
+    /// The programs with a directory in this `gen.c/` (for a profile, in its `gen.c/`), or the one
+    /// this directory belongs to.
+    programs: [str] = []
+    /// For a profile: the programs whose executable in it is the same file (device and inode) as
+    /// the one in their directory in `gen.c/`.
+    exes: [str] = []
+}
+
+/// For a directory of kind `d`, before anything in it is removed.
+fc known_of(dir: str, d: Dir): Known {
+    match d {
+        Profile -> {
+            fix all = programs(paths.join(dir, options.GEN_C))
+            fix exes = all.filter(fc(p) { same_exe(dir, p) })
+            Known(programs: own all, exes: own exes)
+        }
+        GenC -> Known(programs: programs(dir))
+        _ -> Known()
+    }
+}
+
+/// The programs with a directory in `gen_c`, according to the names of those directories.
+fc programs(gen_c: str): [str] {
+    var out: [str] = []
+    fix names = sys.list(gen_c) else { return out }
+    loop n in names {
+        if sys.has_marks(n) || !is_real_dir(paths.join(gen_c, n)) { continue }
+        fix p = with_hex(n, 16) else { continue }
+        if !out.contains(p) { out.push(p) }
+    }
+    out
+}
+
+/// Whether it is a directory and not a link to one.
+pub fc is_real_dir(p: str): bool {
+    fix m = sys.link_metadata(p) else { return false }
+    m.is_dir()
+}
+
+/// Device and inode of a file that is not a link.
+fc file_at(p: str): (int, int)? {
+    fix m = sys.link_metadata(p) else { return none }
+    if m.is_file() { (m.dev, m.ino) } else { none }
+}
+
+/// Whether the executable `program` in a profile's directory is the file that zex created in its
+/// directory in `gen.c/` and placed there (`exe.zex`).
+fc same_exe(profile: str, program: str): bool {
+    fix here = file_at(paths.join(profile, program)) else { return false }
+    fix gen_c = paths.join(profile, options.GEN_C)
+    fix names = sys.list(gen_c) else { return false }
+    loop n in names {
+        if sys.has_marks(n) || (with_hex(n, 16) else "") != program { continue }
+        fix there = file_at(paths.join(paths.join(gen_c, n), program)) else { continue }
+        if there.0 == here.0 && there.1 == here.1 { return true }
+    }
+    false
+}
+
+/// What zex creates under `name` in a directory of kind `d`; `none` for anything else. `k` says
+/// which programs are there. zex first writes files under a name from `trust.beside` in the same
+/// directory. One left behind by an interrupted zex also counts, but only where zex creates such
+/// files and for a name that it writes there (`temp`).
+fc named(d: Dir, name: str, k: Known): Named? {
+    fix of = trust.beside_of(name)
+    if of != none { return file_if(temp(d, of, k)) }
+    match d {
+        Target -> {
+            loop f in [options.STAMP, options.STAMP_LOCK, options.PROJECT, options.TEMP_MARK] {
+                if f == name { return Named.File }
+            }
+            if is_machine(name) { return Named.Folder(d: Dir.Machine) }
+            if is_profile(name) { Named.Folder(d: Dir.Profile) } else { none }
+        }
+        Machine -> if is_profile(name) { Named.Folder(d: Dir.Profile) } else { none }
+        Profile -> {
+            loop m in MADE { if m.0 == name { return Named.Folder(d: m.1) } }
+            file_if(k.exes.contains(name))
+        }
+        GenC -> {
+            fix p = without_end(name, ".lock")
+            if p != none { return file_if(k.programs.contains(p)) }
+            if with_hex(name, 16) == none { none } else { Named.Folder(d: Dir.Gen) }
+        }
+        Gen -> {
+            loop f in GEN_FIXED { if f == name { return Named.File } }
+            file_if(generated(name) || of_native(name) || k.programs.contains(name))
+        }
+        Objects -> {
+            loop end in [".o", ".h.txt", ".probes.txt"] {
+                fix h = without_end(name, end) else { continue }
+                return file_if(hex(h, 32))
+            }
+            none
+        }
+        Pgo -> if with_hex(name, 24) == none { none } else { Named.Folder(d: Dir.Run) }
+        Run -> {
+            match name {
+                "counts" -> { return Named.Folder(d: Dir.Counts) }
+                "counting" | "done" -> { return Named.Folder(d: Dir.Parts) }
+                _ -> {}
+            }
+            loop f in RUN_FILES { if f == name { return Named.File } }
+            none
+        }
+        Tool -> file_if(of_tool(name))
+        // What clang writes for `-fprofile-generate=<dir>`: `default_%m`.
+        Counts -> {
+            fix rest = without_start(name, "default_") else { return none }
+            fix m = without_end(rest, ".profraw") else { return none }
+            file_if(m != "")
+        }
+        Parts -> {
+            fix (stem, ending) = cut_last(name, 46) else { return none }
+            fix n = without_start(stem, "own")
+            fix is_own = n != none && digits(n)
+            fix ends = ending == "o" || ending == "gcda" || ending == "gcno"
+            file_if(ends && (is_own || c_stem(stem)))
+        }
+    }
+}
+
+fc file_if(is_ours: bool): Named? { if is_ours { Named.File } else { none } }
+
+/// Whether zex writes `.<of>.<24 hex>.tmp` in a directory of kind `d`, as a file or as a
+/// `Dir.Tool` directory: in `target/` for the stamp and `CACHEDIR.TAG`; in a profile for a
+/// program with a directory in `gen.c/` and for its test log (`test_log`); in a program's
+/// directory for its files; in `gen.o/` for an object, its headers, and the list of what the C
+/// compiler read (`<object>.d`, written by older versions of zex); in a `--pgo` run for `exit.c`.
+/// Nowhere else.
+fc temp(d: Dir, of: str, k: Known): bool {
+    match d {
+        Target -> {
+            loop f in [options.STAMP, options.TAG_FILE, options.PROJECT, options.TEMP_MARK] {
+                if f == of { return true }
+            }
+            false
+        }
+        Profile -> {
+            loop p in k.programs { if of == p || of == "{p}.{LOG}" { return true } }
+            false
+        }
+        Gen -> is_file_of(d, of, k)
+        Objects -> {
+            fix h = without_end(of, ".d")
+            if h != none && hex(h, 32) { return true }
+            is_file_of(d, of, k)
+        }
+        Run -> of == EXIT_C
+        _ -> false
+    }
+}
+
+fc is_file_of(d: Dir, of: str, k: Known): bool {
+    if trust.is_beside(of) { return false }
+    match named(d, of, k) {
+        File -> true
+        _ -> false
+    }
+}
+
+// ---------------------------------------------------------------- removing
+
+/// The error if something with a zex name cannot be removed (E1127).
+fc not_removed(p: str, what: str): Trouble {
+    fix shown = sys.shown(p)
+    Trouble.Refused(
+        code: "E1127",
+        what: "`{shown}` has a name that zex gives to what it makes, but {what}",
+        help: "move `{shown}` away if it is yours; zex removes only files and links it can name",
+    )
+}
+
+/// Removes what zex created at `p`, a directory of kind `d` or a name of one. If it is a link, the
+/// link itself is removed; a directory is swept (`sweep`) and then removed if empty; anything else
+/// is an error (E1127).
+pub fc clear(p: str, d: Dir) ! Trouble { try clear_in(p, d, "") }
+
+/// `clear`; `program` is the program of a `Dir.Gen` directory, else empty.
+fc clear_in(p: str, d: Dir, program: str) ! Trouble {
+    fix m = sys.link_metadata(p) else {
+        if err.not_found() { return }
+        fail options.io_err("find", p, err)
+    }
+    if m.is_link() {
+        sys.remove(p) else {}
+        if is_there(p) { fail not_removed(p, "is still there after zex removed it") }
+        return
+    }
+    if !m.is_dir() { fail not_removed(p, "is not a directory where zex makes one") }
+    try sweep(p, d, program)
+    // Only if empty: anything zex didn't create stays in it.
+    sys.remove_dir(p) else {}
+}
+
+/// Whether something exists there, including a dangling link.
+pub fc is_there(p: str): bool {
+    sys.link_metadata(p) else { return false }
+    true
+}
+
+/// An entry in a directory with a zex name.
+type Found: Copy {
+    path: str
+    is: Named
+}
+
+fc found(dir: str, d: Dir, k: Known): [Found] ! Trouble {
+    // A read error is an error here: anything missed would be left behind and used.
+    fix names = sys.list_all(dir) else { fail options.io_err("read", dir, err) }
+    var all: [Found] = []
+    loop name in names {
+        // zex never uses names that are not UTF-8.
+        if sys.has_marks(name) { continue }
+        fix n = named(d, name, k) else { continue }
+        all.push(Found(path: paths.join(dir, name), is: n))
+    }
+    all
+}
+
+/// In `target/`, the stamp comes last, followed only by its lock: `zex clean` holds the lock while
+/// it removes the rest.
+fc last(d: Dir, p: str): int {
+    if d != Dir.Target { return 0 }
+    fix name = paths.file_name(p) else ""
+    if name == options.STAMP { 1 } else if name == options.STAMP_LOCK { 2 } else { 0 }
+}
+
+/// Removes everything with a zex name (`named`) in the directory `dir` of kind `d`, and nothing
+/// else. A file or link with such a name is removed (the link itself, never its target), a
+/// directory is swept recursively, and anything else (a directory where zex would create a file, a
+/// device, a fifo) is an error (E1127). What is known about the programs there (`Known`) is
+/// collected before anything is removed. The directory is then listed again, and if a zex name is
+/// still there, that is an error too and nothing there is used. Each directory is checked first: if
+/// another user owns it or others can write to it, that is an error (E1125), because its contents
+/// could change while zex removes them.
+fc sweep(dir: str, d: Dir, program: str) ! Trouble {
+    fix m = sys.link_metadata(dir) else { fail options.io_err("find", dir, err) }
+    fix why = trust.judge(m, true, trust.is_me)
+    if why != none {
+        if why.is_security() { fail options.open_to_others(dir, why) }
+        fail not_removed(dir, why.message())
+    }
+    fix k = if program == "" { known_of(dir, d) } else { Known(programs: [program]) }
+    fix all = try found(dir, d, k)
+    loop turn in 0..3 {
+        loop x in all {
+            if last(d, x.path) != turn { continue }
+            match x.is {
+                File -> try remove_named(x.path, turn > 0)
+                Folder(kind) -> {
+                    // The executable in a program's directory has the program's name.
+                    fix name = paths.file_name(x.path) else ""
+                    fix program_of = if kind == Dir.Gen { with_hex(name, 16) else "" } else { "" }
+                    try clear_in(x.path, kind, program_of)
+                }
+            }
+        }
+    }
+    loop x in try found(dir, d, k) {
+        if last(d, x.path) == 0 && left_over(d, x.path, x.is) {
+            fail not_removed(x.path, "is still there after zex removed it")
+        }
+    }
+}
+
+/// Removes a file (or a link, or a `Dir.Tool` directory) with a zex name during a sweep. `at_end`
+/// is for the stamp and its lock, which another zex recreates at once. If it disappeared since it
+/// was listed, that counts as removed. This holds for every zex name, although only
+/// `CACHEDIR.TAG` and its temporary file are written without the lock, by a zex creating
+/// `target/`.
+fc remove_named(p: str, at_end: bool) ! Trouble {
+    fix m = sys.link_metadata(p) else {
+        if err.not_found() { return }
+        fail options.io_err("find", p, err)
+    }
+    if m.is_file() || m.is_link() {
+        sys.remove(p) else {
+            // Another zex may recreate them right away, so they are not listed again.
+            if at_end && !err.not_found() { fail not_removed(p, "cannot be removed") }
+        }
+        return
+    }
+    if !m.is_dir() || !is_tool_dir(p) { fail not_removed(p, "is not a file or a link") }
+    try clear_in(p, Dir.Tool, "")
+}
+
+/// Whether `p`, a zex name found when listing a directory of kind `d` again after the sweep, is a
+/// leftover (E1127). Doesn't apply to a directory that remains because it contains something zex
+/// didn't create, nor, in `target/`, to a temporary file that another zex creating `target/` is
+/// writing right now (its `CACHEDIR.TAG`; `target/` stays in that case).
+fc left_over(d: Dir, p: str, n: Named): bool {
+    fix (is_dir, is_tool) = (is_real_dir(p), is_tool_dir(p))
+    fix left_dir = is_dir && (n != Named.File || is_tool)
+    fix writing = d == Dir.Target && !is_dir && is_tool
+    !left_dir && !writing
+}
+
+/// Whether `p` has a name from `trust.beside`, as `Dir.Tool` directories do.
+fc is_tool_dir(p: str): bool { trust.is_beside(paths.file_name(p) else "") }
+
+test "names of generated files" {
+    loop n in [
+        "program.c",
+        "zex_rt.c",
+        "common_0.c",
+        "m_a_b_0123abcd.c",
+        "m__alloc_text__0123abcd.c",
+    ] {
+        assert(generated(n), n)
+    }
+    loop n in [
+        "a.c",
+        "common_.c",
+        "m_a_0123abc.c",
+        "m_a/b_0123abcd.c",
+        "program.h",
+        "../program.c",
+        "m_x_0123ABCD.c",
+    ] {
+        assert(!generated(n), n)
+    }
+}
+
+fc is_file(d: Dir, name: str, k: Known): bool {
+    match named(d, name, k) {
+        File -> true
+        _ -> false
+    }
+}
+
+test "only names of zex are its own" {
+    fix h = "0123456789abcdef"
+    fix tail = "0123456789abcdef01234567.tmp"
+    fix (nobody, a) = (Known(), Known(programs: ["a"]))
+    loop n in [
+        ".zex-stamp",
+        ".zex-stamp.lock",
+        ".zex-project",
+        ".zex-temp",
+        ".CACHEDIR.TAG.{tail}",
+    ] {
+        assert(is_file(Dir.Target, n, nobody), n)
+    }
+    loop n in ["CACHEDIR.TAG", "a", "notes.txt", ".notes.{tail}", "..zex-stamp.lock.{tail}"] {
+        assert(!is_file(Dir.Target, n, nobody), n)
+    }
+    loop n in [
+        "zex_rt.h",
+        "lock",
+        "link.txt",
+        "front.txt",
+        "a",
+        "zex_wv_app.c",
+        ".a.{tail}",
+        ".program.c.{tail}",
+    ] {
+        assert(is_file(Dir.Gen, n, a), n)
+    }
+    loop n in ["b", ".b.{tail}", "notes", "..a.{tail}.{tail}"] {
+        assert(!is_file(Dir.Gen, n, a), n)
+    }
+    loop n in [
+        "{h}{h}.o",
+        "{h}{h}.h.txt",
+        "{h}{h}.probes.txt",
+        ".{h}{h}.o.{tail}",
+        ".{h}{h}.d.{tail}",
+    ] {
+        assert(is_file(Dir.Objects, n, nobody), n)
+    }
+    loop n in ["x.o", "0123.o", "{h}{h}", "{h}{h}.d", ".x.o.{tail}"] {
+        assert(!is_file(Dir.Objects, n, nobody), n)
+    }
+    assert(is_file(Dir.GenC, "a.lock", a) && !is_file(Dir.GenC, "b.lock", a))
+    // A program in a profile only counts if zex placed it there.
+    assert(!is_file(Dir.Profile, "a", a) && is_file(Dir.Profile, "a", Known(exes: ["a"])))
+    assert(is_file(Dir.Profile, ".a.{tail}", a) && is_file(Dir.Profile, ".a.log.{tail}", a))
+    assert(!is_file(Dir.Profile, ".b.{tail}", a) && !is_file(Dir.Machine, ".a.{tail}", a))
+    loop n in ["out", "out.d", "out-1a2b3c4d", "out.tmp"] {
+        assert(is_file(Dir.Tool, n, nobody), n)
+    }
+    loop n in ["notes", "outside", ".out.{tail}"] { assert(!is_file(Dir.Tool, n, nobody), n) }
+    assert(is_temp("zex-build-{h}{h}") && !is_temp("zex-build-{h}") && !is_temp("{h}{h}"))
+}

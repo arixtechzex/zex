@@ -1,0 +1,176 @@
+// Memory runs out for the copy just as the stack of a task waiting to read is packed: the
+// task keeps its stack and later goes on as if nothing had happened. When shuffling, the
+// runtime makes one copy in eight fail this way, with one seed in four (`no_memory` in
+// zex_task.c), so over the rounds each task meets both, in every order. Then some end with
+// an error, some are cancelled while they wait, and some wait until `main` is over. So do
+// sleeping tasks, whose stacks are never packed: the worker must not lose them.
+import std.fs
+import std.net
+import std.proc
+import std.sync.{Atomic}
+import std.time
+
+const TASKS: int = 64
+const ROUNDS: int = 10
+/// Tasks of each kind (`i % 4`). READS returns after all rounds, FAILS gets a message that
+/// is an error, CANCELLED is cancelled at its next read, STAYS is still there at the end.
+const EACH: int = TASKS / 4
+const READS: int = 0
+const FAILS: int = 1
+const CANCELLED: int = 2
+const STAYS: int = 3
+const SLEEPERS: int = 16
+/// This many tasks, one after the other, are each woken TIMES times in a row while all
+/// others rest: each time the stack has just been packed, or kept.
+const ALONE: int = 8
+const TIMES: int = 10
+
+type Seen {
+    there: Atomic<int>
+    defers: Atomic<int>
+    drops: Atomic<int>
+    wrong: Atomic<int>
+    /// STAYS tasks that are done, and the sleepers.
+    gone: Atomic<int>
+}
+
+type Guard: Drop {
+    room: [int; 16]
+    i: int
+    seen: shared Seen
+    fc drop(mut self) {
+        if sum(self.room[..]) != 16 * self.i { self.seen.wrong.add(1) }
+        self.seen.drops.add(1)
+        // The last one reports for all: `main` is over.
+        if self.i % 4 == STAYS && self.seen.gone.add(1) + 1 == EACH + SLEEPERS {
+            print("all are gone: {self.seen.defers.load()} defers, {self.seen.drops.load()} drops, wrong {self.seen.wrong.load()}")
+        }
+    }
+}
+
+fc sum(xs: Slice<int>): int { var t = 0; loop x in xs { t += x }; t }
+
+/// Waits for a byte a few calls deep, with values in each frame.
+fc deep(n: int, mut c: net.Conn, i: int, seen: shared Seen): int! {
+    var room: [int; 24] = [i; 24]
+    room[n] = 1000
+    fix word = "level {n} of {i}"
+    defer {
+        if sum(room[..]) != 23 * i + 1000 || word != "level {n} of {i}" { seen.wrong.add(1) }
+    }
+    if n > 0 { return try deep(n - 1, mut c, i, seen) + 1 }
+    var b: [u8; 32] = [7; 32]
+    seen.there.add(1)
+    try c.read_exact(mut b[8..9])
+    var others = 0
+    loop k in 0..32 { if k != 8 { others += b[k].to_int() } }
+    if others != 31 * 7 { seen.wrong.add(1) }
+    if b[8] == 255 { fail error("told to fail") }
+    b[8].to_int()
+}
+
+fc one(own conn: net.Conn, i: int, seen: shared Seen): int! {
+    var c = own conn
+    var table: [int; 100] = [i; 100]
+    fix word = "task {i}"
+    fix _g = Guard(room: [i; 16], i: i, seen: seen)
+    var got = 0
+    defer {
+        if sum(table[..]) != 100 * i + got || word != "task {i}" { seen.wrong.add(1) }
+        seen.defers.add(1)
+    }
+    loop r in 0..ROUNDS {
+        fix n = try deep(3, mut c, i, seen)
+        if n != (i + r) % 200 + 3 { seen.wrong.add(1) }
+        table[r * 9] += n
+        got += n
+        fix back: [u8; 1] = [n.to_u8()]
+        try c.write_all(back[..])
+    }
+    if i < ALONE {
+        loop _ in 0..TIMES {
+            fix back: [u8; 1] = [(try deep(3, mut c, i, seen)).to_u8()]
+            try c.write_all(back[..])
+        }
+    }
+    if i % 4 != READS { fix _n = try deep(3, mut c, i, seen); print("not reached") }
+    got
+}
+
+fc sleeper(i: int, seen: shared Seen) {
+    fix _g = Guard(room: [i; 16], i: i, seen: seen)
+    defer { seen.defers.add(1) }
+    seen.there.add(1)
+    time.sleep(1h)
+}
+
+fc until(at: shared Seen, n: int) {
+    loop { if at.there.load() == n { break }; time.sleep(50us) }
+    // Most of them rest by then.
+    time.sleep(200us)
+}
+
+fc main() ! {
+    // The runtime starts with the first task; 28_pack_early has a connection from before.
+    try (spawn { }).wait()
+    fix l = try net.listen("unix:{fs.temp_dir()}/zex-pack-{proc.id()}.sock")
+    fix seen = shared Seen(there: Atomic(0), defers: Atomic(0), drops: Atomic(0),
+        wrong: Atomic(0), gone: Atomic(0))
+    var fars: [net.Conn] = []
+    var ts: [Task<int>] = []
+    loop k in 0..SLEEPERS { fix _ = spawn sleeper(4 * k + STAYS, seen) }
+    until(seen, SLEEPERS)
+    loop i in 0..TASKS {
+        fix c = try net.connect(l.addr(), timeout: 5s)
+        fars.push(try l.accept())
+        ts.push(spawn one(own c, i, seen))
+    }
+    loop r in 0..ROUNDS {
+        until(seen, SLEEPERS + TASKS * (r + 1))
+        loop i in 0..TASKS {
+            fix b: [u8; 1] = [((i + r) % 200).to_u8()]
+            try fars[i].write_all(b[..])
+        }
+        loop i in 0..TASKS {
+            var b: [u8; 1] = [0]
+            try fars[i].read_exact(mut b[..])
+            if b[0].to_int() != (i + r) % 200 + 3 { print("task {i} sends {b[0]} in round {r}") }
+        }
+    }
+    var there = SLEEPERS + TASKS * ROUNDS + 3 * EACH + ALONE / 4
+    until(seen, there)
+    loop i in 0..ALONE {
+        loop k in 0..TIMES {
+            var b: [u8; 1] = [k.to_u8()]
+            try fars[i].write_all(b[..])
+            try fars[i].read_exact(mut b[..])
+            if b[0].to_int() != k + 3 { print("task {i} sends {b[0]} alone") }
+            // READS tasks return after the last time.
+            if k < TIMES - 1 || i % 4 != READS { there += 1 }
+            until(seen, there)
+        }
+    }
+    fix end: [u8; 1] = [255]
+    loop i in 0..TASKS {
+        if i % 4 == FAILS { try fars[i].write_all(end[..]) }
+        if i % 4 == CANCELLED { ts[i].cancel() }
+    }
+    var (good, failed, cancelled) = (0, 0, 0)
+    var i = 0
+    loop t in own ts {
+        // STAYS tasks go on without their handle.
+        if i % 4 != STAYS {
+            fix got = t.wait() else {
+                match err.message() {
+                    "told to fail" -> { failed += 1 }
+                    "the task was cancelled" -> { cancelled += 1 }
+                    _ -> print(err.message())
+                }
+                -1
+            }
+            if got == ROUNDS * (i + 3) + ROUNDS * (ROUNDS - 1) / 2 { good += 1 }
+        }
+        i += 1
+    }
+    print("good {good}, failed {failed}, cancelled {cancelled}, wrong {seen.wrong.load()}")
+}

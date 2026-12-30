@@ -1,0 +1,72 @@
+// A callback from C, on a task, recurses past the end of the worker's stack with frames of
+// 40 KiB: the program must end with a message and not write into another thread's stack
+// (§13, §32.1).
+//
+// After changing this test, check it with the gate's command on the Mac, and on Linux with gcc
+// and clang, debug and release, with a process stack of 8 and of 16 MiB. Each of these has
+// broken it before: the size of the stack, a warning of clang, the frames of gcc in release.
+import core.ptr
+
+import std.c.{c_void}
+import std.rt
+import std.sync.{Atomic}
+
+extern "C" fc c_calls(f: extern fc())
+
+extern "C" fc c_here(p: *c_void): usize
+
+extern "C" fc c_stack(): usize
+
+extern "C" fc zx_steady_ns(): int
+
+fc spin(ms: int): int {
+    // SAFETY: reads a clock
+    fix end = unsafe { zx_steady_ns() } + ms * 1_000_000
+    var x = 1
+    loop {
+        if unsafe { zx_steady_ns() } >= end { break }
+        x = (x * 31 + 7) % 1_000_003
+    }
+    x
+}
+
+// Goes 100 KiB past the end of the stack, then back. C measures the depth: the compiler may
+// put several of these calls into one frame, so the places of variables don't tell.
+fc down(top: usize, size: usize, n: int): int {
+    var room: [u8; 40000] = [0; 40000]
+    // SAFETY: C keeps the address and does not use it
+    fix here = unsafe { c_here(ptr.of(mut room).cast<c_void>()) }
+    if top - here > size + (100 << 10) { return n }
+    fix last = down(top, size, n + 1)
+    last + room[n % 40000].to_int()
+}
+
+extern "C" fc called() {
+    var mark = 0
+    // SAFETY: asks where the stack is that this runs on, and for its size
+    fix n = unsafe { down(c_here(ptr.of(mut mark).cast<c_void>()), c_stack(), 0) }
+    print("came back from {n} frames, below the stack")
+}
+
+fc calls() {
+    // SAFETY: C calls it once, now
+    unsafe { c_calls(called) }
+}
+
+fc main() ! {
+    // Start all workers first, so that another thread's stack is most likely right below.
+    group {
+        loop _ in 0..rt.workers() * 2 {
+            spawn { fix _ = spin(20) }
+        }
+    }
+    fix began = shared Atomic(0)
+    fix b = began.clone()
+    fix t = spawn {
+        b.store(1)
+        calls()
+    }
+    // Until another worker took it: the first thread has the stack of the process.
+    if rt.workers() > 1 { loop { if began.load() == 1 { break } } }
+    try t.wait()
+}

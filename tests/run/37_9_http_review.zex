@@ -1,0 +1,190 @@
+// Corner cases of std.http and its neighbours: limits and times at the ends of an `int`, a
+// body after an error, `le` as Go writes it, and some smaller ones.
+import std.cookie
+import std.http
+import std.http.conditional
+import std.http.jar
+import std.http.range
+import std.http.redirect
+import std.metrics
+import std.metrics.{Format}
+import std.url
+
+const MOST: int = 9223372036854775807
+const LEAST: int = -MOST - 1
+const REQUEST: str = "GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+const RESPONSE: str = "HTTP/1.1 200 OK\r\nX: y\r\n\r\n"
+
+fc at(s: str): url.Url { url.parse(s) else panic(err.message()) }
+
+fc limits(n: int): http.Limits {
+    http.Limits(
+        line_bytes: n,
+        head_bytes: n,
+        headers: n,
+        body_bytes: n,
+        chunks: n,
+        chunk_line_bytes: n,
+    )
+}
+
+fc asked(h: http.RequestHead): str {
+    match h {
+        Done(_, used) -> "{used} used"
+        More -> "more"
+    }
+}
+
+fc answered(h: http.ResponseHead): str {
+    match h {
+        Done(_, used) -> "{used} used"
+        More -> "more"
+    }
+}
+
+fc request_in_pieces(n: int): str {
+    var r = http.request_reader(limits(n))
+    fix h = r.feed(REQUEST.to_bytes()) else return err.message()
+    asked(h)
+}
+
+fc request(n: int): str {
+    fix h = http.parse_request(REQUEST.to_bytes(), limits(n)) else return err.message()
+    asked(h)
+}
+
+fc response_in_pieces(n: int): str {
+    var r = http.response_reader(limits(n))
+    fix h = r.feed(RESPONSE.to_bytes()) else return err.message()
+    answered(h)
+}
+
+fc response(n: int): str {
+    fix h = http.parse_response(RESPONSE.to_bytes(), "GET", limits(n)) else return err.message()
+    answered(h)
+}
+
+fc content(data: str, body: http.Body, n: int): str {
+    fix g = http.read_content(data.to_bytes(), body, true, limits(n)) else return err.message()
+    match g {
+        Done(data, used, _) -> "{data.len()} of {used}"
+        More(need) -> "{need} more"
+    }
+}
+
+fc fed(mut r: http.BodyReader, data: str) {
+    fix f = r.feed(data.to_bytes()) else {
+        print("  {[data]}: {err.message()}")
+        return
+    }
+    match f {
+        Done(used) -> print("  {[data]}: done, {used} used")
+        More(used, need) -> print("  {[data]}: {used} used, {need} more")
+    }
+}
+
+fc chunked(n: int): http.BodyReader {
+    http.content_reader(http.Body.Chunked, limits(n)) else panic(err.message())
+}
+
+fc kept(mut j: jar.Jar, header: str, now: int) {
+    fix k = j.set(at("https://a.test/"), header, now) else {
+        print("  {header}: {err.message()}")
+        return
+    }
+    print("  {header}: {k}, {j.header(at("https://a.test/"), now) else "none"}")
+}
+
+fc main() {
+    print("--- limits at the ends of an int")
+    loop n in [LEAST, 0, MOST - 1, MOST] {
+        print("{n}:")
+        print("  {request_in_pieces(n)} / {request(n)}")
+        print("  {response_in_pieces(n)} / {response(n)}")
+        print("  {content("3\r\nabc\r\n0\r\nA: b\r\n\r\n", http.Body.Chunked, n)} / {content("abc", http.Body.UntilClose, n)}")
+    }
+    print("--- the largest chunks")
+    loop size in ["7ffffffffffffffd", "7ffffffffffffffe", "7fffffffffffffff", "8000000000000000"] {
+        var r = chunked(MOST)
+        fed(mut r, "{size}\r\n")
+        fed(mut r, "ab")
+    }
+    print("--- a body after an error")
+    var r = chunked(1000)
+    fed(mut r, "3\r\nabc\r\n")
+    fed(mut r, "x\r\n")
+    fed(mut r, "3\r\nabc\r\n0\r\n\r\n")
+    print("  done {r.done()}, taken {r.take().len()}")
+
+    print("--- a jar at the ends of time")
+    loop now in [LEAST, 0, MOST - 1, MOST] {
+        var j = jar.new()
+        kept(mut j, "a=1; Max-Age=1", now)
+        kept(mut j, "b=1; Max-Age=99999999999", now)
+        kept(mut j, "c=1; Expires=Sun, 06 Nov 1994 08:49:37 GMT", now)
+        fix l = jar.load(j.save(), now) else panic(err.message())
+        print("  {j.len()} kept, {l.jar.len()} loaded")
+    }
+    print("--- two cookies with one name")
+    var j = jar.new()
+    kept(mut j, "sid=1", 0)
+    kept(mut j, "sid=2; Domain=a.test", 0)
+    print("  removed: {j.remove("a.test", "/", "sid")}, {j.len()} left")
+    fix c = cookie.parse_set_cookie("a=1; Domain=x.test; Domain=") else panic(err.message())
+    print("  an empty Domain after another: {c.domain else "none"}")
+
+    print("--- If-Range with a date")
+    fix ask = http.Headers(list: [
+        http.Header(name: "Range", value: "bytes=0-1"),
+        http.Header(name: "If-Range", value: "Sun, 06 Nov 1994 08:49:37 GMT"),
+    ])
+    loop now in [LEAST, 784111778, 784111779, MOST] {
+        match range.select("GET", ask, conditional.Current(modified: 784111777), 10, now) {
+            Whole -> print("  {now}: whole")
+            Parts(spans) -> print("  {now}: {spans.len()} part")
+            Unsatisfiable -> print("  {now}: 416")
+        }
+    }
+
+    print("--- what goes with a redirect")
+    fix hs = [
+        http.Header(name: "Transfer-Encoding", value: "chunked"),
+        http.Header(name: "Last-Modified", value: "x"),
+        http.Header(name: "Content-Type", value: "text/plain"),
+        http.Header(name: "Accept", value: "*/*"),
+    ]
+    loop status in [303, 307] {
+        fix reply = http.Response(
+            minor: 1,
+            status: status,
+            reason: "",
+            headers: http.Headers(list: [http.Header(name: "Location", value: "/n")]),
+            body: http.Body.Empty,
+        )
+        fix step = redirect.next(at("https://a.test/"), "POST", reply, 0) else panic(err.message())
+        fix s = step else panic("no step")
+        var names: [str] = []
+        loop h in redirect.headers(hs, s) { names.push(h.name) }
+        print("  {status}: {s.method}, content {s.content}, {names.join(", ")}")
+    }
+
+    print("--- le")
+    var m = metrics.registry()
+    fix h = m.histogram(
+        "h",
+        "Sizes.",
+        [
+            -1e6, -2.5, -0.0, 5e-324, 1.5e-9, 1e-5, 0.0001, 0.00025, 0.1, 1.0, 10.5, 123456.0,
+            123456.5, 1e6, 1234567.0, 1e10, 1e21, 1e100, 1.7976931348623157e308,
+        ],
+    ) else panic(err.message())
+    m.observe(h, 1.0) else panic(err.message())
+    loop f in [Format.Prometheus, Format.OpenMetrics] {
+        var out: [str] = []
+        loop l in m.write(format: f).split("\n") {
+            if !l.starts_with("h_bucket") { continue }
+            out.push(l.split("\"").to_list()[1])
+        }
+        print("  {out.join(" ")}")
+    }
+}

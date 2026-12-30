@@ -1,0 +1,532 @@
+// Task P's channels, broadcasts and watched values, used while P waits to read.
+//
+// Each cell: task P makes a value, gives it to Q, and waits to read from a connection, so
+// its stack may be packed (28_pack_cancel). Meanwhile Q uses the value and lets go of it, and
+// only then wakes P, which goes on with what it has. Q is a task or a thread, and either P
+// keeps a handle of its own or Q has the last one, unless the value moves. No `group`: it would pin the stack.
+// Each cell's name goes to stderr before it begins; `<program> <cell>` runs one alone,
+// and `<program> list` names them all.
+import std.env
+import std.fs
+import std.net
+import std.proc
+import std.rt.{Broadcast, Subscriber, Watch, Watcher}
+import std.sync.{Atomic}
+import std.thread
+import std.time
+
+/// Waits for the one byte with which Q wakes P.
+fc rest(mut c: net.Conn) {
+    var b: [u8; 1] = [0]
+    c.read_exact(mut b[..]) else { print("not woken: {err.message()}") }
+}
+
+fc wake(own far: net.Conn) {
+    var f = own far
+    f.write_str("!") else { print("cannot wake: {err.message()}") }
+}
+
+/// Long enough that P most likely waits.
+fc nap() { time.sleep(2ms) }
+
+type Q {
+    | OfTask(t: Task<str>)
+    | OfThread(t: thread.Thread<str>)
+
+    /// Q's result, once it has ended.
+    fc end(own self): str {
+        match own self {
+            OfTask(t) -> t.wait() else { "failed: {err.message()}" }
+            OfThread(t) -> t.join() else { "failed: {err.message()}" }
+        }
+    }
+}
+
+/// One value in a list. `own v` copies a handle such as `shared T`, and the old one lives
+/// until its block ends; taken out of a list, it is gone after the call that receives it.
+fc hold<T>(own v: T): [T] { var l: [T] = []; l.push(own v); l }
+
+/// Uses the value while P waits, drops it, and wakes P. `left`: how many are alive then.
+fc q<T: Send>(own held: [T], own far: net.Conn, alive: shared Atomic<int>, use: fc(own T): str): str {
+    var h = own held
+    nap()
+    fix said = "{use(h.remove(0))}, left {alive.load()}"
+    wake(own far)
+    said
+}
+
+/// Counts live instances.
+type Tok: Drop {
+    n: int
+    alive: shared Atomic<int>
+    fc drop(mut self) { self.alive.sub(1) }
+}
+
+fc tok(n: int, alive: shared Atomic<int>): Tok { alive.add(1); Tok(n: n, alive: alive) }
+
+/// Wakes P after a while, for the cells in which Q itself waits for P.
+fc later(own far: net.Conn) { nap(); nap(); wake(own far) }
+
+fc drain(ch: Channel<Tok>): str {
+    var s = ""
+    loop t in ch { s = "{s}{t.n}." }
+    s
+}
+
+/// Everything a subscriber gets, with `!n` for `n` missed messages.
+fc hears(s: Subscriber<str>): str {
+    var all = ""
+    loop {
+        fix m = s.recv() else {
+            all = "{all}[{err.message()}]"
+            continue
+        }
+        if m == none { break }
+        all = "{all}{m} "
+    }
+    all
+}
+
+fc use_channel_with_room(own v: Channel<Tok>): str {
+    fix a = v.recv() else return "none"
+    v.send(tok(3, a.alive)) else { }
+    v.close()
+    "{a.n} {v.len()}"
+}
+
+fc make_channel_with_room(last: bool, alive: shared Atomic<int>): ([Channel<Tok>], (Channel<Tok>)?) {
+    fix v = Channel<Tok>(capacity: 4)
+    v.send(tok(1, alive)) else { }
+    v.send(tok(2, alive)) else { }
+    fix mine: (Channel<Tok>)? = if last { none } else { v }
+    (hold(own v), own mine)
+}
+
+fc p_channel_with_room(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (held, mine) = make_channel_with_room(last, alive)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_channel_with_room) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_channel_with_room) })
+        }
+        rest(mut w)
+        fix said = q.end()
+        fix kept = if mine != none { drain(mine) } else { "-" }
+        all = "{said} | {kept}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_channel_closed_by_P(own v: Channel<Tok>): str {
+    fix no = v.send(tok(5, shared Atomic(0)))
+    no else { return "{err.message()} {v.len()} {drain(v)}" }
+    "sent"
+}
+
+fc make_channel_closed_by_P(last: bool, alive: shared Atomic<int>): ([Channel<Tok>], (Channel<Tok>)?) {
+    fix v = Channel<Tok>(capacity: 4)
+    v.send(tok(1, alive)) else { }
+    v.close()
+    fix mine: (Channel<Tok>)? = if last { none } else { v }
+    (hold(own v), own mine)
+}
+
+fc p_channel_closed_by_P(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (held, mine) = make_channel_closed_by_P(last, alive)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_channel_closed_by_P) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_channel_closed_by_P) })
+        }
+        rest(mut w)
+        fix said = q.end()
+        fix kept = if mine != none { "{mine.len()} {mine.is_closed()}" } else { "-" }
+        all = "{said} | {kept}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc use_channel_without_room(own v: Channel<Tok>): str {
+    fix n = shared Atomic(0)
+    fix other = spawn { v.send(tok(8, n)) else { } }
+    fix a = v.recv() else return "none"
+    other.wait() else { }
+    "{a.n}"
+}
+
+fc make_channel_without_room(last: bool, alive: shared Atomic<int>): ([Channel<Tok>], (Channel<Tok>)?) {
+    fix v = Channel<Tok>()
+    fix mine: (Channel<Tok>)? = if last { none } else { v }
+    (hold(own v), own mine)
+}
+
+fc p_channel_without_room(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (held, mine) = make_channel_without_room(last, alive)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { q(own held, own far, alive, use_channel_without_room) }))
+        } else {
+            Q.OfTask(t: spawn { q(own held, own far, alive, use_channel_without_room) })
+        }
+        rest(mut w)
+        fix said = q.end()
+        fix kept = if mine != none { "{mine.capacity()} {mine.len()}" } else { "-" }
+        all = "{said} | {kept}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc sends(own held: [Sender<Tok>], own far: net.Conn, alive: shared Atomic<int>): str {
+    var h = own held
+    nap()
+    fix s = sends_all(h.remove(0), alive)
+    wake(own far)
+    s
+}
+
+fc sends_all(own to: Sender<Tok>, alive: shared Atomic<int>): str {
+    loop i in 1..4 { to.send(tok(i, alive)) else { return err.message() } }
+    to.close()
+    "sent {alive.load()}"
+}
+
+fc p_sender_to_Q(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix from = Channel<Tok>(capacity: 8)
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { sends(hold(from.sender()), own far, alive) }))
+        } else {
+            Q.OfTask(t: spawn { sends(hold(from.sender()), own far, alive) })
+        }
+        rest(mut w)
+        all = "{q.end()} {drain(from)}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc takes(own held: [Receiver<Tok>], own far: net.Conn): str {
+    var h = own held
+    nap()
+    fix s = takes_all(h.remove(0))
+    wake(own far)
+    s
+}
+
+fc takes_all(own from: Receiver<Tok>): str {
+    fix a = from.recv() else return "none"
+    from.close()
+    "{a.n} {from.len()}"
+}
+
+fc p_receiver_to_Q(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix to = Channel<Tok>(capacity: 8)
+        loop i in 1..4 { to.send(tok(i, alive)) else { } }
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { takes(hold(to.receiver()), own far) }))
+        } else {
+            Q.OfTask(t: spawn { takes(hold(to.receiver()), own far) })
+        }
+        rest(mut w)
+        to.send(tok(9, alive)) else { all = err.message() }
+        all = "{q.end()} {all} {drain(to)}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc hands(to: Channel<Tok>, alive: shared Atomic<int>): str { to.send(tok(6, alive)) else { return "closed" }; "taken" }
+
+// Q waits on a full channel until P is awake again.
+fc p_sender_that_waits_for_P(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix ch = Channel<Tok>()
+        fix helper = spawn { later(own far) }
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { hands(ch, alive) }))
+        } else {
+            Q.OfTask(t: spawn { hands(ch, alive) })
+        }
+        rest(mut w)
+        fix got = ch.recv()
+        all = "{if got != none { got.n } else { 0 }} {q.end()}"
+        helper.wait() else { }
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc gets(from: Channel<Tok>): str { fix t = from.recv() else return "closed"; "{t.n}" }
+
+fc p_receiver_that_waits_for_P(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix ch = Channel<Tok>()
+        fix helper = spawn { later(own far) }
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { gets(ch) }))
+        } else {
+            Q.OfTask(t: spawn { gets(ch) })
+        }
+        rest(mut w)
+        ch.send(tok(5, alive)) else { }
+        all = q.end()
+        helper.wait() else { }
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc picks(a: Channel<Tok>, b: Channel<str>): str {
+    select {
+        t = a.recv() -> { if t != none { "tok {t.n}" } else { "closed" } }
+        s = b.recv() -> { s else "closed" }
+        after 1h -> { "late" }
+    }
+}
+
+fc p_select_that_waits_for_P(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (a, b) = (Channel<Tok>(), Channel<str>(capacity: 1))
+        fix helper = spawn { later(own far) }
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { picks(a, b) }))
+        } else {
+            Q.OfTask(t: spawn { picks(a, b) })
+        }
+        rest(mut w)
+        if th { b.close() } else { a.send(tok(4, alive)) else { } }
+        all = q.end()
+        helper.wait() else { }
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc says(own held: [Broadcast<str>], own far: net.Conn): str {
+    var h = own held
+    nap()
+    fix s = says_all(h.remove(0))
+    wake(own far)
+    s
+}
+
+fc says_all(own b: Broadcast<str>): str {
+    loop i in 0..4 { b.send("m{i}") else { return err.message() } }
+    "{b.subscribers()}"
+}
+
+/// P keeps the subscriber but, with `last`, not the `Broadcast`, whose end closes it.
+fc make_says(own far: net.Conn, th: bool, last: bool): (Q, Subscriber<str>, Broadcast<str>?) {
+    fix b = Broadcast<str>(capacity: 2)
+    fix ear = b.subscribe()
+    fix mine: Broadcast<str>? = if last { none } else { b }
+    fix held = hold(own b)
+    fix q = if th {
+        Q.OfThread(t: thread.spawn(own fc() { says(own held, own far) }))
+    } else {
+        Q.OfTask(t: spawn { says(own held, own far) })
+    }
+    (own q, own ear, own mine)
+}
+
+fc p_broadcast_to_Q(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (q, ear, mine) = make_says(own far, th, last)
+        rest(mut w)
+        if mine != none { mine.close() }
+        all = "{q.end()} {hears(ear)}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc listens(own s: Subscriber<str>, own far: net.Conn): str {
+    nap()
+    fix m = listens_once(own s)
+    wake(own far)
+    m
+}
+
+fc listens_once(own s: Subscriber<str>): str {
+    fix a = s.recv() else { return err.message() }
+    fix b = s.recv() else { return err.message() }
+    "{a else "-"} {b else "-"}"
+}
+
+fc p_subscriber_to_Q(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix b = Broadcast<str>()
+        fix s = b.subscribe()
+        b.send("first {alive.load()}") else { }
+        b.send("second") else { }
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { listens(own s, own far) }))
+        } else {
+            Q.OfTask(t: spawn { listens(own s, own far) })
+        }
+        rest(mut w)
+        b.send("third") else { }
+        all = "{q.end()} {b.subscribers()}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc turns(own held: [Watch<[str]>], own far: net.Conn): str {
+    var h = own held
+    nap()
+    fix s = turns_twice(h.remove(0))
+    wake(own far)
+    s
+}
+
+fc turns_twice(own v: Watch<[str]>): str {
+    fix was = v.get().join("+")
+    v.set(["b"])
+    v.set(["c", "{was}"])
+    was
+}
+
+fc make_turns(own far: net.Conn, th: bool, last: bool): (Q, Watcher<[str]>, Watch<[str]>?) {
+    fix v = Watch<[str]>(["a{if last { 1 } else { 0 }}", "z"])
+    fix eye = v.watcher()
+    fix mine: Watch<[str]>? = if last { none } else { v }
+    fix held = hold(own v)
+    fix q = if th {
+        Q.OfThread(t: thread.spawn(own fc() { turns(own held, own far) }))
+    } else {
+        Q.OfTask(t: spawn { turns(own held, own far) })
+    }
+    (own q, own eye, own mine)
+}
+
+fc p_watch_to_Q(own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix (q, eye, mine) = make_turns(own far, th, last)
+        rest(mut w)
+        fix now = eye.recv() else []
+        all = "{q.end()} {now.join(",")} {eye.get().len()}"
+        if mine != none { mine.set(["d"]) }
+        fix then = eye.recv() else ["the end"]
+        all = "{all} {then.join(",")}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc looks(own v: Watcher<[str]>, own far: net.Conn): str {
+    nap()
+    fix s = looks_once(own v)
+    wake(own far)
+    s
+}
+
+fc looks_once(own v: Watcher<[str]>): str {
+    fix a = v.recv() else []
+    "{a.join("+")} {v.get().len()}"
+}
+
+fc p_watcher_to_Q(own c: net.Conn, own far: net.Conn, th: bool, _last: bool): str {
+    var w = own c
+    fix alive = shared Atomic(0)
+    var all = ""
+    {
+        fix v = Watch<[str]>(["a"])
+        fix eye = v.watcher()
+        v.set(["b{alive.load()}", "y"])
+        fix q = if th {
+            Q.OfThread(t: thread.spawn(own fc() { looks(own eye, own far) }))
+        } else {
+            Q.OfTask(t: spawn { looks(own eye, own far) })
+        }
+        rest(mut w)
+        v.set(["c"])
+        all = "{q.end()} {v.get().len()}"
+    }
+    "{all}, alive {alive.load()}"
+}
+
+fc run(cell: int, own c: net.Conn, own far: net.Conn, th: bool, last: bool): str {
+    match cell {
+        0 -> p_channel_with_room(own c, own far, th, last)
+        1 -> p_channel_closed_by_P(own c, own far, th, last)
+        2 -> p_channel_without_room(own c, own far, th, last)
+        3 -> p_sender_to_Q(own c, own far, th, last)
+        4 -> p_receiver_to_Q(own c, own far, th, last)
+        5 -> p_sender_that_waits_for_P(own c, own far, th, last)
+        6 -> p_receiver_that_waits_for_P(own c, own far, th, last)
+        7 -> p_select_that_waits_for_P(own c, own far, th, last)
+        8 -> p_broadcast_to_Q(own c, own far, th, last)
+        9 -> p_subscriber_to_Q(own c, own far, th, last)
+        10 -> p_watch_to_Q(own c, own far, th, last)
+        11 -> p_watcher_to_Q(own c, own far, th, last)
+        _ -> "no such cell"
+    }
+}
+
+fc main() ! {
+    fix only = env.args()
+    fix l = try net.listen("unix:{fs.temp_dir()}/zex-m-{proc.id()}.sock")
+    try (spawn { }).wait()
+    // `true`: who drops last can't vary, so there is one run per kind of Q.
+    fix cells = [
+        ("channel with room", false),
+        ("channel closed by P", false),
+        ("channel without room", false),
+        ("sender to Q", true),
+        ("receiver to Q", true),
+        ("sender that waits for P", true),
+        ("receiver that waits for P", true),
+        ("select that waits for P", true),
+        ("broadcast to Q", false),
+        ("subscriber to Q", true),
+        ("watch to Q", false),
+        ("watcher to Q", true),
+    ]
+    loop cell in 0..cells.len() {
+        fix (short, once) = cells[cell]
+        loop way in 0..(if once { 2 } else { 4 }) {
+            fix (th, last) = (way % 2 == 1, way >= 2)
+            fix end = if once { "" } else if last { ", Q last" } else { ", P last" }
+            fix name = "{short}, {if th { "thread" } else { "task" }}{end}"
+            if !only.is_empty() && only[0] == "list" {
+                print(name)
+                continue
+            }
+            if !only.is_empty() && only[0] != short && only[0] != name { continue }
+            eprint(name)
+            fix c = try net.connect(l.addr(), timeout: 5s)
+            fix far = try l.accept()
+            fix p = spawn run(cell, own c, own far, th, last)
+            print("{name}: {p.wait() else err.message()}")
+        }
+    }
+}

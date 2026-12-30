@@ -1,0 +1,586 @@
+// Exact decimal numbers, for money (spec §37.4): `Decimal.parse("19.99")`.
+//
+// A `Decimal` is an integer coefficient of at most 28 digits, a sign,
+// and a scale from 0 to 28 that says how many of those digits come
+// after the point: `1.50` has coefficient 150 and scale 2. The
+// coefficient is below 10^28, which is below 2^94, so it fits in 96
+// bits and the whole value in 128.
+//
+// - `+`, `-` and `*` are exact if the result has at most 28 digits, with at most
+//   28 of them after the point. Its scale comes from the operands: the larger one
+//   for `+` and `-`, the sum for `*`. If there are more digits, those after the
+//   point are rounded off, half to even, until it fits, so the product of two very
+//   small numbers can become 0. If the digits before the point don't fit into 28,
+//   that is an overflow and panics, as with integers; `checked_add` and the others
+//   return `none` instead.
+// - `/` rounds the quotient half to even, to 28 significant digits and at most 28
+//   after the point. An exact quotient has as few digits after the point as it needs,
+//   but no fewer than the scale of `a` minus that of `b`: `10.00 / 4` is `2.50`,
+//   `1 / 4` is `0.25`.
+// - `a.div_to(b, digits: 2)` rounds the quotient half to even to exactly `digits`
+//   digits after the point.
+// - Division by zero panics, as with integers.
+// - There is no negative zero: `-0.00` is parsed, and computed, as `0.00`.
+// - `1.5 == 1.50`, and both have the same hash; `to_str` keeps the scale.
+// - Nothing converts an `f64` into a `Decimal`.
+//
+// Arithmetic runs on integers of up to 320 bits, stored as ten 32-bit parts (`Wide`). The largest
+// one needed is 10^28 * 10^57.
+//
+// Invariants:
+// - The coefficient is below 10^28, the scale is 0 to 28, and 0 has no sign. Only `make` and
+//   `from_int` create numbers.
+// - No intermediate value exceeds 10^85, so 320 bits are enough, and no operation takes more than
+//   283 rounds, whatever the numbers.
+// - Every result is rounded once, looking at everything cut off and any remainder of a division
+//   together. `fit` only gets a `rest` with a scale above 28, so it cuts at least one digit.
+// - Equal numbers have the same hash, whatever their scales.
+// - `parse` never panics. `+ - * /` and `div_to` do if the result doesn't fit or the divisor is
+//   0, so use `checked_add` and the others for numbers from outside.
+
+import alloc.text
+import core.ops.{Add, Sub, Mul, Div}
+import std.text.{Parse}
+
+const MASK: u64 = 0xFFFF_FFFF
+const BILLION: u64 = 1_000_000_000
+const DIGITS: str = "0123456789"
+/// Longest text that `parse` reads, in bytes.
+const MOST_TEXT: int = 128
+
+/// What `round` does with the digits it removes.
+pub type RoundingMode: Copy {
+    /// To the nearest; ties go to the even neighbour: 2.5 to 2, 3.5 to 4.
+    | HalfEven
+    /// To the nearest; ties go away from zero: 2.5 to 3, -2.5 to -3.
+    | HalfUp
+    /// Toward zero: 2.9 to 2, -2.9 to -2.
+    | Down
+    /// Toward minus infinity: 2.9 to 2, -2.1 to -3.
+    | Floor
+    /// Toward plus infinity: 2.1 to 3, -2.9 to -2.
+    | Ceiling
+}
+
+/// Why a text isn't a `Decimal`.
+pub type ParseError: Error {
+    /// Not of the form optional `-`, digits, optional `.` and digits: `+1`, `.5`, `1.`, `1e3` and
+    /// ` 1` are all refused.
+    | Malformed(text: str)
+    /// More than 28 digits after the point, or more than 28 in total without leading zeros.
+    /// Nothing is rounded.
+    | TooManyDigits(text: str)
+    /// More than 128 bytes.
+    | TooLong(size: int)
+
+    pub fc message(self): str {
+        match self {
+            Malformed(t) -> "invalid decimal: {text.shown(t)}",
+            TooManyDigits(t) -> "too many digits for a decimal: {text.shown(t)}",
+            TooLong(n) -> "too long for a decimal: {n} bytes, more than {MOST_TEXT}",
+        }
+    }
+}
+
+/// An exact decimal number of at most 28 digits.
+pub type Decimal: Copy, Add<Decimal, Decimal>, Sub<Decimal, Decimal>, Mul<Decimal, Decimal>, Div<Decimal, Decimal>, Eq, Ord, Hash, Parse {
+    /// The coefficient: bits 0 to 63, and 64 to 95.
+    lo: u64
+    hi: u32
+    /// Digits after the point, 0 to 28.
+    scale: u8
+    /// Never set if the coefficient is 0.
+    neg: bool
+
+    pub fc from_int(n: int): Decimal {
+        // `-n` doesn't fit for the smallest `int`; `-(n + 1)` does.
+        fix m = if n < 0 { (-(n + 1)).to_u64() + 1 } else { n.to_u64() }
+        Decimal(lo: m, hi: 0, scale: 0, neg: n < 0)
+    }
+
+    /// Parses `-12.50`: an optional `-`, digits, and optionally `.` and digits. The scale is the
+    /// number of digits after the point. Text over 128 bytes is refused, even if the excess is
+    /// leading zeros. Never panics.
+    pub fc parse(s: str): Decimal! {
+        fix b = s.to_bytes()
+        fix n = b.len()
+        if n > MOST_TEXT { fail ParseError.TooLong(size: n) }
+        fix neg = n > 0 && b[0] == 45
+        fix start = if neg { 1 } else { 0 }
+        var i = start
+        loop i < n && is_digit(b[i]) { i += 1 }
+        fix int_end = i
+        if int_end == start { fail ParseError.Malformed(text: s) }
+        var frac = 0
+        if i < n && b[i] == 46 {
+            i += 1
+            loop i < n && is_digit(b[i]) { i += 1 }
+            frac = i - int_end - 1
+            if frac == 0 { fail ParseError.Malformed(text: s) }
+        }
+        if i != n { fail ParseError.Malformed(text: s) }
+        if frac > 28 { fail ParseError.TooManyDigits(text: s) }
+        // Leading zeros aren't digits of the coefficient, including those after the point if only
+        // zeros come before it.
+        var first = start
+        loop first < n && (b[first] == 48 || b[first] == 46) { first += 1 }
+        fix count = if first >= n { 0 } else if first < int_end { n - first - (if frac > 0 { 1 } else { 0 }) } else { n - first }
+        if count > 28 { fail ParseError.TooManyDigits(text: s) }
+        // At most 28 digits from `first` on, taken nine at a time.
+        var w = Wide.zero()
+        var piece: u64 = 0
+        var in_piece = 0
+        loop k in first..n {
+            if b[k] == 46 { continue }
+            piece = piece * 10 + (b[k] - 48).to_u64()
+            in_piece += 1
+            if in_piece == 9 {
+                w.mul_small(BILLION)
+                w.add_small(piece)
+                piece = 0
+                in_piece = 0
+            }
+        }
+        if in_piece > 0 {
+            w.mul_small(pow10(in_piece))
+            w.add_small(piece)
+        }
+        make(neg, w, frac)
+    }
+
+    /// The digits, with a leading `-` if negative, and a point followed by as many digits as the
+    /// scale: `-0.50`, `12`, `0.001`.
+    pub fc to_str(self): str {
+        // Digits, last one first.
+        var digits: [int; 32] = [0; 32]
+        var count = 0
+        var w = self.wide()
+        loop {
+            var r = w.div_small(BILLION)
+            fix last = w.is_zero()
+            loop _ in 0..9 {
+                if last && r == 0 { break }
+                digits[count] = (r % 10).to_int()
+                r /= 10
+                count += 1
+            }
+            if last { break }
+        }
+        fix scale = self.scale.to_int()
+        // Leading zeros, so that there is a digit before the point.
+        loop count <= scale { count += 1 }
+        var parts: [str] = []
+        if self.neg { parts.push("-") }
+        var i = count - 1
+        loop i >= 0 {
+            if i == scale - 1 { parts.push(".") }
+            parts.push(DIGITS.slice(digits[i], digits[i] + 1))
+            i -= 1
+        }
+        parts.join("")
+    }
+
+    /// Rounds to at most `digits` digits after the point, using `mode`. A number with
+    /// fewer digits is returned unchanged: `round` never adds zeros. Panics unless
+    /// `digits` is from 0 to 28.
+    @at_caller
+    pub fc round(self, digits: int, mode: RoundingMode): Decimal {
+        check_digits(digits)
+        fix scale = self.scale.to_int()
+        if digits >= scale { return self }
+        var w = self.wide()
+        w.shorten(scale - digits, mode, self.neg, false)
+        // Removing a digit leaves room: the result is below 10^28.
+        make(self.neg, w, digits)
+    }
+
+    // No `@at_caller` on the operators: for now, native builds call an operator without
+    // passing the caller's location.
+    pub fc add(self, rhs: Decimal): Decimal { self.checked_add(rhs) else panic("decimal overflow") }
+
+    pub fc sub(self, rhs: Decimal): Decimal { self.checked_sub(rhs) else panic("decimal overflow") }
+
+    pub fc mul(self, rhs: Decimal): Decimal { self.checked_mul(rhs) else panic("decimal overflow") }
+
+    /// `self / rhs`, rounded to 28 significant digits (see the top of the file).
+    pub fc div(self, rhs: Decimal): Decimal {
+        if rhs.is_zero() { panic("division by zero") }
+        self.checked_div(rhs) else panic("decimal overflow")
+    }
+
+    /// `self / rhs`, rounded half to even to exactly `digits` digits after the point:
+    /// `10.div_to(3, digits: 2)` is `3.33`. Panics if `rhs` is zero, if the quotient doesn't fit,
+    /// or unless `digits` is from 0 to 28.
+    @at_caller
+    pub fc div_to(self, rhs: Decimal, digits: int): Decimal {
+        check_digits(digits)
+        if rhs.is_zero() { panic("division by zero") }
+        self.checked_div_to(rhs, digits) else panic("decimal overflow")
+    }
+
+    /// `self + rhs`, or `none` if the digits before the point don't fit.
+    pub fc checked_add(self, rhs: Decimal): Decimal? { sum(self, rhs, rhs.neg) }
+
+    pub fc checked_sub(self, rhs: Decimal): Decimal? { sum(self, rhs, !rhs.neg) }
+
+    pub fc checked_mul(self, rhs: Decimal): Decimal? {
+        fix w = self.wide().mul(rhs.wide())
+        fit(self.neg != rhs.neg, w, self.scale.to_int() + rhs.scale.to_int(), false)
+    }
+
+    /// The same result as `/`, or `none` if `rhs` is zero or the
+    /// quotient doesn't fit.
+    pub fc checked_div(self, rhs: Decimal): Decimal? {
+        if rhs.is_zero() { return none }
+        // One digit more than can be kept, and whether anything follows it.
+        var (q, rest) = quotient(self, rhs, 29)
+        var scale = 29
+        if !rest {
+            fix least = (self.scale.to_int() - rhs.scale.to_int()).max(0)
+            loop scale > least {
+                var t = q
+                if t.div_small(10) != 0 { break }
+                q = t
+                scale -= 1
+            }
+        }
+        fit(self.neg != rhs.neg, q, scale, rest)
+    }
+
+    /// `self.div_to(rhs, digits)`, or `none` if `rhs` is zero or the quotient doesn't fit. Panics
+    /// unless `digits` is from 0 to 28.
+    @at_caller
+    pub fc checked_div_to(self, rhs: Decimal, digits: int): Decimal? {
+        check_digits(digits)
+        if rhs.is_zero() { return none }
+        fix neg = self.neg != rhs.neg
+        var (q, rest) = quotient(self, rhs, digits + 1)
+        q.shorten(1, RoundingMode.HalfEven, neg, rest)
+        if !q.fits() { return none }
+        make(neg, q, digits)
+    }
+
+    pub fc eq(self, other: Decimal): bool { self.compare(other) == 0 }
+
+    pub fc compare(self, other: Decimal): int {
+        if self.neg != other.neg { return if self.neg { -1 } else { 1 } }
+        fix (x, y) = aligned(self, other)
+        fix c = x.compare(y)
+        if self.neg { -c } else { c }
+    }
+
+    /// Leaves out trailing zeros, so that equal numbers have equal hashes.
+    pub fc hash(self, mut h: Hasher) {
+        var w = self.wide()
+        var scale = self.scale.to_u64()
+        loop scale > 0 {
+            var t = w
+            if t.div_small(10) != 0 { break }
+            w = t
+            scale -= 1
+        }
+        h.add(w.d[0] | w.d[1] << 32)
+        h.add(w.d[2] | scale << 32 | (if self.neg { 0x100_0000_0000 } else { 0 }))
+    }
+
+    fc is_zero(self): bool { self.lo == 0 && self.hi == 0 }
+
+    fc wide(self): Wide {
+        var w = Wide.zero()
+        w.d[0] = self.lo & MASK
+        w.d[1] = self.lo >> 32
+        w.d[2] = self.hi.to_u64()
+        w
+    }
+}
+
+@at_caller
+fc check_digits(digits: int) {
+    if digits < 0 || digits > 28 { panic("decimal digits must be from 0 to 28, not {digits}") }
+}
+
+fc is_digit(c: u8): bool { c >= 48 && c <= 57 }
+
+/// 10^k, for k from 0 to 9.
+fc pow10(k: int): u64 {
+    var p: u64 = 1
+    loop _ in 0..k { p *= 10 }
+    p
+}
+
+/// The value with coefficient `w`, which must be below 10^28.
+fc make(neg: bool, w: Wide, scale: int): Decimal {
+    Decimal(
+        lo: w.d[0] | w.d[1] << 32,
+        hi: w.d[2].to_u32(),
+        scale: scale.to_u8(),
+        neg: neg && !w.is_zero(),
+    )
+}
+
+/// `a + b`, with `b` taken as negative if `bneg` is set.
+fc sum(a: Decimal, b: Decimal, bneg: bool): Decimal? {
+    fix (x, y) = aligned(a, b)
+    fix scale = a.scale.max(b.scale).to_int()
+    if a.neg == bneg {
+        var s = x
+        s.add(y)
+        return fit(a.neg, s, scale, false)
+    }
+    if x.compare(y) >= 0 {
+        var d = x
+        d.sub(y)
+        return fit(a.neg, d, scale, false)
+    }
+    var d = y
+    d.sub(x)
+    fit(bneg, d, scale, false)
+}
+
+/// The coefficients of `a` and `b`, both brought to the larger of their scales.
+fc aligned(a: Decimal, b: Decimal): (Wide, Wide) {
+    var x = a.wide()
+    var y = b.wide()
+    if a.scale < b.scale { x.mul_pow10((b.scale - a.scale).to_int()) }
+    if b.scale < a.scale { y.mul_pow10((a.scale - b.scale).to_int()) }
+    (x, y)
+}
+
+/// The integer part of |a / b| * 10^places, and whether there is a remainder. `b` must not be zero;
+/// `places` is from 1 to 29.
+fc quotient(a: Decimal, b: Decimal, places: int): (Wide, bool) {
+    var n = a.wide()
+    var d = b.wide()
+    fix e = places - a.scale.to_int() + b.scale.to_int()
+    if e >= 0 { n.mul_pow10(e) } else { d.mul_pow10(-e) }
+    fix (q, r) = n.divmod(d)
+    (q, !r.is_zero())
+}
+
+/// Rounds `w` * 10^-scale, with a sign, half to even, keeping as many digits after the
+/// point as possible (at most 28) while the coefficient has at most 28 digits. `rest`
+/// means the value is slightly larger than `w`: more digits follow, not all zero. In that
+/// case `scale` is above 28, so at least one digit is removed. `none` if the digits before
+/// the point don't fit.
+fc fit(neg: bool, w: Wide, scale: int, rest: bool): Decimal? {
+    var k = 0
+    if scale > 28 { k = scale - 28 }
+    fix n = w.digits()
+    if n - k > 28 { k = n - 28 }
+    if k == 0 { return make(neg, w, scale) }
+    var q = w
+    q.shorten(k, RoundingMode.HalfEven, neg, rest)
+    var s = scale - k
+    // Rounding up from 99...9 gives 10^28, which is 10^27 with one digit less.
+    if !q.fits() {
+        fix _ = q.div_small(10)
+        s -= 1
+    }
+    if s < 0 { return none }
+    make(neg, q, s)
+}
+
+/// Whether rounding increases the magnitude of a number that ends in `digit`; if `rest` is set,
+/// more digits follow, not all zero.
+fc goes_up(mode: RoundingMode, neg: bool, odd: bool, digit: u64, rest: bool): bool {
+    if digit == 0 && !rest { return false }
+    match mode {
+        HalfEven -> digit > 5 || (digit == 5 && (rest || odd)),
+        HalfUp -> digit >= 5,
+        Down -> false,
+        Floor -> neg,
+        Ceiling -> !neg,
+    }
+}
+
+/// An integer below 2^320, in ten 32-bit parts, lowest first.
+type Wide: Copy {
+    d: [u64; 10]
+
+    fc zero(): Wide { Wide(d: [0; 10]) }
+
+    fc is_zero(self): bool {
+        loop i in 0..10 {
+            if self.d[i] != 0 { return false }
+        }
+        true
+    }
+
+    /// Whether it is below 10^28 and so can be a coefficient.
+    fc fits(self): bool {
+        var top = Wide.zero()
+        top.d[0] = 0x1000_0000
+        top.d[1] = 0x3E25_0261
+        top.d[2] = 0x204F_CE5E
+        self.compare(top) < 0
+    }
+
+    fc compare(self, o: Wide): int {
+        var i = 9
+        loop i >= 0 {
+            if self.d[i] != o.d[i] { return if self.d[i] < o.d[i] { -1 } else { 1 } }
+            i -= 1
+        }
+        0
+    }
+
+    /// Multiplies by `m`, which is below 2^32. The product stays below 2^320.
+    fc mul_small(mut self, m: u64) {
+        var carry: u64 = 0
+        loop i in 0..10 {
+            fix x = self.d[i] * m + carry
+            self.d[i] = x & MASK
+            carry = x >> 32
+        }
+    }
+
+    fc mul_pow10(mut self, k: int) {
+        var left = k
+        loop left >= 9 {
+            self.mul_small(BILLION)
+            left -= 9
+        }
+        if left > 0 { self.mul_small(pow10(left)) }
+    }
+
+    /// Adds `x`, which is below 2^32.
+    fc add_small(mut self, x: u64) {
+        var carry = x
+        loop i in 0..10 {
+            if carry == 0 { break }
+            fix y = self.d[i] + carry
+            self.d[i] = y & MASK
+            carry = y >> 32
+        }
+    }
+
+    fc add(mut self, o: Wide) {
+        var carry: u64 = 0
+        loop i in 0..10 {
+            fix y = self.d[i] + o.d[i] + carry
+            self.d[i] = y & MASK
+            carry = y >> 32
+        }
+    }
+
+    /// Subtracts `o`, which is not larger.
+    fc sub(mut self, o: Wide) {
+        var borrow: u64 = 0
+        loop i in 0..10 {
+            fix take = o.d[i] + borrow
+            if self.d[i] >= take {
+                self.d[i] = self.d[i] - take
+                borrow = 0
+            } else {
+                self.d[i] = self.d[i] + 0x1_0000_0000 - take
+                borrow = 1
+            }
+        }
+    }
+
+    /// The product of two numbers of at most 96 bits each.
+    fc mul(self, o: Wide): Wide {
+        var r = Wide.zero()
+        loop i in 0..3 {
+            var carry: u64 = 0
+            loop j in 0..4 {
+                fix x = self.d[i] * o.d[j] + r.d[i + j] + carry
+                r.d[i + j] = x & MASK
+                carry = x >> 32
+            }
+        }
+        r
+    }
+
+    /// Divides by `m`, from 1 to 2^32 - 1, and returns the remainder.
+    fc div_small(mut self, m: u64): u64 {
+        var r: u64 = 0
+        var i = 9
+        loop i >= 0 {
+            fix x = r << 32 | self.d[i]
+            self.d[i] = x / m
+            r = x % m
+            i -= 1
+        }
+        r
+    }
+
+    /// Number of binary digits.
+    fc bits(self): int {
+        var i = 9
+        loop i >= 0 {
+            if self.d[i] != 0 {
+                var n = 32 * i
+                var x = self.d[i]
+                loop x != 0 {
+                    n += 1
+                    x >>= 1
+                }
+                return n
+            }
+            i -= 1
+        }
+        0
+    }
+
+    /// Number of decimal digits; 0 for zero.
+    fc digits(self): int {
+        var w = self
+        var n = 0
+        loop {
+            var r = w.div_small(BILLION)
+            if w.is_zero() {
+                loop r != 0 {
+                    n += 1
+                    r /= 10
+                }
+                return n
+            }
+            n += 9
+        }
+    }
+
+    /// Quotient and remainder of a division by `d`, which must not be zero.
+    fc divmod(self, d: Wide): (Wide, Wide) {
+        if d.bits() <= 32 {
+            var q = self
+            var r = Wide.zero()
+            r.d[0] = q.div_small(d.d[0])
+            return (q, r)
+        }
+        // One bit at a time; the remainder stays below 2 * d.
+        var q = Wide.zero()
+        var r = Wide.zero()
+        fix one: u64 = 1
+        var i = self.bits() - 1
+        loop i >= 0 {
+            var carry = self.d[i / 32] >> (i % 32).to_u64() & 1
+            loop j in 0..10 {
+                fix x = r.d[j] << 1 | carry
+                r.d[j] = x & MASK
+                carry = x >> 32
+            }
+            if r.compare(d) >= 0 {
+                r.sub(d)
+                q.d[i / 32] |= one << (i % 32).to_u64()
+            }
+            i -= 1
+        }
+        (q, r)
+    }
+
+    /// Removes the last `k` digits, at least one, and rounds the rest
+    /// according to `mode`. `rest` means that the removed digits were followed
+    /// by more, not all zero.
+    fc shorten(mut self, k: int, mode: RoundingMode, neg: bool, rest: bool) {
+        var more = rest
+        var left = k - 1
+        loop left >= 9 {
+            if self.div_small(BILLION) != 0 { more = true }
+            left -= 9
+        }
+        if left > 0 && self.div_small(pow10(left)) != 0 { more = true }
+        fix digit = self.div_small(10)
+        if goes_up(mode, neg, self.d[0] & 1 == 1, digit, more) { self.add_small(1) }
+    }
+}

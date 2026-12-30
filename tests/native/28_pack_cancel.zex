@@ -1,0 +1,160 @@
+// A task waiting to read from a connection is cancelled while its stack is packed
+// (spec §30.2): each `defer` and each drop runs once, with the values that live in the
+// frames, and a `defer` may itself wait to read.
+import std.fs
+import std.net
+import std.proc
+import std.rt
+import std.sync.{Atomic}
+import std.time
+
+type Seen {
+    there: Atomic<int>
+    dropped: Atomic<int>
+    defers: Atomic<int>
+    wrong: Atomic<int>
+    passed: Atomic<int>
+}
+
+type Guard: Drop {
+    name: str
+    n: int
+    seen: shared Seen
+    fc drop(mut self) {
+        self.seen.dropped.add(1)
+        if self.name != "guard {self.n}" { self.seen.wrong.add(1) }
+    }
+}
+
+type Loud: Drop {
+    name: str
+    fc drop(mut self) { print("drop {self.name}") }
+}
+
+fc sum(xs: Slice<int>): int { var t = 0; loop x in xs { t += x }; t }
+fc until(at: shared Seen, n: int) { loop { if at.there.load() >= n { break }; time.sleep(100us) } }
+
+fc pair(l: net.Listener): (net.Conn, net.Conn)! {
+    fix a = try net.connect(l.addr(), timeout: 5s)
+    fix b = try l.accept()
+    (own a, own b)
+}
+
+/// A few calls deep with values in each frame, then waits.
+fc deep(n: int, mut c: net.Conn, seen: shared Seen) ! {
+    var room: [int; 32] = [n; 32]
+    room[n] = 100
+    fix g = Guard(name: "guard {n}", n: n, seen: seen)
+    defer {
+        seen.defers.add(1)
+        if sum(room[..]) != 31 * n + 100 || g.name != "guard {n}" { seen.wrong.add(1) }
+    }
+    if n > 0 {
+        try deep(n - 1, mut c, seen)
+        seen.passed.add(1)
+        return
+    }
+    var b: [u8; 8] = [0; 8]
+    seen.there.add(1)
+    fix _n = try c.read(mut b[..])
+    seen.passed.add(1)
+}
+
+fc told(l: net.Listener, seen: shared Seen) ! {
+    fix (c, _far) = try pair(l)
+    fix t = spawn {
+        var mine = own c
+        var room: [int; 16] = [5; 16]
+        room[3] = 7
+        fix word = "a text of {room[3]}"
+        fix _l = Loud(name: word)
+        defer { print("defer: {word}, {sum(room[..])}") }
+        var b: [u8; 8] = [0; 8]
+        seen.there.add(1)
+        fix n = try mine.read(mut b[..])
+        print("not reached {n}")
+    }
+    until(seen, 1)
+    time.sleep(2ms)
+    t.cancel()
+    t.wait() else { print(err.message()) }
+}
+
+/// Cancelled at different moments of the wait, sometimes just as data arrives. Then it may
+/// go on instead, and everything must still be dropped exactly once.
+fc many(l: net.Listener, seen: shared Seen) ! {
+    var both = 0
+    loop round in 0..80 {
+        fix (c, other) = try pair(l)
+        var far = own other
+        fix there = seen.there.load()
+        fix passed = seen.passed.load()
+        fix t = spawn { var mine = own c; try deep(3, mut mine, seen) }
+        until(seen, there + 1)
+        match round % 4 {
+            0 -> { }
+            1 -> rt.yield_now()
+            2 -> time.sleep(300us)
+            _ -> { time.sleep(300us); try far.write_str("now") }
+        }
+        t.cancel()
+        fix how = t.wait()
+        how else {
+            if err.message() != "the task was cancelled" { print(err.message()) }
+            both += 1
+            continue
+        }
+        // It read the data, so it ran all the way.
+        if round % 4 == 3 && seen.passed.load() == passed + 4 { both += 1 }
+    }
+    print("ended {both}, defers {seen.defers.load()}, drops {seen.dropped.load()}, wrong {seen.wrong.load()}")
+}
+
+/// Clean-up of a cancelled task waits to read again.
+fc last_words(l: net.Listener, seen: shared Seen) ! {
+    var good = 0
+    loop round in 0..20 {
+        fix (c, other) = try pair(l)
+        var far = own other
+        fix there = seen.there.load()
+        fix got = shared Atomic(0)
+        fix t = spawn {
+            var mine = own c
+            var room: [int; 16] = [round; 16]
+            fix _g = Guard(name: "guard {round}", n: round, seen: seen)
+            {
+                defer {
+                    var b: [u8; 4] = [0; 4]
+                    mine.write_str("bye") else { }
+                    mine.read_exact(mut b[..]) else { print(err.message()) }
+                    if b[0] == 119 && sum(room[..]) == 16 * round + 1 { got.add(1) }
+                }
+                room[2] += 1
+                var b: [u8; 4] = [0; 4]
+                seen.there.add(1)
+                fix _n = try mine.read(mut b[..])
+                print("not reached")
+            }
+        }
+        until(seen, there + 1)
+        if round % 2 == 0 { time.sleep(300us) }
+        t.cancel()
+        var b: [u8; 3] = [0; 3]
+        try far.read_exact(mut b[..])
+        time.sleep(300us)
+        // A second cancel during clean-up changes nothing.
+        t.cancel()
+        try far.write_str("well")
+        t.wait() else { if err.message() == "the task was cancelled" { good += got.load() } }
+    }
+    print("last words {good}, wrong {seen.wrong.load()}")
+}
+
+fc main() ! {
+    fix l = try net.listen("unix:{fs.temp_dir()}/zex-pack-{proc.id()}.sock")
+    fix seen = shared Seen(there: Atomic(0), dropped: Atomic(0), defers: Atomic(0),
+        wrong: Atomic(0), passed: Atomic(0))
+    try told(l, seen)
+    try many(l, seen)
+    try last_words(l, seen)
+}

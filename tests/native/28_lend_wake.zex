@@ -1,0 +1,186 @@
+// The watcher must look often enough when a worker that slept, or only ran short tasks, gets
+// a long computation while `main` computes alone.
+// The longest step of a task beside the computation goes to stderr in ms.
+//
+// A busy machine can stop the whole process for tens of ms (a separate perl process sleeping
+// 5 ms has been seen to wake 35-46 ms late just as this test failed). So a plain OS thread,
+// the canary, sleeps 5 ms over and over and notes every wake 20 ms late or more. A round
+// whose longest step overlaps such a stall is run again, at most 3 times.
+//
+// The canary can't see the OS stop a single thread of the runtime (one thread has been seen
+// without its core for 57 ms while the one beside it was on time). Hence two levels. A watcher
+// that doesn't look, or a lost wake, makes a step of about 100 ms, the same as with lending
+// off: 90 ms with the canary on time fails at once. A step from 50 to 90 ms is reported on
+// stderr as "late: step N ms"; the suite counts those, and more than one in 10,000 runs
+// is a failure.
+import std.env
+import std.rt
+import std.sync.{Atomic}
+import std.thread
+import std.time
+
+extern "C" { fc zx_steady_ns(): int }
+
+fc now_ms(): int {
+    // SAFETY: reads a clock
+    unsafe { zx_steady_ns() / 1_000_000 }
+}
+
+fc spin(ms: int): int {
+    fix end = now_ms() + ms
+    var x = 1
+    loop {
+        if now_ms() >= end { break }
+        x = (x * 31 + 7) % 1_000_003
+    }
+    x
+}
+
+// Steps every 5 ms for `ms`. Returns the longest step as its start (ms of the clock) * 1000
+// + its length in ms.
+fc steps(ms: int): int {
+    fix end = now_ms() + ms
+    var most = 0
+    var most_at = 0
+    var at = now_ms()
+    loop {
+        if at >= end { break }
+        time.sleep(5ms)
+        fix now = now_ms()
+        if now - at > most { most = now - at; most_at = at }
+        at = now
+    }
+    most_at * 1000 + most
+}
+
+// The stalls the canary saw, up to 8 per round, each as start (ms of the clock) * 10000 +
+// length (ms, at most 9999). Any beyond 8 are dropped: the round then counts as not stalled,
+// which can only make it late or red, never better.
+type Stalls {
+    n: shared Atomic<int>
+    s0: shared Atomic<int>
+    s1: shared Atomic<int>
+    s2: shared Atomic<int>
+    s3: shared Atomic<int>
+    s4: shared Atomic<int>
+    s5: shared Atomic<int>
+    s6: shared Atomic<int>
+    s7: shared Atomic<int>
+}
+
+fc slot(st: Stalls, i: int): shared Atomic<int> {
+    match i {
+        0 -> st.s0, 1 -> st.s1, 2 -> st.s2, 3 -> st.s3,
+        4 -> st.s4, 5 -> st.s5, 6 -> st.s6, _ -> st.s7,
+    }
+}
+
+// The canary: a plain OS thread that uses no worker and no lock of the runtime. It only
+// sleeps, reads the clock and stores atomics.
+fc canary(st: Stalls, stop: shared Atomic<int>) {
+    loop {
+        if stop.load() == 1 { break }
+        fix at = now_ms()
+        thread.sleep(5ms)
+        fix late = now_ms() - at - 5
+        if late >= 20 {
+            fix i = st.n.add(1)
+            if i < 8 { slot(st, i).store(at * 10000 + (if late > 9999 { 9999 } else { late })) }
+        }
+    }
+}
+
+// The canary's longest stall that overlaps [from, to], in ms; 0 if none.
+fc stalled(st: Stalls, from: int, to: int): int {
+    fix n = st.n.load()
+    var most = 0
+    var i = 0
+    loop {
+        if i >= n || i >= 8 { break }
+        fix v = slot(st, i).load()
+        fix at = v / 10000
+        fix len = v % 10000
+        // The sleep began at `at` and ended at `at + 5 + len`.
+        if at <= to && at + 5 + len >= from && len > most { most = len }
+        i += 1
+    }
+    most
+}
+
+// Short tasks one after another on this worker, for `ms`.
+fc busy(ms: int) {
+    fix end = now_ms() + ms
+    loop {
+        if now_ms() >= end { break }
+        fix t = spawn spin(0)
+        fix _ = t.wait() else 0
+        rt.yield_now()
+    }
+}
+
+// Runs on a worker of its own: first sleeps (or runs short tasks), then a long computation
+// begins on this worker, and this task steps beside it.
+fc beside(began: shared Atomic<int>, short: bool): int {
+    began.store(1)
+    if short { busy(60) } else { time.sleep(60ms) }
+    fix long = spawn spin(100)
+    fix most = steps(150)
+    fix _ = long.wait() else 0
+    most
+}
+
+fc round(short: bool): int {
+    fix began = shared Atomic(0)
+    fix t = spawn beside(began, short)
+    loop { if began.load() == 1 { break }; time.sleep(1ms) }
+    // `main` computes alone meanwhile, so the watcher has no reason to look often.
+    fix _ = spin(300)
+    t.wait() else 0
+}
+
+// One round, repeated while the canary saw the machine stall during its longest step (at most
+// 3 more times). False when the longest step is `red` ms or more; from `late` ms on it is
+// reported on stderr. With one worker nothing can be lent: the round only runs.
+fc judged(name: str, short: bool, many: bool, late: int, red: int, st: Stalls): bool {
+    var tries = 0
+    loop {
+        st.n.store(0)
+        fix r = round(short)
+        fix at = r / 1000
+        fix most = r % 1000
+        eprint("{name}: longest step {most} ms")
+        if !many || most < late { return true }
+        fix c = stalled(st, at, at + most)
+        if c == 0 || tries == 3 {
+            if most >= red { return false }
+            eprint("late: step {most} ms")
+            return true
+        }
+        eprint("machine stalled: canary {c} ms, step {most} ms")
+        tries += 1
+    }
+}
+
+fc main()! {
+    fix many = rt.workers() > 1
+    // Measured on an idle Mac: 7 ms (a step is 5 ms), and 100 ms with lending off. Under the
+    // sanitizers the gate sets ZEX_TEST_LIMIT_MS=500 as the only level, which then finds
+    // nothing but a standstill.
+    fix one = int.parse(env.get("ZEX_TEST_LIMIT_MS") else "0") else 0
+    fix late = if one > 0 { one } else { 50 }
+    fix red = if one > 0 { one } else { 90 }
+    fix st = Stalls(
+        n: shared Atomic(0),
+        s0: shared Atomic(0), s1: shared Atomic(0), s2: shared Atomic(0), s3: shared Atomic(0),
+        s4: shared Atomic(0), s5: shared Atomic(0), s6: shared Atomic(0), s7: shared Atomic(0),
+    )
+    fix stop = shared Atomic(0)
+    fix mine = st.clone()
+    fix th = thread.spawn(own fc() { canary(mine, stop) })
+    fix a = judged("after sleeping", false, many, late, red, st)
+    print(a)
+    fix b = judged("after short tasks", true, many, late, red, st)
+    print(b)
+    stop.store(1)
+    try th.join()
+}

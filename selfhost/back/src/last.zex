@@ -1,0 +1,426 @@
+// The last use of an owner becomes a move. Port of `last.rs`.
+//
+// `fix to = xs[i]; at = to` bumps the count twice, and the `to` that nobody reads any more lives
+// until the end of its scope. If nobody can tell the difference, `P = retain L` becomes `P = move
+// L`, and drop elaboration removes the drop of `L`.
+
+import app.flow
+import app.flow.{Slots}
+import app.ir.{
+    BlockId,
+    Callee,
+    Func,
+    LocalId,
+    LocalKind,
+    Module,
+    Operand,
+    Place,
+    Rvalue,
+    Stmt,
+    Terminator,
+    TyId,
+}
+import app.limits.{pay}
+
+/// A set of locals per block: a row of bits for each, one bit per local in `Slots`. The
+/// liveness of a local does not depend on the others, so only the ones that matter are
+/// tracked.
+type Sets {
+    words: int
+    bits: [u64]
+}
+
+fc empty(words: int): [u64] {
+    var out: [u64] = []
+    loop _i in 0..words { out.push(0) }
+    out
+}
+
+fc bit(i: int): u64 {
+    fix one: u64 = 1
+    one << (i % 64).to_u64()
+}
+
+fc set(mut s: [u64], k: Slots, l: LocalId) {
+    fix i = k.of(l)
+    if i >= 0 { s[i / 64] = s[i / 64] | bit(i) }
+}
+
+fc clear(mut s: [u64], k: Slots, l: LocalId) {
+    fix i = k.of(l)
+    if i >= 0 { s[i / 64] = s[i / 64] & ~bit(i) }
+}
+
+/// An untracked local counts as live. The value then stays retained, which is always correct. (Only
+/// used for what `Views.to` reaches, and all of that is tracked.)
+fc has(s: [u64], k: Slots, l: LocalId): bool {
+    fix i = k.of(l)
+    i < 0 || (s[i / 64] & bit(i)) != 0
+}
+
+fc place_uses(p: Place, mut out: [LocalId]) {
+    fix l = p.root_local()
+    if l != none { out.push(l) }
+    loop x in p.proj.each() {
+        match x {
+            Index(i) -> out.push(i)
+            _ -> {}
+        }
+    }
+}
+
+fc operand_uses(o: Operand, mut out: [LocalId]) {
+    match o {
+        Copy(p) | Move(p) -> place_uses(p, mut out)
+        Const(..) -> {}
+    }
+}
+
+/// Updates `live` from after the statement to before it.
+fc before_stmt(s: Stmt, k: Slots, mut live: [u64]) {
+    match s {
+        Assign(p, r) -> {
+            var used: [LocalId] = []
+            fix to = p.as_local()
+            if to != none { clear(mut live, k, to) } else { place_uses(p, mut used) }
+            loop o in flow.rvalue_operands(r) { operand_uses(o, mut used) }
+            loop q in flow.rvalue_places(r) { place_uses(q, mut used) }
+            loop l in used { set(mut live, k, l) }
+        }
+        Forget(l) | Init(l) -> set(mut live, k, l)
+        Line(..) -> {}
+    }
+}
+
+fc join(mut live: [u64], ins: Sets, b: BlockId) {
+    loop i in 0..live.len() { live[i] = live[i] | ins.bits[b.n * ins.words + i] }
+}
+
+/// What is live before the terminator. Dropping a whole local does not count as a use.
+fc before_exit(t: Terminator, k: Slots, ins: Sets, mut live: [u64]) {
+    loop i in 0..live.len() { live[i] = 0 }
+    fix ways = flow.edges(t)
+    loop (b, unwind) in ways { if !unwind { join(mut live, ins, b) } }
+    var used: [LocalId] = []
+    match t {
+        Call(c) -> {
+            fix l = c.dest.as_local()
+            if l != none { clear(mut live, k, l) } else { place_uses(c.dest, mut used) }
+        }
+        Drop(d) -> { if d.place.as_local() == none { place_uses(d.place, mut used) } }
+        _ -> {}
+    }
+    loop (b, unwind) in ways { if unwind { join(mut live, ins, b) } }
+    loop o in flow.term_operands(t) { operand_uses(o, mut used) }
+    loop l in used { set(mut live, k, l) }
+}
+
+/// What is live on entry to each block. Visits blocks after their successors, and again only when
+/// one of those changed.
+fc liveness(f: Func, k: Slots): Sets {
+    fix n = f.blocks.len()
+    fix words = (k.count + 63) / 64
+    var ins = Sets(words: words, bits: empty(words * n))
+    var live = empty(words)
+    var order = flow.order_of(f)
+    order.reverse()
+    var at = f.blocks.map(fc(_b) { -1 })
+    loop (i, b) in order.enumerate() { at[b] = i }
+    // Unreachable blocks go last; no reachable block leads to them.
+    loop b in 0..n {
+        if at[b] < 0 {
+            at[b] = order.len()
+            order.push(b)
+        }
+    }
+    var preds: [[int]] = f.blocks.map(fc(_b): [int] { [] })
+    loop (b, blk) in f.blocks.enumerate() {
+        loop (s, _unwind) in flow.edges(blk.term) { preds[s.n].push(b) }
+    }
+    pay(1 + n / 4)
+    var queued = order.map(fc(_b) { true })
+    var i = 0
+    loop i < n {
+        if !queued[i] {
+            i += 1
+            continue
+        }
+        queued[i] = false
+        fix b = order[i]
+        pay(1 + f.blocks[b].stmts.len() / 4 + words / 8)
+        before_exit(f.blocks[b].term, k, ins, mut live)
+        var j = f.blocks[b].stmts.len() - 1
+        loop j >= 0 {
+            before_stmt(f.blocks[b].stmts[j], k, mut live)
+            j -= 1
+        }
+        var changed = false
+        loop w in 0..words {
+            if ins.bits[b * words + w] != live[w] {
+                ins.bits[b * words + w] = live[w]
+                changed = true
+            }
+        }
+        i += 1
+        if changed {
+            loop p in preds[b] {
+                queued[at[p]] = true
+                if at[p] < i { i = at[p] }
+            }
+        }
+    }
+    ins
+}
+
+// What a value of one type can share with another value it does not own, in increasing order:
+// nothing (numbers and the like); parts with owners, where a bitwise copy acts as a view; a borrow;
+// a raw pointer.
+const NOTHING: int = 0
+const OWNED: int = 1
+const BORROW: int = 2
+const RAW: int = 3
+
+fc most(m: Module, ts: [TyId], least: int, mut seen: Set<TyId>): int {
+    var h = least
+    loop t in ts { h = h.max(holds(m, t, mut seen)) }
+    h
+}
+
+fc holds(m: Module, t: TyId, mut seen: Set<TyId>): int {
+    match m.ty(t) {
+        Void | Never | Bool | Char | Int(_) | F32 | F64 | Duration | Size -> NOTHING
+        Str | Bytes -> OWNED
+        List(a) | Set(a) | Shared(a) | Weak(a) | Box(a) -> most(m, [a], OWNED, mut seen)
+        Map(a, b) -> most(m, [a, b], OWNED, mut seen)
+        Opt(a) | Range(a) | Array(a, _) -> holds(m, a, mut seen)
+        Res(a, b) -> most(m, [a, b], NOTHING, mut seen)
+        Tuple(ts) -> most(m, ts.map(fc(t) { t }), NOTHING, mut seen)
+        Adt(a) -> {
+            if seen.contains(t) { return NOTHING }
+            seen.add(t)
+            most(m, m.adts[a.n].kind.parts(), NOTHING, mut seen)
+        }
+        Raw(_) -> RAW
+        Cell(_) | Ptr(..) | Fn(..) | FnPtr(..) | CFn(..) | Dyn(_) | Seq(..) -> BORROW
+    }
+}
+
+/// Which locals may share something with which others, and what cannot be tracked.
+type Views {
+    /// For each local, those derived from it.
+    to: [[LocalId]]
+    /// Stored in memory, where it is not tracked.
+    lost: [bool]
+    kinds: [int]
+
+    /// The locals `o` shares something with. A moved owner brings nothing from others.
+    fc sources(self, f: Func, o: Operand, mut from: [LocalId]) {
+        fix l = flow.moved(o)
+        if l != none && f.locals[l.n].kind == LocalKind.Owner && self.kinds[l.n] <= OWNED { return }
+        operand_uses(o, mut from)
+    }
+
+    fc flows(mut self, p: Place, from: [LocalId], least: int) {
+        fix d = p.root_local()
+        if d == none {
+            loop l in from { self.lost[l.n] = true }
+            return
+        }
+        if self.kinds[d.n] < least { return }
+        fix far = has_deref(p) || self.kinds[d.n] == RAW
+        loop l in from {
+            if far { self.lost[l.n] = true }
+            self.to[l.n].push(d)
+        }
+    }
+}
+
+fc has_deref(p: Place): bool {
+    loop x in p.proj.each() {
+        match x {
+            Deref -> return true
+            _ -> {}
+        }
+    }
+    false
+}
+
+fc views(m: Module, f: Func): Views {
+    var known: {TyId: int} = {}
+    var kinds: [int] = []
+    loop l in f.locals {
+        var h = known.get(l.ty) else -1
+        if h < 0 {
+            var seen: Set<TyId> = Set()
+            h = holds(m, l.ty, mut seen)
+            known[l.ty] = h
+        }
+        kinds.push(h)
+    }
+    var v = Views(
+        to: f.locals.map(fc(_l): [LocalId] { [] }),
+        lost: f.locals.map(fc(_l) { false }),
+        kinds: own kinds,
+    )
+    loop b in f.blocks {
+        loop s in b.stmts {
+            match s {
+                Assign(p, r) -> {
+                    match r {
+                        Retain(_) -> continue
+                        _ -> {}
+                    }
+                    var from: [LocalId] = []
+                    loop q in flow.rvalue_places(r) { place_uses(q, mut from) }
+                    loop o in flow.rvalue_operands(r) { v.sources(f, o, mut from) }
+                    v.flows(p, from, OWNED)
+                }
+                _ -> {}
+            }
+        }
+        match b.term {
+            Call(c) -> {
+                var from: [LocalId] = []
+                loop a in c.args.each() { v.sources(f, a, mut from) }
+                fix least = match c.callee {
+                    Func(_) | Value | Virtual(..) -> BORROW
+                    _ -> OWNED
+                }
+                v.flows(c.dest, from, least)
+            }
+            _ -> {}
+        }
+    }
+    v
+}
+
+/// `P = retain L` in block `b`: the statement, `L`, and the local that `P` is part of, or -1.
+type Found: Copy {
+    b: int
+    i: int
+    l: LocalId
+    to: int
+}
+
+pub fc last(m: Module, mut f: Func, weaks: bool) {
+    var found: [Found] = []
+    loop (b, blk) in f.blocks.enumerate() {
+        loop (i, s) in blk.stmts.enumerate() {
+            match s {
+                Assign(p, r) -> match r {
+                    Retain(q) -> {
+                        fix l = q.as_local() else { continue }
+                        fix d = f.locals[l.n]
+                        if d.kind == LocalKind.Owner && !m.drop_runs_code(d.ty) {
+                            fix to = p.root_local()
+                            found.push(Found(
+                                b: b,
+                                i: i,
+                                l: l,
+                                to: if to != none { to.n } else { -1 },
+                            ))
+                        }
+                    }
+                    _ -> {}
+                }
+                _ -> {}
+            }
+        }
+    }
+    if found.is_empty() { return }
+    pay(f.weight())
+    fix v = views(m, f)
+    // Only locals that a retained value may end up in matter.
+    var asked = f.locals.map(fc(_l) { false })
+    var next = found.map(fc(x) { x.l })
+    loop {
+        fix x = next.pop() else { break }
+        if asked[x.n] { continue }
+        asked[x.n] = true
+        pay(1 + v.to[x.n].len() / 2)
+        loop y in v.to[x.n] { if !asked[y.n] { next.push(y) } }
+    }
+    fix asks = Slots.some(asked)
+    fix ins = liveness(f, asks)
+    var live = empty(ins.words)
+    var known: {TyId: bool} = {}
+    loop x in found {
+        pay(1 + (f.blocks[x.b].stmts.len() - x.i) / 4 + ins.words / 8)
+        fix t = f.locals[x.l.n].ty
+        if x.to == x.l.n { continue }
+        // `weak.get()` can tell whether the last `shared` is gone.
+        if weaks {
+            if !known.contains(t) {
+                var seen: Set<TyId> = Set()
+                known[t] = holds_shared(m, t, mut seen)
+            }
+            if known[t] { continue }
+        }
+        before_exit(f.blocks[x.b].term, asks, ins, mut live)
+        var j = f.blocks[x.b].stmts.len() - 1
+        loop j > x.i {
+            before_stmt(f.blocks[x.b].stmts[j], asks, mut live)
+            j -= 1
+        }
+        if is_last(v, x, live, asks) {
+            fix p = match f.blocks[x.b].stmts[x.i] {
+                Assign(p, _) -> p
+                _ -> continue
+            }
+            f.blocks[x.b].stmts[x.i] = Stmt.Assign(
+                p: p,
+                r: Rvalue.Use(o: Operand.Move(p: Place.local(x.l))),
+            )
+        }
+    }
+}
+
+/// Whether neither the local nor anything derived from it is used after the statement.
+fc is_last(v: Views, x: Found, live: [u64], asks: Slots): bool {
+    var all = [x.l]
+    var seen: Set<LocalId> = Set()
+    seen.add(x.l)
+    var k = 0
+    loop k < all.len() {
+        fix y = all[k]
+        if has(live, asks, y) || v.lost[y.n] || (k > 0 && x.to == y.n) { return false }
+        pay(1 + v.to[y.n].len() / 2)
+        loop z in v.to[y.n] {
+            if !seen.contains(z) {
+                seen.add(z)
+                all.push(z)
+            }
+        }
+        k += 1
+    }
+    true
+}
+
+fc holds_shared(m: Module, t: TyId, mut seen: Set<TyId>): bool {
+    if seen.contains(t) { return false }
+    seen.add(t)
+    match m.ty(t) {
+        Shared(_) -> true
+        List(a) | Set(a) | Box(a) | Opt(a) | Range(a) | Array(a, _) | Cell(a) -> holds_shared(
+            m,
+            a,
+            mut seen,
+        )
+        Map(a, b) | Res(a, b) -> holds_shared(m, a, mut seen) || holds_shared(m, b, mut seen)
+        Tuple(ts) -> {
+            loop t in ts.each() { if holds_shared(m, t, mut seen) { return true } }
+            false
+        }
+        Adt(a) -> {
+            loop t in m.adts[a.n].kind.parts() { if holds_shared(m, t, mut seen) { return true } }
+            false
+        }
+        // Raw memory of a library type.
+        Raw(a) -> holds_shared(m, a, mut seen)
+        // Opaque: assume there is one.
+        Fn(..) | Dyn(_) | Seq(..) | Ptr(..) -> true
+        // A `weak` does not keep a value alive, so it is not an owner.
+        Weak(_) | FnPtr(..) | CFn(..) | Void | Never | Bool | Char | Int(_) | F32 | F64 | Str |
+                Bytes | Duration | Size -> false
+    }
+}

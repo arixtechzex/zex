@@ -1,0 +1,271 @@
+// One sender, many listeners. Each listener has a channel of its own, so `select`
+// works with them, and nobody waits for a slow one.
+//
+// A sender holds the lock of the list throughout, and nothing inside it waits.
+
+import alloc.block
+import core.atomic.{Atomic}
+import core.ptr
+import core.value
+import std.mem
+import std.rt.channel.{Channel, Closed, Got, got}
+import std.rt.channel
+import std.rt.arm.{Arm}
+import std.sync.{Mutex}
+
+/// What a `Subscriber` gets in place of messages it was too slow for.
+pub type Lagged: Error {
+    /// How many it missed.
+    pub missed: int
+
+    pub fc message(self): str {
+        "{self.missed} message{if self.missed == 1 { "" } else { "s" }} missed: too slow"
+    }
+}
+
+/// What a subscriber's channel carries.
+type Item<T: Send> {
+    | Value(v: T)
+    /// This many are missing between the previous item and the next.
+    | Missed(n: int)
+}
+
+type Out<T: Send> {
+    to: Channel<Item<T>>
+    // How many it missed since its channel was full. While this isn't 0 nothing is sent
+    // to it, so that the gap is in a single place.
+    missed: shared Atomic<int>
+}
+
+type Room<T: Send> {
+    outs: {int: Out<T>}
+    next: int
+    closed: bool
+
+    fc close(mut self) {
+        self.closed = true
+        loop (_k, o) in self.outs { o.to.close() }
+    }
+}
+
+type Handles<T: Send>: Drop {
+    room: shared Mutex<Room<T>>
+
+    fc drop(mut self) { self.room.lock().close() }
+}
+
+/// Sends each message to all subscribers, each of which gets its own copy. Never
+/// waits for them: a subscriber that has `capacity` messages pending misses the next
+/// ones, and is told so. A copy of a `Broadcast` is the same broadcast.
+pub type Broadcast<T: Send + Clone>: Copy {
+    all: shared Handles<T>
+    capacity: int
+
+    @lang("init")
+    pub fc new(capacity: int = 64): Broadcast<T> {
+        if capacity < 1 { panic("a `Broadcast` needs room for one message at least") }
+        fix room: Room<T> = Room(outs: {}, next: 0, closed: false)
+        Broadcast(all: shared Handles(room: shared Mutex(own room)), capacity: capacity)
+    }
+
+    /// Fails with `rt.Closed` after `close`. Without subscribers the message is lost.
+    pub fc send(self, v: T)! {
+        with r = self.all.room.lock() {
+            if r.closed { fail Closed() }
+            loop (_k, o) in r.outs {
+                // Everyone who sends holds the lock, so the room there is can't shrink. A slow
+                // subscriber is told once there is room for this message as well, or once it has
+                // nothing else to take and is waiting.
+                fix n = o.to.len()
+                if o.missed.load() != 0 && (n == 0 || n + 2 <= o.to.capacity()) {
+                    owe(o.to, o.missed)
+                }
+                if o.missed.load() != 0 || o.to.len() == o.to.capacity() {
+                    o.missed.add(1)
+                } else {
+                    fix _there = channel.offer(o.to, Item.Value(v: v.clone()))
+                }
+            }
+        }
+    }
+
+    /// Starts receiving everything sent from now on.
+    pub fc subscribe(self): Subscriber<T> {
+        fix to = Channel<Item<T>>(capacity: self.capacity)
+        fix missed = shared Atomic(0)
+        var id = 0
+        with r = self.all.room.lock() {
+            id = r.next
+            r.next += 1
+            if r.closed { to.close() } else {
+                // The list outlives the current allocator.
+                with allocator(mem.heap()) { r.outs[id] = Out(to: to, missed: missed) }
+            }
+        }
+        Subscriber(id: id, ear: shared Ear(room: self.all.room, from: to, missed: missed))
+    }
+
+    /// No more messages. Subscribers get what is left for them, then `none`. Dropping
+    /// the last `Broadcast` does the same.
+    pub fc close(self) { self.all.room.lock().close() }
+
+    /// How many subscribers there are.
+    pub fc subscribers(self): int { self.all.room.lock().outs.len() }
+}
+
+/// Queues the number of missed messages for whoever receives next. There must be room
+/// for it, and the caller must hold the lock.
+fc owe<T: Send>(to: Channel<Item<T>>, missed: shared Atomic<int>) {
+    fix n = missed.swap(0)
+    if n != 0 { fix _there = channel.offer(to, Item.Missed(n: n)) }
+}
+
+/// The state shared by a `Subscriber` and its `select` arms.
+type Ear<T: Send + Clone> {
+    room: shared Mutex<Room<T>>
+    from: Channel<Item<T>>
+    missed: shared Atomic<int>
+
+    /// Queues the number of missed messages behind what is still there. If there is no room
+    /// yet, then there is something to receive, and whoever takes the last of it comes back
+    /// here, since someone else may be waiting for it.
+    fc tell(self) {
+        if self.missed.load() == 0 { return }
+        // In a `defer`, where a task can't be cancelled: a message may already have been taken.
+        defer {
+            with r = self.room.lock() {
+                if !r.closed && self.from.len() < self.from.capacity() {
+                    owe(self.from, self.missed)
+                }
+            }
+        }
+    }
+
+    /// Turns what the channel delivered into a result; at its end, reports what was missed there.
+    fc heard(self, own came: Item<T>?): T?! {
+        // Nobody waits while there is something to take.
+        if self.from.len() == 0 { self.tell() }
+        fix it = own came else {
+            fix n = self.missed.swap(0)
+            if n != 0 { fail Lagged(missed: n) }
+            return none
+        }
+        match own it {
+            Value(v) -> {
+                fix r: T? = own v
+                r
+            }
+            Missed(n) -> fail Lagged(missed: n)
+        }
+    }
+}
+
+/// Receives what a `Broadcast` sends, until it is dropped.
+pub type Subscriber<T: Send + Clone>: Drop {
+    id: int
+    ear: shared Ear<T>
+
+    fc drop(mut self) { fix _o = self.ear.room.lock().outs.remove(self.id) }
+
+    /// The next message, waiting for it; `none` after the last one. Fails with `rt.Lagged`
+    /// in place of the messages it was too slow for; the ones after them come next.
+    pub fc recv(self): T?! {
+        self.ear.tell()
+        self.ear.heard(self.ear.from.recv())
+    }
+
+    fc recv_arm(self): Heard<T> {
+        self.ear.tell()
+        Heard(got: got(self.ear.from), ear: self.ear)
+    }
+}
+
+/// The slot for a message in a `select` arm.
+type Heard<T: Send + Clone> {
+    got: Got<Item<T>>
+    ear: shared Ear<T>
+
+    fc ready(mut self, mut a: Arm) { self.got.ready(mut a) }
+    fc take(mut self): T?! { self.ear.heard(self.got.take()) }
+    fc skip(mut self) { self.got.skip() }
+}
+
+/// `v` moved to process memory, whatever the current allocator is.
+fc stays<T>(own v: T): T {
+    var x = own v
+    // SAFETY: `x` is in this frame
+    unsafe { value.rehome(ptr.of(mut x), block.process()) }
+    x
+}
+
+type Latest<T: Send> {
+    v: T
+    outs: {int: Channel<T>}
+    next: int
+}
+
+type Holder<T: Send>: Drop {
+    now: shared Mutex<Latest<T>>
+
+    fc drop(mut self) { with n = self.now.lock() { loop (_k, o) in n.outs { o.close() } } }
+}
+
+/// A changing value of which only the latest matters, such as settings or a request to
+/// stop. A copy of a `Watch` is the same watch.
+pub type Watch<T: Send + Clone>: Copy {
+    all: shared Holder<T>
+
+    @lang("init")
+    pub fc new(own v: T): Watch<T> {
+        fix n: Latest<T> = Latest(v: stays(own v), outs: {}, next: 0)
+        Watch(all: shared Holder(now: shared Mutex(own n)))
+    }
+
+    /// A copy of the value.
+    pub fc get(self): T { with n = self.all.now.lock() { n.v.clone() } }
+
+    /// Watchers get the new value in place of one they haven't taken yet.
+    pub fc set(self, own v: T) {
+        // Dropped only after the lock is released: a `drop` may use this `Watch`.
+        var gone: [T?] = []
+        var last = stays(v.clone())
+        with n = self.all.now.lock() {
+            loop (_k, o) in n.outs {
+                fix old = channel.poll(o)
+                if old != none { gone.push(own old) }
+                fix _there = channel.offer(o, v.clone())
+            }
+            mem.swap(mut n.v, mut last)
+        }
+    }
+
+    /// Receives every change from now on. To see the value itself, call `get()` after this.
+    pub fc watcher(self): Watcher<T> {
+        fix to = Channel<T>(capacity: 1)
+        var id = 0
+        with n = self.all.now.lock() {
+            id = n.next
+            n.next += 1
+            with allocator(mem.heap()) { n.outs[id] = to }
+        }
+        Watcher(now: self.all.now, id: id, from: to)
+    }
+}
+
+/// Is told about changes of a `Watch`, until it is dropped.
+pub type Watcher<T: Send + Clone>: Drop {
+    now: shared Mutex<Latest<T>>
+    id: int
+    from: Channel<T>
+
+    fc drop(mut self) { fix _o = self.now.lock().outs.remove(self.id) }
+
+    /// The current value.
+    pub fc get(self): T { with n = self.now.lock() { n.v.clone() } }
+
+    /// The latest value it hasn't received yet, waiting for one. `none` if the last `Watch`
+    /// is gone, so nobody can change the value any more.
+    pub fc recv(self): T? { self.from.recv() }
+
+    fc recv_arm(self): Got<T> { got(self.from) }
+}

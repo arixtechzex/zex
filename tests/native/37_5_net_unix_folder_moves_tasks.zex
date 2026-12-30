@@ -1,0 +1,64 @@
+// While a Unix server waits for the lock of its folder, the path is switched to another
+// folder, which somebody else has locked. The server then needs that lock and not the first
+// one, so the dead file there stays (§37.5).
+import std.c.{c_char, c_int}
+import std.fs
+import std.net
+import std.proc
+import std.test
+import std.time
+
+extern "C" {
+    fc zx_open(path: *c_char, to_write: bool): c_int
+    fc zx_close(file: c_int)
+    fc flock(file: c_int, how: c_int): c_int
+}
+
+/// Leaves a dead socket file behind.
+fc dead(d: str) ! {
+    fix _l = try net.listen("unix:{d}/new")
+    try fs.rename("{d}/new", "{d}/s")
+}
+
+/// Points `now` at `to` in one step: the name exists at every moment.
+fc leads(d: str, to: str) ! {
+    fix made = try proc.run("ln", ["-s", "{d}/{to}", "{d}/next"])
+    if made.code != 0 { fail error("ln: {made.stderr_str()}") }
+    try fs.rename("{d}/next", "{d}/now")
+}
+
+/// The folder, open and locked.
+fc locked(path: str): c_int! {
+    // SAFETY: the name lives longer than the call; 2 is `LOCK_EX`
+    unsafe {
+        fix f = zx_open(path.to_cstr().ptr(), false)
+        if f < 0 || flock(f, 2) != 0 { fail error("flock") }
+        f
+    }
+}
+
+fc start(at: str): str {
+    fix _l = net.listen(at) else { return "in use" }
+    "it listens"
+}
+
+fc main() ! {
+    with d = test.temp_dir() {
+        loop name in ["one", "two"] {
+            try fs.make_dir("{d}/{name}")
+            try dead("{d}/{name}")
+        }
+        try leads(d, "one")
+        fix one = try locked("{d}/one")
+        fix two = try locked("{d}/two")
+        fix at = "unix:{d}/now/s"
+        fix server = spawn start(at.clone())
+        time.sleep(50ms)
+        try leads(d, "two")
+        // SAFETY: these are files of this program, and nobody else closes them
+        unsafe { zx_close(one) }
+        print("locked by another one: {try server.wait()}, the file is there: {fs.exists("{d}/two/s")}")
+        unsafe { zx_close(two) }
+        print("then: {start(at)}")
+    }
+}

@@ -1,0 +1,152 @@
+// Shows a CSV file as a table, or as one JSON object per row:
+//
+//   zex run csvshow.zex < people.csv
+//   zex run csvshow.zex -- --json < people.csv
+//
+// The first row holds the names. A quoted field may contain commas, new lines and "" for a
+// quote. The exit code is 1 if the input is not a valid table, 2 for wrong arguments.
+import std.env
+import std.io
+import std.proc
+import std.test
+
+const QUOTE: u8 = 34
+const COMMA: u8 = 44
+const NEW_LINE: u8 = 10
+const RETURN: u8 = 13
+/// The byte order mark. Some programs write it at the start of a file; it is not visible.
+const MARK = "\u{feff}"
+
+/// The rows of a CSV text, one at a time. Empty lines are skipped.
+fc rows(text: str): Seq<own [str]!> {
+    fix b = text.to_bytes()
+    var row: [str] = []
+    var (i, line) = (0, 1)
+    loop i < b.len() {
+        // Each turn of this loop reads one field.
+        fix (quoted, opened) = (b[i] == QUOTE, line)
+        var from = i
+        var parts: [str] = []
+        loop i < b.len() && b[i] == QUOTE && (quoted || i > from) {
+            // Read up to the next quote. After a doubled quote, the next part starts with one.
+            from = if parts.is_empty() { i + 1 } else { i }
+            i += 1
+            loop i < b.len() && b[i] != QUOTE {
+                if b[i] == NEW_LINE { line += 1 }
+                i += 1
+            }
+            if i == b.len() {
+                yield failed("line {opened}: a quote is not closed")
+                return
+            }
+            parts.push(text.slice(from, i))
+            i += 1
+        }
+        if !quoted {
+            loop i < b.len() && b[i] != COMMA && b[i] != NEW_LINE { i += 1 }
+            parts.push(text.slice(from, i).trim())
+        }
+        row.push(parts.join(""))
+        fix end = b.get(i) else NEW_LINE
+        i += 1
+        if end == COMMA {
+            if i == b.len() { row.push("") }
+            continue
+        }
+        if end != NEW_LINE && (end != RETURN || (b.get(i) else NEW_LINE) != NEW_LINE) {
+            yield failed("line {line}: there is something after the closing quote")
+            return
+        }
+        if end == RETURN { i += 1 }
+        line += 1
+        if row != [""] || quoted { yield own row }
+        row = []
+    }
+    if !row.is_empty() { yield own row }
+}
+
+fc failed(what: str): [str]! { fail error(what) }
+
+/// All rows. It is an error if one is not as long as the first.
+fc table(text: str): [[str]]! {
+    var out: [[str]] = []
+    loop r in rows(text) {
+        fix row = own r else fail err
+        if !out.is_empty() && row.len() != out[0].len() {
+            fail error("row {out.len() + 1} has {row.len()} fields, not {out[0].len()}")
+        }
+        out.push(own row)
+    }
+    if out.is_empty() { fail error("there is not even a row with names") }
+    out
+}
+
+fc is_control(c: char): bool { c < ' ' || c in '\u{7f}'..'\u{a0}' }
+
+/// `s` as a JSON string.
+fc quoted(s: str): str {
+    fix parts = s.chars().map(fc(c) {
+        match c {
+            '"' | '\\' -> "\\{c}"
+            '\n' -> "\\n"
+            _ if is_control(c) -> "\\u{c.to_int():04x}"
+            _ -> c.to_str()
+        }
+    })
+    "\"{parts.join("")}\""
+}
+
+fc object(names: [str], row: [str]): str {
+    "\{{names.enumerate().map(fc(n) { "{quoted(n.1)}: {quoted(row[n.0])}" }).join(", ")}}"
+}
+
+/// `s` with control characters replaced, so that it cannot send commands to the terminal.
+fc plain(s: str): str {
+    s.chars().map(fc(c) { if is_control(c) { " " } else { c.to_str() } }).join("")
+}
+
+fc show_table(rows: [[str]]) {
+    var widths = rows[0].map(fc(_) { 0 })
+    loop row in rows {
+        loop (i, s) in row.enumerate() { widths[i] = widths[i].max(s.char_count()) }
+    }
+    loop (n, row) in rows.enumerate() {
+        fix gap = fc(i: int): str { " ".repeat(widths[i] - row[i].char_count()) }
+        print(row.enumerate().map(fc(f) { plain(f.1) + gap(f.0) }).join("  "))
+        if n == 0 { print(widths.map(fc(w) { "-".repeat(w) }).join("  ")) }
+    }
+}
+
+fc main() {
+    fix args = env.args()
+    fix json = args == ["--json"]
+    if !json && !args.is_empty() {
+        eprint("usage: csvshow [--json] < file.csv")
+        proc.exit(2)
+    }
+    var lines: [str] = []
+    loop { lines.push(io.read_line() else break) }
+    fix rows = table(lines.join("\n").replace(MARK, "")) else {
+        eprint("csvshow: {err.message()}")
+        proc.exit(1)
+    }
+    if !json { return show_table(rows) }
+    loop row in rows[1..] { print(object(rows[0], row)) }
+}
+
+test "fields in quotes" {
+    fix t = try table("a,b\n\"x, y\",\"say \"\"hi\"\"\"\r\n\n\"two\nlines\", z \n\"\",\"\"\"\"")
+    assert_eq(t, [["a", "b"], ["x, y", "say \"hi\""], ["two\nlines", "z"], ["", "\""]])
+    assert_eq(try table("a,\r\n1,"), [["a", ""], ["1", ""]])
+}
+
+test "what is no table" {
+    assert_eq(test.expect_fail(table("a\n\"b\n\n")).message(), "line 2: a quote is not closed")
+    loop text in ["", "\n\n", "a,b\n1", "\"b\"c", "\"b\"\rc", "\""] {
+        fix _ = test.expect_fail(table(text))
+    }
+}
+
+test "an object" {
+    assert_eq(object(["n"], ["a\"\\\n\u{1b}é"]), "\{\"n\": \"a\\\"\\\\\\n\\u001bé\"}")
+}

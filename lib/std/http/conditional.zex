@@ -1,0 +1,262 @@
+// Conditional requests (RFC 9110 §13), without I/O: how a server answers `If-Match`,
+// `If-None-Match`, `If-Modified-Since` and `If-Unmodified-Since`, evaluated in the
+// order of §13.2.2. The caller describes what it has now (`Current`): whether the
+// resource exists, its entity tag, which the caller computes itself (nothing is hashed
+// here), and when it last changed. Call `check` after anything that could refuse the
+// request (login, method, content) and before the method takes effect. `If-Range` is in
+// `std.http.range`.
+//
+// These headers are untrusted, so bytes and tags are limited
+// (`Limits`). A malformed tag list is an error, If-Match above all:
+// treating a broken one as absent would let a client overwrite a change
+// it never saw. So answer an error from `check` with its `status()`,
+// 400, and never carry on. A malformed date is ignored, as §13.1.3 and
+// §13.1.4 require.
+//
+// Invariants:
+// - A condition that can't be parsed is an error, never `Proceed`. The one exception is a
+//   malformed date, which the RFC says to ignore.
+// - Conditions are evaluated in the order of RFC 9110 §13.2.2, and one that a stronger condition
+//   overrides isn't looked at at all.
+// - If-Match compares strongly, If-None-Match weakly. `NotModified` is only for GET and HEAD.
+// - A resource that doesn't exist has no current tag, and `*` doesn't match it either.
+// - A tag ends at its second quote, so a comma inside is part of it.
+
+import std.http
+import std.http.date
+
+/// Limits for one call.
+pub type Limits {
+    /// Most bytes in the tags of one header, over all its field lines.
+    pub bytes: int = 8192
+    /// Most tags in one header.
+    pub tags: int = 64
+}
+
+/// What is wrong with a header (`header` is its name) or with the server's own tag. `at` is the
+/// byte offset, from 0.
+pub type ConditionalError: Error {
+    | Syntax(header: str, at: int, what: str)
+    | TooBig(header: str, what: str)
+    /// The server's own tag can't be sent or compared.
+    | Usage(what: str)
+
+    fc message(self): str {
+        match self {
+            Syntax(header, at, what) -> "conditional: {header}: {what} at byte {at}"
+            TooBig(header, what) -> "conditional: {header}: too big: {what}"
+            Usage(what) -> "conditional: cannot {what}"
+        }
+    }
+
+    /// The status code to answer with: 400 for anything the client sent. Do not carry on
+    /// with the request.
+    pub fc status(self): int {
+        match self {
+            Usage(_) -> 500
+            _ -> 400
+        }
+    }
+}
+
+/// An entity tag (RFC 9110 §8.8.3).
+pub type Etag {
+    /// The text between the double quotes.
+    pub tag: str
+    /// `false` for a weak tag, written `W/"..."`: equivalent content, not
+    /// necessarily the same bytes.
+    pub strong: bool = true
+
+    /// The value for an ETag header. Fails if the tag was built by hand and contains a character
+    /// that `parse_etag` refuses.
+    pub fc text(self): str ! ConditionalError {
+        try sendable(self.tag, true)
+        if self.strong { "\"{self.tag}\"" } else { "W/\"{self.tag}\"" }
+    }
+
+    /// Strong comparison (§8.8.3.2): same tag, both strong.
+    pub fc same_strong(self, other: Etag): bool { self.strong && other.strong && self.tag == other.tag }
+
+    /// Weak comparison: same tag.
+    pub fc same_weak(self, other: Etag): bool { self.tag == other.tag }
+}
+
+/// The current state of the request's target on the server.
+pub type Current {
+    /// Whether there is a representation at all; `false` for something a
+    /// PUT would create.
+    pub exists: bool = true
+    pub etag: Etag? = none
+    /// Time of the last change in seconds since 1970, the way Last-Modified is sent: whole seconds,
+    /// fractions dropped.
+    pub modified: int? = none
+}
+
+/// What to do with the request.
+pub type Outcome {
+    /// Go on and perform the method.
+    | Proceed
+    /// Answer 304 without content, with the ETag, Cache-Control, Content-Location, Date, Expires
+    /// and Vary that a 200 would have had (§15.4.5).
+    | NotModified
+    /// Answer 412; the method must have no effect.
+    | Failed
+
+    pub fc name(self): str {
+        match self {
+            Proceed -> "proceed"
+            NotModified -> "304"
+            Failed -> "412"
+        }
+    }
+}
+
+/// An entity tag to send. Refuses characters a tag can't have: `"`, space, control
+/// characters, and anything non-ASCII (RFC 9110 allows bytes from 0x80, but programs disagree
+/// on how to read them).
+pub fc etag(tag: str, strong: bool = true): Etag ! ConditionalError {
+    try sendable(tag, false)
+    Etag(tag: tag, strong: strong)
+}
+
+/// Parses the value of an ETag header: exactly one tag.
+pub fc parse_etag(s: str, limits: Limits = Limits()): Etag ! ConditionalError {
+    fix l = try tags("ETag", s, Limits(bytes: limits.bytes, tags: 1))
+    // Rules out `*` and anything around the tag.
+    if l.any || (try l.list[0].text()) != s { fail ConditionalError.Syntax(header: "ETag", at: 0, what: "something else than one entity tag") }
+    l.list[0].clone()
+}
+
+/// Evaluates the conditions of a request, in the order of RFC 9110 §13.2.2:
+///
+/// 1. If-Match: fails (412) unless one of its tags matches the current one by the
+///    strong comparison; `*` only requires that the resource exists;
+/// 2. without If-Match, If-Unmodified-Since: fails if the resource changed after
+///    that time;
+/// 3. If-None-Match: if one of its tags matches the current one by the weak
+///    comparison, or it is `*` and the resource exists, GET and HEAD are answered
+///    with 304 and any other method with 412;
+/// 4. without If-None-Match, If-Modified-Since for GET and HEAD: 304 unless the
+///    resource changed after that time.
+///
+/// A date is ignored if it isn't an HTTP-date, if the field occurs twice, or if
+/// there is no `modified`. All conditions are ignored for CONNECT, OPTIONS and
+/// TRACE (§13.2.1). `now` (seconds since 1970) only matters for dates that write
+/// the year with two digits.
+///
+/// - An error means a condition couldn't be parsed: answer with `status()`, and never carry on as
+///   if there were no condition.
+/// - For a method that changes something, `check` and the change must be ONE step, under a lock
+///   or in a transaction that also reads `current`. Otherwise two requests with the same If-Match
+///   can both pass and one change is lost.
+/// - A GET or HEAD of a missing resource is a 404. Answer that before calling `check`, which
+///   would turn an If-Match into 412 (§13.2.1).
+pub fc check(method: str, headers: http.Headers, current: Current, now: int, limits: Limits = Limits()): Outcome ! ConditionalError {
+    if method == "CONNECT" || method == "OPTIONS" || method == "TRACE" { return Outcome.Proceed }
+    fix have = current.etag
+    if have != none { try sendable(have.tag, true) }
+    fix read = method == "GET" || method == "HEAD"
+    fix changed = changed_at(current)
+    if headers.count("if-match") > 0 {
+        fix l = try tags("If-Match", headers.get_all("if-match").join(", "), limits)
+        if !names(l, current, true) { return Outcome.Failed }
+    } else {
+        fix since = one_date(headers, "if-unmodified-since", now)
+        if later(changed, since) == 1 { return Outcome.Failed }
+    }
+    if headers.count("if-none-match") > 0 {
+        fix l = try tags("If-None-Match", headers.get_all("if-none-match").join(", "), limits)
+        if names(l, current, false) { return if read { Outcome.NotModified } else { Outcome.Failed } }
+    } else if read {
+        fix since = one_date(headers, "if-modified-since", now)
+        if later(changed, since) == 0 { return Outcome.NotModified }
+    }
+    Outcome.Proceed
+}
+
+// ------------------------------------------------------------ inside
+
+/// 1 if `changed` is after `since`, 0 if not, -1 if either is missing.
+fc later(changed: int?, since: int?): int {
+    fix c = changed else return -1
+    fix s = since else return -1
+    if c > s { 1 } else { 0 }
+}
+
+/// When the resource last changed, if it exists.
+fc changed_at(current: Current): int? {
+    if !current.exists { return none }
+    current.modified
+}
+
+/// The tags of a header, or `*`.
+type Tags {
+    any: bool = false
+    list: [Etag] = []
+}
+
+/// Whether the tags match the current state.
+fc names(l: Tags, current: Current, strong: bool): bool {
+    if !current.exists { return false }
+    if l.any { return true }
+    fix have = current.etag
+    if have == none { return false }
+    loop t in l.list {
+        if if strong { t.same_strong(have) } else { t.same_weak(have) } { return true }
+    }
+    false
+}
+
+/// Fails on a tag that can't go between quotes; `high` allows
+/// bytes from 0x80.
+fc sendable(tag: str, high: bool) ! ConditionalError {
+    fix b = tag.to_bytes()
+    loop i in 0..b.len() {
+        if !is_etagc(b[i].to_int()) || (!high && b[i].to_int() >= 128) { fail ConditionalError.Usage(what: "use an entity tag with a character that it cannot have, at byte {i}") }
+    }
+}
+
+/// etagc (RFC 9110 §8.8.3): `!`, `#` to `~`, and bytes from 0x80.
+fc is_etagc(c: int): bool { c == 33 || (c >= 35 && c <= 126) || c >= 128 }
+
+fc byte_at(b: bytes, i: int): int {
+    fix x = b.get(i) else return -1
+    x.to_int()
+}
+
+/// The date in the field `name`, or `none` unless there is exactly one.
+fc one_date(headers: http.Headers, name: str, now: int): int? {
+    fix all = headers.get_all(name)
+    if all.len() != 1 { return none }
+    date.parse(all[0], now)
+}
+
+/// Parses `*` or a non-empty list of entity tags. Empty elements are
+/// skipped (§5.6.1).
+fc tags(header: str, s: str, lim: Limits): Tags ! ConditionalError {
+    if s.len() > lim.bytes { fail ConditionalError.TooBig(header: header, what: "tags of more than {lim.bytes} bytes") }
+    if s == "*" { return Tags(any: true) }
+    fix b = s.to_bytes()
+    fix n = b.len()
+    var out: [Etag] = []
+    var i = 0
+    loop {
+        loop byte_at(b, i) == 32 || byte_at(b, i) == 9 || byte_at(b, i) == 44 { i += 1 }
+        if i >= n { break }
+        fix from = i
+        fix marked = byte_at(b, i) == 87 && byte_at(b, i + 1) == 47
+        if marked { i += 2 }
+        if byte_at(b, i) != 34 { fail ConditionalError.Syntax(header: header, at: from, what: "something else than an entity tag in double quotes") }
+        fix start = i + 1
+        i = start
+        loop is_etagc(byte_at(b, i)) { i += 1 }
+        if byte_at(b, i) != 34 { fail ConditionalError.Syntax(header: header, at: from, what: "an entity tag without its end, or with a character it cannot have") }
+        if out.len() >= lim.tags { fail ConditionalError.TooBig(header: header, what: "more than {lim.tags} tags") }
+        out.push(Etag(tag: s.slice(start, i), strong: !marked))
+        i += 1
+        loop byte_at(b, i) == 32 || byte_at(b, i) == 9 { i += 1 }
+        if i < n && byte_at(b, i) != 44 { fail ConditionalError.Syntax(header: header, at: i, what: "something after an entity tag that is not a comma") }
+    }
+    if out.is_empty() { fail ConditionalError.Syntax(header: header, at: 0, what: "no entity tag") }
+    Tags(list: own out)
+}

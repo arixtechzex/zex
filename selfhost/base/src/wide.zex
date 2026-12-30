@@ -1,0 +1,924 @@
+// 128-bit integers, which the language does not have: signed `Wide` for constant
+// values, type limits and type sizes, unsigned `U128` for the values of literals.
+// Covers exactly what the Rust compiler does with `i128` and `u128`.
+//
+//    from others    Wide.of(int)  of_u64  of_unsigned(U128)  of_bits(hi, lo)  of_f64
+//    to others      to_int  must_int  to_u64  to_unsigned  to_f64  to_f32  to_str  to_hex
+//    questions      is_neg  is_zero  is(int)  ==  <  compare  min  max  clamp  leading_zeros
+//    arithmetic     +  -  *  /  %  -x  abs  div_ceil  checked_next_power_of_two
+//                   checked_add  checked_sub  checked_mul  and the same with saturating_
+//    bits           &  |  ^  ~  <<  >>   (the shift count is an `int`)
+//    constants      ZERO  ONE  MIN  MAX
+//    U128           of(int)  mul_add  div_rem  less  to_int  to_str  checked_mul  to_f64  to_f32
+//
+// `+`, `-`, `*`, `-x` and `abs` wrap around, as they do in a release build of the Rust
+// compiler. `checked_..` returns `none` instead, `saturating_..` the closest value.
+// `/` and `%` truncate toward zero and panic on a zero divisor and on `MIN / -1`.
+//
+// The sizes that the Rust checker counts in `u128` are `Wide` as well. They are never
+// negative, and are only added, multiplied with `saturating_` and compared with
+// numbers below 2^121, so it does not matter that they saturate at 2^127 rather than
+// 2^128.
+
+import core.ops.{Add, BitAnd, BitNot, BitOr, BitXor, Div, Mul, Neg, Rem, Shl, Shr, Sub}
+
+const HALF: u64 = 0xFFFF_FFFF
+const ONES: u64 = 0xFFFF_FFFF_FFFF_FFFF
+/// The top bit of a word: the sign.
+const TOP: u64 = 0x8000_0000_0000_0000
+/// 2^63 and 2^64.
+const F63: f64 = 9223372036854775808.0
+const F64: f64 = 18446744073709551616.0
+
+pub const ZERO: Wide = Wide(hi: 0, lo: 0)
+pub const ONE: Wide = Wide(hi: 0, lo: 1)
+pub const MIN: Wide = Wide(hi: 0x8000_0000_0000_0000, lo: 0)
+pub const MAX: Wide = Wide(hi: 0x7FFF_FFFF_FFFF_FFFF, lo: 0xFFFF_FFFF_FFFF_FFFF)
+
+/// Two's complement: the value is `hi * 2^64 + lo`, minus 2^128 if the top bit of `hi` is
+/// set. The representation is unique, so the derived `==` and hash are those of the
+/// numbers.
+pub type Wide: Copy, Ord, Add<Wide, Wide>, Sub<Wide, Wide>, Mul<Wide, Wide>, Div<Wide, Wide>,
+        Rem<Wide, Wide>, Neg<Wide>, BitAnd<Wide, Wide>, BitOr<Wide, Wide>, BitXor<Wide, Wide>,
+        BitNot<Wide>, Shl<int, Wide>, Shr<int, Wide> {
+    /// Public so that other modules can write `const X: Wide = Wide(hi: .., lo: ..)`.
+    pub hi: u64
+    pub lo: u64
+
+    // ------------------------------------------------------------ from and to others
+
+    /// `i128::from(n)`
+    pub fc of(n: int): Wide {
+        // `-(n + 1)` fits for every negative `n`.
+        if n >= 0 { Wide(hi: 0, lo: n.to_u64()) } else { Wide(hi: ONES, lo: ~(-(n + 1)).to_u64()) }
+    }
+
+    pub fc of_u64(n: u64): Wide { Wide(hi: 0, lo: n) }
+
+    /// `i128::try_from(n).ok()`
+    pub fc of_unsigned(n: U128): Wide? {
+        if n.hi >= TOP { return none }
+        Wide(hi: n.hi, lo: n.lo)
+    }
+
+    /// `n as i128` for the number `hi * 2^64 + lo`: same bits.
+    pub fc of_bits(hi: u64, lo: u64): Wide { Wide(hi: hi, lo: lo) }
+
+    /// `x as i128`: truncates toward zero, saturates, and turns NaN into
+    /// 0.
+    pub fc of_f64(x: f64): Wide {
+        if x.is_nan() { return ZERO }
+        fix a = x.abs()
+        if a >= F63 * F64 { return if x < 0.0 { MIN } else { MAX } }
+        // Less than 2^127, so `hi` is less than 2^63. Dividing by a power of two is exact, and so
+        // is the remainder, which is the low part of the 53 bits of `a`.
+        fix hi = (a / F64).floor()
+        fix rest = (a - hi * F64).floor()
+        fix lo = if rest >= F63 {
+            (rest - F63).to_int().to_u64() | TOP
+        } else {
+            rest.to_int().to_u64()
+        }
+        fix n = Wide(hi: hi.to_int().to_u64(), lo: lo)
+        if x < 0.0 { -n } else { n }
+    }
+
+    /// `i64::try_from(self).ok()`
+    pub fc to_int(self): int? {
+        if self.hi == 0 && self.lo < TOP { return self.lo.to_int() }
+        if self.hi == ONES && self.lo >= TOP { return -(~self.lo).to_int() - 1 }
+        none
+    }
+
+    /// The same for a number known to fit an `int`.
+    pub fc must_int(self): int { self.to_int() else panic("{self.to_str()} is no `int`") }
+
+    /// `u64::try_from(self).ok()`
+    pub fc to_u64(self): u64? {
+        if self.hi != 0 { return none }
+        self.lo
+    }
+
+    /// `u128::try_from(self).ok()`
+    pub fc to_unsigned(self): U128? {
+        if self.is_neg() { return none }
+        U128(hi: self.hi, lo: self.lo)
+    }
+
+    /// `self as f64`: rounds to nearest, ties to even.
+    pub fc to_f64(self): f64 {
+        fix x = self.size().to_f64()
+        if self.is_neg() { -x } else { x }
+    }
+
+    /// `self as f32`, rounded only once.
+    pub fc to_f32(self): f32 {
+        fix x = self.size().to_f32()
+        if self.is_neg() { -x } else { x }
+    }
+
+    /// Decimal. This is what `"{n}"` uses.
+    pub fc to_str(self): str {
+        fix s = self.size().to_str()
+        if self.is_neg() { "-{s}" } else { s }
+    }
+
+    /// `{:x}`: the bits, without leading zeros.
+    pub fc to_hex(self): str {
+        if self.hi == 0 { "{self.lo:x}" } else { "{self.hi:x}{self.lo:016x}" }
+    }
+
+    // ------------------------------------------------------------ questions
+
+    pub fc is_neg(self): bool { self.hi >= TOP }
+    pub fc is_zero(self): bool { self.hi == 0 && self.lo == 0 }
+
+    /// `self == n`
+    pub fc is(self, n: int): bool { self == Wide.of(n) }
+
+    pub fc compare(self, o: Wide): int {
+        // With the sign bit flipped, the numbers sort like their bits.
+        fix (a, b) = (self.hi ^ TOP, o.hi ^ TOP)
+        if a != b { return if a < b { -1 } else { 1 } }
+        if self.lo == o.lo { 0 } else if self.lo < o.lo { -1 } else { 1 }
+    }
+
+    pub fc min(self, o: Wide): Wide { if o < self { o } else { self } }
+    pub fc max(self, o: Wide): Wide { if o > self { o } else { self } }
+    /// `lo` must not be greater than `hi`.
+    pub fc clamp(self, lo: Wide, hi: Wide): Wide { self.max(lo).min(hi) }
+
+    /// The number of leading zero bits; 128 for 0.
+    pub fc leading_zeros(self): int {
+        if self.hi != 0 { self.hi.leading_zeros() } else { 64 + self.lo.leading_zeros() }
+    }
+
+    // ------------------------------------------------------------ arithmetic
+
+    pub fc add(self, o: Wide): Wide {
+        fix lo = self.lo.wrapping_add(o.lo)
+        fix carry: u64 = if lo < self.lo { 1 } else { 0 }
+        Wide(hi: self.hi.wrapping_add(o.hi).wrapping_add(carry), lo: lo)
+    }
+
+    pub fc sub(self, o: Wide): Wide {
+        fix borrow: u64 = if self.lo < o.lo { 1 } else { 0 }
+        Wide(hi: self.hi.wrapping_sub(o.hi).wrapping_sub(borrow), lo: self.lo.wrapping_sub(o.lo))
+    }
+
+    pub fc neg(self): Wide { ZERO.sub(self) }
+
+    pub fc abs(self): Wide { if self.is_neg() { -self } else { self } }
+
+    /// The low 128 bits of a product do not depend on the signs.
+    pub fc mul(self, o: Wide): Wide {
+        fix (hi, lo) = product(self.lo, o.lo)
+        fix cross = self.hi.wrapping_mul(o.lo).wrapping_add(self.lo.wrapping_mul(o.hi))
+        Wide(hi: hi.wrapping_add(cross), lo: lo)
+    }
+
+    pub fc div(self, o: Wide): Wide {
+        if o.is_zero() { panic("attempt to divide by zero") }
+        if self == MIN && o == Wide(hi: ONES, lo: ONES) { panic("attempt to divide with overflow") }
+        fix (q, _) = divided(self.size(), o.size())
+        signed(q, self.is_neg() != o.is_neg())
+    }
+
+    /// The remainder has the sign of `self`.
+    pub fc rem(self, o: Wide): Wide {
+        if o.is_zero() { panic("attempt to calculate the remainder with a divisor of zero") }
+        if self == MIN && o == Wide(hi: ONES, lo: ONES) {
+            panic("attempt to calculate the remainder with overflow")
+        }
+        fix (_, r) = divided(self.size(), o.size())
+        signed(r, self.is_neg())
+    }
+
+    pub fc checked_add(self, o: Wide): Wide? {
+        fix x = self + o
+        // Overflow needs two operands of the same sign, and then the sign flips.
+        if self.is_neg() == o.is_neg() && x.is_neg() != self.is_neg() { return none }
+        x
+    }
+
+    pub fc checked_sub(self, o: Wide): Wide? {
+        fix x = self - o
+        if self.is_neg() != o.is_neg() && x.is_neg() != self.is_neg() { return none }
+        x
+    }
+
+    pub fc checked_mul(self, o: Wide): Wide? {
+        fix n = self.size().checked_mul(o.size()) else { return none }
+        fix less = self.is_neg() != o.is_neg()
+        // The magnitude may be up to 2^127 for a negative number, and less than that otherwise.
+        if n.hi > TOP || (n.hi == TOP && (n.lo != 0 || !less)) { return none }
+        signed(n, less)
+    }
+
+    pub fc saturating_add(self, o: Wide): Wide {
+        self.checked_add(o) else { if self.is_neg() { MIN } else { MAX } }
+    }
+
+    pub fc saturating_sub(self, o: Wide): Wide {
+        self.checked_sub(o) else { if self.is_neg() { MIN } else { MAX } }
+    }
+
+    pub fc saturating_mul(self, o: Wide): Wide {
+        self.checked_mul(o) else { if self.is_neg() != o.is_neg() { MIN } else { MAX } }
+    }
+
+    /// `u128::div_ceil`. Neither is negative, and `o` is not 0.
+    pub fc div_ceil(self, o: Wide): Wide {
+        fix q = self / o
+        if (self % o).is_zero() { q } else { q + ONE }
+    }
+
+    /// The smallest power of two that is not less than `self`, which must not be negative. `none`
+    /// from 2^126 + 1 on.
+    pub fc checked_next_power_of_two(self): Wide? {
+        if self <= ONE { return ONE }
+        fix bits = 128 - (self - ONE).leading_zeros()
+        if bits > 126 { return none }
+        ONE << bits
+    }
+
+    // ------------------------------------------------------------ bits
+
+    pub fc bit_and(self, o: Wide): Wide { Wide(hi: self.hi & o.hi, lo: self.lo & o.lo) }
+    pub fc bit_or(self, o: Wide): Wide { Wide(hi: self.hi | o.hi, lo: self.lo | o.lo) }
+    pub fc bit_xor(self, o: Wide): Wide { Wide(hi: self.hi ^ o.hi, lo: self.lo ^ o.lo) }
+    pub fc bit_not(self): Wide { Wide(hi: ~self.hi, lo: ~self.lo) }
+
+    /// `n` is taken modulo 128, as in a release build of the Rust compiler. Bits shifted out are
+    /// lost.
+    pub fc shl(self, n: int): Wide {
+        fix k = (n & 127).to_u64()
+        if k == 0 { return self }
+        if k >= 64 { return Wide(hi: left(self.lo, k - 64), lo: 0) }
+        Wide(hi: left(self.hi, k) | (self.lo >> (64 - k)), lo: left(self.lo, k))
+    }
+
+    /// Arithmetic shift.
+    pub fc shr(self, n: int): Wide {
+        fix k = (n & 127).to_u64()
+        if k == 0 { return self }
+        fix sign: u64 = if self.is_neg() { ONES } else { 0 }
+        if k >= 64 { return Wide(hi: sign, lo: right(self.hi, k - 64, sign)) }
+        Wide(hi: right(self.hi, k, sign), lo: (self.lo >> k) | left(self.hi, 64 - k))
+    }
+
+    // ------------------------------------------------------------ inside
+
+    /// The magnitude, at most 2^127.
+    fc size(self): U128 {
+        fix x = self.abs()
+        // For `MIN` the bits of `x` are those of 2^127.
+        U128(hi: x.hi, lo: x.lo)
+    }
+}
+
+/// An unsigned number: `hi * 2^64 + lo`.
+pub type U128: Copy {
+    pub hi: u64
+    pub lo: u64
+
+    /// `n` must not be negative.
+    pub fc of(n: int): U128 { U128(hi: 0, lo: n.to_u64()) }
+
+    /// `self * m + a`, both less than 2^32; `none` on overflow.
+    pub fc mul_add(self, m: u64, a: u64): U128? {
+        fix p0 = (self.lo & HALF) * m + a
+        fix p1 = (self.lo >> 32) * m + (p0 >> 32)
+        fix p2 = (self.hi & HALF) * m + (p1 >> 32)
+        fix p3 = (self.hi >> 32) * m + (p2 >> 32)
+        if (p3 >> 32) != 0 { return none }
+        U128(hi: ((p3 & HALF) << 32) | (p2 & HALF), lo: ((p1 & HALF) << 32) | (p0 & HALF))
+    }
+
+    /// `self / d` and `self % d`, for `d` less than 2^32.
+    pub fc div_rem(self, d: u64): (U128, u64) {
+        fix q3 = (self.hi >> 32) / d
+        fix c2 = (((self.hi >> 32) % d) << 32) | (self.hi & HALF)
+        fix c1 = ((c2 % d) << 32) | (self.lo >> 32)
+        fix c0 = ((c1 % d) << 32) | (self.lo & HALF)
+        (U128(hi: (q3 << 32) | (c2 / d), lo: ((c1 / d) << 32) | (c0 / d)), c0 % d)
+    }
+
+    pub fc less(self, o: U128): bool { self.hi < o.hi || (self.hi == o.hi && self.lo < o.lo) }
+
+    /// The value if it fits an `int`.
+    pub fc to_int(self): int? {
+        if self.hi != 0 || self.lo >= TOP { return none }
+        self.lo.to_int()
+    }
+
+    /// Decimal.
+    pub fc to_str(self): str {
+        if self.hi == 0 { return "{self.lo}" }
+        fix (q, r) = self.div_rem(1_000_000_000)
+        "{q.to_str()}{r:09}"
+    }
+
+    pub fc checked_mul(self, o: U128): U128? {
+        // Both at least 2^64: the product is at least 2^128.
+        if self.hi != 0 && o.hi != 0 { return none }
+        fix (hi, lo) = product(self.lo, o.lo)
+        // One of the high halves is 0, and so is their product.
+        fix (over, more) = if self.hi != 0 {
+            product(self.hi, o.lo)
+        } else {
+            product(self.lo, o.hi)
+        }
+        if over != 0 { return none }
+        fix top = hi.checked_add(more) else { return none }
+        U128(hi: top, lo: lo)
+    }
+
+    /// `self as f64`: rounds to nearest, ties to even.
+    pub fc to_f64(self): f64 {
+        if self.hi == 0 { return self.lo.to_f64() }
+        fix (x, k) = highest(self)
+        // Exact, being a power of two.
+        x.to_f64() * (if k == 64 { F64 } else { left(1, k).to_f64() })
+    }
+
+    /// `self as f32`, rounded only once.
+    pub fc to_f32(self): f32 {
+        if self.hi == 0 { return self.lo.to_f32() }
+        fix (x, k) = highest(self)
+        x.to_f32() * (if k == 64 { F64.to_f32() } else { left(1, k).to_f32() })
+    }
+}
+
+/// `x << k` for `k` less than 64, dropping the bits that do not fit; plain `<<` would panic.
+fc left(x: u64, k: u64): u64 { (x & (ONES >> k)) << k }
+
+/// `x >> k` for `k` less than 64, shifting in the bits of `sign` (all ones or zeros).
+fc right(x: u64, k: u64, sign: u64): u64 { (x >> k) | (sign & ~(ONES >> k)) }
+
+/// The number with this magnitude, negative if `less`. The magnitude must fit.
+fc signed(n: U128, less: bool): Wide {
+    fix x = Wide(hi: n.hi, lo: n.lo)
+    if less { -x } else { x }
+}
+
+/// The full product `a * b`: high and low half.
+fc product(a: u64, b: u64): (u64, u64) {
+    fix (a0, a1) = (a & HALF, a >> 32)
+    fix (b0, b1) = (b & HALF, b >> 32)
+    // Each sum is at most (2^32 - 1)^2 + 2 * (2^32 - 1) = 2^64 - 1.
+    fix p = a0 * b0
+    fix q = a1 * b0 + (p >> 32)
+    fix r = a0 * b1 + (q & HALF)
+    (a1 * b1 + (q >> 32) + (r >> 32), ((r & HALF) << 32) | (p & HALF))
+}
+
+/// `a / d` and `a % d`, for `d` from 1 to 2^127.
+fc divided(a: U128, d: U128): (U128, U128) {
+    if a.hi == 0 && d.hi == 0 {
+        return (U128(hi: 0, lo: a.lo / d.lo), U128(hi: 0, lo: a.lo % d.lo))
+    }
+    if d.hi == 0 && d.lo <= HALF {
+        fix (q, r) = a.div_rem(d.lo)
+        return (q, U128(hi: 0, lo: r))
+    }
+    // Long division, bit by bit. Invariant, with `x` being the bits of `a` consumed so far:
+    // `x = q * d + r` and `r < d`. The next bit doubles `x` and `r` and adds itself, so `r
+    // <= 2 * d - 1` and `d` fits at most once. Since `r < d <= 2^127`, doubling loses
+    // nothing.
+    var (q, r) = (U128(hi: 0, lo: 0), U128(hi: 0, lo: 0))
+    loop i in 0..128 {
+        fix bit = if i < 64 {
+            (a.hi >> (63 - i).to_u64()) & 1
+        } else {
+            (a.lo >> (127 - i).to_u64()) & 1
+        }
+        r = twice(r, bit)
+        if r.less(d) {
+            q = twice(q, 0)
+        } else {
+            fix x = Wide(hi: r.hi, lo: r.lo) - Wide(hi: d.hi, lo: d.lo)
+            r = U128(hi: x.hi, lo: x.lo)
+            q = twice(q, 1)
+        }
+    }
+    (q, r)
+}
+
+/// `x * 2 + bit`, dropping anything above 128 bits.
+fc twice(x: U128, bit: u64): U128 {
+    U128(hi: left(x.hi, 1) | (x.lo >> 63), lo: left(x.lo, 1) | bit)
+}
+
+/// The top 64 bits of `n`, for `n` from 2^64 on, and how far they were shifted. The lowest bit is
+/// sticky: it is also set if any lower bit was. So rounding the 64 bits to 53 or 24 gives the same
+/// result as rounding them all, since they tell whether the rest is less than, equal to or more
+/// than half.
+fc highest(n: U128): (u64, u64) {
+    fix k = 64 - n.hi.leading_zeros().to_u64()
+    if k == 64 { return (n.hi | (if n.lo != 0 { 1 } else { 0 }), k) }
+    fix gone = n.lo & ~left(ONES, k)
+    (left(n.hi, 64 - k) | (n.lo >> k) | (if gone != 0 { 1 } else { 0 }), k)
+}
+
+// ---------------------------------------------------------------- tests
+
+// Every pair `(a, b)` from `EDGES` in base 16, with `b` varying fastest. The expected results come
+// from a program with arbitrary-precision integers.
+/// Around 0 and the limits of 64 and 128 bits, signed and unsigned.
+const EDGES: str = """
+    0 1 -1 7ffffffffffffffe 7fffffffffffffff 8000000000000000 -7fffffffffffffff
+    -8000000000000000 -8000000000000001 fffffffffffffffe ffffffffffffffff 10000000000000000
+    7ffffffffffffffffffffffffffffffe 7fffffffffffffffffffffffffffffff
+    -7fffffffffffffffffffffffffffffff -80000000000000000000000000000000
+    """
+
+/// `a + b`, wrapping.
+const SUMS: str = """
+    0 1 -1 7ffffffffffffffe 7fffffffffffffff 8000000000000000 -7fffffffffffffff
+    -8000000000000000 -8000000000000001 fffffffffffffffe ffffffffffffffff 10000000000000000
+    7ffffffffffffffffffffffffffffffe 7fffffffffffffffffffffffffffffff
+    -7fffffffffffffffffffffffffffffff -80000000000000000000000000000000 1 2 0 7fffffffffffffff
+    8000000000000000 8000000000000001 -7ffffffffffffffe -7fffffffffffffff -8000000000000000
+    ffffffffffffffff 10000000000000000 10000000000000001 7fffffffffffffffffffffffffffffff
+    -80000000000000000000000000000000 -7ffffffffffffffffffffffffffffffe
+    -7fffffffffffffffffffffffffffffff -1 0 -2 7ffffffffffffffd 7ffffffffffffffe 7fffffffffffffff
+    -8000000000000000 -8000000000000001 -8000000000000002 fffffffffffffffd fffffffffffffffe
+    ffffffffffffffff 7ffffffffffffffffffffffffffffffd 7ffffffffffffffffffffffffffffffe
+    -80000000000000000000000000000000 7fffffffffffffffffffffffffffffff 7ffffffffffffffe
+    7fffffffffffffff 7ffffffffffffffd fffffffffffffffc fffffffffffffffd fffffffffffffffe -1 -2
+    -3 17ffffffffffffffc 17ffffffffffffffd 17ffffffffffffffe -7fffffffffffffff8000000000000004
+    -7fffffffffffffff8000000000000003 -7fffffffffffffff8000000000000001
+    -7fffffffffffffff8000000000000002 7fffffffffffffff 8000000000000000 7ffffffffffffffe
+    fffffffffffffffd fffffffffffffffe ffffffffffffffff 0 -1 -2 17ffffffffffffffd
+    17ffffffffffffffe 17fffffffffffffff -7fffffffffffffff8000000000000003
+    -7fffffffffffffff8000000000000002 -7fffffffffffffff8000000000000000
+    -7fffffffffffffff8000000000000001 8000000000000000 8000000000000001 7fffffffffffffff
+    fffffffffffffffe ffffffffffffffff 10000000000000000 1 0 -1 17ffffffffffffffe
+    17fffffffffffffff 18000000000000000 -7fffffffffffffff8000000000000002
+    -7fffffffffffffff8000000000000001 -7fffffffffffffff7fffffffffffffff
+    -7fffffffffffffff8000000000000000 -7fffffffffffffff -7ffffffffffffffe -8000000000000000 -1 0
+    1 -fffffffffffffffe -ffffffffffffffff -10000000000000000 7fffffffffffffff 8000000000000000
+    8000000000000001 7fffffffffffffff7fffffffffffffff 7fffffffffffffff8000000000000000
+    7fffffffffffffff8000000000000002 7fffffffffffffff8000000000000001 -8000000000000000
+    -7fffffffffffffff -8000000000000001 -2 -1 0 -ffffffffffffffff -10000000000000000
+    -10000000000000001 7ffffffffffffffe 7fffffffffffffff 8000000000000000
+    7fffffffffffffff7ffffffffffffffe 7fffffffffffffff7fffffffffffffff
+    7fffffffffffffff8000000000000001 7fffffffffffffff8000000000000000 -8000000000000001
+    -8000000000000000 -8000000000000002 -3 -2 -1 -10000000000000000 -10000000000000001
+    -10000000000000002 7ffffffffffffffd 7ffffffffffffffe 7fffffffffffffff
+    7fffffffffffffff7ffffffffffffffd 7fffffffffffffff7ffffffffffffffe
+    7fffffffffffffff8000000000000000 7fffffffffffffff7fffffffffffffff fffffffffffffffe
+    ffffffffffffffff fffffffffffffffd 17ffffffffffffffc 17ffffffffffffffd 17ffffffffffffffe
+    7fffffffffffffff 7ffffffffffffffe 7ffffffffffffffd 1fffffffffffffffc 1fffffffffffffffd
+    1fffffffffffffffe -7fffffffffffffff0000000000000004 -7fffffffffffffff0000000000000003
+    -7fffffffffffffff0000000000000001 -7fffffffffffffff0000000000000002 ffffffffffffffff
+    10000000000000000 fffffffffffffffe 17ffffffffffffffd 17ffffffffffffffe 17fffffffffffffff
+    8000000000000000 7fffffffffffffff 7ffffffffffffffe 1fffffffffffffffd 1fffffffffffffffe
+    1ffffffffffffffff -7fffffffffffffff0000000000000003 -7fffffffffffffff0000000000000002
+    -7fffffffffffffff0000000000000000 -7fffffffffffffff0000000000000001 10000000000000000
+    10000000000000001 ffffffffffffffff 17ffffffffffffffe 17fffffffffffffff 18000000000000000
+    8000000000000001 8000000000000000 7fffffffffffffff 1fffffffffffffffe 1ffffffffffffffff
+    20000000000000000 -7fffffffffffffff0000000000000002 -7fffffffffffffff0000000000000001
+    -7ffffffffffffffeffffffffffffffff -7fffffffffffffff0000000000000000
+    7ffffffffffffffffffffffffffffffe 7fffffffffffffffffffffffffffffff
+    7ffffffffffffffffffffffffffffffd -7fffffffffffffff8000000000000004
+    -7fffffffffffffff8000000000000003 -7fffffffffffffff8000000000000002
+    7fffffffffffffff7fffffffffffffff 7fffffffffffffff7ffffffffffffffe
+    7fffffffffffffff7ffffffffffffffd -7fffffffffffffff0000000000000004
+    -7fffffffffffffff0000000000000003 -7fffffffffffffff0000000000000002 -4 -3 -1 -2
+    7fffffffffffffffffffffffffffffff -80000000000000000000000000000000
+    7ffffffffffffffffffffffffffffffe -7fffffffffffffff8000000000000003
+    -7fffffffffffffff8000000000000002 -7fffffffffffffff8000000000000001
+    7fffffffffffffff8000000000000000 7fffffffffffffff7fffffffffffffff
+    7fffffffffffffff7ffffffffffffffe -7fffffffffffffff0000000000000003
+    -7fffffffffffffff0000000000000002 -7fffffffffffffff0000000000000001 -3 -2 0 -1
+    -7fffffffffffffffffffffffffffffff -7ffffffffffffffffffffffffffffffe
+    -80000000000000000000000000000000 -7fffffffffffffff8000000000000001
+    -7fffffffffffffff8000000000000000 -7fffffffffffffff7fffffffffffffff
+    7fffffffffffffff8000000000000002 7fffffffffffffff8000000000000001
+    7fffffffffffffff8000000000000000 -7fffffffffffffff0000000000000001
+    -7fffffffffffffff0000000000000000 -7ffffffffffffffeffffffffffffffff -1 0 2 1
+    -80000000000000000000000000000000 -7fffffffffffffffffffffffffffffff
+    7fffffffffffffffffffffffffffffff -7fffffffffffffff8000000000000002
+    -7fffffffffffffff8000000000000001 -7fffffffffffffff8000000000000000
+    7fffffffffffffff8000000000000001 7fffffffffffffff8000000000000000
+    7fffffffffffffff7fffffffffffffff -7fffffffffffffff0000000000000002
+    -7fffffffffffffff0000000000000001 -7fffffffffffffff0000000000000000 -2 -1 1 0
+    """
+
+/// `a - b`, wrapping.
+const DIFFERENCES: str = """
+    0 -1 1 -7ffffffffffffffe -7fffffffffffffff -8000000000000000 7fffffffffffffff
+    8000000000000000 8000000000000001 -fffffffffffffffe -ffffffffffffffff -10000000000000000
+    -7ffffffffffffffffffffffffffffffe -7fffffffffffffffffffffffffffffff
+    7fffffffffffffffffffffffffffffff -80000000000000000000000000000000 1 0 2 -7ffffffffffffffd
+    -7ffffffffffffffe -7fffffffffffffff 8000000000000000 8000000000000001 8000000000000002
+    -fffffffffffffffd -fffffffffffffffe -ffffffffffffffff -7ffffffffffffffffffffffffffffffd
+    -7ffffffffffffffffffffffffffffffe -80000000000000000000000000000000
+    -7fffffffffffffffffffffffffffffff -1 -2 0 -7fffffffffffffff -8000000000000000
+    -8000000000000001 7ffffffffffffffe 7fffffffffffffff 8000000000000000 -ffffffffffffffff
+    -10000000000000000 -10000000000000001 -7fffffffffffffffffffffffffffffff
+    -80000000000000000000000000000000 7ffffffffffffffffffffffffffffffe
+    7fffffffffffffffffffffffffffffff 7ffffffffffffffe 7ffffffffffffffd 7fffffffffffffff 0 -1 -2
+    fffffffffffffffd fffffffffffffffe ffffffffffffffff -8000000000000000 -8000000000000001
+    -8000000000000002 -7fffffffffffffff8000000000000000 -7fffffffffffffff8000000000000001
+    -7fffffffffffffff8000000000000003 -7fffffffffffffff8000000000000002 7fffffffffffffff
+    7ffffffffffffffe 8000000000000000 1 0 -1 fffffffffffffffe ffffffffffffffff 10000000000000000
+    -7fffffffffffffff -8000000000000000 -8000000000000001 -7fffffffffffffff7fffffffffffffff
+    -7fffffffffffffff8000000000000000 -7fffffffffffffff8000000000000002
+    -7fffffffffffffff8000000000000001 8000000000000000 7fffffffffffffff 8000000000000001 2 1 0
+    ffffffffffffffff 10000000000000000 10000000000000001 -7ffffffffffffffe -7fffffffffffffff
+    -8000000000000000 -7fffffffffffffff7ffffffffffffffe -7fffffffffffffff7fffffffffffffff
+    -7fffffffffffffff8000000000000001 -7fffffffffffffff8000000000000000 -7fffffffffffffff
+    -8000000000000000 -7ffffffffffffffe -fffffffffffffffd -fffffffffffffffe -ffffffffffffffff 0
+    1 2 -17ffffffffffffffd -17ffffffffffffffe -17fffffffffffffff
+    7fffffffffffffff8000000000000003 7fffffffffffffff8000000000000002
+    7fffffffffffffff8000000000000000 7fffffffffffffff8000000000000001 -8000000000000000
+    -8000000000000001 -7fffffffffffffff -fffffffffffffffe -ffffffffffffffff -10000000000000000
+    -1 0 1 -17ffffffffffffffe -17fffffffffffffff -18000000000000000
+    7fffffffffffffff8000000000000002 7fffffffffffffff8000000000000001
+    7fffffffffffffff7fffffffffffffff 7fffffffffffffff8000000000000000 -8000000000000001
+    -8000000000000002 -8000000000000000 -ffffffffffffffff -10000000000000000 -10000000000000001
+    -2 -1 0 -17fffffffffffffff -18000000000000000 -18000000000000001
+    7fffffffffffffff8000000000000001 7fffffffffffffff8000000000000000
+    7fffffffffffffff7ffffffffffffffe 7fffffffffffffff7fffffffffffffff fffffffffffffffe
+    fffffffffffffffd ffffffffffffffff 8000000000000000 7fffffffffffffff 7ffffffffffffffe
+    17ffffffffffffffd 17ffffffffffffffe 17fffffffffffffff 0 -1 -2
+    -7fffffffffffffff0000000000000000 -7fffffffffffffff0000000000000001
+    -7fffffffffffffff0000000000000003 -7fffffffffffffff0000000000000002 ffffffffffffffff
+    fffffffffffffffe 10000000000000000 8000000000000001 8000000000000000 7fffffffffffffff
+    17ffffffffffffffe 17fffffffffffffff 18000000000000000 1 0 -1
+    -7ffffffffffffffeffffffffffffffff -7fffffffffffffff0000000000000000
+    -7fffffffffffffff0000000000000002 -7fffffffffffffff0000000000000001 10000000000000000
+    ffffffffffffffff 10000000000000001 8000000000000002 8000000000000001 8000000000000000
+    17fffffffffffffff 18000000000000000 18000000000000001 2 1 0
+    -7ffffffffffffffefffffffffffffffe -7ffffffffffffffeffffffffffffffff
+    -7fffffffffffffff0000000000000001 -7fffffffffffffff0000000000000000
+    7ffffffffffffffffffffffffffffffe 7ffffffffffffffffffffffffffffffd
+    7fffffffffffffffffffffffffffffff 7fffffffffffffff8000000000000000
+    7fffffffffffffff7fffffffffffffff 7fffffffffffffff7ffffffffffffffe
+    -7fffffffffffffff8000000000000003 -7fffffffffffffff8000000000000002
+    -7fffffffffffffff8000000000000001 7fffffffffffffff0000000000000000
+    7ffffffffffffffeffffffffffffffff 7ffffffffffffffefffffffffffffffe 0 -1 -3 -2
+    7fffffffffffffffffffffffffffffff 7ffffffffffffffffffffffffffffffe
+    -80000000000000000000000000000000 7fffffffffffffff8000000000000001
+    7fffffffffffffff8000000000000000 7fffffffffffffff7fffffffffffffff
+    -7fffffffffffffff8000000000000002 -7fffffffffffffff8000000000000001
+    -7fffffffffffffff8000000000000000 7fffffffffffffff0000000000000001
+    7fffffffffffffff0000000000000000 7ffffffffffffffeffffffffffffffff 1 0 -2 -1
+    -7fffffffffffffffffffffffffffffff -80000000000000000000000000000000
+    -7ffffffffffffffffffffffffffffffe 7fffffffffffffff8000000000000003
+    7fffffffffffffff8000000000000002 7fffffffffffffff8000000000000001
+    -7fffffffffffffff8000000000000000 -7fffffffffffffff7fffffffffffffff
+    -7fffffffffffffff7ffffffffffffffe 7fffffffffffffff0000000000000003
+    7fffffffffffffff0000000000000002 7fffffffffffffff0000000000000001 3 2 0 1
+    -80000000000000000000000000000000 7fffffffffffffffffffffffffffffff
+    -7fffffffffffffffffffffffffffffff 7fffffffffffffff8000000000000002
+    7fffffffffffffff8000000000000001 7fffffffffffffff8000000000000000
+    -7fffffffffffffff8000000000000001 -7fffffffffffffff8000000000000000
+    -7fffffffffffffff7fffffffffffffff 7fffffffffffffff0000000000000002
+    7fffffffffffffff0000000000000001 7fffffffffffffff0000000000000000 2 1 -1 0
+    """
+
+/// `a * b`, wrapping.
+const PRODUCTS: str = """
+    0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 -1 7ffffffffffffffe 7fffffffffffffff 8000000000000000
+    -7fffffffffffffff -8000000000000000 -8000000000000001 fffffffffffffffe ffffffffffffffff
+    10000000000000000 7ffffffffffffffffffffffffffffffe 7fffffffffffffffffffffffffffffff
+    -7fffffffffffffffffffffffffffffff -80000000000000000000000000000000 0 -1 1 -7ffffffffffffffe
+    -7fffffffffffffff -8000000000000000 7fffffffffffffff 8000000000000000 8000000000000001
+    -fffffffffffffffe -ffffffffffffffff -10000000000000000 -7ffffffffffffffffffffffffffffffe
+    -7fffffffffffffffffffffffffffffff 7fffffffffffffffffffffffffffffff
+    -80000000000000000000000000000000 0 7ffffffffffffffe -7ffffffffffffffe
+    3ffffffffffffffe0000000000000004 3ffffffffffffffe8000000000000002
+    3fffffffffffffff0000000000000000 -3ffffffffffffffe8000000000000002
+    -3fffffffffffffff0000000000000000 -3fffffffffffffff7ffffffffffffffe
+    7ffffffffffffffd0000000000000004 7ffffffffffffffd8000000000000002
+    7ffffffffffffffe0000000000000000 -fffffffffffffffc -7ffffffffffffffe 7ffffffffffffffe 0 0
+    7fffffffffffffff -7fffffffffffffff 3ffffffffffffffe8000000000000002
+    3fffffffffffffff0000000000000001 3fffffffffffffff8000000000000000
+    -3fffffffffffffff0000000000000001 -3fffffffffffffff8000000000000000
+    -3fffffffffffffffffffffffffffffff 7ffffffffffffffe0000000000000002
+    7ffffffffffffffe8000000000000001 7fffffffffffffff0000000000000000
+    7fffffffffffffff0000000000000002 7fffffffffffffff8000000000000001
+    -7fffffffffffffff8000000000000001 -80000000000000000000000000000000 0 8000000000000000
+    -8000000000000000 3fffffffffffffff0000000000000000 3fffffffffffffff8000000000000000
+    40000000000000000000000000000000 -3fffffffffffffff8000000000000000
+    -40000000000000000000000000000000 -40000000000000008000000000000000
+    7fffffffffffffff0000000000000000 7fffffffffffffff8000000000000000
+    -80000000000000000000000000000000 -10000000000000000 -8000000000000000 8000000000000000 0 0
+    -7fffffffffffffff 7fffffffffffffff -3ffffffffffffffe8000000000000002
+    -3fffffffffffffff0000000000000001 -3fffffffffffffff8000000000000000
+    3fffffffffffffff0000000000000001 3fffffffffffffff8000000000000000
+    3fffffffffffffffffffffffffffffff -7ffffffffffffffe0000000000000002
+    -7ffffffffffffffe8000000000000001 -7fffffffffffffff0000000000000000
+    -7fffffffffffffff0000000000000002 -7fffffffffffffff8000000000000001
+    7fffffffffffffff8000000000000001 -80000000000000000000000000000000 0 -8000000000000000
+    8000000000000000 -3fffffffffffffff0000000000000000 -3fffffffffffffff8000000000000000
+    -40000000000000000000000000000000 3fffffffffffffff8000000000000000
+    40000000000000000000000000000000 40000000000000008000000000000000
+    -7fffffffffffffff0000000000000000 -7fffffffffffffff8000000000000000
+    -80000000000000000000000000000000 10000000000000000 8000000000000000 -8000000000000000 0 0
+    -8000000000000001 8000000000000001 -3fffffffffffffff7ffffffffffffffe
+    -3fffffffffffffffffffffffffffffff -40000000000000008000000000000000
+    3fffffffffffffffffffffffffffffff 40000000000000008000000000000000
+    40000000000000010000000000000001 -7ffffffffffffffffffffffffffffffe
+    7fffffffffffffff8000000000000001 7fffffffffffffff0000000000000000
+    -7ffffffffffffffefffffffffffffffe -7fffffffffffffff7fffffffffffffff
+    7fffffffffffffff7fffffffffffffff -80000000000000000000000000000000 0 fffffffffffffffe
+    -fffffffffffffffe 7ffffffffffffffd0000000000000004 7ffffffffffffffe0000000000000002
+    7fffffffffffffff0000000000000000 -7ffffffffffffffe0000000000000002
+    -7fffffffffffffff0000000000000000 -7ffffffffffffffffffffffffffffffe -3fffffffffffffffc
+    -2fffffffffffffffe -20000000000000000 -1fffffffffffffffc -fffffffffffffffe fffffffffffffffe
+    0 0 ffffffffffffffff -ffffffffffffffff 7ffffffffffffffd8000000000000002
+    7ffffffffffffffe8000000000000001 7fffffffffffffff8000000000000000
+    -7ffffffffffffffe8000000000000001 -7fffffffffffffff8000000000000000
+    7fffffffffffffff8000000000000001 -2fffffffffffffffe -1ffffffffffffffff -10000000000000000
+    7ffffffffffffffe0000000000000002 7fffffffffffffff0000000000000001
+    -7fffffffffffffff0000000000000001 -80000000000000000000000000000000 0 10000000000000000
+    -10000000000000000 7ffffffffffffffe0000000000000000 7fffffffffffffff0000000000000000
+    -80000000000000000000000000000000 -7fffffffffffffff0000000000000000
+    -80000000000000000000000000000000 7fffffffffffffff0000000000000000 -20000000000000000
+    -10000000000000000 0 -20000000000000000 -10000000000000000 10000000000000000 0 0
+    7ffffffffffffffffffffffffffffffe -7ffffffffffffffffffffffffffffffe -fffffffffffffffc
+    7fffffffffffffff0000000000000002 -10000000000000000 -7fffffffffffffff0000000000000002
+    10000000000000000 -7ffffffffffffffefffffffffffffffe -1fffffffffffffffc
+    7ffffffffffffffe0000000000000002 -20000000000000000 4 -7ffffffffffffffffffffffffffffffe
+    7ffffffffffffffffffffffffffffffe 0 0 7fffffffffffffffffffffffffffffff
+    -7fffffffffffffffffffffffffffffff -7ffffffffffffffe 7fffffffffffffff8000000000000001
+    -8000000000000000 -7fffffffffffffff8000000000000001 8000000000000000
+    -7fffffffffffffff7fffffffffffffff -fffffffffffffffe 7fffffffffffffff0000000000000001
+    -10000000000000000 -7ffffffffffffffffffffffffffffffe 1 -1 -80000000000000000000000000000000
+    0 -7fffffffffffffffffffffffffffffff 7fffffffffffffffffffffffffffffff 7ffffffffffffffe
+    -7fffffffffffffff8000000000000001 8000000000000000 7fffffffffffffff8000000000000001
+    -8000000000000000 7fffffffffffffff7fffffffffffffff fffffffffffffffe
+    -7fffffffffffffff0000000000000001 10000000000000000 7ffffffffffffffffffffffffffffffe -1 1
+    -80000000000000000000000000000000 0 -80000000000000000000000000000000
+    -80000000000000000000000000000000 0 -80000000000000000000000000000000 0
+    -80000000000000000000000000000000 0 -80000000000000000000000000000000 0
+    -80000000000000000000000000000000 0 0 -80000000000000000000000000000000
+    -80000000000000000000000000000000 0
+    """
+
+/// `a / b`, or `x` if it panics.
+const QUOTIENTS: str = """
+    x 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 x 1 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 x -1 1 0 0 0 0 0 0 0 0 0 0
+    0 0 0 x 7ffffffffffffffe -7ffffffffffffffe 1 0 0 0 0 0 0 0 0 0 0 0 0 x 7fffffffffffffff
+    -7fffffffffffffff 1 1 0 -1 0 0 0 0 0 0 0 0 0 x 8000000000000000 -8000000000000000 1 1 1 -1
+    -1 0 0 0 0 0 0 0 0 x -7fffffffffffffff 7fffffffffffffff -1 -1 0 1 0 0 0 0 0 0 0 0 0 x
+    -8000000000000000 8000000000000000 -1 -1 -1 1 1 0 0 0 0 0 0 0 0 x -8000000000000001
+    8000000000000001 -1 -1 -1 1 1 1 0 0 0 0 0 0 0 x fffffffffffffffe -fffffffffffffffe 2 2 1 -2
+    -1 -1 1 0 0 0 0 0 0 x ffffffffffffffff -ffffffffffffffff 2 2 1 -2 -1 -1 1 1 0 0 0 0 0 x
+    10000000000000000 -10000000000000000 2 2 2 -2 -2 -1 1 1 1 0 0 0 0 x
+    7ffffffffffffffffffffffffffffffe -7ffffffffffffffffffffffffffffffe 10000000000000004
+    10000000000000002 ffffffffffffffff -10000000000000002 -ffffffffffffffff -fffffffffffffffe
+    8000000000000001 8000000000000000 7fffffffffffffff 1 0 0 0 x
+    7fffffffffffffffffffffffffffffff -7fffffffffffffffffffffffffffffff 10000000000000004
+    10000000000000002 ffffffffffffffff -10000000000000002 -ffffffffffffffff -fffffffffffffffe
+    8000000000000001 8000000000000000 7fffffffffffffff 1 1 -1 0 x
+    -7fffffffffffffffffffffffffffffff 7fffffffffffffffffffffffffffffff -10000000000000004
+    -10000000000000002 -ffffffffffffffff 10000000000000002 ffffffffffffffff fffffffffffffffe
+    -8000000000000001 -8000000000000000 -7fffffffffffffff -1 -1 1 0 x
+    -80000000000000000000000000000000 x -10000000000000004 -10000000000000002 -10000000000000000
+    10000000000000002 10000000000000000 fffffffffffffffe -8000000000000001 -8000000000000000
+    -8000000000000000 -1 -1 1 1
+    """
+
+/// `a % b`, or `x` if it panics.
+const RESTS: str = """
+    x 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 x 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 x 0 0 -1 -1 -1 -1 -1 -1 -1
+    -1 -1 -1 -1 -1 -1 x 0 0 0 7ffffffffffffffe 7ffffffffffffffe 7ffffffffffffffe
+    7ffffffffffffffe 7ffffffffffffffe 7ffffffffffffffe 7ffffffffffffffe 7ffffffffffffffe
+    7ffffffffffffffe 7ffffffffffffffe 7ffffffffffffffe 7ffffffffffffffe x 0 0 1 0
+    7fffffffffffffff 0 7fffffffffffffff 7fffffffffffffff 7fffffffffffffff 7fffffffffffffff
+    7fffffffffffffff 7fffffffffffffff 7fffffffffffffff 7fffffffffffffff 7fffffffffffffff x 0 0 2
+    1 0 1 0 8000000000000000 8000000000000000 8000000000000000 8000000000000000 8000000000000000
+    8000000000000000 8000000000000000 8000000000000000 x 0 0 -1 0 -7fffffffffffffff 0
+    -7fffffffffffffff -7fffffffffffffff -7fffffffffffffff -7fffffffffffffff -7fffffffffffffff
+    -7fffffffffffffff -7fffffffffffffff -7fffffffffffffff -7fffffffffffffff x 0 0 -2 -1 0 -1 0
+    -8000000000000000 -8000000000000000 -8000000000000000 -8000000000000000 -8000000000000000
+    -8000000000000000 -8000000000000000 -8000000000000000 x 0 0 -3 -2 -1 -2 -1 0
+    -8000000000000001 -8000000000000001 -8000000000000001 -8000000000000001 -8000000000000001
+    -8000000000000001 -8000000000000001 x 0 0 2 0 7ffffffffffffffe 0 7ffffffffffffffe
+    7ffffffffffffffd 0 fffffffffffffffe fffffffffffffffe fffffffffffffffe fffffffffffffffe
+    fffffffffffffffe fffffffffffffffe x 0 0 3 1 7fffffffffffffff 1 7fffffffffffffff
+    7ffffffffffffffe 1 0 ffffffffffffffff ffffffffffffffff ffffffffffffffff ffffffffffffffff
+    ffffffffffffffff x 0 0 4 2 0 2 0 7fffffffffffffff 2 1 0 10000000000000000 10000000000000000
+    10000000000000000 10000000000000000 x 0 0 6 0 7ffffffffffffffe 0 7ffffffffffffffe 0 0
+    7ffffffffffffffe fffffffffffffffe 0 7ffffffffffffffffffffffffffffffe
+    7ffffffffffffffffffffffffffffffe 7ffffffffffffffffffffffffffffffe x 0 0 7 1 7fffffffffffffff
+    1 7fffffffffffffff 1 1 7fffffffffffffff ffffffffffffffff 1 0 0
+    7fffffffffffffffffffffffffffffff x 0 0 -7 -1 -7fffffffffffffff -1 -7fffffffffffffff -1 -1
+    -7fffffffffffffff -ffffffffffffffff -1 0 0 -7fffffffffffffffffffffffffffffff x 0 x -8 -2 0
+    -2 0 -2 -2 -8000000000000000 0 -2 -1 -1 0
+    """
+
+/// One line per `a`: whether `a + b` is too large (`+`), too small (`-`) or fits.
+const ADD_FITS: str = """
+    ................ .............+.. ...............- ............++.. ............++..
+    ............++.. ..............-- ..............-- ..............-- ............++..
+    ............++.. ............++.. ...+++...+++++.. .+.+++...+++++.. ......---.....--
+    ..-...---.....--
+    """
+
+/// The same for `a - b`.
+const SUB_FITS: str = """
+    ...............+ ..............++ ................ ..............++ ..............++
+    ..............++ ............--.. ............--.. ............--.. ..............++
+    ..............++ ..............++ ......+++.....++ ..+...+++.....++ ...---...-----..
+    .-.---...-----..
+    """
+
+/// The same for `a * b`.
+const MUL_FITS: str = """
+    ................ ................ ...............+ ............++-- ............++--
+    ...........+++-- ............--++ ............--++ ..........----++ .........+++++--
+    ........-+++++-- .....+..-+++++-- ...+++---+++++-- ...+++---+++++-- ...---+++-----++
+    ..+---+++-----++
+    """
+
+/// A number, then the same as `f64` and `f32`; ties go to even. 2^127 is not a `Wide`, so it
+/// saturates to the maximum.
+const ROUNDED: str = """
+    10000000000000800 10000000000000000 10000000000000000 10000000000000801 10000000000001000
+    10000000000000000 10000000000001800 10000000000002000 10000000000000000 10000010000000000
+    10000010000000000 10000000000000000 10000010000000001 10000010000000000 10000020000000000
+    10000030000000000 10000030000000000 10000040000000000 fffffffffffffffffffffffff
+    10000000000000000000000000 10000000000000000000000000 7ffffffffffffe000000000000000000
+    7fffffffffffffffffffffffffffffff 7fffffffffffffffffffffffffffffff
+    7ffffffffffffdffffffffffffffffff 7ffffffffffffc000000000000000000
+    7fffffffffffffffffffffffffffffff -40000000000002000000000 -40000000000000000000000
+    -40000000000000000000000 -40000000000002000000001 -40000000000004000000000
+    -40000000000000000000000 8000008000000000 8000008000000000 8000000000000000 8000008000000001
+    8000008000000000 8000010000000000
+    """
+
+/// Parses a word in base 16, with or without a sign.
+fc read(s: str): Wide {
+    fix less = s.starts_with("-")
+    fix b = (if less { s.slice(1, s.len()) } else { s }).to_bytes()
+    var n = ZERO
+    loop i in 0..b.len() {
+        fix d = b[i].to_int()
+        n = (n << 4) | Wide.of(if d >= 97 { d - 87 } else { d - 48 })
+    }
+    if less { -n } else { n }
+}
+
+fc words(s: str): [str] { s.replace("\n", " ").split(" ").to_list() }
+
+/// Calls `f` for every pair. A word `x` in `want` stands for "no result".
+fc all_pairs(name: str, want: str, f: fc(Wide, Wide): Wide) {
+    fix edges = words(EDGES)
+    fix results = words(want)
+    assert_eq(results.len(), edges.len() * edges.len())
+    loop (i, x) in edges.enumerate() {
+        loop (k, y) in edges.enumerate() {
+            fix w = results[i * edges.len() + k]
+            if w != "x" {
+                assert_eq("{name} {x} {y}: {f(read(x), read(y))}", "{name} {x} {y}: {read(w)}")
+            }
+        }
+    }
+}
+
+/// `checked` and `saturating` return `whole` if it fits. Otherwise the former returns `none` and
+/// the latter the limit.
+fc all_limits(
+    name: str,
+    fits: str,
+    whole: fc(Wide, Wide): Wide,
+    checked: fc(Wide, Wide): Wide?,
+    saturating: fc(Wide, Wide): Wide,
+) {
+    fix edges = words(EDGES)
+    fix rows = words(fits)
+    loop (i, x) in edges.enumerate() {
+        fix row = rows[i].to_bytes()
+        assert_eq(row.len(), edges.len())
+        loop (k, y) in edges.enumerate() {
+            fix (a, b) = (read(x), read(y))
+            fix fit = row[k] == 46
+            fix want = if fit { whole(a, b) } else if row[k] == 43 { MAX } else { MIN }
+            assert_eq("{name} {x} {y}: {saturating(a, b)}", "{name} {x} {y}: {want}")
+            fix c = checked(a, b)
+            assert((c == none) == !fit, "{name} {x} {y}")
+            if c != none { assert_eq(c, want) }
+        }
+    }
+}
+
+test "arithmetic at the limits" {
+    all_pairs("+", SUMS, fc(a, b) { a + b })
+    all_pairs("-", DIFFERENCES, fc(a, b) { a - b })
+    all_pairs("*", PRODUCTS, fc(a, b) { a * b })
+    all_pairs("/", QUOTIENTS, fc(a, b) {
+        if b.is_zero() || (a == MIN && b.is(-1)) { ZERO } else { a / b }
+    })
+    all_pairs("%", RESTS, fc(a, b) {
+        if b.is_zero() || (a == MIN && b.is(-1)) { ZERO } else { a % b }
+    })
+}
+
+test "checked and saturating" {
+    all_limits("+", ADD_FITS, fc(a, b) { a + b }, fc(a, b) { a.checked_add(b) }, fc(a, b) {
+        a.saturating_add(b)
+    })
+    all_limits("-", SUB_FITS, fc(a, b) { a - b }, fc(a, b) { a.checked_sub(b) }, fc(a, b) {
+        a.saturating_sub(b)
+    })
+    all_limits("*", MUL_FITS, fc(a, b) { a * b }, fc(a, b) { a.checked_mul(b) }, fc(a, b) {
+        a.saturating_mul(b)
+    })
+}
+
+test "order, bits and shifts" {
+    // In increasing order, as positions in `EDGES`.
+    fix order = [15, 14, 8, 7, 6, 2, 0, 1, 3, 4, 5, 9, 10, 11, 12, 13]
+    fix edges = words(EDGES).map(fc(s) { read(s) })
+    loop i in 0..order.len() {
+        fix a = edges[order[i]]
+        loop k in 0..order.len() {
+            fix b = edges[order[k]]
+            assert_eq(a.compare(b), if i < k { -1 } else if i == k { 0 } else { 1 })
+            assert_eq(a.min(b), if i < k { a } else { b })
+            assert_eq(a.max(b), if i < k { b } else { a })
+            // Bits that both have in common count twice in a sum.
+            assert_eq((a & b) + (a | b), a + b)
+            assert_eq((a | b) - (a & b), a ^ b)
+            assert_eq(~(a & b), ~a | ~b)
+        }
+        assert_eq(~a, -a - ONE)
+        loop n in 0..127 {
+            fix two = ONE << n
+            assert_eq(a << n, a * two)
+            // Rounds down, where `/` truncates toward zero.
+            fix down = if a.is_neg() && !(a % two).is_zero() { ONE } else { ZERO }
+            assert_eq(a >> n, a / two - down)
+        }
+        assert_eq(a >> 127, if a.is_neg() { -ONE } else { ZERO })
+        assert_eq(a << 127, if (a & ONE).is_zero() { ZERO } else { MIN })
+        assert_eq(a << 128, a)
+    }
+}
+
+test "text and other types" {
+    assert_eq("{MIN}", "-170141183460469231731687303715884105728")
+    assert_eq("{MAX}", "170141183460469231731687303715884105727")
+    assert_eq("{read("-ffffffffffffffff")}", "-18446744073709551615")
+    assert_eq(MIN.to_hex(), "80000000000000000000000000000000")
+    assert_eq((ONE << 64).to_hex(), "10000000000000000")
+    assert_eq(Wide.of(-1).to_hex(), "ffffffffffffffffffffffffffffffff")
+    loop n in [0, 1, -1, 9223372036854775807, -9223372036854775807 - 1] {
+        assert_eq(Wide.of(n).to_int() else 7, n)
+        assert_eq("{Wide.of(n)}", "{n}")
+    }
+    assert(read("8000000000000000").to_int() == none)
+    assert(read("-8000000000000001").to_int() == none)
+    assert(ZERO.to_u64() != none && Wide.of(-1).to_u64() == none && (ONE << 64).to_u64() == none)
+    assert(Wide.of(-1).to_unsigned() == none)
+    assert_eq(Wide.of_unsigned(U128(hi: 1, lo: 2)) else ZERO, read("10000000000000002"))
+    assert(Wide.of_unsigned(U128(hi: TOP, lo: 0)) == none)
+    assert_eq(Wide.of_bits(TOP, 0), MIN)
+    assert_eq(ZERO.leading_zeros(), 128)
+    assert_eq(ONE.leading_zeros(), 127)
+    assert_eq((ONE << 64).leading_zeros(), 63)
+    assert_eq(MIN.leading_zeros(), 0)
+    assert_eq(Wide.of(9).div_ceil(Wide.of(8)), Wide.of(2))
+    assert_eq(Wide.of(16).div_ceil(Wide.of(8)), Wide.of(2))
+    assert_eq(ZERO.checked_next_power_of_two() else ZERO, ONE)
+    assert_eq(Wide.of(5).checked_next_power_of_two() else ZERO, Wide.of(8))
+    assert_eq((ONE << 120).checked_next_power_of_two() else ZERO, ONE << 120)
+    assert(MAX.checked_next_power_of_two() == none)
+    assert_eq(Wide.of(7).clamp(ZERO, Wide.of(3)), Wide.of(3))
+}
+
+test "floats" {
+    fix all = words(ROUNDED)
+    loop i in 0..all.len() / 3 {
+        fix n = read(all[i * 3])
+        assert_eq("{all[i * 3]} {Wide.of_f64(n.to_f64())}", "{all[i * 3]} {read(all[i * 3 + 1])}")
+        assert_eq(
+            "{all[i * 3]} {Wide.of_f64(n.to_f32().to_f64())}",
+            "{all[i * 3]} {read(all[i * 3 + 2])}",
+        )
+    }
+    assert_eq(Wide.of_f64(MAX.to_f64()), MAX)
+    assert_eq(Wide.of_f64(MIN.to_f64()), MIN)
+    assert_eq(Wide.of_f64(-2.9), Wide.of(-2))
+    assert_eq(Wide.of_f64(0.0 / 0.0), ZERO)
+    assert_eq(Wide.of_f64(1e300), MAX)
+    assert_eq(Wide.of_f64(-1e300), MIN)
+}
+
+test "without a sign" {
+    fix most = U128(hi: ONES, lo: ONES)
+    assert_eq(most.to_str(), "340282366920938463463374607431768211455")
+    assert(most.checked_mul(U128.of(2)) == none)
+    assert(U128(hi: 1, lo: 0).checked_mul(U128(hi: 1, lo: 0)) == none)
+    fix half = U128(hi: 1, lo: 0).checked_mul(U128(hi: 0, lo: TOP)) else U128.of(0)
+    assert_eq(half, U128(hi: TOP, lo: 0))
+    assert(half.checked_mul(U128.of(2)) == none)
+    assert(U128(hi: 0, lo: TOP).to_int() == none)
+}

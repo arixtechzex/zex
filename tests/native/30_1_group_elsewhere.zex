@@ -1,0 +1,58 @@
+// A `group` pins the stack of the task that opened it, and only that task may end it:
+// anywhere else the runtime stops the program, in every build. No program can get there
+// (tests/fail/30_1_group_name), so this one calls the runtime directly, each case in a
+// process of its own.
+import core.ptr
+import std.env
+import std.proc
+import std.rt
+import std.sync.{Atomic}
+import std.thread
+import std.time
+
+extern "C" {
+    fc zx_job_group(): *u8
+    fc zx_job_group_end(group: *u8): bool
+    fc zx_pin(): *u8
+    fc zx_unpin(by: *u8)
+}
+
+fc open(): int { unsafe { zx_job_group().addr().to_int() } }
+fc end(g: int) { if unsafe { zx_job_group_end(ptr.from_addr<u8>(g.to_usize())) } { print("a panic?") } }
+
+/// Opens a group in a task that stays until the program is over.
+fc opened(): int {
+    fix at = shared Atomic(0)
+    spawn { at.store(open()); time.sleep(1h) }
+    loop { if at.load() != 0 { break }; time.sleep(100us) }
+    at.load()
+}
+
+fc one(what: str) ! {
+    match what {
+        "the same task" -> { try (spawn { end(open()) }).wait() }
+        "one in another" -> { try (spawn { fix a = open(); fix b = open(); end(b); end(a); end(open()) }).wait() }
+        // Part of the task, but on another thread.
+        "in rt.blocking" -> { try (spawn { fix g = open(); rt.blocking(fc() { end(g) }) }).wait() }
+        "main" -> { end(open()) }
+        "another task" -> { fix g = opened(); try (spawn { end(g) }).wait() }
+        // Having its own group doesn't let it end another task's.
+        "another with a group" -> { fix g = opened(); try (spawn { fix _own = open(); end(g) }).wait() }
+        "main, of a task" -> { end(opened()) }
+        "a task, of main" -> { fix g = open(); try (spawn { end(g) }).wait() }
+        "a thread" -> { fix g = opened(); try thread.spawn(own fc() { end(g) }).join() }
+        "once too often" -> { try (spawn { unsafe { fix by = zx_pin(); zx_unpin(by); zx_unpin(by) } }).wait() }
+        _ -> { fail error("what?") }
+    }
+    print("ended")
+}
+
+fc main() ! {
+    fix args = env.args()
+    if args.len() > 0 { return try one(args[0]) }
+    fix exe = try env.exe_path()
+    loop what in ["the same task", "one in another", "in rt.blocking", "main", "another task", "another with a group", "main, of a task", "a task, of main", "a thread", "once too often"] {
+        fix got = try proc.run(exe, [what])
+        print("{what}: {got.code} {got.stdout_str().trim()}{got.stderr_str().trim()}")
+    }
+}

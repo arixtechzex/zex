@@ -1,0 +1,173 @@
+// Tasks (spec §28). The `spawn` statement calls `spawn` in here.
+
+import alloc.block
+import core.mem
+import core.ptr
+import core.value
+import std.c.{c_int}
+import std.rt.arm.{Arm}
+import std.rt.job
+
+extern "C" {
+    fc zx_task_start(f: *u8, group: *u8): *u8
+    fc zx_job_group(): *u8
+    fc zx_job_group_fail(group: *u8): bool
+    fc zx_job_group_keep(group: *u8, error: *u8)
+    fc zx_job_group_error(group: *u8): *u8
+    fc zx_job_group_wait(group: *u8): c_int
+    fc zx_job_group_stop(group: *u8)
+    fc zx_job_group_end(group: *u8): bool
+}
+
+/// A running task that will produce a `T` or an error.
+pub type Task<T> {
+    job: job.Job<T!>
+
+    /// Waits until the task is done and returns its result. If the task panicked, the
+    /// error is `rt.TaskError.Panicked`; if it was cancelled, `rt.TaskError.Cancelled`.
+    pub fc wait(own self): T! {
+        fix e = self.job.failure()
+        if e != none { fail e }
+        // SAFETY: it ended without a panic, and nobody has `self` after this
+        unsafe { self.job.take() }
+    }
+
+    /// Whether it is done. Doesn't wait.
+    pub fc is_done(self): bool { self.job.is_done() }
+    /// Asks the task to end (§30.2). It leaves at the next point where it would suspend,
+    /// and everything it owns is cleaned up.
+    pub fc cancel(self) { self.job.cancel() }
+    /// The task's number, for logs.
+    pub fc id(self): int { self.job.id() }
+
+    /// The arm of a `select` that waits for this task.
+    fc wait_arm(self, mut a: Arm) {
+        a.on = self.job.raw()
+        a.does = 2
+    }
+}
+
+@lang("task.spawn") @at_caller
+pub fc spawn<T>(own f: fc(): T!): Task<T> {
+    var s = job.new(own f, once: true, then: none)
+    // SAFETY: the runtime gets a function value that nobody else has
+    fix id = unsafe { zx_task_start(s.at(), ptr.null<u8>()) }
+    fix j = unsafe { s.done(id) }
+        else panic(NO_MEMORY)
+    Task(job: own j)
+}
+
+const NO_MEMORY = "there is no memory for another task"
+
+/// The tasks of a `group { }` (§30.1). They all end before it does.
+pub type Group: Drop {
+    pub raw: *u8
+    /// Always `none`. It is here for its type, which says that a group may hold borrows:
+    /// both borrow checks count what a task borrows as borrowed by the group.
+    lent: (fc())?
+
+    fc drop(mut self) {
+        // SAFETY: the group lives until here, and nobody uses it after this
+        if unsafe { finish(self.raw) } { go_on() }
+    }
+}
+
+/// Cancels the remaining tasks, waits for them and releases the group.
+/// Returns whether one of them panicked.
+unsafe fc finish(group: *u8): bool {
+    if group.is_null() { return false }
+    unsafe {
+        // All tasks are done after this, so no further error can arrive.
+        zx_job_group_stop(group)
+        fix e = zx_job_group_error(group)
+        if !e.is_null() {
+            value.destroy(e.cast<Error>())
+            block.free_block(e.cast<Error>())
+        }
+        zx_job_group_end(group)
+    }
+}
+
+/// Continues the panic of a task from the group that ended last.
+@lang("task.group_panic") fc go_on()
+
+@lang("task.group") @at_caller
+pub fc group(): Group {
+    // SAFETY: creates a new group
+    fix raw = unsafe { zx_job_group() }
+    if raw.is_null() { panic("there is no memory for a group") }
+    Group(raw: raw, lent: none)
+}
+
+/// `spawn` inside a `group`.
+@lang("task.spawn_in") @at_caller
+pub fc spawn_in<T>(own f: fc(): T!, mut g: Group): Task<T> {
+    var s = job.new(own f, once: true, then: none)
+    // SAFETY: as in `spawn`
+    fix id = unsafe { zx_task_start(s.at(), g.raw) }
+    fix j = unsafe { s.done(id) } else panic(NO_MEMORY)
+    Task(job: own j)
+}
+
+/// `spawn` as a statement of its own inside a `group`, for a task that can
+/// fail: the error goes to the group.
+@lang("task.loose") @at_caller
+pub fc loose<T>(own f: fc(): T!, mut g: Group): Task<T> {
+    fix to = g.raw
+    fix then = own fc(own r: T!) {
+        fix _ = own r else {
+            refused(to, own err)
+            return
+        }
+    }
+    var s = job.new(own f, once: true, then: own then)
+    // SAFETY: as in `spawn`
+    fix id = unsafe { zx_task_start(s.at(), g.raw) }
+    fix j = unsafe { s.done(id) } else panic(NO_MEMORY)
+    Task(job: own j)
+}
+
+/// A task of the group failed with `e`. Only the first error is kept.
+pub fc refused(group: *u8, own e: Error) {
+    // SAFETY: the group waits for the running task, and only one task gets to keep its error
+    unsafe {
+        if !zx_job_group_fail(group) { return }
+        fix home = block.process()
+        fix p = block.from(home, mem.size_of<Error>(), mem.align_of<Error>()).cast<Error>()
+        p.write(own e)
+        value.rehome(p, home)
+        zx_job_group_keep(group, p.cast<u8>())
+    }
+}
+
+/// The block of the group has its value; waits for all tasks.
+@lang("task.end")
+pub fc end(mut g: Group) {
+    loop {
+        job.point()
+        // SAFETY: the group is alive
+        fix how = unsafe { zx_job_group_wait(g.raw) }
+        if how == 0 { return }
+        if how == 1 { break }
+    }
+    fix raw = g.raw
+    g.raw = ptr.null<u8>()
+    // SAFETY: nobody uses the group after this
+    if unsafe { finish(raw) } { go_on() }
+}
+
+/// After `end`: a task's error replaces the value `r`. Takes only the runtime's group,
+/// not the `Group`, since an error borrows nothing from a task.
+@lang("task.end_error")
+pub fc end_error<T>(group: *u8, mut r: T!) {
+    // SAFETY: the tasks are done, and the error has a single owner, which is this
+    unsafe {
+        fix p = zx_job_group_error(group)
+        if p.is_null() { return }
+        fix e = p.cast<Error>().read()
+        block.free_block(p.cast<Error>())
+        r = refuse(own e)
+    }
+}
+
+fc refuse<T>(own e: Error): T! { fail e }

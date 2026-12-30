@@ -1,0 +1,150 @@
+// Reads a settings file with `key = value` lines and shows what a server would use:
+//
+//   zex run settings.zex -- server.conf
+//   zex run settings.zex -- server.conf port      only the value of one key
+//
+//   # server.conf
+//   host = 0.0.0.0
+//   port = 8080
+//   idle = 90
+//
+// A setting that is not in the file keeps its default. The limits are part of the types, so
+// the rest of a program never sees a port 0. All errors are reported at once,
+// each with its line number, and the exit code is 1.
+import std.env
+import std.io
+import std.proc
+import std.test
+
+type Host = str where it.len() in 1..=253
+type Port = int where 1..=65535
+type Seconds = int where 1..=86_400
+
+type Settings {
+    host: Host = "127.0.0.1"
+    port: Port = 8080
+    idle: Duration = 30s
+    debug: bool = false
+    allow: [str] = []
+
+    /// Sets one setting from its text.
+    fc set(mut self, key: str, value: str) ! {
+        match key {
+            "host" -> { self.host = try Host.check(value) }
+            "port" -> { self.port = try Port.check(try value.to_int()) }
+            "idle" -> { self.idle = 1s * try Seconds.check(try value.to_int()) }
+            "debug" -> {
+                self.debug = match value {
+                    "true" -> true
+                    "false" -> false
+                    _ -> fail error("debug is true or false")
+                }
+            }
+            "allow" -> { self.allow = value.split(",").map(fc(s) { s.trim() }).to_list() }
+            _ -> fail error("there is no such setting{self.like(key)}")
+        }
+    }
+
+    /// The names and values, in the form that the file uses.
+    fc pairs(self): [(str, str)] {
+        [
+            ("host", self.host),
+            ("port", self.port.to_str()),
+            ("idle", self.idle.to_s().to_str()),
+            ("debug", self.debug.to_str()),
+            ("allow", self.allow.join(", ")),
+        ]
+    }
+
+    /// `, did you mean ...` if a name is at most two edits away from `key`.
+    fc like(self, key: str): str {
+        loop far in 1..=2 {
+            fix near = self.pairs().each().find(fc(p) { distance(p.0, key) == far })
+            if near != none { return ", did you mean {near.0}?" }
+        }
+        ""
+    }
+}
+
+/// How many letters must be added, removed or changed to turn `a` into `b`.
+fc distance(a: str, b: str): int {
+    fix to = b.chars().take(64).to_list()
+    var above = (0..to.len() + 1).step(1).to_list()
+    loop (i, x) in a.chars().enumerate() {
+        var row = [i + 1]
+        loop (j, y) in to.enumerate() {
+            fix change = above[j] + if x == y { 0 } else { 1 }
+            row.push(change.min(above[j + 1] + 1).min(row[j] + 1))
+        }
+        above = own row
+    }
+    above[to.len()]
+}
+
+/// Reads the settings from a text, or returns everything that is wrong with it.
+fc read(text: str): Settings ! Wrong {
+    var s = Settings()
+    var wrong: [str] = []
+    var seen: {str: int} = {}
+    loop (i, raw) in text.lines().enumerate() {
+        fix line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        fix at = line.find("=") else {
+            wrong.push("line {i + 1}: there is no =")
+            continue
+        }
+        fix key = line.slice(0, at).trim()
+        if key in seen { wrong.push("line {i + 1}: {key} was set in line {seen[key]} already") }
+        s.set(key, line.slice(at + 1, line.len()).trim()) else {
+            wrong.push("line {i + 1}: {err.message()}")
+            continue
+        }
+        seen[key] = i + 1
+    }
+    if !wrong.is_empty() { fail Wrong(lines: own wrong) }
+    s
+}
+
+type Wrong: Error {
+    lines: [str]
+    fc message(self): str { self.lines.join("\n") }
+}
+
+fc main() {
+    fix args = env.args()
+    if args.is_empty() || args.len() > 2 {
+        eprint("usage: settings <file> [key]")
+        proc.exit(2)
+    }
+    fix text = io.read_file(args[0]) else {
+        eprint("settings: {err.message()}")
+        proc.exit(1)
+    }
+    fix s = read(text) else {
+        loop line in err.lines { eprint("settings: {line}") }
+        proc.exit(1)
+    }
+    if args.len() == 1 {
+        loop (key, value) in s.pairs() { print("{key} = {value}") }
+        return
+    }
+    fix pair = s.pairs().each().find(fc(p) { p.0 == args[1] }) else {
+        eprint("settings: there is no such setting{s.like(args[1])}")
+        proc.exit(2)
+    }
+    print(pair.1)
+}
+
+test "values and what is not said" {
+    fix s = try read("# mine\n\nport = 9000\r\nidle=120\n debug = true\nallow = a, b\n")
+    assert_eq(s, Settings(port: 9000, idle: 2m, debug: true, allow: ["a", "b"]))
+}
+
+test "all that is wrong is told" {
+    fix e = test.expect_fail(read(
+        "prot = 1\nport = 0\nport = x\nhost =\nidle = 0\nwhat\ndebug = true\ndebug = true",
+    ))
+    assert_eq(e.lines.len(), 7)
+    assert_eq(e.lines[0], "line 1: there is no such setting, did you mean port?")
+    assert_eq(e.lines[6], "line 8: debug was set in line 7 already")
+}

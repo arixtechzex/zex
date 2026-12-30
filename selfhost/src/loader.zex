@@ -1,0 +1,854 @@
+// Finds the package root, reads and parses every module reachable from the entry file, and detects
+// circular imports (spec §13).
+//
+// Missing: `Parsed`, the modules a language server has already parsed.
+
+import std.env
+
+import base.lists
+
+import app.ast.{Annotation, Import, ItemKind, Module}
+import app.build
+import app.build.{BuildCfg, Tier}
+import app.diag
+import app.diag.{Diagnostic, Diags, an_error}
+import app.embed
+import app.graph.{Edge, PackageGraph, PackageNode}
+import app.limits
+import app.manifest
+import app.manifest.{Manifest}
+import app.parser
+import app.paths
+import app.program.{Imports, ModInfo, ModRef, Mods}
+import app.span
+import app.span.{FileId, SourceMap, Span}
+import app.sys
+import app.sys.{IoError}
+import app.tier
+import app.toml
+
+/// The standard modules built into the compiler.
+pub const STD_MODULES: [str; 6] = ["math", "io", "env", "time", "test", "mem"]
+
+/// Library modules that only other library modules import.
+const HIDDEN: [str; 10] = [
+    "core.char",
+    "core.count",
+    "core.int",
+    "core.mem",
+    "core.parse",
+    "core.unicode",
+    "core.value",
+    "alloc.block",
+    "alloc.shared",
+    "alloc.text",
+]
+
+/// Library modules included in every program, because they declare types that can be named without
+/// an import.
+const ALWAYS: [str; 8] = [
+    "prelude",
+    "core.char",
+    "core.int",
+    "core.ptr",
+    "alloc.str",
+    "alloc.list",
+    "alloc.map",
+    "alloc.shared",
+]
+
+/// Where the text of a file comes from: the disk, or in a language server the editor, if the file
+/// is open there.
+pub interface Files {
+    fc read(self, path: str): str ! IoError
+    /// Whether the file exists and is not a directory.
+    fc exists(self, path: str): bool
+    /// The size of the file in bytes, before it is read; 0 if unknown.
+    fc size(self, path: str): int
+}
+
+pub const NOT_TEXT: str = "stream did not contain valid UTF-8"
+
+pub type Disk: Files {
+    pub fc read(self, path: str): str ! IoError {
+        fix b = try sys.read(path)
+        b.to_str() else { fail sys.other(NOT_TEXT) }
+    }
+
+    pub fc exists(self, path: str): bool { sys.is_file(path) }
+
+    pub fc size(self, path: str): int {
+        fix m = sys.metadata(path) else { return 0 }
+        m.size
+    }
+}
+
+/// `Mode` of the loader in the Rust compiler; `ast.Mode` is the mode of a parameter.
+pub type LoadMode: Copy {
+    | Run
+    | Check
+    | Test
+}
+
+pub type Loaded {
+    pub sm: SourceMap
+    pub modules: Mods
+    /// The modules a program can start in: usually one, every one of a package for `zex check`,
+    /// none for a library.
+    pub roots: [int]
+    pub next_id: int
+    /// Per module: (item index, what the import refers to). `none` if the import could not be
+    /// resolved (already reported).
+    pub imports: Imports
+    /// Modules whose tests run under `zex test`.
+    pub test_modules: [int]
+    /// Per module: whether it belongs to a package other than the one being built.
+    pub theirs: [bool]
+    /// `c_char` is unsigned on the target (spec §23).
+    pub c_char_unsigned: bool
+}
+
+/// Why a program could not be loaded, as a sentence. A `String` in the Rust compiler.
+pub type Unloaded: Error, Copy {
+    pub msg: str
+
+    pub fc message(self): str { self.msg }
+}
+
+fc unloaded(msg: str): Unloaded { Unloaded(msg: msg) }
+
+/// Why a package could not be opened.
+pub type Failed: Error {
+    | Msg(msg: str)
+    /// Errors in `zex.toml`.
+    | Said(sm: SourceMap, diags: Diags)
+
+    pub fc message(self): str {
+        match self {
+            Msg(m) -> m
+            Said(_, _) -> "errors in `zex.toml`"
+        }
+    }
+}
+
+/// Used as a package or module index where there may be none.
+const NONE: int = -1
+
+/// A package from the loader's point of view.
+type Unit: Copy {
+    dir: str
+    manifest: shared Manifest
+    deps: shared [Edge]
+    cfg: BuildCfg
+    /// The prefix of its module names: empty for the package being built; for others, their
+    /// name and major version. Zex names never contain `@`, so modules of two packages never
+    /// clash.
+    prefix: str = ""
+    /// The directory to show for its files, if it differs from the real one.
+    shown: str? = none
+
+    fc src(self): str { paths.join(self.dir, "src") }
+
+    fc file_of(self, path: [str]): str {
+        var file = self.src()
+        loop p in path { file = paths.join(file, p) }
+        paths.with_extension(file, "zex")
+    }
+}
+
+/// `Unit::new`
+fc unit_of_package(dir: str, manifest: shared Manifest, deps: shared [Edge], cfg: BuildCfg): Unit {
+    var c = cfg
+    c.deny_unsafe = manifest.deny_unsafe
+    c.tier = manifest.tier
+    c.features = shared manifest.features.clone()
+    Unit(dir: dir, manifest: manifest, deps: deps, cfg: c)
+}
+
+/// `Unit::needed`: a dependency of the package being built. Its tests are not our concern.
+fc unit_needed(n: PackageNode, cwd: str, cfg: BuildCfg): Unit {
+    var c = cfg
+    c.test_mode = false
+    c.strict = false
+    var u = unit_of_package(n.dir, n.manifest, n.deps, c)
+    fix v = n.manifest.version
+    u.prefix = "{n.manifest.name}@{v.major}"
+    if n.fetched {
+        u.shown = "{n.manifest.name}-{v.to_str()}"
+    } else {
+        u.shown = relative(n.dir, cwd)
+    }
+    u
+}
+
+/// How to write `dir` relative to `cwd`, if both are below a common directory other than the root.
+fc relative(dir: str, cwd: str): str? {
+    var out = ""
+    loop a in paths.ancestors(cwd) {
+        if paths.starts_with(dir, a) {
+            if paths.parent(a) == none { return none }
+            fix rest = paths.strip_prefix(dir, a) else { return none }
+            return paths.join(out, rest)
+        }
+        out = paths.join(out, "..")
+    }
+    none
+}
+
+/// A package: a directory with `zex.toml` and `src/`.
+pub type Package {
+    pub dir: str
+    pub manifest: shared Manifest
+
+    pub fc src(self): str { paths.join(self.dir, "src") }
+
+    /// The programs of the package, by name: `src/main.zex`, which has the package's name, and each
+    /// file in `src/bin/`.
+    pub fc programs(self): [(str, str)] {
+        fix main = paths.join(self.src(), "main.zex")
+        var out: [(str, str)] = []
+        if sys.is_file(main) { out.push((self.manifest.name, main)) }
+        loop p in entries(paths.join(self.src(), "bin")) {
+            if sys.is_file(p) && is_zex(p) { out.push((sys.shown(paths.file_stem(p) else ""), p)) }
+        }
+        out
+    }
+
+    /// The files whose tests are run by `zex test`, in order.
+    pub fc test_files(self): [str] {
+        var out: [str] = []
+        collect_zex_files(self.src(), mut out)
+        collect_zex_files(paths.join(self.dir, "tests"), mut out)
+        out
+    }
+}
+
+/// The paths of a directory's entries, sorted by name; empty if it cannot be
+/// read.
+fc entries(dir: str): [str] {
+    fix all = sys.list(dir) else { return [] }
+    all.map(fc(name) { paths.join(dir, name) })
+}
+
+fc is_zex(p: str): bool { (paths.extension(p) else "") == "zex" }
+
+fc too_large(file: FileId, len: int, most: int): Diagnostic {
+    an_error(
+        "E0215",
+        Span(file: file, lo: 0, hi: 0),
+        "this file has {len} bytes, and it can have at most {most}",
+    )
+}
+
+/// The result of `read_within`.
+type Within: Copy {
+    | Text(text: str)
+    /// The file is larger than allowed.
+    | Over(len: int)
+}
+
+/// The text of a file, or its length if that exceeds `most`; then it isn't read from the disk.
+/// Applies to files open in an editor too.
+fc read_within(files: Files, path: str, most: int): Within ! IoError {
+    fix len = files.size(path)
+    if len > most { return Within.Over(len: len) }
+    fix text = try files.read(path)
+    if text.len() > most { Within.Over(len: text.len()) } else { Within.Text(text: text) }
+}
+
+/// The package that `target` is, or belongs to.
+pub fc open_package(target: str): Package? ! Failed { try open_package_from(target, Disk()) }
+
+pub fc open_package_from(target: str, files: Files): Package? ! Failed {
+    fix dir = try package_dir(target, files)
+    if dir == "" { return none }
+    fix toml_file = paths.join(dir, "zex.toml")
+    fix got = read_within(files, toml_file, limits.MANIFEST_BYTES) else {
+        fix (m, shown) = (err.message(), sys.shown(toml_file))
+        fail Failed.Msg(msg: if m == NOT_TEXT {
+            "{shown} is not UTF-8"
+        } else {
+            "cannot read {shown}: {m}"
+        })
+    }
+    var sm = span.source_map()
+    var diags = diag.no_diags()
+    fix text = match got {
+        Text(t) -> t
+        Over(len) -> {
+            fix file = sm.add(shown_path(toml_file, cwd()), "")
+            diags.push(too_large(file, len, limits.MANIFEST_BYTES))
+            fail Failed.Said(sm: own sm, diags: own diags)
+        }
+    }
+    fix file = sm.add(shown_path(toml_file, cwd()), toml.stars(text))
+    fix m = manifest.read(text, file, mut diags)
+    loop f in m.c_sources {
+        // The C compiler passes the bare file name to its own front end, where a leading `@` makes
+        // it a response file. A `./` prefix doesn't help.
+        fix name = paths.file_name(f.text) else ""
+        fix msg = if !f.text.ends_with(".c") {
+            "a C source ends in `.c`"
+        } else if name.starts_with("@") || name.starts_with("-") {
+            "the name of a C source cannot start with `@` or `-`: the C compiler would take it for a file of flags or a flag"
+        } else if !sys.is_file(paths.join(dir, f.text)) {
+            "there is no such file in the package"
+        } else {
+            continue
+        }
+        diags.error("E1003", f.span, msg)
+    }
+    loop f in m.c_include {
+        if !sys.is_dir(paths.join(dir, f.text)) {
+            diags.error("E1003", f.span, "there is no such directory in the package")
+        }
+    }
+    if diags.has_errors() { fail Failed.Said(sm: own sm, diags: own diags) }
+    fix p = Package(dir: dir, manifest: shared own m)
+    fix all = p.programs()
+    loop i in 1..all.len() {
+        fix n = all[i].0
+        if n == all[0].0 {
+            fail Failed.Msg(msg: "src/main.zex and src/bin/{n}.zex are both the program `{n}`")
+        }
+    }
+    fix r: Package? = own p
+    r
+}
+
+/// The directory of the package that `target` is or belongs to; empty if there is none.
+fc package_dir(target: str, files: Files): str ! Failed {
+    fix full = canon(target)
+    if sys.is_dir(target) {
+        if !is_package(full) {
+            fail Failed.Msg(msg: "{target} is not a package (no zex.toml and src/)")
+        }
+        return full
+    }
+    if !files.exists(target) { fail Failed.Msg(msg: "{target} does not exist") }
+    fix ups = paths.ancestors(full)
+    loop i in 1..ups.len() {
+        fix d = ups[i]
+        if !is_package(d) { continue }
+        fix mine = paths.starts_with(full, paths.join(d, "src")) ||
+            paths.starts_with(full, paths.join(d, "tests"))
+        return if mine { d } else { "" }
+    }
+    ""
+}
+
+fc is_package(d: str): bool {
+    sys.is_file(paths.join(d, "zex.toml")) && sys.is_dir(paths.join(d, "src"))
+}
+
+pub fc cwd(): str {
+    fix d = env.cwd() else { return "" }
+    canon(d)
+}
+
+pub fc shown_path(path: str, cwd: str): str {
+    sys.shown(paths.strip_prefix(canon(path), cwd) else path)
+}
+
+fc canon(p: str): str { sys.canonicalize(p) else p }
+
+/// The text of a file on disk.
+pub fc text_of(p: str): str ! IoError { try Disk().read(p) }
+
+/// What a program is loaded from.
+pub type Sources {
+    pub files: Files = Disk()
+    /// The packages of the build; if absent, just the one being built.
+    pub graph: PackageGraph = PackageGraph()
+}
+
+pub fc from_disk(): Sources { Sources(files: Disk(), graph: PackageGraph()) }
+
+type Loader {
+    sm: SourceMap
+    modules: [ModInfo] = []
+    next_id: int = 0
+    diags: Diags
+    imports: [[(int, ModRef?)]] = []
+    by_path: {str: int}
+    /// The library modules loaded so far, by their name in `LIB`.
+    lib_by_name: {str: int}
+    on_stack: [int] = []
+    /// The packages, starting with the one being built. A standalone file has none.
+    units: [Unit]
+    /// Per module: its package.
+    unit_of: [int] = []
+    files: Files
+    cwd: str
+    /// The build for which `@if` and `const if` are evaluated (spec §25.3), for a file outside any
+    /// package.
+    cfg: BuildCfg
+
+    fc module_name(self, full: str, unit: int): str {
+        if unit == NONE { return sys.shown(paths.file_stem(full) else "") }
+        fix u = self.units[unit]
+        // Those in `tests/` keep the directory name.
+        fix rel = paths.strip_prefix(full, u.src()) else (paths.strip_prefix(full, u.dir) else full)
+        fix name = sys.shown(paths.with_extension(rel, "")).replace("/", ".")
+        if u.prefix == "" { name } else if name == "lib" { u.prefix } else { "{u.prefix}.{name}" }
+    }
+
+    /// Loads the library module `name` once. Returns its index, or `NONE` if the library has no
+    /// such module written in Zex.
+    fc lib(mut self, name: str): int ! Unloaded {
+        fix row = lib_row(name)
+        if row < 0 { return NONE }
+        // Identified by its name in the table, not by a path: a file of the program may have any
+        // name, even `<alloc.list>`.
+        fix known = self.lib_by_name.get(name)
+        if known != none { return known }
+        fix src = embed.LIB[row].1
+        fix shown = "<{name}>"
+        fix file = self.sm.add_lib(shown, src)
+        var d = diag.no_diags()
+        var cfg = self.cfg
+        cfg.lib = true
+        cfg.deny_unsafe = false
+        cfg.strict = false
+        cfg.features = none
+        fix ast = parser.parse_module_with(src, file, mut self.next_id, mut d, cfg)
+        loop e in d.list {
+            if e.is_error() {
+                fail unloaded("the library module {name} does not parse: {self.sm.location(e.span)}: {e.label}")
+            }
+        }
+        try self.add(own ast, name, shown, NONE, true)
+    }
+
+    /// Adds a parsed module and loads its imports.
+    fc add(
+        mut self,
+        own ast: Module,
+        name: str,
+        key: str,
+        unit: int,
+        is_lib: bool,
+    ): int ! Unloaded {
+        fix idx = self.modules.len()
+        if is_lib { self.lib_by_name[name] = idx }
+        fix cfg = self.cfg_of(unit)
+        fix only = only_tests(ast, cfg)
+        self.modules.push(ModInfo(
+            name: name,
+            ast: own ast,
+            is_prelude: is_lib && name == "prelude",
+            is_lib: is_lib,
+            path: key,
+            tier: if is_lib || self.is_outside(key, unit) { Tier.Std } else { cfg.tier },
+            only_tests: own only,
+        ))
+        self.unit_of.push(unit)
+        self.imports.push([])
+        if !is_lib { self.by_path[key] = idx }
+        self.on_stack.push(idx)
+        loop i in 0..self.modules[idx].ast.items.len() {
+            fix imp = match self.modules[idx].ast.items[i].kind {
+                Import(d) -> d.clone()
+                _ -> continue
+            }
+            fix target = try self.resolve_import(imp)
+            self.imports[idx].push((i, target))
+        }
+        self.on_stack.pop()
+        idx
+    }
+
+    /// E0215, at the start of a file that was not read.
+    fc too_large(mut self, file: FileId, len: int) {
+        self.diags.push(
+            too_large(file, len, limits.FILE_BYTES).with_help(
+                "divide it into modules, or read data from a file when the program runs",
+            ),
+        )
+    }
+
+    fc cfg_of(self, unit: int): BuildCfg {
+        if unit == NONE { self.cfg } else { self.units[unit].cfg }
+    }
+
+    /// Loads a module and, recursively, its imports. Returns its index.
+    fc load(mut self, path: str, unit: int): int ! Unloaded {
+        fix key = canon(path)
+        fix known = self.by_path.get(key)
+        if known != none { return known }
+        fix shown = self.shown_as(path, key, unit)
+        fix name = self.module_name(key, unit)
+        fix got = read_within(self.files, path, limits.FILE_BYTES) else {
+            fail unloaded("cannot read {sys.shown(path)}: {err.message()}")
+        }
+        fix text = match got {
+            Text(t) -> t
+            Over(len) -> {
+                fix file = self.sm.add(shown, "")
+                self.too_large(file, len)
+                return try self.add(Module(file: file, items: [], code: 0), name, key, unit, false)
+            }
+        }
+        fix file = self.sm.add(shown, text)
+        fix cfg = self.cfg_of(unit)
+        var ast = parser.parse_module_with(text, file, mut self.next_id, mut self.diags, cfg)
+        self.sm.set_code(file, ast.code)
+        if unit > 0 {
+            lists.keep(mut ast.items, fc(i) {
+                match i.kind {
+                    Test(_) -> false
+                    _ -> true
+                }
+            })
+        }
+        try self.add(own ast, name, key, unit, false)
+    }
+
+    /// How the file `path` (`key` is its full path) is called in messages.
+    fc shown_as(self, path: str, key: str, unit: int): str {
+        if unit != NONE {
+            fix u = self.units[unit]
+            fix dir = u.shown
+            fix rest = paths.strip_prefix(key, u.dir)
+            if dir != none && rest != none { return sys.shown(paths.join(dir, rest)) }
+        }
+        shown_path(path, self.cwd)
+    }
+
+    fc resolve_import(mut self, imp: Import): ModRef? ! Unloaded {
+        fix first = imp.path[0]
+        fix span = import_span(imp)
+        fix names = imp.path.map(fc(i) { i.name })
+        fix full = names.join(".")
+        // There is always an importing module.
+        fix from = self.on_stack[self.on_stack.len() - 1]
+        fix unit = self.unit_of[from]
+        fix in_lib = self.modules[from].is_lib
+        fix outside = self.is_outside(self.modules[from].path, unit)
+        fix have = self.modules[from].tier
+        var free = false
+        loop s in self.modules[from].only_tests {
+            if s.lo <= span.lo && span.hi <= s.hi { free = true }
+        }
+        if !in_lib {
+            fix need = tier.of_module(full)
+            // `std.test` can only be used by tests.
+            if tier.above(need, have) && !free && full != "std.test" {
+                self.diags.push(tier.too_high(span, "`{full}`", need, have))
+                return none
+            }
+        }
+        fix n = names[0]
+        if n == "alloc" && in_lib { return user(try self.lib(full)) }
+        if n == "std" || n == "core" {
+            fix lib = if !in_lib && HIDDEN.contains(full) { NONE } else { try self.lib(full) }
+            if names.len() == 2 && n == "std" && STD_MODULES.contains(names[1]) {
+                return some(ModRef.Std(name: names[1]))
+            }
+            if lib != NONE { return user(lib) }
+            self.diags.error_help(
+                "E0906",
+                span,
+                "this version has no module `{full}`",
+                "`zex explain E0906` lists the modules it has",
+            )
+            return none
+        }
+        if n == "app" && outside {
+            fix name = self.units[0].manifest.name
+            self.diags.error_help(
+                "E0308",
+                first.span,
+                "a file in `tests/` is not in `app`",
+                "it sees the package as others do: import `{name}`, or a module of it such as `{name}.x`",
+            )
+            return none
+        }
+        if outside && self.units[0].manifest.name == n { return try self.published(0, names, span) }
+        if n == "app" {
+            if unit == NONE {
+                self.diags.error_help(
+                    "E0308",
+                    first.span,
+                    "`app` import outside a package",
+                    "`app.*` paths need a package directory with zex.toml and src/",
+                )
+                return none
+            }
+            if names.len() < 2 {
+                self.diags.error("E0304", span, "module path is missing")
+                return none
+            }
+            fix file = self.units[unit].file_of(names.slice(1, names.len()))
+            return try self.load_named(file, unit, names, span)
+        }
+        fix e = self.edge(n, unit)
+        if e == none || (e.dev && !outside && !free) {
+            self.not_asked_for(n, unit, e != none, first.span)
+            return none
+        }
+        fix need = self.units[e.to].manifest.tier
+        if tier.above(need, have) && !free {
+            self.diags.push(
+                an_error("E1112", span, "`{n}` is of tier `{need.name()}`").with_note(
+                    "this package is of tier `{have.name()}` (`zex.toml`)",
+                ),
+            )
+            return none
+        }
+        try self.published(e.to, names, span)
+    }
+
+    /// What the package `unit` refers to by the name `n`.
+    fc edge(self, n: str, unit: int): Edge? {
+        if unit == NONE { return none }
+        fix deps = self.units[unit].deps
+        loop i in 0..deps.len() { if deps[i].name == n { return deps[i] } }
+        none
+    }
+
+    /// E1119 for the package `name`; `dev` means it is available, but only to tests.
+    fc not_asked_for(mut self, name: str, unit: int, dev: bool, span: Span) {
+        // How `zex.toml` declares it, if at all.
+        var (asked, for_tests, optional) = (false, false, false)
+        if unit != NONE {
+            fix m = self.units[unit].manifest
+            fix i = lists.position(m.dependencies, fc(d) { d.name == name }) else -1
+            if i >= 0 {
+                asked = true
+                for_tests = m.dependencies[i].dev
+                optional = m.dependencies[i].optional
+            }
+        }
+        fix (msg, help) = if unit == NONE {
+            (
+                "`{name}`: a file on its own has no packages",
+                "packages are asked for in `zex.toml`; `zex new` makes a package"
+            )
+        } else if asked && (dev || for_tests) {
+            (
+                "`{name}` is there only for tests",
+                "it is in `[dev-dependencies]` of `zex.toml`, for the files in `tests/`: for others it has to be in `[dependencies]`"
+            )
+        } else if asked && optional {
+            (
+                "`{name}` is not in this build",
+                "it is `optional` in `zex.toml`: write `@if(build.feature(\"...\"))` before the import, with a feature that has `dep:{name}`"
+            )
+        } else {
+            (
+                "no package `{name}`",
+                "`zex add <address>` adds a package to `[dependencies]` of `zex.toml`; modules of this one are under `app`"
+            )
+        }
+        self.diags.error_help("E1119", span, msg, help)
+    }
+
+    fc load_named(mut self, file: str, unit: int, names: [str], span: Span): ModRef? ! Unloaded {
+        fix shown = names.join(".")
+        if !self.files.exists(file) {
+            self.diags.error("E0304", span, "module `{shown}` not found")
+            return none
+        }
+        fix known = self.by_path.get(canon(file))
+        if known != none {
+            if self.on_stack.contains(known) {
+                self.diags.error("E0305", span, "circular import of `{shown}`")
+                return none
+            }
+            return user(known)
+        }
+        user(try self.load(file, unit))
+    }
+
+    /// Whether the file is in `tests/` of the package being built, from where only its public part
+    /// is visible.
+    fc is_outside(self, path: str, unit: int): bool {
+        unit == 0 && paths.starts_with(path, paths.join(self.units[0].dir, "tests"))
+    }
+
+    /// A module of a package as seen from outside (spec §38.1): `lib.zex` and the modules it names
+    /// in a `pub import`. For the tests of a package without a `lib.zex`, all modules.
+    fc published(mut self, unit: int, names: [str], span: Span): ModRef? ! Unloaded {
+        fix root = self.units[unit].file_of(["lib"])
+        if names.len() == 1 { return try self.load_named(root, unit, names, span) }
+        fix rest = names.slice(1, names.len())
+        fix file = self.units[unit].file_of(rest)
+        if unit > 0 || (self.files.exists(root) && self.files.exists(file)) {
+            fix lib = try self.load_named(root, unit, [names[0]], span)
+            if lib == none { return none }
+            fix i = match lib {
+                User(m) -> m
+                Std(_) -> { return none }
+            }
+            if !publishes(self.modules[i].ast, rest) {
+                self.diags.error_help(
+                    "E0306",
+                    span,
+                    "`{names.join(".")}` is not a public module",
+                    "`src/lib.zex` publishes it with `pub import app.{rest.join(".")}`",
+                )
+                return none
+            }
+        }
+        try self.load_named(file, unit, names, span)
+    }
+}
+
+fc some(r: ModRef): ModRef? { r }
+
+/// The program or library module with this index; `none` for `NONE`.
+fc user(i: int): ModRef? {
+    if i == NONE { return none }
+    ModRef.User(m: i)
+}
+
+/// The row of `embed.LIB` for a module, or -1.
+fc lib_row(name: str): int {
+    loop i in 0..embed.LIB.len() { if embed.LIB[i].0 == name { return i } }
+    -1
+}
+
+/// Whether a `lib.zex` has `pub import app.<rest>`, not just names from that module.
+fc publishes(lib: Module, rest: [str]): bool {
+    loop it in lib.items {
+        if !it.is_pub { continue }
+        match it.kind {
+            Import(m) -> {
+                fix names_only = match m.kind {
+                    Names(_) -> true
+                    _ -> false
+                }
+                if names_only || m.path[0].name != "app" || m.path.len() != rest.len() + 1 {
+                    continue
+                }
+                var same = true
+                loop k in 0..rest.len() { if m.path[k + 1].name != rest[k] { same = false } }
+                if same { return true }
+            }
+            _ -> {}
+        }
+    }
+    false
+}
+
+/// The parts of a module that only exist for tests: the `test` blocks, and whatever is under an
+/// `@if` that only holds because of `build.test`.
+fc only_tests(ast: Module, cfg: BuildCfg): [Span] {
+    var plain = cfg
+    plain.test_mode = false
+    var out: [Span] = []
+    loop i in ast.items {
+        fix is_test = match i.kind {
+            Test(_) -> true
+            _ -> false
+        }
+        if is_test || any_off(i.annotations, plain) { out.push(i.span) }
+    }
+    out
+}
+
+/// Whether some `@if` does not hold for `plain`.
+fc any_off(all: [Annotation], plain: BuildCfg): bool {
+    loop a in all {
+        if !a.is("if") { continue }
+        fix args = a.args else { continue }
+        loop x in args {
+            fix yes = build.eval_cond(x.value.expr, plain) else true
+            if !yes { return true }
+        }
+    }
+    false
+}
+
+/// The `.zex` files in `dir` and its subdirectories, in order.
+fc collect_zex_files(dir: str, mut out: [str]) {
+    loop p in entries(dir) {
+        if sys.is_dir(p) { collect_zex_files(p, mut out) } else if is_zex(p) { out.push(p) }
+    }
+}
+
+/// Loads the program starting in the file `target`, or a whole package: for checking, all its
+/// programs and its library with their imports; for testing, every file.
+pub fc load_program(
+    target: str,
+    package: Package?,
+    own from: Sources,
+    mode: LoadMode,
+    cfg: BuildCfg,
+): (Loaded, Diags) ! Unloaded {
+    fix here = cwd()
+    var c = cfg
+    c.test_mode = mode == LoadMode.Test
+    fix Sources(files, graph) = own from
+    var units: [Unit] = []
+    if package != none {
+        fix all = graph.packages
+        fix deps: shared [Edge] = if all.is_empty() { shared [] } else { all[0].deps }
+        units.push(unit_of_package(package.dir, package.manifest, deps, c))
+        loop i in 1..all.len() { units.push(unit_needed(all[i], here, c)) }
+    }
+    fix mine = if units.is_empty() { NONE } else { 0 }
+    var l = Loader(
+        sm: span.source_map(),
+        diags: diag.no_diags(),
+        by_path: {},
+        lib_by_name: {},
+        units: own units,
+        files: own files,
+        cwd: here,
+        cfg: c,
+    )
+    loop m in ALWAYS { try l.lib(m) }
+    var roots: [int] = []
+    var test_modules: [int] = []
+    if package == none || !sys.is_dir(target) {
+        fix r = try l.load(target, mine)
+        roots.push(r)
+        test_modules.push(r)
+    } else {
+        loop (_, f) in package.programs() { roots.push(try l.load(f, mine)) }
+        fix lib = paths.join(package.src(), "lib.zex")
+        if l.files.exists(lib) {
+            try l.load(lib, mine)
+        } else if roots.is_empty() {
+            fail unloaded("{target} has no src/main.zex, src/lib.zex or src/bin/")
+        }
+        if mode == LoadMode.Test {
+            loop f in package.test_files() { test_modules.push(try l.load(f, mine)) }
+        }
+    }
+    fix theirs = l.unit_of.map(fc(u) { u > 0 })
+    fix os = c.os else build.host_os()
+    fix arch = c.arch else build.host_arch()
+    fix Loader(
+        sm: sm,
+        modules: modules,
+        next_id: next_id,
+        diags: diags,
+        imports: imports,
+        ..
+    ) = own l
+    (
+        Loaded(
+            sm: own sm,
+            modules: shared own modules,
+            roots: own roots,
+            next_id: next_id,
+            imports: shared own imports,
+            test_modules: own test_modules,
+            theirs: own theirs,
+            c_char_unsigned: os == "linux" && arch == "aarch64",
+        ),
+        own diags
+    )
+}
+
+/// Span covering the whole path of an import.
+pub fc import_span(imp: Import): Span { imp.path[0].span.to(imp.path[imp.path.len() - 1].span) }
+
+test "a directory from another one" {
+    assert_eq(relative("/a/b/c", "/a/d/e") else "none", "../../b/c")
+    assert_eq(relative("/a/b", "/a/b") else "none", "")
+    assert(relative("/x/y", "/a/b") == none)
+}

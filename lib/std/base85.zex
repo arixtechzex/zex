@@ -1,0 +1,173 @@
+// Base85 (spec §37.4): four bytes as five characters, in the two variants
+// that are in use.
+//
+// `encode_ascii85`, `decode_ascii85`: Ascii85 as in PostScript and PDF (`!` to `u`,
+// and `z` for four zero bytes). The delimiters `<~` and `~>`, and any line breaks
+// and spaces inside, are up to the caller: strip them first. The `y` of some old
+// programs isn't supported.
+//
+// `encode_z85`, `decode_z85`: Z85 from ZeroMQ (that project's RFC 32), whose
+// characters can appear in a quoted string in most languages. It only covers byte
+// counts that are a multiple of 4.
+//
+// Decoding is strict, as in `std.base64`: every byte string has exactly one text.
+//
+// Invariants:
+// - Every byte string has one text in each variant, and nothing else is accepted: not `!!!!!` for
+//   `z`, and not a last group that would be written with other characters.
+// - A group represents at most 2^32 - 1. A last group is decoded as if the largest digits
+//   followed: what was cut off is less than one unit of its last byte, so its bytes come out right.
+// - Decoded data is at most four times as long as its text (`z`); with Z85 it is shorter.
+
+import alloc.list
+
+/// What went wrong. `at` counts bytes from 0.
+pub type Base85Error: Error {
+    /// Z85: data whose length isn't a multiple of 4, or a text whose length isn't a multiple of 5.
+    /// Ascii85: a text whose last group is a single character.
+    | BadLength(len: int)
+    /// A byte outside the alphabet, or a `z` inside a group.
+    | BadChar(at: int)
+    /// The group starting at `at` represents more than four bytes can hold.
+    | TooLarge(at: int)
+    /// Ascii85: the bytes of the group starting at `at` are written differently, either as `z` or,
+    /// for a last group, with its unused part 0.
+    | NotCanonical(at: int)
+
+    pub fc message(self): str {
+        match self {
+            BadLength(n) -> "base85: the length {n} is not possible"
+            BadChar(i) -> "base85: the byte at {i} does not belong there"
+            TooLarge(i) -> "base85: the group at {i} is too large for four bytes"
+            NotCanonical(i) -> "base85: the group at {i} is not how its bytes are written"
+        }
+    }
+}
+
+const Z85: str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]\{}@%$#"
+
+/// The largest number in four bytes.
+const MOST: int = 0xFFFF_FFFF
+
+/// Encodes as Ascii85, without `<~` and `~>`: five characters for four bytes, `z` for four zero
+/// bytes, and one more character than bytes for the last 1 to 3.
+pub fc encode_ascii85(data: bytes): str {
+    fix n = data.len()
+    var out = list.with_room<u8>(n / 4 * 5 + 5)
+    var i = 0
+    loop i < n {
+        fix have = (n - i).min(4)
+        fix v = number(data, i, have)
+        if v == 0 && have == 4 {
+            out.push(122)
+        } else {
+            fix d = digits(v)
+            loop k in 0..have + 1 { out.push((d[k] + 33).to_u8()) }
+        }
+        i += have
+    }
+    text_of(own out)
+}
+
+/// Decodes exactly the texts that `encode_ascii85` produces. A text of only `z` gives four times as
+/// many bytes as it has.
+pub fc decode_ascii85(s: str): bytes! {
+    fix b = s.to_bytes()
+    fix n = b.len()
+    var out = list.with_room<u8>(n)
+    var i = 0
+    loop i < n {
+        if b[i].to_int() == 122 {
+            loop _ in 0..4 { out.push(0) }
+            i += 1
+            continue
+        }
+        fix have = (n - i).min(5)
+        var v = 0
+        loop k in 0..have {
+            fix c = b[i + k].to_int()
+            if c < 33 || c > 117 { fail Base85Error.BadChar(at: i + k) }
+            v = v * 85 + c - 33
+        }
+        if have == 1 { fail Base85Error.BadLength(len: n) }
+        // Read a short group as if the largest digit followed, so that what was cut off can't
+        // lower its first bytes.
+        loop _ in have..5 { v = v * 85 + 84 }
+        if v > MOST { fail Base85Error.TooLarge(at: i) }
+        if have == 5 {
+            if v == 0 { fail Base85Error.NotCanonical(at: i) }
+        } else {
+            // The same bytes followed by zeros must encode to these characters.
+            fix unit = [0, 0, 1 << 24, 1 << 16, 1 << 8][have]
+            fix d = digits(v / unit * unit)
+            loop k in 0..have {
+                if d[k] + 33 != b[i + k].to_int() { fail Base85Error.NotCanonical(at: i) }
+            }
+        }
+        push_number(mut out, v, have - 1)
+        i += have
+    }
+    list.bytes_of(own out)
+}
+
+/// Encodes as Z85. The length of `data` must be a multiple of 4. If you pad it to get there, you
+/// have to convey the amount of padding yourself.
+pub fc encode_z85(data: bytes): str! {
+    fix n = data.len()
+    if n % 4 != 0 { fail Base85Error.BadLength(len: n) }
+    fix abc = Z85.to_bytes()
+    var out = list.with_room<u8>(n / 4 * 5)
+    var i = 0
+    loop i < n {
+        loop d in digits(number(data, i, 4)) { out.push(abc[d]) }
+        i += 4
+    }
+    text_of(own out)
+}
+
+/// Decodes exactly the texts that `encode_z85` produces.
+pub fc decode_z85(s: str): bytes! {
+    fix b = s.to_bytes()
+    fix n = b.len()
+    if n % 5 != 0 { fail Base85Error.BadLength(len: n) }
+    // The value of each byte in the alphabet.
+    fix abc = Z85.to_bytes()
+    var values = [-1; 256]
+    loop k in 0..85 { values[abc[k].to_int()] = k }
+    var out = list.with_room<u8>(n / 5 * 4)
+    var i = 0
+    loop i < n {
+        var v = 0
+        loop k in 0..5 {
+            fix d = values[b[i + k].to_int()]
+            if d < 0 { fail Base85Error.BadChar(at: i + k) }
+            v = v * 85 + d
+        }
+        if v > MOST { fail Base85Error.TooLarge(at: i) }
+        push_number(mut out, v, 4)
+        i += 5
+    }
+    list.bytes_of(own out)
+}
+
+/// The `have` bytes from `i` as the high bytes of a four-byte number, with zeros after them.
+fc number(data: bytes, i: int, have: int): int {
+    var v = 0
+    loop k in 0..4 { v = v * 256 + (if k < have { data[i + k].to_int() } else { 0 }) }
+    v
+}
+
+/// The five base 85 digits of `v`, most significant first.
+fc digits(v: int): [int; 5] {
+    [v / 52200625, v / 614125 % 85, v / 7225 % 85, v / 85 % 85, v % 85]
+}
+
+/// Adds the first `count` of the four bytes of `v`.
+fc push_number(mut out: [u8], v: int, count: int) {
+    loop k in 0..count { out.push(((v >> (24 - 8 * k)) & 255).to_u8()) }
+}
+
+/// `b` as text; it is ASCII.
+fc text_of(own b: [u8]): str {
+    list.bytes_of(own b).to_str() else panic("base85: the letters are not UTF-8")
+}

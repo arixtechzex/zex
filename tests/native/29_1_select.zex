@@ -1,0 +1,152 @@
+// `select` (§29.1).
+import std.sync.{Atomic}
+import std.time
+
+extern "C" { fc zx_steady_ns(): int }
+
+// Milliseconds of the clock that sleeping goes by. `time.now_ms` is the time of day, which
+// the system may set back or forward while the program runs.
+fc now_ms(): int {
+    // SAFETY: reads a clock
+    unsafe { zx_steady_ns() / 1_000_000 }
+}
+
+fc main()! {
+    // Whatever is ready; if several are, each gets its turn.
+    fix a = Channel<int>(capacity: 2000)
+    fix b = Channel<int>(capacity: 2000)
+    loop i in 0..2000 {
+        try a.send(i)
+        try b.send(i)
+    }
+    var got = [0, 0]
+    loop _ in 0..1000 {
+        select {
+            a.recv() -> { got[0] += 1 }
+            b.recv() -> { got[1] += 1 }
+        }
+    }
+    print("both: {got[0] > 300 && got[1] > 300}, {got[0] + got[1]}")
+
+    // Waits for whichever comes first.
+    fix slow = Channel<str>()
+    fix fast = Channel<str>()
+    fix _ = spawn {
+        time.sleep(3ms)
+        try fast.send("fast")
+        try slow.send("slow")
+    }
+    loop _ in 0..2 {
+        select {
+            x = slow.recv() -> print(x else "?")
+            x = fast.recv() -> print(x else "?")
+        }
+    }
+
+    // A closed channel is ready.
+    fix shut = Channel<int>()
+    shut.close()
+    select { x = shut.recv() -> print(x == none) }
+    select { ok = shut.send(1) -> print(ok) }
+
+    // Time.
+    fix none_comes = Channel<int>()
+    fix from = now_ms()
+    select {
+        none_comes.recv() -> print("?")
+        after 5ms -> print("late: {now_ms() - from >= 5}")
+    }
+    select {
+        none_comes.recv() -> print("?")
+        after 0ms -> print("at once")
+    }
+
+    // A value, and leaving a loop.
+    fix queue = Channel<str>(capacity: 2)
+    try queue.send("first")
+    loop i in 0..2 {
+        fix next = select {
+            v = queue.recv() -> v
+            else -> none
+        }
+        print("{i}: {next else "nothing"}")
+    }
+    queue.close()
+    loop {
+        select {
+            job = queue.recv() -> {
+                fix j = job else break
+                print(j)
+            }
+            after 10000s -> {
+                print("late")
+                break
+            }
+        }
+    }
+
+    // Tasks: the first one that is done.
+    fix t1 = spawn {
+        time.sleep(10000s)
+        1
+    }
+    fix t2 = spawn {
+        time.sleep(2ms)
+        2
+    }
+    select {
+        r = t1.wait() -> print("t1 {r else -1}")
+        r = t2.wait() -> print("t2 {r else -1}")
+    }
+    fix t3 = spawn { fail error("broken") }
+    select { r = t3.wait() -> { r else print(err.message()) } }
+
+    // Nested.
+    fix outer = Channel<int>(capacity: 1)
+    fix inner = Channel<int>(capacity: 1)
+    try inner.send(5)
+    select {
+        outer.send(select { v = inner.recv() -> (v else 0) + 1, else -> 0 }) -> {
+            select { v = outer.recv() -> print(v else 0) }
+        }
+    }
+
+    // Sender and receiver both in a `select`, with many arms, over and over.
+    fix (c0, c1, c2) = (Channel<int>(), Channel<int>(), Channel<int>())
+    fix quit = Channel<bool>()
+    fix sum = shared Atomic(0)
+    var ts: [Task<int>] = []
+    loop _ in 0..4 {
+        ts.push(spawn {
+            var n = 0
+            loop {
+                select {
+                    v = c0.recv() -> sum.add(v else 0)
+                    v = c1.recv() -> sum.add(v else 0)
+                    v = c2.recv() -> sum.add(v else 0)
+                    quit.recv() -> break
+                }
+                n += 1
+            }
+            n
+        })
+    }
+    group {
+        loop k in 0..4 {
+            spawn {
+                loop i in 0..500 {
+                    fix v = k * 500 + i
+                    select {
+                        c0.send(v) -> {}
+                        c1.send(v) -> {}
+                        c2.send(v) -> {}
+                    }
+                }
+            }
+        }
+    }
+    quit.close()
+    var n = 0
+    loop t in own ts { n += try t.wait() }
+    print("{n} {sum.load()}")
+}
