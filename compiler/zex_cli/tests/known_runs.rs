@@ -475,6 +475,24 @@ fn without_text(l: &str) -> String {
     out
 }
 
+/// Where the first `/*` of a line is that is outside a string and a character literal.
+fn comment_start(l: &str) -> Option<usize> {
+    let (mut quote, mut taken) = (None, false);
+    let b = l.as_bytes();
+    for (i, &c) in b.iter().enumerate() {
+        match quote {
+            Some(_) if taken => taken = false,
+            Some(_) if c == b'\\' => taken = true,
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == b'"' || c == b'\'' => quote = Some(c),
+            None if c == b'/' && b.get(i + 1) == Some(&b'*') => return Some(i),
+            None => {}
+        }
+    }
+    None
+}
+
 type Words = BTreeMap<String, BTreeSet<String>>;
 
 /// The functions and macros of the runtime, each with the words it contains. A function starts
@@ -490,13 +508,15 @@ fn functions(c: &str) -> Words {
     let (mut name, mut macro_name) = (String::new(), String::new());
     let (mut depth, mut body, mut comment) = (0, false, false);
     for l in c.lines() {
-        let l = without_text(l);
-        let code = match comment {
-            true => "",
-            false => l.split("/*").next().unwrap_or_default().trim_end(),
+        // The comment is cut off before the text is: an apostrophe in a comment starts no
+        // character literal, and must not hide the end of the comment.
+        let (code, opens, closes) = match (comment, comment_start(l)) {
+            (true, _) => ("", false, l.contains("*/")),
+            (false, Some(at)) => (&l[..at], true, l[at..].contains("*/")),
+            (false, None) => (l, false, false),
         };
-        comment = (comment || l.contains("/*")) && !l.contains("*/");
-        let mut code = code.to_string();
+        comment = (comment || opens) && !closes;
+        let mut code = without_text(code).trim_end().to_string();
         while let Some((before, rest)) = code.split_once(attribute) {
             let after = rest.split_once("))").map_or("", |(_, a)| a);
             code = format!("{before}{}", after.trim_start());
