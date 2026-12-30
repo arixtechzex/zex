@@ -14,8 +14,11 @@ The compiler in Rust has gone on since then. It has, and this one has not:
 - `spawn`, `Task`, `Channel`, `select`, `group`, `Send`, and the scheduler with `[runtime]` in `zex.toml`;
 - the modules `core.atomic`, `std.net`, `std.par`, `std.rt`, `std.sync`, `std.sync_map`, `std.thread` and `std.time`: an
   import of one is the error E0906 here;
-- the errors E0752, E0850 to E0859 and E1131;
+- the errors E0752, E0850 to E0859 and E1131, and E0728 for a view of a `@thread_local static` that leaves its
+  function: this compiler accepts such a program;
 - what was changed in the other modules since then, for example in `std.proc`, and in the runtime.
+
+Its messages spell a type the older way: `List<int>` where the compiler in Rust writes `[int]`.
 
 It is written in the Zex it knows, so both compile it.
 
