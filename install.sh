@@ -13,10 +13,11 @@ repo=https://github.com/arixtechzex/zex
 usage() {
     cat << 'END'
 usage: install.sh [options]
-  --version <v>     the version to install or remove (default: 0.1.0)
+  --version <v>     the version to install or remove (default: 0.2.0)
   --dir <path>      where packages go (default: ~/.local/share/zex)
   --bin-dir <path>  where the link `zex` goes (default: ~/.local/bin)
   --from <folder>   install from an unpacked package; downloads nothing
+  --no-tools        on macOS: do not offer to install the Command Line Tools if they are missing
   --uninstall       remove that version, and the link if it leads to it
   --help            print this
 Environment: ZEX_VERSION, ZEX_INSTALL_DIR and ZEX_BIN_DIR stand for the first three options.
@@ -105,7 +106,7 @@ fetch_archive() {
         die "this needs shasum or sha256sum to check the download, and neither was found. Nothing was installed."
     fi || die "the checksum of $archive is wrong: the download is damaged or was changed. Nothing was installed."
 
-    # Only files and folders, all of them inside the one folder $name.
+    # Only files and folders, all of them inside the one folder $name, and the links of $links.
     tar -tzf "$tmp/$archive" > "$tmp/names" || die "cannot read $archive. Nothing was installed."
     tar -tvzf "$tmp/$archive" > "$tmp/kinds" || die "cannot read $archive. Nothing was installed."
     while IFS= read -r entry; do
@@ -115,9 +116,51 @@ fetch_archive() {
             *) die "$archive has an entry outside $name/: $entry. Nothing was installed." ;;
         esac
     done < "$tmp/names"
-    if grep -q '^[^d-]' "$tmp/kinds"; then
-        die "$archive has a link or a special file in it. Nothing was installed."
+    # The two lists name the same entries in the same order. A line about a link ends with its name and its target, and
+    # either can be made to look like the end of another line, so the name is taken from the other list, and there may be
+    # one arrow only.
+    while IFS= read -r entry <&3 && IFS= read -r line <&4; do
+        case $line in
+            [d-]*) continue ;;
+            l*) to=$(target_of "$entry") ;;
+            *) to= ;;
+        esac
+        before=${line%" $entry -> $to"}
+        case $to:$before in
+            :* | *:"$line" | *' -> '*)
+                die "$archive has a link or a special file in it that does not belong there. Nothing was installed."
+                ;;
+        esac
+    done 3< "$tmp/names" 4< "$tmp/kinds"
+    [ "$(grep -c '' "$tmp/names")" = "$(grep -c '' "$tmp/kinds")" ] || die "cannot read $archive. Nothing was installed."
+}
+
+# The other commands of a package are links to one of its two programs, which looks at the name it was started by.
+links='zex-interp=zex zex-fmt=zex zex-pkg=zex zex-bindgen=zex-lsp'
+
+# target_of <entry of the archive>: where it must lead, if it is one of those links.
+target_of() {
+    for other in $links; do
+        [ "$1" != "$name/${other%=*}" ] || printf '%s' "${other#*=}"
+    done
+}
+
+# Makes the links that the unpacked package lacks. zex 0.1 is one program and does not know those names.
+make_links() {
+    case $version in 0.[01] | 0.[01].*) return 0 ;; esac
+    if [ -L "$stage/$name/zex-lsp" ] || [ ! -f "$stage/$name/zex-lsp" ]; then
+        die "the package has no zex-lsp. Nothing was installed."
     fi
+    for other in $links; do
+        to=${other#*=}
+        other=$stage/$name/${other%=*}
+        if [ -L "$other" ] && [ "$(readlink "$other")" = "$to" ]; then
+            continue
+        elif [ -L "$other" ] || [ -e "$other" ]; then
+            die "${other##*/} in the package is not a link to $to. Nothing was installed."
+        fi
+        ln -s "$to" "$other"
+    done
 }
 
 # Runs on every exit. Each of the three names is empty until the script has made what it stands for.
@@ -163,6 +206,48 @@ uninstall() {
     fi
 }
 
+# Is there a C compiler on this Mac? /usr/bin/cc is always there: without the tools it only opens a window.
+cc_runs() {
+    case $(command -v cc) in
+        '') return 1 ;;
+        /usr/bin/cc) xcode-select -p > /dev/null 2>&1 || return 1 ;;
+    esac
+    cc --version > /dev/null 2>&1
+}
+
+# Is someone at this Mac to answer a window? With `curl | sh` the input is this script, so ask for the terminal.
+someone_here() {
+    [ -t 1 ] && [ -t 2 ] && [ -z "${CI:-}${SSH_CONNECTION:-}${SSH_TTY:-}" ] && (: < /dev/tty) 2> /dev/null
+}
+
+# The C compiler of macOS comes with the Command Line Tools, which only Apple may hand out. Zex is installed by now
+# and stays, whatever happens here.
+get_tools() {
+    how='To get it: xcode-select --install'
+    if [ -n "$no_tools" ] || ! someone_here; then
+        printf 'No C compiler was found, and zex build and zex run need one. %s\n' "$how"
+        return 0
+    fi
+    printf 'Zex needs a C compiler to build programs. It comes with the Command Line Tools of Apple, which are not installed.\n'
+    printf 'A window of Apple that offers to install them opens now. Choose Install there.\n'
+    if ! xcode-select --install > /dev/null 2>&1; then
+        printf 'The window could not be opened. %s\n' "$how"
+        return 0
+    fi
+    printf 'Waiting until they are installed, for 30 minutes at most. Press Ctrl-C to stop waiting; Zex stays installed.\n'
+    trap 'printf "\nStopped waiting. Zex is installed; zex build works once the Command Line Tools are, too.\n"; exit 130' INT
+    left=360
+    until cc_runs; do
+        if [ "$left" -eq 0 ]; then
+            printf 'There is still no C compiler. Zex is installed; zex build works once the Command Line Tools are, too.\n%s\n' "$how"
+            return 0
+        fi
+        left=$((left - 1))
+        sleep 5
+    done
+    printf 'The C compiler is ready.\n'
+}
+
 install_zex() {
     [ "$platform" != linux-x64 ] || check_glibc
     check_dest
@@ -185,10 +270,18 @@ install_zex() {
     else
         tar -xzof "$tmp/$archive" -C "$stage"
     fi
-    # macOS marks what came from a browser, and would block this program, which is not signed with Apple.
-    if [ "$platform" = macos-arm64 ] && xattr -p com.apple.quarantine "$stage/$name/zex" > /dev/null 2>&1; then
-        xattr -d com.apple.quarantine "$stage/$name/zex"
-        printf 'Removed the download mark of macOS (com.apple.quarantine) from the installed zex.\n'
+    make_links
+    # macOS marks what came from a browser, and would block these programs, which are not signed with Apple. One that
+    # zex starts would wait for the answer to a window.
+    if [ "$platform" = macos-arm64 ]; then
+        marked=
+        for program in "$stage/$name"/zex*; do
+            if xattr -p com.apple.quarantine "$program" > /dev/null 2>&1; then
+                xattr -d com.apple.quarantine "$program"
+                marked=yes
+            fi
+        done
+        [ -z "$marked" ] || printf 'Removed the download mark of macOS (com.apple.quarantine) from the installed zex.\n'
     fi
     says=$("$stage/$name/zex" --version < /dev/null) || die "the new zex does not start on this system. Nothing was installed."
     [ "$says" = "zex $version" ] || die "the package says '$says', not 'zex $version'. Nothing was installed."
@@ -212,9 +305,7 @@ install_zex() {
             ;;
     esac
     if [ "$platform" = macos-arm64 ]; then
-        # /usr/bin/cc is always there on macOS; without the tools it only opens a window.
-        xcode-select -p > /dev/null 2>&1 ||
-            printf 'No C compiler was found, and zex build and zex run need one. To get it: xcode-select --install\n'
+        cc_runs || get_tools
     elif ! have cc && ! have gcc && ! have clang; then
         printf 'No C compiler was found, and zex build and zex run need one: install gcc or clang from your distribution.\n'
     fi
@@ -224,8 +315,8 @@ main() {
     set -eu
     umask 022
     export LC_ALL=C
-    tmp='' stage='' new_link='' from='' action=install
-    version=${ZEX_VERSION:-0.1.0}
+    tmp='' stage='' new_link='' from='' no_tools='' action=install
+    version=${ZEX_VERSION:-0.2.0}
     root=${ZEX_INSTALL_DIR:-}
     bin=${ZEX_BIN_DIR:-}
 
@@ -237,6 +328,11 @@ main() {
                 ;;
             --uninstall)
                 action=uninstall
+                shift
+                continue
+                ;;
+            --no-tools)
+                no_tools=1
                 shift
                 continue
                 ;;

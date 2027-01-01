@@ -28,13 +28,15 @@
   // Copy buttons
   if (navigator.clipboard) {
     for (const box of all(".code:not(.printed)")) {
+      const typed = all(".cmd", box); // without what the commands printed
       const bar = box.querySelector(".bar");
       if (!bar) continue;
       const button = make("button", "copy", words.copy);
       button.type = "button";
       bar.append(button);
       button.addEventListener("click", async () => {
-        await navigator.clipboard.writeText(box.querySelector("pre").textContent.trimEnd() + "\n");
+        const text = typed.length ? typed.map((c) => c.textContent).join("\n") : box.querySelector("pre").textContent;
+        await navigator.clipboard.writeText(text.trimEnd() + "\n");
         button.textContent = words.copied;
         setTimeout(() => { button.textContent = words.copy; }, 1500);
       });
@@ -160,7 +162,17 @@
 
   // Docs: search. The index is a file of this site and is loaded on the first use.
   let index;
-  const load = () => (index ||= Promise.all(words.index.map((u) => fetch(u).then((r) => r.json()))).then((l) => l.flat()));
+  const get = (list) => Promise.all(list.map((u) => fetch(u).then((r) => r.json()))).then((l) => l.flat());
+  const load = () => (index ||= (async () => {
+    const own = await get(words.index);
+    if (!words.also) return own;
+    // Chapters that are in English on the pages of this language
+    const [english, folder] = words.also;
+    const page = (url) => url.split("#")[0];
+    const have = new Set(own.map(([, , url]) => page(url)));
+    const more = (await get([english])).map(([title, of, url, text]) => [title, of, folder + url, text]);
+    return own.concat(more.filter(([, , url]) => !have.has(page(url))));
+  })());
   all(".search").forEach((box, i) => {
     const label = make("label", "", words.search);
     const input = make("input");
