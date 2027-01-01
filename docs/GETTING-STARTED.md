@@ -14,6 +14,8 @@ You can try Zex without one; see section 7.
 There are two packages: `macos-arm64` for macOS on Apple silicon, and `linux-x64` for Linux on x86-64. There is none
 for Linux on ARM64; build `zex` from source there, following the `README.md` in the source tree.
 
+The macOS package is built for macOS 11 or newer. It was tested on macOS 26.6.2.
+
 The Linux package needs glibc 2.34 or newer, which Ubuntu 22.04, Debian 12 and RHEL 9 have (`ldd --version` prints
 yours). That number comes from the symbols `zex` links against. The package was built on Ubuntu 24.04 and passed its
 checks there; it was not run on Ubuntu 22.04, Debian 12, RHEL 9 or other systems. It doesn't start on systems that use musl
@@ -24,13 +26,21 @@ instead of glibc, such as Alpine.
 `curl -fsSL https://zex-lang.com/install.sh | sh` downloads the package for your machine, checks it against its SHA-256
 checksum, unpacks it into `~/.local/share/zex` and links `zex` into `~/.local/bin`, without `sudo`. Read it first:
 the script is `tools/install.sh` in the source tree. If `~/.local/bin` isn't on your `PATH`, it prints the line to add.
-Run it with `| sh -s -- --uninstall` at the end instead of `| sh` to remove Zex again.
+To remove Zex again, run it with `| sh -s -- --uninstall` at the end instead of `| sh`. That removes the version the script
+installs by default; for another one, add `--version 0.2.1` with its number. `zex versions` lists what is there.
 
-On macOS there is also an installer, a `.pkg` file, for macOS 15.5 or newer. Open it and click through. It puts Zex in
+Once it is installed, `zex upgrade` goes to the newest version of its line, which is the first two numbers of a version:
+from 0.2.1 to a later 0.2, which has repairs only. `zex upgrade --line 0.3` installs another line beside it, and `zex use 0.2`
+goes back.
+
+On macOS there is also an installer, a `.pkg` file, with the same programs. Open it and click through. It puts Zex in
 `/usr/local/zex` and links `zex` into `/usr/local/bin`, so every new Terminal window finds `zex`. It asks for the
 password of an administrator and needs no network. This preview is not signed with Apple, so macOS blocks the installer
 the first time. If you trust the place where you got it, choose Open Anyway in System Settings, under Privacy &
 Security. To remove Zex again, run `sudo rm -rf /usr/local/zex /usr/local/bin/zex`.
+
+The installer keeps one version. `zex upgrade` says where to get the installer of a newer version. To have several
+versions side by side, use the install script above.
 
 After either of these, open a new terminal and go on with `zex doctor` at the end of this section. The rest of the
 section is the same by hand.

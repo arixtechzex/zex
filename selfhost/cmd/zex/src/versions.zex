@@ -1,0 +1,377 @@
+// `zex versions` and `zex use`: the versions of Zex that the install script put beside this one. Each
+// has a directory of its own, and a link in the `PATH` says which one `zex` is.
+
+import base.lists
+import compiler.kept
+import compiler.paths
+import compiler.said
+import compiler.target
+import compiler.trust
+import compiler.trust.{Chmod}
+import sys
+
+import app.usage.{VERSION, usage_error}
+
+pub const SITE: str = "https://zex-lang.com"
+pub const SCRIPT: str = "install.sh"
+/// The page with the installer of macOS.
+pub const INSTALL_PAGE: str = "https://zex-lang.com/install.html"
+/// Where the installer of macOS puts `zex`. It has one version there, which belongs to root.
+const INSTALLER_PUTS: str = "/usr/local/zex/zex"
+/// The version that `zex use` came with.
+const FIRST: str = "0.2.1"
+
+/// Why a command did nothing. Empty if another program said it.
+pub type Why: Error {
+    pub text: str
+
+    fc message(self): str { self.text }
+}
+
+pub fc no(why: str): Why { Why(text: why) }
+
+/// Where the install script put this `zex`: packages in `root`, the link in `bin`. The link leads to
+/// the version `used`, which may be another one.
+pub type Place: Clone {
+    pub root: str
+    pub bin: str
+    pub used: str
+
+    /// The directory of a version.
+    pub fc package(self, v: str): str { paths.join(self.root, name_of(v)) }
+
+    /// The program of a version.
+    pub fc program(self, v: str): str { paths.join(self.package(v), "zex") }
+}
+
+/// What the install script calls the directory of a version.
+fc name_of(v: str): str { "zex-{v}-{target.host()}" }
+
+// ------------------------------------------------------------------ versions
+
+/// The numbers of a version such as `0.2.1`, or nothing if there is anything else in it.
+pub fc parts(v: str): [int] {
+    var all: [int] = []
+    loop p in v.split(".") {
+        if p == "" || p.len() > 9 || !p.chars().all(fc(c) { c >= '0' && c <= '9' }) { return [] }
+        all.push(int.parse(p) else 0)
+    }
+    if all.len() > 8 { return [] }
+    all
+}
+
+/// Whether `a` comes after `b`.
+pub fc newer(a: str, b: str): bool { after(parts(a), parts(b)) }
+
+/// A part that is not there is 0.
+fc after(a: [int], b: [int]): bool {
+    loop i in 0..a.len().max(b.len()) {
+        fix (x, y) = (a.get(i) else 0, b.get(i) else 0)
+        if x != y { return x > y }
+    }
+    false
+}
+
+/// The line of a version, which is its first two numbers: `0.2` for `0.2.1`. A line gets repairs only.
+pub fc line_of(v: str): str {
+    fix p = parts(v)
+    "{p.get(0) else 0}.{p.get(1) else 0}"
+}
+
+/// Whether `x` is a line, and not a version.
+pub fc is_line(x: str): bool { parts(x).len() == 2 }
+
+/// The newest of `all`, only of `line` if there is one.
+pub fc newest_of(all: [str], line: str?): str? {
+    var best: str? = none
+    loop v in all {
+        if line != none && line_of(v) != line { continue }
+        if newer(v, best else "") { best = v }
+    }
+    best
+}
+
+/// The oldest first.
+pub fc sort(mut all: [str]) {
+    all.sort_by(fc(a, b) { if newer(a, b) { 1 } else if newer(b, a) { -1 } else { 0 } })
+}
+
+// ----------------------------------------------------------------- the place
+
+/// Whether this `zex` came from the installer of macOS.
+pub fc by_installer(): bool {
+    target.is_macos(target.host()) &&
+        (sys.canonicalize(sys.exe() else "") else "") == INSTALLER_PUTS
+}
+
+/// Where this `zex` is, if the install script put it there.
+pub fc installed(): Place ! Why {
+    fix own_file = sys.canonicalize(sys.exe() else "") else {
+        fail no("the directory of `zex` is not known: {err.message()}")
+    }
+    fix package = paths.parent(own_file) else "/"
+    fix name = name_of(VERSION)
+    if (paths.file_name(own_file) else "") != "zex" || (paths.file_name(package) else "") != name {
+        fix it_is = said.name(own_file)
+        fail no("this zex was not installed by {SCRIPT}: {it_is} is not in a directory {name}")
+    }
+    fix root = paths.parent(package) else "/"
+    place_of(root) else {
+        fail no(
+            "no directory in PATH has the link that {SCRIPT} makes to a zex in {said.name(root)}",
+        )
+    }
+}
+
+/// The first directory in `PATH` where `zex` is a link to a version in `root` as the script makes it:
+/// with a full path, which ends with the name of the package and `/zex`. The script compares it with
+/// the directories it is given, so they are as the link says them.
+fc place_of(root: str): Place? {
+    loop dir in (sys.variable("PATH") else "").split(":") {
+        fix slash = dir.len() > 1 && dir.ends_with("/")
+        fix bin = if slash { dir.slice(0, dir.len() - 1) } else { dir }
+        fix link = sys.read_link(paths.join(bin, "zex")) else { continue }
+        if !paths.is_absolute(bin) || !paths.is_absolute(link) { continue }
+        fix used = version_in(link.split("/").to_list()) else { continue }
+        fix tail = "/{name_of(used)}/zex"
+        if !link.ends_with(tail) { continue }
+        fix there = link.slice(0, link.len() - tail.len())
+        if (sys.canonicalize(there) else "") == root {
+            return Place(root: there, bin: bin, used: used)
+        }
+    }
+    none
+}
+
+/// The version in a path that ends with a package and `zex`.
+fc version_in(names: [str]): str? {
+    if names.len() < 2 { return none }
+    version_named(names[names.len() - 2])
+}
+
+/// The version of the package directory `name`, for this machine.
+fc version_named(name: str): str? {
+    fix (head, tail) = ("zex-", "-{target.host()}")
+    if name.len() <= head.len() + tail.len() { return none }
+    if !name.starts_with(head) || !name.ends_with(tail) { return none }
+    fix v = name.slice(head.len(), name.len() - tail.len())
+    if parts(v).is_empty() { none } else { v }
+}
+
+/// Fails if anybody but this user can change what is in `place`, or its version `v`.
+pub fc only_ours(place: Place, v: str) ! Why {
+    try safe_way(place.root)
+    try ours(place.root, 0o022)
+    try ours(place.package(v), 0o022)
+    try ours(place.program(v), 0o022)
+    try safe_way(place.bin)
+}
+
+/// Refuses a directory that another user could change, or put another one in the place of: every
+/// level of the path to it counts. On Linux a directory of the user that only its group can write to
+/// is accepted, since a user often has a group of their own; whether others are in it is not looked at.
+fc safe_way(p: str) ! Why {
+    loop u in trust.chain(p) {
+        if u.group_only_mine() && !target.is_macos(target.host()) { continue }
+        match u.why {
+            // Only its owner can end that.
+            Others | Group if u.owner == sys.uid() -> fail open_to_others(u.at)
+            _ -> fail no("{said.name(u.at)}: {u.why.message()}")
+        }
+    }
+}
+
+fc open_to_others(p: str): Why {
+    fix how = trust.chmod(Chmod.Others, [p])
+    no("{said.name(p)} can be changed by other users; {how} ends that")
+}
+
+/// Refuses a file of another user, and one where others have a right of `rights`.
+fc ours(p: str, rights: int) ! Why {
+    fix m = sys.metadata(p) else { fail no("{said.name(p)}: {err.message()}") }
+    if m.uid != sys.uid() { fail no("{said.name(p)} belongs to another user") }
+    if m.mode & rights != 0 { fail open_to_others(p) }
+}
+
+/// The versions in `place`, the oldest first.
+pub fc all_in(place: Place): [str] ! Why {
+    fix names = sys.list_all(place.root) else {
+        fail no("{said.name(place.root)}: {err.message()}")
+    }
+    var all: [str] = []
+    loop name in names {
+        fix v = version_named(name) else { continue }
+        if has(place, v) { all.push(v) }
+    }
+    sort(mut all)
+    all
+}
+
+/// Whether version `v` is there, in a directory and not through a link.
+pub fc has(place: Place, v: str): bool {
+    sys.read_link(place.package(v)) else {
+        sys.read_link(place.program(v)) else { return sys.is_file(place.program(v)) }
+        return false
+    }
+    false
+}
+
+/// Makes `zex` the version `v`, which is there. Returns what there is to say.
+pub fc switch(place: Place, v: str): str ! Why {
+    if v == place.used { return "zex {v} is in use already\n" }
+    try only_ours(place, v)
+    try starts(place, v)
+    // The new link takes the place of the old one in a single step.
+    fix (link, fresh) = (paths.join(place.bin, "zex"), trust.beside(paths.join(place.bin, "zex")))
+    sys.symlink(place.program(v), fresh) else {
+        fail no("cannot make a link in {said.name(place.bin)}: {err.message()}")
+    }
+    sys.rename(fresh, link) else {
+        fix why = err.message()
+        sys.remove(fresh) else {}
+        fail no("cannot replace {said.name(link)}: {why}")
+    }
+    "{said.name(link)} is zex {v} now\n{back(place, v, place.used)}"
+}
+
+/// How to go from `v` to the version `to`, both in `place`.
+pub fc back(place: Place, v: str, to: str): str {
+    if !has(place, to) { return "" }
+    var it = "zex"
+    // Older ones don't know the command, but this `zex` can be started where it is.
+    if newer(FIRST, v) { it = trust.shell_word(place.program(VERSION)) else { return "" } }
+    "To go back to zex {to}: {it} use {to}\n"
+}
+
+/// Refuses a version that does not start, or says that it is another one.
+fc starts(place: Place, v: str) ! Why {
+    fix file = place.program(v)
+    var r = sys.start(file, ["--version"], sys.vars(), "") else {
+        fail no("{said.name(file)} does not start: {err.message()}")
+    }
+    fix ran = r.finish() else { fail no("{said.name(file)}: {err.message()}") }
+    if !ran.ok() || kept.lossy(ran.out).trim() != "zex {v}" {
+        fail no("{said.name(file)} does not say that it is zex {v}")
+    }
+}
+
+/// Root has no installation of its own, and could change another user's.
+pub fc not_root(cmd: str) ! Why {
+    if sys.uid() == 0 {
+        fail no("`zex {cmd}` is not for root: run it as the user that Zex was installed for")
+    }
+}
+
+/// The options of the install script for `place`.
+pub fc script_for(place: Place?, which: str): str {
+    var line = "curl -fsSL {SITE}/{SCRIPT} | sh -s -- {which}"
+    if place != none {
+        fix (root, bin) = (trust.shell_word(place.root), trust.shell_word(place.bin))
+        if root != none && bin != none { line += " --dir {root} --bin-dir {bin}" }
+    }
+    line
+}
+
+// ------------------------------------------------------------------ commands
+
+/// `zex versions`
+pub fc run_versions(rest: [str]): int {
+    if !rest.is_empty() { return usage_error("`zex versions` takes no arguments") }
+    said.put(listed() else { return failed(err) })
+    0
+}
+
+fc listed(): str ! Why {
+    if by_installer() { return "* {VERSION}\n" }
+    fix place = try installed()
+    var out = ""
+    loop v in try all_in(place) { out += "{if v == place.used { "*" } else { " " }} {v}\n" }
+    out
+}
+
+/// `zex use <line or version>`
+pub fc run_use(rest: [str]): int {
+    if rest.len() != 1 || parts(rest[0]).len() < 2 {
+        return usage_error("`zex use` takes a line, such as {line_of(VERSION)}, or a version")
+    }
+    said.put(used(rest[0]) else { return failed(err) })
+    0
+}
+
+fc used(x: str): str ! Why {
+    try not_root("use")
+    if by_installer() {
+        fix which = if is_line(x) { "--line {line_of(x)}" } else { "--version {x}" }
+        fail no("this zex came from the installer of macOS, which has one version. For several: {script_for(none, which)}")
+    }
+    fix place = try installed()
+    fix all = try all_in(place)
+    if is_line(x) {
+        fix v = newest_of(all, line_of(x)) else {
+            fix line = line_of(x)
+            // An older one in use does not know the command.
+            fix old = newer(FIRST, place.used)
+            fix how = if old {
+                script_for(place, "--line {line}")
+            } else {
+                "zex upgrade --line {line}"
+            }
+            fail no("no version of {line} is installed here. To get one: {how}")
+        }
+        return try switch(place, v)
+    }
+    fix at = lists.position(all, fc(v) { v == x }) else {
+        fail no("zex {x} is not installed here. To get it: {script_for(place, "--version {x}")}")
+    }
+    try switch(place, all[at])
+}
+
+fc failed(w: Why): int {
+    said.put_err("error: {w.text}\n")
+    1
+}
+
+test "versions compare by their numbers" {
+    assert(newer("0.2.1", "0.2.0") && newer("0.2.10", "0.2.9") && newer("1.0", "0.99.99"))
+    assert(!newer("0.2.0", "0.2.0") && !newer("0.1.9", "0.2.0"))
+    // With more parts on one side.
+    assert(after([0, 2, 0, 1], [0, 2, 0]) && !after([0, 2, 0], [0, 2, 0, 1]))
+    assert(after([0, 2, 1], [0, 2, 0, 7]) && !newer("0.2", "0.2.0") && !newer("0.2.0", "0.2"))
+}
+
+test "a version has digits and dots only" {
+    loop v in [
+        "",
+        ".",
+        "0.2.",
+        ".2",
+        "0..2",
+        "v0.2.1",
+        "0.2.1-rc1",
+        "0.2.1 ",
+        "-1",
+        "0.2;id",
+        "٣.1",
+    ] {
+        assert(parts(v).is_empty(), v)
+    }
+    assert(parts("1234567890.1").is_empty() && parts("1.1.1.1.1.1.1.1.1").is_empty())
+    assert(!parts(VERSION).is_empty())
+}
+
+test "the newest of a line" {
+    fix all = ["0.2.9", "0.3.0", "0.2.10", "0.1.0", "0.20.1"]
+    assert_eq(newest_of(all, "0.2") else "none", "0.2.10")
+    assert_eq(newest_of(all, none) else "none", "0.20.1")
+    assert(newest_of(all, "0.4") == none && newest_of([], none) == none)
+    assert_eq(line_of("0.20.1"), "0.20")
+    assert(is_line("0.2") && !is_line("0.2.1") && !is_line("0"))
+}
+
+test "the version in the name of a package" {
+    fix host = target.host()
+    assert_eq(version_named("zex-0.2.1-{host}") else "none", "0.2.1")
+    loop name in ["zex-{host}", "zex--{host}", "zex-0.2.1", "zex-0.2.1-other", "zex-x-{host}", ""] {
+        assert(version_named(name) == none, name)
+    }
+}

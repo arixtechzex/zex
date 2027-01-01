@@ -9,19 +9,23 @@
 # Down to the last line there are only definitions, so a download that was cut off runs nothing.
 
 repo=https://github.com/arixtechzex/zex
+site=https://zex-lang.com
 
 usage() {
     cat << 'END'
 usage: install.sh [options]
-  --version <v>     the version to install or remove (default: 0.2.0)
+  --version <v>     the version to install or remove (default: 0.2.1)
+  --line <x.y>      install the newest version that starts with these two numbers
   --dir <path>      where packages go (default: ~/.local/share/zex)
   --bin-dir <path>  where the link `zex` goes (default: ~/.local/bin)
   --from <folder>   install from an unpacked package; downloads nothing
   --no-tools        on macOS: do not offer to install the Command Line Tools if they are missing
   --uninstall       remove that version, and the link if it leads to it
+  --print-versions  print the versions there are
   --help            print this
 Environment: ZEX_VERSION, ZEX_INSTALL_DIR and ZEX_BIN_DIR stand for the first three options.
-ZEX_RELEASES_URL is a mirror; the files are looked for in <url>/v<version>/.
+ZEX_RELEASES_URL is a mirror; the files are looked for in <url>/v<version>/, and the list of versions is
+<url>/versions.txt.
 Installing a version that is already there replaces its whole folder.
 END
 }
@@ -87,9 +91,27 @@ download() {
     fi || die "could not download $1. Nothing was installed."
 }
 
+# Leaves the list of versions in $tmp/versions: one a line, and nothing else.
+fetch_versions() {
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/zex-install.XXXXXX")
+    from_list=${ZEX_RELEASES_URL:-$site}
+    from_list=${from_list%/}/versions.txt
+    download "$from_list" "$tmp/versions"
+    if [ ! -s "$tmp/versions" ] || [ "$(tr -d '0-9.\n' < "$tmp/versions" | wc -c)" -ne 0 ] ||
+        grep -Eqv '^[0-9]{1,9}([.][0-9]{1,9}){1,7}$' "$tmp/versions"; then
+        die "$from_list is not a list of versions. Nothing was installed."
+    fi
+}
+
+# newest_of <line>: the newest version in the list that starts with these two numbers, or nothing.
+newest_of() {
+    grep -E "^${1%.*}[.]${1#*.}([.]|\$)" "$tmp/versions" |
+        sort -t . -k 1,1n -k 2,2n -k 3,3n -k 4,4n -k 5,5n -k 6,6n -k 7,7n -k 8,8n | tail -n 1
+}
+
 # Leaves the checked archive and the list of what is in it in $tmp.
 fetch_archive() {
-    tmp=$(mktemp -d "${TMPDIR:-/tmp}/zex-install.XXXXXX")
+    [ -n "$tmp" ] || tmp=$(mktemp -d "${TMPDIR:-/tmp}/zex-install.XXXXXX")
     printf 'Downloading %s\n' "$url/$archive"
     download "$url/$archive.sha256" "$tmp/$archive.sha256"
     download "$url/$archive" "$tmp/$archive"
@@ -298,7 +320,7 @@ install_zex() {
     printf 'Linked    %s\n' "$link"
     "$link" --version < /dev/null
     case :$PATH: in
-        *:"$bin":*) ;;
+        *:"$bin":* | *:"$bin/":*) ;;
         *)
             # shellcheck disable=SC2016 # $PATH is for the reader's shell
             printf '%s is not on your PATH. Add this line to ~/.zshrc or ~/.bashrc:\n  export PATH="%s:$PATH"\n' "$bin" "$bin"
@@ -315,8 +337,8 @@ main() {
     set -eu
     umask 022
     export LC_ALL=C
-    tmp='' stage='' new_link='' from='' no_tools='' action=install
-    version=${ZEX_VERSION:-0.2.0}
+    tmp='' stage='' new_link='' from='' no_tools='' action=install of_line='' given=''
+    version=${ZEX_VERSION:-0.2.1}
     root=${ZEX_INSTALL_DIR:-}
     bin=${ZEX_BIN_DIR:-}
 
@@ -327,7 +349,14 @@ main() {
                 exit 0
                 ;;
             --uninstall)
+                [ $action != print ] || bad_usage "--uninstall and --print-versions do not go together"
                 action=uninstall
+                shift
+                continue
+                ;;
+            --print-versions)
+                [ $action != uninstall ] || bad_usage "--uninstall and --print-versions do not go together"
+                action=print
                 shift
                 continue
                 ;;
@@ -336,20 +365,43 @@ main() {
                 shift
                 continue
                 ;;
-            --version | --dir | --bin-dir | --from) [ -n "${2:-}" ] || bad_usage "$1 needs a value" ;;
+            --version | --line | --dir | --bin-dir | --from) [ -n "${2:-}" ] || bad_usage "$1 needs a value" ;;
             *) bad_usage "unknown option: $1" ;;
         esac
         case $1 in
-            --version) version=$2 ;;
+            --version) version=$2 given=1 ;;
+            --line) of_line=$2 ;;
             --dir) root=$2 ;;
             --bin-dir) bin=$2 ;;
             --from) from=${2%/} ;;
         esac
         shift 2
     done
-    [ -z "$from" ] || [ $action = install ] || bad_usage "--from and --uninstall do not go together"
+    [ -z "$from" ] || [ $action != uninstall ] || bad_usage "--from and --uninstall do not go together"
+    if [ -n "$of_line" ]; then
+        [ -z "$given$from" ] && [ $action = install ] || bad_usage "--line goes with none of --version, --from, --uninstall and --print-versions"
+        case $of_line in
+            *[!0-9.]* | .* | *. | *.*.*) bad_usage "--line takes two numbers, such as 0.2" ;;
+            *.*) ;;
+            *) bad_usage "--line takes two numbers, such as 0.2" ;;
+        esac
+    fi
 
+    trap cleanup EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if [ $action = print ]; then
+        fetch_versions
+        cat "$tmp/versions"
+        exit 0
+    fi
     find_platform
+    if [ -n "$of_line" ]; then
+        fetch_versions
+        version=$(newest_of "$of_line")
+        [ -n "$version" ] || die "there is no version of $of_line. Nothing was installed."
+    fi
     if [ -n "$from" ]; then
         # The name of the folder says which version it is.
         name=${from##*/}
@@ -384,10 +436,6 @@ main() {
     url=${ZEX_RELEASES_URL:-$repo/releases/download}
     url=${url%/}/v$version
 
-    trap cleanup EXIT
-    trap 'exit 129' HUP
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
     if [ $action = uninstall ]; then uninstall; else install_zex; fi
 }
 

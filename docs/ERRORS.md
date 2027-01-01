@@ -782,7 +782,8 @@ Corrected:
 
 ```text
 A `T!` value cannot be discarded: handle it with `try` or `else` (§9). `match` does not
-take one.
+take one. A value with a `T!` in it, such as what `a?.save()` gives or a list of results,
+cannot be discarded either: give it a name, and handle each error in it.
 
 Example:
     fc save(s: str) ! { }
@@ -1802,7 +1803,8 @@ Corrected:
 
 ```text
 Every path through a function that returns `Lend<T>` passes exactly one `yield`, or
-fails before it (§18.1). Return `Seq<T>` to yield many values.
+fails before it (§18.1). The `yield` is not inside a `group`. Return `Seq<T>` to yield
+many values.
 
 Example:
     type Stack { items: [int]

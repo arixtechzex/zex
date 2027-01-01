@@ -8,7 +8,7 @@ for a lifetime annotation. When a tool is finished, it is one executable.
 
 Documentation and guides in several languages: [zex-lang.com](https://zex-lang.com)
 
-Zex 0.2.0 is a preview: the language can still change and it has known limits
+Zex 0.2.1 is a preview: the language can still change and it has known limits
 ([release notes](docs/RELEASE-0.x.md)), so do not use it where a bug costs money, data or safety.
 
 ## Edit and run
@@ -221,7 +221,7 @@ your editor (`zex lsp`).
 
 The standard library covers files, processes, time zones, TCP and Unix sockets, HTTP/1.1 messages and routing, JSON,
 TOML, CSV, regular expressions, gzip, decimal numbers and command-line arguments. `zex explain E0906` lists the modules.
-[What is not in 0.2.0 yet](docs/RELEASE-0.x.md#what-is-not-in-it) is in the release notes.
+[What is not in it yet](docs/RELEASE-0.x.md#what-is-not-in-it) is in the release notes.
 
 ## Install
 

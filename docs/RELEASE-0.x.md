@@ -4,7 +4,8 @@ Zex 0.x is an open source preview of the language, under the MIT license (`LICEN
 language, its library and its tools may still change in ways that break programs, and it is not
 finished. Don't use it for anything where a bug costs money, data or safety.
 
-`zex --version` prints `zex 0.2.0`.
+`zex --version` prints `zex 0.2.1`. What 0.2.1 brings to 0.2.0 is under [New in 0.2.1](#new-in-021) and
+[Repaired in 0.2.1](#repaired-in-021).
 
 0.2.0 is the language of 0.1.0. What is new is the compiler: it is written in Zex now, and 0.1.0's was written in Rust.
 What was repaired is listed under [Repaired since 0.1.0](#repaired-since-010).
@@ -261,6 +262,30 @@ versions (0.2.x); the command that installs Zex also updates it.
   Where `/dev/null` can't be opened, as in a container without it, such a program ends at once with `SIGABRT` and says
   nothing. Programs that start with all three streams open are not affected.
 - **Use `zex bindgen` only with headers you trust.**
+
+## New in 0.2.1
+
+- **Version lines.** The first two numbers of a version are its line: 0.2.1 is of the line 0.2. A line gets repairs only;
+  what changes the language comes in a new line. Versions are installed side by side, and `zex` is one of them.
+- `zex upgrade` goes to the newest version of the line in use. `zex upgrade --line 0.3` goes to another line and
+  `zex upgrade --latest` to the newest one; the version before stays. `zex upgrade --check` only says what there is.
+- `zex versions` lists the installed versions, and `zex use 0.2` or `zex use 0.2.1` goes to one of them.
+- These commands are for a `zex` that the install script put there. From 0.2.0, run the install line again to get to
+  0.2.1. The script has `--line` and `--print-versions` too. A `zex` from the installer of macOS says where the next
+  installer is.
+- The macOS package is built for macOS 11 or newer; 0.2.0 needs macOS 15.5. It was tested on macOS 26.6.2. The installer
+  of macOS (`.pkg`) is made from the package by `tools/pkg-macos.sh`.
+- Builds of large programs start their C compilers in a better order. Building the compiler's own command, a debug build
+  of 180 C files on 16 cores, took 94 s with 0.2.0 and takes 75 s.
+
+## Repaired in 0.2.1
+
+- The rule that every path through a lending function passes exactly one `yield` covers conditions, `group` and the
+  arguments of `a?.m(x)` too (E0721).
+- Ignoring a `T!` is refused also when it is inside another value, such as the result of `?.`, a list, a map or a tuple
+  (E0410).
+- A `T!` inside an optional can be stored in a variable and handled with `try` later, and `zex run --interp` handles it
+  as a compiled program does.
 
 ## Repaired since 0.1.0
 

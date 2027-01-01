@@ -181,6 +181,8 @@ pub type Loop: Copy {
     pub defer_depth: int = 0
     /// Some `break` exits this loop.
     pub has_break: bool = false
+    /// A `break` with a label stands in this loop, whichever loop it exits.
+    pub labeled_break: bool = false
 }
 
 /// The state for the function body being checked.
@@ -222,6 +224,9 @@ pub type FnCx {
     pub own_pat: bool = false
     /// Set when the pattern being checked contains an error.
     pub pat_wrong: bool = false
+    /// Whether what the pattern being checked leaves out is thrown away: not if it looks at a
+    /// variable or a part of one, which keeps its value.
+    pub pat_drops: bool = false
     /// In the pattern of a `match mut`.
     pub mut_pat: bool = false
     /// The view field that borrows, for reading, the part whose pattern is being checked.
@@ -714,6 +719,14 @@ pub type Checker {
     pub late: {NodeId: shared Block}
     /// Functions whose body was passed over and has a syntax error, which was reported once.
     broken: Set<NodeId>
+    /// The bodies of the loops that a `break` leaves, wherever in the loop it stands. A `break`
+    /// with a label counts for every loop around it.
+    left_loops: Set<NodeId>
+    /// How many `group`s are around what `check_yield_count` looks at.
+    yc_groups: int
+    /// The places that `check_yield_count` has an error for. It can come to one place more than
+    /// once.
+    yc_told: Set<Span>
     /// The functions of the library are only checked when `check_lib_fn` is called for them.
     pub picks: bool
     /// Those it was called for.
@@ -819,6 +832,9 @@ pub type Checker {
             next_id: 0,
             late: Map.trusted_keys(),
             broken: Set(),
+            left_loops: Set(),
+            yc_groups: 0,
+            yc_told: Set(),
             picks: false,
             picked: Set.trusted_keys(),
             owes: none,
@@ -8257,19 +8273,7 @@ pub type Checker {
                     if self.spawn_fails.contains(e.id) && !self.loose_spawn(e) {
                         self.nobody_hears(e)
                     }
-                    fix is_res = match self.ty(t) {
-                        Res(..) -> true
-                        _ -> false
-                    }
-                    if is_res {
-                        fix tn = self.tn(t)
-                        self.err_help(
-                            "E0410",
-                            e.span,
-                            "this value of type {tn} may be an error, and it is ignored",
-                            "handle it with `try` or `else`",
-                        )
-                    }
+                    self.ignored(t, e.span)
                 }
                 Hint(_) -> {}
             }
@@ -10148,6 +10152,8 @@ pub type Checker {
             self.err("E0406", e.span, "`{s}` has type {tn}, which cannot be `none`")
             return types.BOOL
         }
+        // The comparison says whether there is a value, and then the value is gone.
+        if opt && !self.is_kept(other) { self.ignored(t, other.span) }
         fix named = match other.kind {
             Name(_) | SelfValue -> true
             _ -> false
@@ -10349,14 +10355,43 @@ pub type Checker {
         match want {
             As(target, lift) if !self.is_never(t) -> self.coerce_at(e, t, target, lift)
             Discard -> {
-                match self.ty(t) {
-                    Res(..) -> self.err("E0410", e.span, "this error value is ignored")
-                    _ -> {}
-                }
+                self.ignored(t, e.span)
                 t
             }
             _ -> t
         }
+    }
+
+    /// Whether an error can be in a value of type `t` that the program gets without naming a type of
+    /// its own: in the `T!` itself, or in what `?.`, a tuple or a collection makes of it. A record
+    /// with a `T!` in it holds that on purpose.
+    fc has_error(self, t: TyId): bool {
+        match self.ty(t) {
+            Res(..) -> true
+            Opt(x) | List(x) | Array(x, _) | Map(_, x) -> self.has_error(x)
+            Tuple(ts) -> {
+                loop i in 0..ts.len() { if self.has_error(ts[i]) { return true } }
+                false
+            }
+            _ -> false
+        }
+    }
+
+    /// E0410 for a value of type `t` that is thrown away, if an error can be in it (spec §9).
+    /// Whatever drops a value without a name for it asks here.
+    fc ignored(mut self, t: TyId, at: Span) {
+        if !self.has_error(t) { return }
+        fix help = match self.ty(t) {
+            Res(..) -> "handle it with `try` or `else`"
+            Opt(_) -> "check for `none` first, then handle the error with `try` or `else`"
+            _ -> "give the value a name, and handle each error in it with `try` or `else`"
+        }
+        fix tn = self.tn(t)
+        fix what = match self.ty(t) {
+            Res(..) -> "may be an error"
+            _ -> "may hold an error"
+        }
+        self.err_help("E0410", at, "this value of type {tn} {what}, and it is ignored", help)
     }
 
     fc check_try(mut self, e: shared Expr, inner: shared Expr, _hint: TyId?): TyId {
@@ -10595,6 +10630,9 @@ pub type Checker {
             return
         }
         if is_break { self.cx.loops[at].has_break = true }
+        if is_break && label != none {
+            loop i in 0..self.cx.loops.len() { self.cx.loops[i].labeled_break = true }
+        }
     }
 
     // ---------------------------------------------------------- if and blocks
@@ -10747,6 +10785,7 @@ pub type Checker {
                 } else if self.is_never(got) {
                     types.NEVER
                 } else {
+                    self.ignored(got, x.span)
                     t
                 }
             }
@@ -11220,23 +11259,19 @@ pub type Checker {
                 }
             }
             Wild -> {
-                fix is_res = match self.ty(t) {
+                fix plain = match self.ty(t) {
                     Res(..) -> true
                     _ -> false
                 }
-                if is_res {
-                    fix tn = self.tn(t)
-                    self.err_help(
-                        "E0410",
-                        x.span,
-                        "this value of type {tn} may be an error, and it is ignored",
-                        "handle it with `try` or `else`",
-                    )
+                if plain || value.mode == UseMode.Own || !self.is_kept(x) {
+                    self.ignored(t, x.span)
                 }
             }
             _ -> {
                 self.cx.own_pat = value.mode == UseMode.Own
+                self.cx.pat_drops = value.mode == UseMode.Own || !self.is_kept(x)
                 self.bind_let_pattern(pat, t, is_var)
+                self.cx.pat_drops = false
                 self.cx.own_pat = false
             }
         }
@@ -11480,6 +11515,57 @@ pub type Checker {
         }
     }
 
+    /// Whether something else still has the value of `e` after it was looked at: `e` is a variable or
+    /// a part of one, is lent, or comes out of a list or map that stays. What a function gives as a
+    /// `Seq<T!>` may be made for the loop, so it is not kept.
+    fc is_kept(self, e: shared Expr): bool {
+        match e.kind {
+            Name(_) | SelfValue | None | Return(_) | Fail(_) | Break(_) | Continue(_) -> true
+            Field(base, _) | Index(base, _) | SafeField(base, _) | Try(base) -> self.is_kept(base)
+            Else(lhs, rhs) -> self.is_kept(lhs) && self.is_kept(rhs)
+            If(_, then, none) | ConstIf(_, then, none) -> self.gives_kept(then)
+            If(_, then, els) | ConstIf(_, then, els) -> self.gives_kept(then) && self.is_kept(els)
+            Match(_, _, arms) -> {
+                loop a in arms { if !self.is_kept(a.body) { return false } }
+                true
+            }
+            Block(b) | Unsafe(b) | With(_, _, b) -> self.gives_kept(b)
+            Call(callee, _) -> {
+                if self.lend.lend_calls.contains(e.id) { return true }
+                match callee.kind {
+                    // Not `map` and `flat_map`, which make new values, nor what takes an element out.
+                    Field(base, name) | SafeField(base, name) -> match name.name {
+                        "get" | "first" | "last" | "min" | "max" | "find" | "each" | "enumerate" |
+                                "values" | "filter" | "take" | "skip" | "take_while" |
+                                "skip_while" | "chunks" | "slice" -> self.is_collection(base) &&
+                            self.is_kept(base)
+                        _ -> false
+                    }
+                    _ -> false
+                }
+            }
+            _ -> false
+        }
+    }
+
+    /// `is_kept` for the value of a block.
+    fc gives_kept(self, b: shared Block): bool {
+        fix s = b.stmts.last() else { return true }
+        match s.kind {
+            Expr(e) -> self.is_kept(e)
+            _ -> true
+        }
+    }
+
+    /// Whether `e` is of a type of the language itself that has elements.
+    fc is_collection(self, e: shared Expr): bool {
+        match self.ty(self.decay(self.expr_ty.get(e.id) else types.ERROR)) {
+            List(_) | Map(..) | Set(_) | Array(..) | Seq(..) -> true
+            Adt(d, _) -> d == self.wk().slice || d == self.wk().slice_mut
+            _ -> false
+        }
+    }
+
     /// E0803: assigning a constant to a field whose `where` it violates.
     fc field_where_const(mut self, place: shared Expr, value: shared Expr) {
         fix (base, name) = match place.kind {
@@ -11539,6 +11625,7 @@ pub type Checker {
                     Map(..) -> true
                     _ -> false
                 }
+                fix drops = mode == UseMode.Own || !self.is_kept(iter)
                 // A `Map` borrowed `mut` only lends its values mutably (spec §18.3).
                 fix map_mut = el_mut && of_map
                 if tuple {
@@ -11556,6 +11643,7 @@ pub type Checker {
                     }
                     loop (i, b) in binding.enumerate() {
                         fix t = if parts != none { parts[i] } else { types.ERROR }
+                        if drops && b.name.name == "_" { self.ignored(t, b.name.span) }
                         self.declare(
                             b.id,
                             b.name.name,
@@ -11575,6 +11663,7 @@ pub type Checker {
                             "name both parts: `loop (k, v) in mut m`",
                         )
                     }
+                    if drops && b.name.name == "_" { self.ignored(el, b.name.span) }
                     self.declare(b.id, b.name.name, b.name.span, el, el_mut, true)
                 }
                 false
@@ -11585,9 +11674,11 @@ pub type Checker {
             closure_depth: self.cx.closure_depth,
             defer_depth: self.cx.defer_depth,
             has_break: false,
+            labeled_break: false,
         ))
         self.check_block(body, Want.Discard)
         fix lp = self.cx.loops.pop() else Loop()
+        if lp.has_break || lp.labeled_break { self.left_loops.add(body.id) }
         self.pop_scope()
         if endless && !lp.has_break { types.NEVER } else { types.VOID }
     }
@@ -12099,10 +12190,12 @@ pub type Checker {
                 var binds: [Bind] = []
                 self.cx.own_pat = mode == UseMode.Own
                 self.cx.mut_pat = mode == UseMode.Mut
+                self.cx.pat_drops = mode == UseMode.Own || !self.is_kept(scrutinee)
                 self.cx.pat_wrong = false
                 fix cp = self.check_pat(p, st, true, mut binds)
                 self.cx.own_pat = false
                 self.cx.mut_pat = false
+                self.cx.pat_drops = false
                 alts.push((cp, p.span, self.cx.pat_wrong))
                 if i == 0 { first = own binds } else { self.same_binds(mut first, binds, p.span) }
             }
@@ -12351,7 +12444,10 @@ pub type Checker {
         if opt && !whole { self.pat_some.add(p.id) }
         self.pat_ty[p.id] = base
         match p.kind {
-            Wild -> CPat.Wild
+            Wild -> {
+                if self.cx.pat_drops { self.ignored(base, p.span) }
+                CPat.Wild
+            }
             Error -> self.wrong_pat()
             None -> {
                 if self.is_opt(t) { return CPat.Ctor(key: Key.None, subs: shared []) }
@@ -13331,7 +13427,11 @@ pub type Checker {
             Loop(_, kind, body) -> {
                 fix endless = match kind {
                     While(c) -> {
+                        fix before = st
                         self.yc_expr(c, mut st)
+                        // It is evaluated again after each turn.
+                        var again = st
+                        if before != again { self.yc_expr(c, mut again) }
                         false
                     }
                     For(_, _, _, iter) -> {
@@ -13342,7 +13442,7 @@ pub type Checker {
                 }
                 var inner = st
                 self.yc_block(body, mut inner)
-                if endless && !has_break(body) { st = none }
+                if endless && !self.left_loops.contains(body.id) { st = none }
             }
             Yield(v) -> {
                 self.yc_expr(v.expr, mut st)
@@ -13361,8 +13461,15 @@ pub type Checker {
     fc yc_yield(mut self, span: Span, mut st: YieldCount) {
         fix now = st
         if now == none { return }
-        if now.1 >= 1 {
-            self.err_help(
+        if self.yc_groups > 0 {
+            self.yc_err(
+                "E0721",
+                span,
+                "this `yield` of a lending function is inside a `group`",
+                "put the `yield` before or after the `group`",
+            )
+        } else if now.1 >= 1 {
+            self.yc_err(
                 "E0721",
                 span,
                 "a lending function yields exactly once, and a path reaching this `yield` has yielded already",
@@ -13393,16 +13500,30 @@ pub type Checker {
                 self.yc_expr(scrutinee, mut st)
                 if arms.is_empty() { return }
                 var all: YieldCount = none
+                // What holds when an arm is tried: the guards of those before it may have been
+                // evaluated.
+                var tried = st
                 loop arm in arms {
-                    var a = st
+                    var a = tried
                     fix guard = arm.guard
-                    if guard != none { self.yc_expr(guard, mut a) }
+                    if guard != none {
+                        self.yc_expr(guard, mut a)
+                        tried = join_counts(tried, a)
+                    }
                     self.yc_expr(arm.body, mut a)
                     all = join_counts(all, a)
                 }
                 st = all
             }
             Block(b) | Unsafe(b) -> self.yc_block(b, mut st)
+            // What follows is looked at even if no path gets to the end of the `group`.
+            Group(b) -> {
+                var a = st
+                self.yc_groups += 1
+                self.yc_block(b, mut a)
+                self.yc_groups -= 1
+                if a != none { st = a }
+            }
             With(_, x, body) -> {
                 self.yc_expr(x, mut st)
                 self.yc_block(body, mut st)
@@ -13427,6 +13548,13 @@ pub type Checker {
                 self.yc_expr(x, mut st)
                 self.after_yield_fail(e.span, st, "`try`")
             }
+            // The arguments of `a?.m(x)` are evaluated only if `a` has a value.
+            Call(callee, args) if is_safe(callee) -> {
+                self.yc_expr(callee, mut st)
+                var some = st
+                loop a in args { self.yc_expr(a.value.expr, mut some) }
+                st = join_counts(st, some)
+            }
             Break(_) | Continue(_) -> { st = none }
             Closure(..) -> {}
             _ -> { loop c in eager_children(e) { self.yc_expr(c, mut st) } }
@@ -13444,7 +13572,7 @@ pub type Checker {
     fc yc_return(mut self, span: Span, mut st: YieldCount) {
         fix now = st
         if now != none && now.0 == 0 {
-            self.err_help(
+            self.yc_err(
                 "E0721",
                 span,
                 "this `return` leaves the lending function on a path without `yield`",
@@ -13454,6 +13582,12 @@ pub type Checker {
         st = none
     }
 
+    fc yc_err(mut self, code: str, span: Span, label: str, help: str) {
+        if self.yc_told.contains(span) { return }
+        self.yc_told.add(span)
+        self.err_help(code, span, label, help)
+    }
+
     fc after_yield_fail(mut self, span: Span, st: YieldCount, what: str) {
         if st == none || st.1 == 0 { return }
         fix label = if what == "`fail`" {
@@ -13461,7 +13595,7 @@ pub type Checker {
         } else {
             "a lending function cannot fail after its `yield`, and this {what} may fail"
         }
-        self.err_help("E0723", span, label, "fail before the `yield`, or handle the error here")
+        self.yc_err("E0723", span, label, "fail before the `yield`, or handle the error here")
     }
 
     // ------------------------------------------------------------------- with
@@ -17721,56 +17855,20 @@ fc number(x: shared Expr): Wide? {
 /// no path reaches it.
 type YieldCount = (int, int)?
 
+/// Whether `e` is `a?.m` or `a?.m<T>`.
+fc is_safe(e: shared Expr): bool {
+    match e.kind {
+        SafeField(..) -> true
+        Generic(base, _) -> is_safe(base)
+        _ -> false
+    }
+}
+
 /// `join` in Rust.
 fc join_counts(a: YieldCount, b: YieldCount): YieldCount {
     if a == none { return b }
     if b == none { return a }
     (a.0.min(b.0), a.1.max(b.1))
-}
-
-/// Whether some `break` in `b` may exit the loop whose body it is. Inside a nested loop, only
-/// labeled ones count.
-fc has_break(b: shared Block): bool { breaks_in(b, false) }
-
-fc breaks_in(b: shared Block, labeled: bool): bool {
-    work(1 + b.stmts.len() / 2, types.CODE)
-    loop s in b.stmts {
-        fix found = match s.kind {
-            Let(_, _, _, value) -> breaks_in_expr(value.expr, labeled)
-            Assign(_, place, value) -> breaks_in_expr(place, labeled) ||
-                breaks_in_expr(value.expr, labeled)
-            Expr(e) -> breaks_in_expr(e, labeled)
-            Loop(_, _, body) -> breaks_in(body, true)
-            _ -> false
-        }
-        if found { return true }
-    }
-    false
-}
-
-/// Nested inside `breaks_in` in Rust.
-fc breaks_in_expr(e: shared Expr, labeled: bool): bool {
-    match e.kind {
-        Break(none) -> !labeled
-        Break(_) -> true
-        Closure(..) -> false
-        If(cond, then, none) -> breaks_in_expr(cond, labeled) || breaks_in(then, labeled)
-        If(cond, then, els) -> breaks_in_expr(cond, labeled) || breaks_in(then, labeled) ||
-            breaks_in_expr(els, labeled)
-        Match(_, scrutinee, arms) -> {
-            if breaks_in_expr(scrutinee, labeled) { return true }
-            loop a in arms { if breaks_in_expr(a.body, labeled) { return true } }
-            false
-        }
-        Block(b) | Unsafe(b) -> breaks_in(b, labeled)
-        With(_, x, body) -> breaks_in_expr(x, labeled) || breaks_in(body, labeled)
-        Binary(_, lhs, rhs) | Else(lhs, rhs) -> breaks_in_expr(lhs, labeled) ||
-            breaks_in_expr(rhs, labeled)
-        _ -> {
-            loop x in eager_children(e) { if breaks_in_expr(x, labeled) { return true } }
-            false
-        }
-    }
 }
 // ======== outside the type
 /// The maximum nesting depth of constants and the expressions in them. Anything deeper has no value

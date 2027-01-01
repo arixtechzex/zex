@@ -5,7 +5,7 @@
 # In the archive, one folder: `zex`, links to it with its other names (`zex-interp`, `zex-fmt`, `zex-pkg`),
 # `zex-lsp` (the language server and `zex bindgen`) with its link `zex-bindgen`, `GETTING-STARTED.md` (and `.vi.md` if there is one), `examples/`, `LICENSE` and `THIRD-PARTY.md` (which is
 # tools/package-notices.md). Only committed files are packed, and the tree must be clean. It downloads and publishes nothing.
-# Try the result with `python3 tools/test-package.py <archive>`.
+# Try the result with `python3 tools/test-package.py <archive>`. tools/pkg-macos.sh makes the installer of macOS from it.
 #
 # It builds `zex` twice and `zex-lsp` once, each as one C file, so that takes one processor and about 1.5 GB of memory.
 #
@@ -64,6 +64,13 @@ if [ $os = linux ]; then
   printf '#!/bin/sh\nexec "%s" -include "%s" "$@"\n' "$cc" "$built/glibc.h" > "$built/cc"
   chmod 755 "$built/cc"
   cc=$built/cc
+else
+  # The programs start on this macOS and newer ones, and the C compiler refuses a function of the system that came later.
+  # MACOS_MIN in tools/test-package.py is the same number.
+  export MACOSX_DEPLOYMENT_TARGET=11.0
+  printf '#!/bin/sh\nexec "%s" "$@" -Werror=unguarded-availability -Werror=unguarded-availability-new\n' "$cc" > "$built/cc"
+  chmod 755 "$built/cc"
+  cc=$built/cc
 fi
 export CC=$cc ZEX_HOME=$built/home ZEX_TARGET_DIR=$built
 
@@ -91,6 +98,8 @@ for p in "${programs[@]}"; do
   # It must start on the systems that docs/GETTING-STARTED.md names.
   if [ $os = linux ]; then
     python3 tools/test-package.py --elf "$built/release/$p" $arch || die "this $p is not for a package, see above"
+  else
+    python3 tools/test-package.py --macho "$built/release/$p" $arch || die "this $p is not for a package, see above"
   fi
 done
 

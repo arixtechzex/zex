@@ -169,11 +169,9 @@ have to keep the function waiting for an unknown time. Use `with`, or clone the 
 
 ### Writing one
 
-Every path through a lending function has to reach exactly one `yield`, and it can't be in a loop. Find the value first,
-then yield it. If there may be nothing to lend, panic before the `yield`, or make the function fail (below). What you
-yield may also be a local variable or a value without a name. Write the
-`yield` straight in the body of the function, outside loops, `match`, `group` and `select`, and use no `group` in such a
-function.
+Every path through a lending function has to reach exactly one `yield`, and it can't be in a loop or in a `group`. Find
+the value first, then yield it. If there may be nothing to lend, panic before the `yield`, or make the function fail
+(below). What you yield may also be a local variable or a value without a name.
 
 Code after the `yield` runs when the caller has finished normally. If the caller leaves with `return`, `fail`, `break`,
 `continue` or a panic, that code is skipped. Only `defer` and the variables' own clean-up run in every case:

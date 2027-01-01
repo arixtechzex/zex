@@ -1,8 +1,8 @@
 #!/bin/bash
 # tools/test-install.sh <zex-<version>-<platform>.tar.gz>
 #
-# Tests tools/install.sh, and on macOS tools/dmg.sh, with a package that has its `.sha256` beside it. A package for the
-# system of this machine is needed, because its `zex` is run. Everything happens in one new folder, with a HOME in it.
+# Tests tools/install.sh with a package that has its `.sha256` beside it. A package for the system of this machine is
+# needed, because its `zex` is run. Everything happens in one new folder, with a HOME in it.
 # The only network is a server on 127.0.0.1. Exit code 1 when a test fails.
 set -uo pipefail
 export LC_ALL=C COPYFILE_DISABLE=1
@@ -19,14 +19,14 @@ name=${archive%.tar.gz}
 version=${BASH_REMATCH[1]}
 platform=${BASH_REMATCH[2]}
 
+# The versions before this command was there.
+case $version in 0.1.* | 0.2.0) upgrades='' ;; *) upgrades=1 ;; esac
+
 work=$(mktemp -d) && work=$(cd "$work" && pwd -P) && [ -n "$work" ] || exit 1
-server='' mounted=''
+server='' secure=''
 finish() {
   if [ -n "$server" ]; then kill "$server" 2> /dev/null; wait "$server" 2> /dev/null; fi
-  if [ -n "$mounted" ] && ! hdiutil detach -quiet "$mounted"; then
-    echo "still mounted, so $work was not deleted" >&2
-    return
-  fi
+  if [ -n "$secure" ]; then kill "$secure" 2> /dev/null; wait "$secure" 2> /dev/null; fi
   rm -rf -- "${work:?}"
 }
 trap finish EXIT
@@ -112,7 +112,7 @@ else
   echo "skip  dash is not on this machine"
 fi
 if command -v shellcheck > /dev/null; then
-  shellcheck "$script" "$here/dmg.sh" > "$work/out" 2>&1
+  shellcheck "$script" "$here/pkg-macos.sh" > "$work/out" 2>&1
   check "shellcheck" [ $? = 0 ]
 else
   echo "skip  shellcheck is not on this machine"
@@ -456,6 +456,329 @@ stub mv mv "case \$1 in */.install.*/zex-*) exit 1 ;; esac; exec $(command -v mv
 inst "$(stubbed mv)" --
 check "a replacement that fails half way: the old one is back" eval '[ "$code" != 0 ] && [ "$(cat "$dest/mark")" = old ] && [ "$("$link" --version)" = "zex $version" ] && [ "$(ls -A "$home/.local/share/zex")" = "$name" ]'
 
+# --- versions and lines, from a mirror with a newer version in the line of this one, and one in a line after it. The
+# programs of both are scripts.
+mine=${version%"${version#*.*.}"} && mine=${mine%.}
+fix=$mine.900
+up=$work/www/up
+older=("$version" "$name" "$archive")
+for version in "$fix" 9.9.9; do
+  name=zex-$version-$platform archive=zex-$version-$platform.tar.gz
+  odd plain
+  mkdir -p "$up/v$version"
+  cp "$bad/$archive" "$bad/$archive.sha256" "$up/v$version/"
+done
+version=${older[0]} name=${older[1]} archive=${older[2]}
+url=$base
+# serves <folder> <version>...: the install script, and a list of these versions.
+serves() {
+  local folder=$1
+  shift
+  mkdir -p "$folder" && cp "$script" "$folder/install.sh" && printf '%s\n' "$@" > "$folder/versions.txt"
+}
+serves "$up" 9.9.9 "$fix" "$mine.99" "$version"
+has() { [ "$code" = 0 ] && [ "$("$link" --version)" = "zex $1" ] && [ "$(readlink "$link")" = "$home/.local/share/zex/zex-$1-$platform/zex" ]; }
+
+new_home
+inst ZEX_RELEASES_URL="$base/up" -- --print-versions
+check "--print-versions" eval '[ "$code" = 0 ] && untouched && cmp -s "$work/out" "$up/versions.txt"'
+inst ZEX_RELEASES_URL="$base/up/" -- --line "$mine"
+check "--line: the newest of the line, by its numbers" has "$fix"
+inst ZEX_RELEASES_URL="$base/up" -- --line 9.9
+check "--line: another line, and the version before stays" eval 'has 9.9.9 && [ -d "$home/.local/share/zex/zex-$fix-$platform" ]'
+new_home
+inst ZEX_RELEASES_URL="$base/up" -- --line 9.8
+check "--line: a line without a version" eval 'refused && says "no version of 9.8"'
+for x in 9 9.9.9 9. .9 '9*.9' "9.9
+9.9" v9.9; do
+  inst ZEX_RELEASES_URL="$base/up" -- --line "$x"
+  check "--line '$x': exit 2" eval '[ "$code" = 2 ] && untouched'
+done
+printf '9.9.9\0\n' > "$work/www/v0"
+mkdir -p "$work/www/nul" && mv "$work/www/v0" "$work/www/nul/versions.txt"
+inst ZEX_RELEASES_URL="$base/nul" -- --line 9.9
+check "--line: a list with a zero byte" eval 'refused && says "not a list of versions"'
+inst -- --print-versions --uninstall
+check "--print-versions with --uninstall: exit 2" eval '[ "$code" = 2 ] && untouched'
+inst -- --uninstall --print-versions
+check "--uninstall with --print-versions: exit 2" eval '[ "$code" = 2 ] && untouched'
+for x in "--version 9.9.9" --uninstall --print-versions; do
+  # shellcheck disable=SC2086
+  inst ZEX_RELEASES_URL="$base/up" -- --line 9.9 $x
+  check "--line with $x: exit 2" eval '[ "$code" = 2 ] && untouched'
+done
+# What a list may not be.
+odd_lists=(
+  '<html>'
+  '9.9.9 # new'
+  "9.9.9
+
+$version"
+  '9.9.9;id'
+  'v9.9.9'
+  '9'
+  ''
+)
+for x in "${odd_lists[@]}"; do
+  serves "$work/www/list" "$x"
+  inst ZEX_RELEASES_URL="$base/list" -- --line 9.9
+  check "--line: a list with '$x'" eval 'refused && says "not a list of versions"'
+done
+printf '9.9.9' > "$work/www/list/versions.txt"
+inst ZEX_RELEASES_URL="$base/list" -- --line 9.9
+check "--line: the last line of the list has no newline, and the version no package" eval 'refused && says "could not download" && says 9.9.9'
+
+# --- zex upgrade, versions and use
+if [ -n "$upgrades" ]; then
+  # upgrade [VAR=value]... -- [option]...: the installed zex in $home, which is on PATH.
+  upgrade() {
+    local env=()
+    while [ "$1" != -- ]; do env+=("$1"); shift; done
+    shift
+    env -i PATH="$home/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$home" TMPDIR="$work/tmp$homes" \
+      ${env[@]+"${env[@]}"} "${zex:-$link}" upgrade "$@" > "$work/out" 2>&1 < /dev/null
+    code=$?
+  }
+  # The version that was there still is, and nothing else.
+  stayed() {
+    [ "$("$link" --version)" = "zex $version" ] && [ "$(readlink "$link")" = "$dest/zex" ] &&
+      [ "$(ls -A "$home/.local/share/zex")" = "$name" ] && [ -z "$(ls -A "$work/tmp$homes")" ]
+  }
+  kept() { [ "$code" = 1 ] && stayed && says "To install the newest version of $mine: curl"; }
+  ready() { new_home; inst --; }
+  has_link() { [ "$(readlink "$link")" = "$home/.local/share/zex/zex-$1-$platform/zex" ]; }
+
+  ready
+  upgrade -- --check --mirror "$base/up"
+  check "upgrade --check: says what there is, and changes nothing" eval '[ "$code" = 0 ] && stayed && says "zex $fix is there"'
+  check "upgrade --check: and that there is a newer line" says "There is a newer line, 9.9, with zex 9.9.9."
+  check "upgrade --check: names the same mirror" eval 'says "To go to it: zex upgrade --mirror '"'"'$base/up'"'"'" && says "zex upgrade --line 9.9 --mirror '"'"'$base/up'"'"'"'
+  env -i PATH="$home/.local/bin:/usr/bin:/bin" HOME="$home" TMPDIR="$work/tmp$homes" "$link" upgrade --check --mirror "$base/up" 2> "$work/out" | true
+  check "upgrade --check: nothing is left when nobody reads" stayed
+  upgrade ZEX_VERSION=1.2.3 ZEX_INSTALL_DIR="$home/x" ZEX_BIN_DIR="$home/y" ZEX_RELEASES_URL=none: -- --mirror "$base/up"
+  check "upgrade: the newest of its line, whatever the variables of the script say" eval 'has "$fix" && [ ! -e "$home/x" ] && [ ! -e "$home/y" ]'
+  check "upgrade: the version before is still there, and it says so" eval '[ -f "$dest/zex" ] && says "$dest" && says "To go back to zex $version: zex use $version" && [ -z "$(ls -A "$work/tmp$homes")" ]'
+  # From here on `zex` is a script, so the real one is started where it is.
+  zex=$dest/zex
+  installed_zex() { # installed_zex <command>...
+    env -i PATH="$home/.local/bin:/usr/bin:/bin" HOME="$home" TMPDIR="$work/tmp$homes" "$dest/zex" "$@" > "$work/out" 2>&1 < /dev/null
+    code=$?
+  }
+  upgrade -- --mirror "$base/up"
+  check "upgrade: started where it is, while another version is in use" eval '[ "$code" = 1 ] && has_link "$fix" && says "the zex in use is $fix" && says "--line $mine --dir $home/.local/share/zex"'
+  zex=''
+  installed_zex versions
+  check "versions: all of them, with a mark" eval '[ "$code" = 0 ] && [ "$(cat "$work/out")" = "  $version
+* $fix" ]'
+  installed_zex use "$version"
+  check "use: back to the version before" eval 'has "$version" && says "is zex $version now" && says "To go back to zex $fix: zex use $fix" && [ "$(ls -A "$home/.local/bin")" = zex ]'
+  installed_zex versions
+  check "versions: the mark moves" eval '[ "$(cat "$work/out")" = "* $version
+  $fix" ]'
+  installed_zex use "$version"
+  check "use: what is in use already" says "in use already"
+  installed_zex use "$mine"
+  check "use: a line is the newest installed version of it" has "$fix"
+  installed_zex use "$version"
+  requests=$(wc -l < "$work/requests")
+  upgrade -- --mirror "$base/up"
+  check "upgrade: to a version that is installed already, without its package" eval 'has "$fix" && ! tail -n +$((requests + 1)) "$work/requests" | grep -q tar.gz'
+  installed_zex use "$version"
+  upgrade -- --line 9.9 --mirror "$base/up"
+  check "upgrade --line: another line beside this one" eval 'has 9.9.9 && [ -d "$dest" ]'
+  installed_zex use "$version"
+  upgrade -- --line 9.8 --mirror "$base/up"
+  check "upgrade --line: a line without a version" eval '[ "$code" = 1 ] && has_link "$version" && says "no version of 9.8 to install; the lines are $mine, 9.9"'
+  for x in 9.8 9.9.8; do
+    installed_zex use "$x"
+    check "use $x: it is not installed" eval '[ "$code" = 1 ] && has_link "$version"'
+  done
+  check "use: how to get that version" says "sh -s -- --version 9.9.8 --dir $home/.local/share/zex --bin-dir $home/.local/bin"
+  installed_zex use 9.8
+  check "use: how to get a version of that line" says "zex upgrade --line 9.8"
+  for x in "" 9 x ../evil "9.9 9.9" --help; do
+    # shellcheck disable=SC2086
+    installed_zex use $x
+    check "use '$x': exit 2" eval '[ "$code" = 2 ] && has_link "$version"'
+  done
+  there=$home/.local/share/zex/zex-9.9.9-$platform
+  for x in "$there" "$there/zex" "$home/.local/share/zex" "$home/.local/bin" "$home/.local/share" "$home/.local"; do
+    chmod o+w "$x"
+    installed_zex use 9.9
+    check "use: others can change ${x#"$home/"}" eval '[ "$code" = 1 ] && has_link "$version" && says "chmod go-w"'
+    chmod o-w "$x"
+  done
+  cp "$there/zex" "$home/kept"
+  printf '#!/bin/sh\necho zex 9.9.8\n' > "$there/zex"
+  installed_zex use 9.9
+  check "use: a version that says it is another one" eval '[ "$code" = 1 ] && has_link "$version" && says "does not say that it is zex 9.9.9"'
+  rm "$there/zex"
+  ln -s "$home/kept" "$there/zex"
+  installed_zex use 9.9
+  check "use: a program that is a link is not an installed version" eval '[ "$code" = 1 ] && has_link "$version" && says "no version of 9.9 is installed"'
+  rm "$there/zex"
+  ln -sfn "$there/zex" "$link"
+  installed_zex use "$version"
+  check "use: when the link leads to nothing" has "$version"
+
+  ready
+  upgrade -- --latest --mirror "$base/up"
+  check "upgrade --latest" eval 'has 9.9.9 && says "zex use $version"'
+  # A version from before this command.
+  ready
+  mkdir -p "$home/.local/share/zex/zex-0.1.7-$platform"
+  printf '#!/bin/sh\necho zex 0.1.7\n' > "$home/.local/share/zex/zex-0.1.7-$platform/zex"
+  chmod +x "$home/.local/share/zex/zex-0.1.7-$platform/zex"
+  installed_zex use 0.1
+  check "use: a version without the command, and how to go back" eval 'has 0.1.7 && says "To go back to zex $version: $dest/zex use $version"'
+  installed_zex use 9.9
+  check "use: how to get a line when the one in use has no upgrade" eval '[ "$code" = 1 ] && has_link 0.1.7 && says "sh -s -- --line 9.9 --dir"'
+
+  ready
+  mkdir "$home/first"
+  ln -s "$link" "$home/first/zex"
+  upgrade "PATH=$home/first:$home/.local/bin/:/usr/bin:/bin" -- --mirror "$base/up"
+  check "upgrade: a link to the link comes first in PATH" eval 'has "$fix" && ! says "not on your PATH"'
+
+  new_home
+  inst -- --dir "$home/a b" --bin-dir "$home/c d"
+  zex="$home/c d/zex"
+  upgrade "PATH=$home/c d:/usr/bin:/bin" -- --mirror "$base/nothing"
+  check "upgrade: what it says to do instead names the directories" eval '[ "$code" = 1 ] && says "sh -s -- --line $mine --dir '"'"'$home/a b'"'"' --bin-dir '"'"'$home/c d'"'"'"'
+  upgrade "PATH=$home/c d:/usr/bin:/bin" -- --mirror "$base/up"
+  check "upgrade: other directories, with spaces" eval '[ "$code" = 0 ] && [ "$("$home/c d/zex" --version)" = "zex $fix" ] && [ -f "$home/a b/zex-$fix-$platform/zex" ] && [ ! -e "$home/.local" ]'
+  zex=''
+
+  for v in "$version" "$mine.0"; do
+    serves "$work/www/v-$v" "$v" 0.0.1
+    ready
+    for x in '' "--line $mine" --latest; do
+      # shellcheck disable=SC2086
+      upgrade -- $x --mirror "$base/v-$v"
+      check "upgrade $x: $v is not newer, so nothing is done" eval '[ "$code" = 0 ] && stayed && says "newest version" && ! says "newer line"'
+    done
+  done
+  for x in "${odd_lists[@]}"; do
+    serves "$work/www/list" "$x"
+    upgrade -- --mirror "$base/list"
+    check "upgrade: a list with '$x'" eval 'kept && says "not a list of versions"'
+  done
+  serves "$work/www/list" "$mine.901" "$version"
+  upgrade -- --mirror "$base/list"
+  check "upgrade: a version in the list without a package" eval '[ "$code" = 1 ] && stayed && says "could not download" && says "$mine.901"'
+  printf '#!/bin/sh\ntouch "$HOME/evil"\n' > "$work/www/list/install.sh"
+  upgrade -- --check --mirror "$base/list"
+  check "upgrade --check runs nothing" eval '[ "$code" = 0 ] && stayed && [ ! -e "$home/evil" ]'
+  serves "$work/www/list" 0.0.1 0.1.9
+  for x in '' --latest --check; do
+    # shellcheck disable=SC2086
+    upgrade -- $x --mirror "$base/list"
+    check "upgrade $x: a list with older lines only" eval 'stayed && ! says "To go to it"'
+  done
+  upgrade -- --latest --mirror "$base/list"
+  check "upgrade --latest: it says that this one is newer" eval '[ "$code" = 0 ] && says "this is zex $version, and the newest version to install is 0.1.9"'
+  upgrade -- --line 9.9 --mirror "$base/nothing"
+  check "upgrade --line: what to do instead is for that line" eval '[ "$code" = 1 ] && stayed && says "sh -s -- --line 9.9 --dir"'
+  for x in "--check --latest" "--check --line 9.9" "--latest --line 9.9" "--line" "--line 9" "--line 9.9.9"; do
+    # shellcheck disable=SC2086
+    upgrade -- $x
+    check "upgrade $x: exit 2" eval '[ "$code" = 2 ] && stayed'
+  done
+
+  serves "$work/www/sum" "$fix"
+  mkdir -p "$work/www/sum/v$fix"
+  cp "$up/v$fix/"* "$work/www/sum/v$fix/"
+  echo x >> "$work/www/sum/v$fix/zex-$fix-$platform.tar.gz"
+  ready
+  upgrade -- --mirror "$base/sum"
+  check "upgrade: a wrong checksum" eval '[ "$code" = 1 ] && stayed && says "checksum"'
+  upgrade -- --mirror "$base/nothing"
+  check "upgrade: no list there" eval 'kept && says "could not download"'
+  serves "$work/www/large" "$fix"
+  rm "$work/www/large/install.sh"
+  upgrade -- --mirror "$base/large"
+  check "upgrade: no script there" eval 'kept && says "could not download" && says install.sh'
+  { cat "$up/install.sh"; head -c 1100000 /dev/zero | tr '\0' '#'; } > "$work/www/large/install.sh"
+  upgrade -- --mirror "$base/large"
+  check "upgrade: a script that is too large" eval 'kept && says "could not download"'
+  upgrade -- --mirror file:///tmp
+  check "upgrade: a mirror that is not http or https" eval '[ "$code" = 2 ] && stayed'
+  upgrade -- --mirror "http://me:word@127.0.0.1/up"
+  check "upgrade: a mirror with a password is refused and not shown" eval '[ "$code" = 2 ] && stayed && ! says word@'
+  mkdir "$work/open"
+  chmod 777 "$work/open"
+  upgrade TMPDIR="$work/open" -- --mirror "$base/up"
+  check "upgrade: a temporary directory that is open to all" eval 'kept && says "no place for the install script" && [ -z "$(ls -A "$work/open")" ]'
+  # shellcheck disable=SC2086
+  only nocurl $needs wget
+  upgrade "PATH=$home/.local/bin:$work/nocurl" -- --mirror "$base/up"
+  check "upgrade: without curl" eval 'kept && says "needs curl"'
+  upgrade "PATH=/usr/bin:/bin" -- --mirror "$base/up"
+  check "upgrade: no link in PATH" eval 'kept && says "no directory in PATH"'
+  upgrade "PATH=/usr/bin:/bin" -- --check --mirror "$base/up"
+  check "upgrade --check: no link in PATH" eval '[ "$code" = 0 ] && stayed && says "cannot go to it" && says "There is a newer line, 9.9" && ! says "To go to it"'
+  for x in "$dest" "$dest/zex" "$home/.local/share/zex" "$home/.local/bin" "$home/.local/share" "$home/.local" "$home"; do
+    chmod o+w "$x"
+    upgrade -- --mirror "$base/up"
+    check "upgrade: others can change ${x#"$home/"}" eval 'kept && says "can be changed by other users" && says "chmod go-w" && says "sh -s -- --line $mine --dir "'
+    chmod o-w "$x"
+  done
+  # With umask 002 the group can write to what is made, and on Linux it is often the user's own.
+  ready
+  chmod g+w "$home/.local" "$home/.local/share" "$home/.local/bin"
+  upgrade -- --mirror "$base/up"
+  if [ "$platform" = macos-arm64 ]; then
+    check "upgrade: the group can change the directories" eval 'kept && says "chmod go-w"'
+  else
+    check "upgrade: the group can change the directories above" has "$fix"
+  fi
+  ready
+  mv "$dest" "$home/moved"
+  ln -sfn "$home/moved/zex" "$link"
+  upgrade -- --mirror "$base/up"
+  check "upgrade: a zex that the script did not install" eval '[ "$code" = 1 ] && says "was not installed by install.sh" && [ "$(ls -A "$home/.local/share/zex")" = "" ]'
+  (cd "$home" && env -i PATH=/usr/bin:/bin HOME="$home" "$home/moved/zex" update) > "$work/out" 2>&1
+  check "update where there is no package names upgrade" says "zex upgrade"
+
+  # A server with https that sends the script itself, or sends on to the one without.
+  if openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 \
+    -keyout "$work/key.pem" -out "$work/cert.pem" > "$work/out" 2>&1; then
+    cat > "$work/secure.py" << 'END'
+import http.server, ssl, sys
+top, to, cert, key = sys.argv[1:]
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def __init__(self, *a): super().__init__(*a, directory=top)
+    def do_GET(self):
+        if not self.path.startswith("/on/"): return super().do_GET()
+        self.send_response(302)
+        self.send_header("Location", to + self.path[3:])
+        self.end_headers()
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with_keys = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+with_keys.load_cert_chain(cert, key)
+server.socket = with_keys.wrap_socket(server.socket, server_side=True)
+print(server.server_address[1], flush=True)
+server.serve_forever()
+END
+    python3 -I "$work/secure.py" "$work/www" "$base" "$work/cert.pem" "$work/key.pem" > "$work/port2" 2> "$work/requests2" &
+    secure=$!
+    for _ in $(seq 100); do [ -s "$work/port2" ] && break; sleep 0.1; done
+    safe=https://127.0.0.1:$(cat "$work/port2")
+    ready
+    upgrade CURL_CA_BUNDLE="$work/cert.pem" -- --check --mirror "$safe/up"
+    check "upgrade: https" eval '[ "$code" = 0 ] && stayed && says "zex $fix is there"'
+    upgrade -- --check --mirror "$safe/up"
+    check "upgrade: https with a certificate that nobody knows" kept
+    requests=$(wc -l < "$work/requests")
+    upgrade CURL_CA_BUNDLE="$work/cert.pem" -- --mirror "$safe/on/up"
+    check "upgrade: sent on from https to http" eval 'kept && [ "$(wc -l < "$work/requests")" = "$requests" ] && grep -q "/on/up/versions.txt" "$work/requests2"'
+  else
+    red "a certificate for the server"
+  fi
+else
+  echo "skip  zex upgrade: not in zex $version"
+fi
+
 # --- the script cut off: after each line, and at each byte of the last two lines
 new_home
 size=$(($(wc -c < "$script")))
@@ -473,37 +796,8 @@ while read -r cut; do
 done < "$work/cuts"
 check "cut off at $cuts places: nothing runs$ran" eval '[ -z "$ran" ] && [ $cuts -gt 100 ] && [ "$(wc -l < "$work/requests")" = "$requests" ]'
 
-# --- the disk image
+# --- the download mark of macOS
 if [ "$platform" = macos-arm64 ]; then
-  image=$work/$name.dmg
-  "$here/dmg.sh" "$given" "$image" > "$work/out" 2>&1
-  check "dmg.sh makes an image" [ $? = 0 ]
-  (cd "$work" && sha -c "$name.dmg.sha256") > "$work/out" 2>&1
-  check "the image matches its .sha256" [ $? = 0 ]
-  mkdir "$work/mnt"
-  if hdiutil attach -quiet -nobrowse -noautoopen -readonly -mountpoint "$work/mnt" "$image" > "$work/out" 2>&1; then
-    mounted=$work/mnt
-    echo "      zex in the archive  $(sum "$work/package/$name/zex")"
-    echo "      zex in the image    $(sum "$work/mnt/$name/zex")"
-    echo "      the image           $(sum "$image")"
-    check "zex in the image is the one of the archive" cmp "$work/package/$name/zex" "$work/mnt/$name/zex"
-    check "so is the whole folder" diff -r "$work/package/$name" "$work/mnt/$name"
-    check "the name of the volume" eval 'diskutil info "$work/mnt" | grep -q "Volume Name: *Zex $version\$"'
-    check "what else is in the image" [ "$(ls "$work/mnt")" = "$(printf 'Install Zex.command\nREAD ME.txt\ninstall.sh\n%s' "$name")" ]
-    new_home
-    env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$home" TMPDIR="$work/tmp$homes" ZEX_RELEASES_URL=none: \
-      "$work/mnt/Install Zex.command" > "$work/out" 2>&1 < /dev/null
-    code=$?
-    check "Install Zex.command installs from the image" installed
-    script=$work/mnt/install.sh
-    inst -- --uninstall
-    check "install.sh of the image removes it" eval '[ "$code" = 0 ] && [ -z "$(find "$home" ! -type d)" ]'
-    script=$here/install.sh
-    hdiutil detach -quiet "$work/mnt" && mounted=''
-    check "the image is unmounted" [ -z "$mounted" ]
-  else
-    red "the image can be mounted"
-  fi
   # The download mark goes from what is installed alone, but from each program there: one that zex starts, too.
   new_home
   mkdir "$work/marked"
@@ -517,12 +811,8 @@ if [ "$platform" = macos-arm64 ]; then
   check "the download mark is gone from each installed program" eval \
     '[ "$code" = 0 ] && diff -r "$work/marked/$name" "$dest" > /dev/null && says "Removed the download mark" && [ "$(marks "$dest")" = 0 ]'
   check "and still on those that were given" eval '[ "$(marks "$work/marked/$name")" = 2 ]'
-
-  "$here/dmg.sh" "$work/www/flipped/v$version/$archive" "$work/no.dmg" > "$work/out" 2>&1
-  code=$?
-  check "dmg.sh refuses a package with a wrong checksum" eval '[ "$code" = 1 ] && [ ! -e "$work/no.dmg" ]'
 else
-  echo "skip  the disk image: only for the package of macOS"
+  echo "skip  the download mark: only for the package of macOS"
 fi
 
 echo "$passed passed, $failed failed"

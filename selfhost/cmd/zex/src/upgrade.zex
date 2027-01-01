@@ -1,0 +1,370 @@
+// `zex upgrade`: goes to the newest version of a line of Zex. The website has a list of the versions. The
+// install script from there, run for the directories that this `zex` is in, gets the package and its
+// checksum from where they came from when it was installed.
+
+import std.io.{Reader}
+import std.mem
+
+import compiler.kept
+import compiler.paths
+import compiler.said
+import compiler.trust
+import sys
+import sys.{IoError, Launched, Pipe}
+
+import app.usage.{VERSION, usage_error}
+import app.versions
+import app.versions.{Place, SCRIPT, SITE, Why, no}
+
+/// The versions there are, one a line.
+const LIST: str = "versions.txt"
+/// The shell that the script says it is for.
+const SHELL: str = "/bin/sh"
+/// The most that is taken for the script, or the list.
+const MOST: int = 1024 * 1024
+
+pub fc run(rest: [str]): int {
+    var (only_check, latest) = (false, false)
+    var named: str? = none
+    var mirror: str? = none
+    var i = 0
+    loop i < rest.len() {
+        fix x = rest[i]
+        if x == "--check" {
+            only_check = true
+        } else if (x == "--latest" || x == "--line") && (latest || named != none) {
+            return usage_error("`zex upgrade` takes one of `--line` and `--latest`, once")
+        } else if x == "--latest" {
+            latest = true
+        } else if x == "--line" {
+            i += 1
+            fix line = rest.get(i) else "".clone()
+            if !versions.is_line(line) {
+                return usage_error("`--line` takes the first two numbers of a version, such as {versions.line_of(VERSION)}")
+            }
+            named = versions.line_of(line)
+        } else if x == "--mirror" {
+            i += 1
+            fix url = rest.get(i) else { return usage_error("`--mirror` takes an address") }
+            if !is_address(url) {
+                return usage_error("`--mirror` takes an address that starts with https:// or http:// and has no user in it")
+            }
+            mirror = url
+        } else {
+            return usage_error("unknown argument `{x}` of `zex upgrade`")
+        }
+        i += 1
+    }
+    if only_check {
+        if latest || named != none {
+            return usage_error("`--check` goes with neither `--line` nor `--latest`")
+        }
+        said.put(checked(mirror) else { return failed(err, none, own_line()) })
+        return 0
+    }
+    // For what to do instead.
+    fix asked_line = named else own_line()
+    // Before anything is downloaded.
+    versions.not_root("upgrade") else { return failed(err, none, asked_line) }
+    fix pkg = versions.by_installer()
+    var place: Place? = none
+    if !pkg {
+        fix here = versions.installed() else { return failed(err, none, asked_line) }
+        place = here.clone()
+        may_change(here) else { return failed(err, place, asked_line) }
+    }
+    fix all = listed(mirror) else { return failed(err, place, asked_line) }
+    fix line = if latest {
+        versions.line_of(versions.newest_of(all, none) else VERSION)
+    } else {
+        asked_line
+    }
+    fix to = versions.newest_of(all, line) else {
+        said.put_err(
+            "error: there is no version of {line} to install; the lines are {lines(all)}\n",
+        )
+        return 1
+    }
+    // Only a line that was named can be an older one.
+    fix stays = latest || line == own_line()
+    if stays && !versions.newer(to, VERSION) {
+        said.put("{nothing_to_do(to)}{newer_line(all, mirror, true, pkg)}")
+        return 0
+    }
+    fix here = place else {
+        said.put_err("error: this zex came from the installer of macOS. {to_go(to, mirror, pkg)}\n")
+        return 1
+    }
+    fix done = upgraded(here, to, mirror) else { return failed(err, place, line) }
+    said.put(done)
+    0
+}
+
+fc own_line(): str { versions.line_of(VERSION) }
+
+/// Reports `w` and how to install the newest version of `line` without this command. Returns the exit
+/// code.
+fc failed(w: Why, place: Place?, line: str): int {
+    if w.text == "" { return 1 }
+    fix how = if versions.by_installer() && !versions.newer(own_line(), line) {
+        "get the installer at {versions.INSTALL_PAGE}"
+    } else {
+        versions.script_for(place, "--line {line}")
+    }
+    said.put_err("error: {w.text}\nTo install the newest version of {line}: {how}\n")
+    1
+}
+
+/// Fails if this is not the `zex` that the link leads to, which an upgrade moves, or if another user
+/// could change it.
+fc may_change(place: Place) ! Why {
+    if place.used != VERSION {
+        fail no("this is zex {VERSION}, and the zex in use is {place.used}")
+    }
+    try versions.only_ours(place, VERSION)
+}
+
+fc can_change() ! Why { try may_change(try versions.installed()) }
+
+/// What `--check` says.
+fc checked(mirror: str?): str ! Why {
+    fix all = try listed(mirror)
+    fix line = own_line()
+    fix to = versions.newest_of(all, line) else {
+        fail no("there is no version of {line} in the list")
+    }
+    fix pkg = versions.by_installer()
+    var why = ""
+    if !pkg { can_change() else { why = err.text } }
+    fix other = newer_line(all, mirror, why == "", pkg)
+    if !versions.newer(to, VERSION) { return "{nothing_to_do(to)}{other}" }
+    fix there = "zex {to} is there, and this is zex {VERSION}."
+    if why != "" { return "{there} `zex upgrade` cannot go to it: {why}\n{other}" }
+    "{there} {to_go(to, mirror, pkg)}\n{other}"
+}
+
+/// How the user goes to version `v`. `pkg`: this one came from the installer of macOS, and so does the
+/// next. An older version is only to be had with the install script.
+fc to_go(v: str, mirror: str?, pkg: bool): str {
+    if pkg {
+        if versions.newer(v, VERSION) {
+            return "To go to zex {v}, get the installer at {versions.INSTALL_PAGE}"
+        }
+        fix how = versions.script_for(none, "--line {versions.line_of(v)}")
+        return "To install zex {v} beside it: {how}"
+    }
+    fix line = versions.line_of(v)
+    fix other = if line == own_line() { "" } else { " --line {line}" }
+    fix m = if mirror == none { "" } else { " --mirror {trust.shell_word(mirror) else mirror}" }
+    "To go to it: zex upgrade{other}{m}"
+}
+
+fc nothing_to_do(to: str): str {
+    if versions.newer(VERSION, to) {
+        fix line = versions.line_of(to)
+        fix of = if line == own_line() { " of {line}" } else { "" }
+        return "this is zex {VERSION}, and the newest version{of} to install is {to}\n"
+    }
+    "zex {VERSION} is the newest version of {own_line()}\n"
+}
+
+/// Says if there is a line after this one, and how to go there if that is possible.
+fc newer_line(all: [str], mirror: str?, can: bool, pkg: bool): str {
+    fix v = versions.newest_of(all, none) else { return "" }
+    fix line = versions.line_of(v)
+    if !versions.newer(line, own_line()) { return "" }
+    fix how = if can { " {to_go(v, mirror, pkg)}" } else { "" }
+    "There is a newer line, {line}, with zex {v}.{how}\n"
+}
+
+/// The lines of `all`, the oldest first.
+fc lines(all: [str]): str {
+    var found: [str] = []
+    loop v in all {
+        fix line = versions.line_of(v)
+        if !found.contains(line) { found.push(line) }
+    }
+    versions.sort(mut found)
+    found.join(", ")
+}
+
+/// The versions that can be installed.
+fc listed(mirror: str?): [str] ! Why {
+    fix url = "{mirror else SITE}/{LIST}"
+    fix all = in_list(kept.lossy(try download(url)))
+    if all.is_empty() { fail no("{url} is not a list of versions") }
+    all
+}
+
+/// The versions in `text`, or none at all if a line of it is anything else.
+fc in_list(text: str): [str] {
+    if text.contains("\r") { return [] }
+    var all: [str] = []
+    loop v in text.lines() {
+        if versions.parts(v).len() < 2 { return [] }
+        all.push(v)
+    }
+    all
+}
+
+/// Goes to version `to`, and returns what there is to say.
+fc upgraded(place: Place, to: str, mirror: str?): str ! Why {
+    // Put there before, and left for another one.
+    if versions.has(place, to) { return try versions.switch(place, to) }
+    try installed_by_script(place, to, mirror)
+    fix old = said.name(place.package(VERSION))
+    "The version before is still in {old}.\n{versions.back(place, to, VERSION)}"
+}
+
+fc installed_by_script(place: Place, to: str, mirror: str?) ! Why {
+    // The directory for it is made afterwards: if the user stops a long download, nothing is left.
+    fix script = try download("{mirror else SITE}/{SCRIPT}")
+    fix dir = try private_dir()
+    defer { sys.remove_all(dir) else {} }
+    fix file = paths.join(dir, SCRIPT)
+    sys.write(file, script) else { fail no("cannot write {said.name(file)}: {err.message()}") }
+    // It goes on if nobody reads that.
+    fix _heard = said.heard("From zex {VERSION} to zex {to}\n")
+    var vars = clean_vars()
+    if mirror != none { vars["ZEX_RELEASES_URL"] = mirror }
+    // The script takes one `/` from the end, and the rest is as the link has it.
+    fix args = [file, "--version", to, "--dir", "{place.root}/", "--bin-dir", place.bin]
+    fix child = sys.start_here(SHELL, args, vars) else {
+        fail no("cannot start {SHELL}: {err.message()}")
+    }
+    fix end = child.wait() else { fail no("the install script: {err.message()}") }
+    // It said why.
+    if end.code != 0 || end.signal != 0 { fail no("") }
+}
+
+/// An address of http or https, without a name and a password, which would be shown.
+fc is_address(url: str): bool {
+    fix scheme = if url.starts_with("https://") {
+        "https://"
+    } else if url.starts_with("http://") {
+        "http://"
+    } else {
+        return false
+    }
+    fix rest = url.slice(scheme.len(), url.len())
+    fix host = rest.split("/").first() else ""
+    host != "" && !host.contains("@") && rest.chars().all(fc(c) { c > ' ' && c < '\u{7f}' })
+}
+
+/// A new directory that only this user can look into, where nobody else can put another one in its
+/// place.
+fc private_dir(): str ! Why {
+    if !sys.is_file(SHELL) { fail no("the install script needs {SHELL}, and there is none") }
+    trust.fresh_temp_named("zex-upgrade-") else {
+        fail no("there is no place for the install script: {err.message()}")
+    }
+}
+
+/// What `url` has. Only https, except from a mirror that is given with http.
+fc download(url: str): bytes ! Why {
+    fix schemes = if url.starts_with("https://") { "=https" } else { "=http,https" }
+    fix args = [
+        // No settings from the home directory; no error page; no lists in the address.
+        "-q",
+        "-fgsSL",
+        "--tlsv1.2",
+        "--proto",
+        schemes,
+        "--proto-redir",
+        schemes,
+        "--connect-timeout",
+        "20",
+        "--max-time",
+        "120",
+        "--max-filesize",
+        "{MOST}",
+        url,
+    ]
+    var l = sys.launch("curl", args, sys.vars(), "", true, false) else {
+        if err.not_found() { fail no("`zex upgrade` needs curl, and it was not found") }
+        fail no("cannot start curl: {err.message()}")
+    }
+    fix b = taken(mut l) else {
+        l.kill()
+        fix why = err.message()
+        fix _end = l.wait() else { fail no("curl: {err.message()}") }
+        fail no("could not download {url}: {why}")
+    }
+    b
+}
+
+/// Everything that curl writes, up to `MOST` bytes.
+fc taken(mut l: Launched): bytes ! IoError {
+    fix (a, b) = (mem.take(mut l.out), mem.take(mut l.err))
+    var said_by = own b else { fail sys.other("it has no output") }
+    var from = Capped(from: own a else { fail sys.other("it has no output") }, left: MOST)
+    fix all = from.read_all() else { fail sys.other(err.message()) }
+    fix why = try said_by.read_to_end()
+    fix end = try l.wait()
+    if end.code != 0 || end.signal != 0 { fail sys.other(kept.lossy(why).trim()) }
+    all
+}
+
+/// A pipe from which no more than `left` bytes are taken.
+type Capped: Reader {
+    from: Pipe
+    left: int
+
+    pub fc read(mut self, mut into: SliceMut<u8>): int! {
+        fix n = try self.from.read(mut into)
+        if n > self.left { fail error("it has more than {MOST} bytes") }
+        self.left -= n
+        n
+    }
+}
+
+/// The environment without what steers the install script, which may be there for another reason.
+fc clean_vars(): {str: str} {
+    var vars = sys.vars()
+    loop name in sys.vars().keys() { if name.starts_with("ZEX_") { vars.remove(name) } }
+    vars
+}
+
+test "a list of versions" {
+    assert_eq(in_list("0.2.1\n0.10.0\n"), ["0.2.1", "0.10.0"])
+    assert_eq(lines(["0.10.0", "0.2.1", "0.2.0", "0.9.1"]), "0.2, 0.9, 0.10")
+    loop text in [
+        "",
+        "0.2.1\n\n0.2.2\n",
+        "<html>\n",
+        "0.2.1 # new\n",
+        "0.2.1\n7\n",
+        "0.2.1\nv0.2.2\n",
+        "0.2.1\r\n",
+    ] {
+        assert(in_list(text).is_empty(), text)
+    }
+}
+
+test "how to go to a version" {
+    assert_eq(to_go("{own_line()}.900", none, false), "To go to it: zex upgrade")
+    assert_eq(
+        to_go("0.90.1", "http://127.0.0.1", false),
+        "To go to it: zex upgrade --line 0.90 --mirror 'http://127.0.0.1'",
+    )
+    assert_eq(
+        to_go("0.90.1", none, true),
+        "To go to zex 0.90.1, get the installer at {versions.INSTALL_PAGE}",
+    )
+    assert(to_go("0.1.0", none, true).ends_with("/install.sh | sh -s -- --line 0.1"))
+    fix all = ["0.90.1", VERSION]
+    assert(newer_line(all, none, true, true).ends_with("/install.html\n"))
+    assert(newer_line(all, none, false, false).ends_with("zex 0.90.1.\n"))
+    assert_eq(newer_line([VERSION], none, true, false), "")
+}
+
+test "an address" {
+    assert(is_address("https://example.com/zex") && is_address("http://127.0.0.1:8000"))
+    assert(is_address("https://example.com/a@b"))
+    loop a in ["", "-o", "https://", "https:///a", "https://me:word@example.com/zex"] {
+        assert(!is_address(a), a)
+    }
+    loop a in ["-o", "file:///etc/passwd", "ftp://example.com", "https://a b", "https://a\n"] {
+        assert(!is_address(a), a)
+    }
+}

@@ -33,12 +33,19 @@ typedef struct {
  * least. 0: more than an address can have. */
 static size_t stack_size(int64_t n) {
     size_t least = LEAST_STACK;
+#if defined(_WIN32)
+    SYSTEM_INFO of;
+    GetSystemInfo(&of);
+    /* Stacks are reserved in these steps. */
+    size_t page = of.dwAllocationGranularity;
+#else
     long system = sysconf(_SC_THREAD_STACK_MIN);
     if (system > 0 && (size_t)system > least) {
         least = (size_t)system;
     }
-    size_t size = n < 0 || (uint64_t)n < least ? least : (size_t)n;
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
+#endif
+    size_t size = n < 0 || (uint64_t)n < least ? least : (size_t)n;
     if (size > (size_t)INT64_MAX - page - THREAD_GUARD) {
         return 0;
     }

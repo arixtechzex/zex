@@ -555,6 +555,10 @@ pub type Work {
     pub ret_place: Place
     pub ret_cty: CTy
     pub gen: GenCx? = none
+    /// In a lending function: the block after each `yield`, and the blocks where the function ends
+    /// without an error.
+    pub yielded: [BlockId] = []
+    pub ends: [BlockId] = []
     /// Values already computed, by expression id: lent items, and the parts of a holder evaluated
     /// before its lending call.
     pub cache: {NodeId: V} = {}
@@ -2252,6 +2256,7 @@ pub type Lower {
     pub fc finish(mut self) {
         // The end of a function that returns `void` or never returns.
         if !self.is_dead() { self.term(Terminator.Unreachable) }
+        self.yields_once()
         self.outline_all()
         fix n = self.f.fid.n
         self.m.funcs[n].locals = mem.replace(mut self.f.locals, [])
@@ -2887,6 +2892,69 @@ pub type Lower {
 
     // --------------------------------------------------------------- exits
 
+    /// The compiler stops if a path through a lending function yields never or more than once. The
+    /// checker refuses such a function (E0721), and `with` takes its word: the value of a block that
+    /// did not run would be memory that nobody wrote. Here the paths are those of the lowered
+    /// function, so nothing depends on what the checker knows of each form.
+    ///
+    /// The body of a region is still in place. Its end leads back to its start if the region can
+    /// run more than once.
+    fc yields_once(mut self) {
+        fix gc = self.f.gen else { return }
+        if !gc.g.lend { return }
+        fix n = self.f.blocks.len()
+        pay(3 * n)
+        var is_yield: [bool] = []
+        lists.resize(mut is_yield, n, false)
+        loop b in self.f.yielded { is_yield[b.n] = true }
+        var turns: [BlockId?] = []
+        lists.resize(mut turns, n, none)
+        loop r in self.f.regions {
+            if r.kind != RegionK.Lend { turns[r.outs[0].n] = r.entry }
+        }
+        // Without a `yield` on the way.
+        fix none_yet = self.reached([BlockId(n: 0)], is_yield, turns)
+        fix never = lists.position(self.f.ends, fc(b) { none_yet[b.n] && !is_yield[b.n] }) != none
+        var next: [BlockId] = []
+        // Nothing gets to code after a `return`, so its `yield`s do not count.
+        fix live = self.reached([BlockId(n: 0)], [], turns)
+        loop b in self.f.yielded {
+            if live[b.n] { lists.append(mut next, self.ways_from(b, turns)) }
+        }
+        fix after = self.reached(own next, is_yield, turns)
+        fix twice = lists.position(self.f.yielded, fc(b) { after[b.n] }) != none
+        if never || twice {
+            fix name = self.m.funcs[self.f.fid.n].name
+            fix what = if never { "may end without a `yield`" } else { "may `yield` twice" }
+            self.err("internal: the lending function `{name}` {what}")
+        }
+    }
+
+    /// The blocks that a path from `from` gets to. It may end in a block of `stop` and does not go
+    /// through one. An empty `stop` names no block. `turns` is as in `ways_from`.
+    fc reached(self, own from: [BlockId], stop: [bool], turns: [BlockId?]): [bool] {
+        var seen: [bool] = []
+        lists.resize(mut seen, self.f.blocks.len(), false)
+        var work = own from
+        loop {
+            fix b = work.pop() else { break }
+            if seen[b.n] { continue }
+            seen[b.n] = true
+            pay(2)
+            if stop.is_empty() || !stop[b.n] { lists.append(mut work, self.ways_from(b, turns)) }
+        }
+        seen
+    }
+
+    /// The blocks that may follow `b`. `turns` has, for the block after a region that can run
+    /// again, where that region starts.
+    fc ways_from(self, b: BlockId, turns: [BlockId?]): [BlockId] {
+        var out = self.f.blocks[b.n].term.successors()
+        fix start = turns[b.n]
+        if start != none { out.push(start) }
+        out
+    }
+
     /// Leaves the function with code `c` (generators).
     pub fc return_code(mut self, c: int) {
         self.exits_to(0)
@@ -3017,7 +3085,10 @@ pub type Lower {
                 self.err("a jump to a loop outside the function")
                 self.term(Terminator.Unreachable)
             }
-            Return if self.f.gen != none -> self.return_code(0)
+            Return if self.f.gen != none -> {
+                if !self.is_dead() { self.f.ends.push(self.f.cur) }
+                self.return_code(0)
+            }
             Return | Fail -> {
                 self.exits_to(0)
                 self.term(Terminator.Return)
@@ -8776,6 +8847,23 @@ pub type Lower {
         if self.facts.err_takes.contains(id) { v.at(VK.Place(p: p, owned: true)) } else { v }
     }
 
+    /// The error of `v`, which expression `id` is about to handle. If `v` is what an optional
+    /// variable holds, the whole result is moved out of the variable first: no part can go alone.
+    fc err_of(mut self, v: V, id: NodeId, err_cty: CTy): V {
+        fix all = self.with_err(v, id)
+        fix taken = match all.k {
+            Place(p, owned) if owned && p.as_local() == none -> match p.root {
+                Local(l) -> {
+                    fix whole = all.at(VK.Place(p: at_local(l), owned: true))
+                    self.part(whole, p.proj.each().to_list(), all.cty)
+                }
+                _ -> all
+            }
+            _ -> all
+        }
+        self.part(taken, in_variant(1), err_cty)
+    }
+
     /// `lhs else rhs`.
     fc else_expr(mut self, e: shared Expr, lhs: shared Expr, rhs: shared Expr, rt: CTy): V {
         // The left side may be a choice of its own, so its home has to be set before it is lowered.
@@ -8810,7 +8898,7 @@ pub type Lower {
         self.switch_to(badb)
         self.push_scope(ScopeK.Temps)
         if is_res {
-            fix ev = self.part(self.with_err(v2, e.id), in_variant(1), err_cty)
+            fix ev = self.err_of(v2, e.id, err_cty)
             if self.m.needs_drop(ev.ty) && !self.is_borrowed(ev) {
                 // `own err` takes it; otherwise it is dropped after the right side.
                 fix l = self.new_local(ev.ty, LocalKind.Owner, "err")
@@ -8863,7 +8951,7 @@ pub type Lower {
         self.push_scope(ScopeK.Temps)
         if is_res {
             // If the variable owns its value, the error moves out with it.
-            fix ev = self.part(self.with_err(v2, x.id), in_variant(1), err_cty)
+            fix ev = self.err_of(v2, x.id, err_cty)
             self.fail_with(ev)
         } else {
             self.assign(self.f.ret_place, aggregate(AggKind.Opt, []))
@@ -14776,6 +14864,7 @@ pub type Lower {
             self.add_intr("block.step_back", at_local(was), t, shared [])
         }
         self.give(gc.k, g, o, gc.stop, Exit.GenStop)
+        self.f.yielded.push(self.f.cur)
         self.pop_scope()
     }
 

@@ -406,8 +406,10 @@ error: could not compile: 3 errors
 `match` and comparisons don't take one either. To ignore an error on purpose, write `save("a") else {}`. If there is a
 value, the block has to supply one: `count("3") else 0`.
 
-Zex 0.2.0 misses some errors that are ignored, and says nothing: a call with `?.` as a statement of its own, and a list or
-a tuple with a `T!` in it that isn't kept. Here `close` loses the error and `close_checked` doesn't:
+The same holds if the `T!` is inside another value: what `?.` gives, or a list, a map or a tuple with a `T!` in it. It's
+refused as a statement, at the end of a function that returns `!` or nothing, for `_`, and in a comparison with `none`
+of a value that has no name, such as `note?.save() != none`. Give the value a name first. Here `close` handles both, no
+note and an error:
 
 ```zex errors/lost.zex
 type Note {
@@ -419,29 +421,30 @@ type Note {
 }
 
 fc close(note: Note?) ! {
-    note?.save()
-    print("closed")
-}
-
-fc close_checked(note: Note?) ! {
-    if note != none { try note.save() }
+    fix saved = note?.save() else {
+        print("no note")
+        return
+    }
+    try saved
     print("closed")
 }
 
 fc main() {
+    close(none) else print(err.message())
     close(Note(text: "")) else print(err.message())
-    close_checked(Note(text: "")) else print(err.message())
+    close(Note(text: "milk")) else print(err.message())
 }
 ```
 
 prints
 
 ```text errors/lost.out
-closed
+no note
 nothing to save
+closed
 ```
 
-It also accepts a `T!` in the text of a string, `"{count("x")}"`, and shows the message of the error there.
+Zex accepts a `T!` in the text of a string, `"{count("x")}"`, and shows the message of the error there.
 
 A `T!` can be put in a variable, a list or a field, and handled later. If you never look at such a variable, the
 compiler only warns that it's unused, and says nothing if its name starts with `_`.
