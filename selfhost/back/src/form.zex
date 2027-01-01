@@ -19,7 +19,14 @@ import app.asks.{
     type_of,
     ways,
 }
-import app.flow.{edges, rvalue_operands, rvalue_places, term_operands}
+import app.flow.{
+    each_operand,
+    each_term_operand,
+    edges,
+    rvalue_operands,
+    rvalue_places,
+    term_operands,
+}
 import app.ir.{
     Callee,
     Func,
@@ -40,7 +47,7 @@ import app.ir.{
     Ty,
     TyId,
 }
-import app.limits.{pay}
+import app.limits.{paid_before, pay}
 import app.loans.{
     Cap,
     CellAt,
@@ -247,7 +254,7 @@ fc used_envs(f: Func, back: Back): Set<LocalId> {
                     // if that were a pointer to another environment, the other one would be.
                     if l == none || !back.envs.contains(l) { see_env(p, back, mut used) }
                     loop q in rvalue_places(r) { see_env(q, back, mut used) }
-                    loop o in rvalue_operands(r) { see_env_of(o, back, mut used) }
+                    each_operand(r, fc(o) { see_env_of(o, back, mut used) })
                 }
                 // The others are not uses: `forget` and `init` only say whether a local has a value
                 // from here on and read nothing.
@@ -261,7 +268,7 @@ fc used_envs(f: Func, back: Back): Set<LocalId> {
             Drop(d) -> see_env(d.place, back, mut used)
             _ -> {}
         }
-        loop o in term_operands(b.term) { see_env_of(o, back, mut used) }
+        each_term_operand(b.term, fc(o) { see_env_of(o, back, mut used) })
     }
     used
 }
@@ -355,10 +362,52 @@ fc name_outer(m: Module, mut f: Func): Set<LocalId> {
     fixed
 }
 
-/// Builds the function as the check sees it.
+/// How many statements and blocks there may be in forms that `drop_forms` can drop. Most programs
+/// don't have as many.
+const MOST_KEPT: int = 50_000
+
+/// The function as the check sees it.
 pub fc form(cx: Cx, id: FuncId): shared Form {
     fix have = cx.k.forms.read().get(id)
     if have != none { return have }
+    var out: (shared Form)? = none
+    if cx.k.paid.read().contains(id) {
+        paid_before(fc() { out = made_form(cx, id) })
+    } else {
+        cx.k.paid.edit().add(id)
+        out = made_form(cx, id)
+    }
+    fix form = out else panic("no form")
+    var size = form.f.blocks.len()
+    loop b in form.f.blocks { size += b.stmts.len() }
+    cx.k.held.set(cx.k.held.get() + size)
+    cx.k.forms.edit()[id] = form
+    form
+}
+
+/// Drops forms if there are many, to be called after each function of a pass over the program.
+///
+/// A form is a copy of the function and more. Those of a whole program were a third of the memory of
+/// a large build. If there is another pass, one that was dropped is made again, for free: that
+/// happens at most once per pass. Those of bodies, and of functions that run bodies, stay: other
+/// functions ask for them, and they remember what was found out about the calls.
+pub fc drop_forms(cx: Cx) {
+    if cx.k.held.get() <= MOST_KEPT { return }
+    var kept: {FuncId: shared Form} = {}
+    with forms = cx.k.forms.read() {
+        loop (id, form) in forms { if stays(form) { kept[id] = form } }
+    }
+    cx.k.forms.set(own kept)
+    cx.k.held.set(0)
+}
+
+fc stays(form: shared Form): bool {
+    form.f.kind == FuncKind.Body || form.f.kind == FuncKind.Closure || !form.bodies.is_empty() ||
+        form.graph.get() != none || !form.runs_of.read().is_empty() ||
+        !form.made_of.read().is_empty()
+}
+
+fc made_form(cx: Cx, id: FuncId): shared Form {
     fix m = cx.m
     pay(2 * m.funcs[id.n].weight())
     var f = m.funcs[id.n].clone()
@@ -557,9 +606,7 @@ pub fc form(cx: Cx, id: FuncId): shared Form {
     }
     form.bodies = own bodies
     form.closures = closures_made_here(m, form)
-    fix out: shared Form = shared own form
-    cx.k.forms.edit()[id] = out
-    out
+    shared own form
 }
 
 /// Finds the borrows of cell contents that start and end, and the assertions.
@@ -900,9 +947,9 @@ pub fc caps(cx: Cx, g: FuncId): shared [Cap] {
             loop q in rvalue_places(r) {
                 see(cx, form, mut seen, q, if out { READ_OUT } else { USED })
             }
-            loop o in rvalue_operands(r) { read_out(cx, form, mut seen, o) }
+            each_operand(r, fc(o) { read_out(cx, form, mut seen, o) })
         }
-        loop o in term_operands(b.term) { read_out(cx, form, mut seen, o) }
+        each_term_operand(b.term, fc(o) { read_out(cx, form, mut seen, o) })
         match b.term {
             // A closure returned by a call may have come from one of its arguments.
             Call(c) -> {
@@ -997,7 +1044,7 @@ fc quiet_names(cx: Cx, f: Func): [LocalId] {
                         if q != none { again.push((l, q)) }
                         continue
                     }
-                    loop o in rvalue_operands(r) { given(o) }
+                    each_operand(r, fc(o) { given(o) })
                 }
                 _ -> {}
             }
@@ -1007,7 +1054,7 @@ fc quiet_names(cx: Cx, f: Func): [LocalId] {
             Drop(d) -> gone(d.place)
             _ -> {}
         }
-        loop o in term_operands(b.term) { given(o) }
+        each_term_operand(b.term, fc(o) { given(o) })
     }
     loop {
         var more = false
@@ -1059,7 +1106,7 @@ fc quiet(f: Func): Set<LocalId> {
                         }
                         _ -> change(p)
                     }
-                    loop o in rvalue_operands(r) { used(o) }
+                    each_operand(r, fc(o) { used(o) })
                 }
                 _ -> {}
             }
@@ -1069,7 +1116,7 @@ fc quiet(f: Func): Set<LocalId> {
             Drop(d) -> change(d.place)
             _ -> {}
         }
-        loop o in term_operands(b.term) { used(o) }
+        each_term_operand(b.term, fc(o) { used(o) })
     }
     out
 }
@@ -1123,18 +1170,18 @@ fc elems(m: Module, f: Func): {LocalId: bool} {
                 Assign(_, Cast(..)) -> {}
                 Assign(_, r) -> {
                     loop p in rvalue_places(r) { used(p) }
-                    loop o in rvalue_operands(r) {
+                    each_operand(r, fc(o) {
                         fix p = place_of(o)
                         if p != none { used(p) }
-                    }
+                    })
                 }
                 _ -> {}
             }
         }
-        loop o in term_operands(b.term) {
+        each_term_operand(b.term, fc(o) {
             fix p = place_of(o)
             if p != none { used(p) }
-        }
+        })
     }
     out
 }
@@ -1318,12 +1365,12 @@ fc borrow_to_change(m: Module, mut f: Func, table: Set<LocalId>) {
                             }
                             _ -> {}
                         }
-                        loop o in rvalue_operands(r) { taken(o) }
+                        each_operand(r, fc(o) { taken(o) })
                     }
                     _ -> {}
                 }
             }
-            loop o in term_operands(b.term) { taken(o) }
+            each_term_operand(b.term, fc(o) { taken(o) })
             match b.term {
                 Call(c) -> change(c.dest)
                 Drop(d) -> change(d.place)
@@ -1364,18 +1411,18 @@ fc borrow_to_change(m: Module, mut f: Func, table: Set<LocalId>) {
                     Assign(p, r) -> {
                         if !p.proj.is_empty() { used(p) }
                         loop q in rvalue_places(r) { used(q) }
-                        loop o in rvalue_operands(r) {
+                        each_operand(r, fc(o) {
                             fix q = place_of(o)
                             if q != none { used(q) }
-                        }
+                        })
                     }
                     _ -> {}
                 }
             }
-            loop o in term_operands(b.term) {
+            each_term_operand(b.term, fc(o) {
                 fix q = place_of(o)
                 if q != none { used(q) }
-            }
+            })
         }
     }
     loop (l, _k) in half { if (uses.get(l) else 0) != 1 { both.add(l) } }

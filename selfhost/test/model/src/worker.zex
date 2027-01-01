@@ -1,0 +1,392 @@
+// Steps of a thread that has a worker, or looks for a task: `loop` of runtime/zex_task.c, `look_around`,
+// `seek`, `steal` and `go_home`.
+
+import app.program.{M}
+import app.state.{How, MV, NO, P, Q, Taken, bit}
+import app.thread.{Bad, X}
+
+/// `loop`: what a thread does between two tasks.
+pub fc at_loop(mut x: X) ! Bad {
+    fix w = x.w
+    fix wi = x.w.to_int()
+    fix e = x.e
+    if x.s.e[e].homing != NO {
+        x.fr().push(P.HomeLock, 0, 0)
+        return x.go_on()
+    }
+    if w == NO {
+        x.fr().push(P.SpareMu, 0, 0)
+        return x.go_on()
+    }
+    try x.holds(w, "loop")
+    if x.s.e[e].ended != NO {
+        // bury: first zx_job_end wakes who waits
+        fix t = x.s.e[e].ended
+        x.s.e[e].ended = NO
+        x.s.w[wi].live -= 1
+        x.fr().go(P.Bury, t, 0)
+        x.fr().push(P.PostTake, MV.to_u8() + t, 1)
+        return x.go_on()
+    }
+    if x.s.w[wi].held && x.s.w[wi].recall {
+        x.s.w[wi].held = false
+        x.s.w[wi].recall = false
+        x.s.w[wi].ready.put_first(0)
+        x.s.e[e].w = NO
+        x.s.w[wi].st.how = How.Free
+        x.fr().push(P.GoMu, w, 0)
+        return x.ok("lets go of W{w} for main")
+    }
+    if x.c.letgo && x.c.lend && !(x.c.first && (e == 0 || w == 0)) {
+        var y = x.again()
+        y.s.e[e].w = NO
+        y.s.w[wi].st.how = How.Free
+        y.fr().push(P.GoMu, w, 0)
+        x.more(y.s, "lets go of W{w}")
+    }
+    // take_inbox: a look without the lock, then under it
+    fix k = x.s.w[wi]
+    if k.inbox.n + k.back.n > 0 {
+        x.fr().go(P.Inbox, 0, 0)
+    } else {
+        x.fr().go(P.Ring, 0, 0)
+    }
+    x.ok("loop W{w}")
+}
+
+/// `bury`, once `zx_job_end` has woken who waits for the task.
+pub fc at_bury(mut x: X) {
+    x.fr().go(P.Loop, 0, 0)
+    x.go_on()
+}
+
+/// `take_inbox`.
+pub fc at_inbox(mut x: X) ! Bad {
+    fix w = x.w
+    fix wi = x.w.to_int()
+    if x.s.w[wi].lock != NO {
+        return
+    }
+    var a = x.s.w[wi].inbox
+    var b = x.s.w[wi].back
+    x.s.w[wi].inbox = Q()
+    x.s.w[wi].back = Q()
+    loop a.n > 0 {
+        fix t = a.take()
+        try x.ready(w, t, false)
+    }
+    loop b.n > 0 {
+        fix t = b.take()
+        try x.nowhere(t, "ready")
+        x.s.t[t.to_int()].away = 2
+        x.s.w[wi].ready.put(t)
+    }
+    x.fr().go(P.Ring, 0, 0)
+    x.ok("takes the inbox of W{w}")
+}
+
+/// `ring`. There is no clock: a time may come at any moment.
+pub fc at_ring(mut x: X) ! Bad {
+    fix w = x.w
+    loop t in 0..x.c.tasks.len() {
+        if x.s.t[t].timer && x.s.t[t].home == w {
+            var y = x.again()
+            y.s.t[t].timer = false
+            if y.s.t[t].taken == Taken.Rests {
+                y.s.t[t].taken = Taken.Late
+                try y.ready(w, t.to_u8(), false)
+            }
+            x.more(y.s, "the time of t{t} is over")
+        }
+    }
+    x.fr().go(P.Pick, 0, 0)
+    x.go_on()
+}
+
+/// `loop`. The two queues take turns, so either may come first.
+pub fc at_pick(mut x: X) ! Bad {
+    fix w = x.w
+    fix wi = x.w.to_int()
+    fix k = x.s.w[wi]
+    try x.holds(w, "pick")
+    if k.unborn.n > 0 && k.lock == NO {
+        var y = x.again()
+        fix t = y.s.w[wi].unborn.take()
+        y.fr().go(P.Seeks, t, 0)
+        x.more(y.s, "takes t{t}, not begun, of W{w}")
+    }
+    if k.ready.n > 0 {
+        var y = x.again()
+        fix t = y.s.w[wi].ready.take()
+        y.fr().go(P.Seeks, t, 0)
+        x.s = y.s
+        x.go_on()
+    }
+    if k.unborn.n == 0 && k.ready.n == 0 {
+        x.fr().go(P.Look, 0, 0)
+        x.go_on()
+    }
+}
+
+/// `loop`: who found something seeks no more.
+pub fc at_seeks(mut x: X) {
+    fix f = x.f
+    fix wi = x.w.to_int()
+    x.fr().go(P.Run, f.a, 0)
+    if x.s.w[wi].seeks && x.c.m != M.KeepsRole {
+        x.s.w[wi].seeks = false
+        x.fr().push(P.NoMore, 0, 0)
+    }
+    x.go_on()
+}
+
+/// `loop`, with `birth`: goes into the task.
+pub fc at_run(mut x: X) ! Bad {
+    fix f = x.f
+    fix w = x.w
+    fix wi = x.w.to_int()
+    fix e = x.e
+    fix t = f.a.to_int()
+    try x.holds(w, "run")
+    x.fr().go(P.Loop, 0, 0)
+    if x.c.first && t == 0 && e != 0 {
+        x.s.w[wi].held = true
+        return x.ok("puts main aside")
+    }
+    if x.s.t[t].away == 1 {
+        fail Bad(what: "internal error: task {t} that is away was ready")
+    }
+    x.s.t[t].away = 0
+    if x.s.t[t].home == NO {
+        x.s.t[t].home = w
+        x.s.w[wi].live += 1
+        x.s.t[t].begun = true
+        x.s.t[t].fr.push(P.Op, 0, 0)
+        x.s.t[t].fr.push(P.Out, 0, 0)
+    }
+    if x.s.t[t].fr.n == 0 {
+        fail Bad(what: "task {t} runs after its end")
+    }
+    if x.s.t[t].home != w {
+        fail Bad(what: "task {t} of W{x.s.t[t].home} runs on W{w}")
+    }
+    if x.s.runs(t.to_u8()) {
+        fail Bad(what: "task {t} runs on two threads")
+    }
+    x.s.e[e].on = t.to_u8()
+    x.ok("runs t{t}")
+}
+
+/// `go_home`.
+pub fc at_home_lock(mut x: X) ! Bad {
+    fix me = x.me
+    fix e = x.e
+    fix t = x.s.e[e].homing
+    fix h = x.s.t[t.to_int()].home
+    fix hi = h.to_int()
+    if x.s.w[hi].lock != NO {
+        return
+    }
+    x.s.e[e].homing = NO
+    x.s.e[e].w = NO
+    try x.nowhere(t, "back")
+    x.s.w[hi].back.put(t)
+    if x.s.w[hi].asleep && x.c.m != M.BackNoRouse {
+        x.s.w[hi].asleep = false
+        x.s.w[hi].lock = me
+        x.fr().go(P.HomeCount, h, 0)
+    } else {
+        x.fr().pop()
+    }
+    x.ok("t{t} goes home to W{h}")
+}
+
+/// The second half of `rouse` and the unlock, for `go_home`, `wake` and `call_help`.
+pub fc at_home_count(mut x: X) {
+    fix f = x.f
+    x.s.sleepers -= 1
+    x.s.w[f.a.to_int()].lock = NO
+    fix to = match f.p {
+        HomeCount -> P.HomePoke
+        WakeCount -> P.WakePoke
+        _ -> P.HelpPoke
+    }
+    x.fr().go(to, f.a, 0)
+    x.ok("W{f.a} is awake")
+}
+
+/// `poke`, for the same three.
+pub fc at_home_poke(mut x: X) {
+    fix f = x.f
+    x.s.w[f.a.to_int()].poked = true
+    x.fr().pop()
+    x.ok("pokes W{f.a}")
+}
+
+/// `look_around`.
+pub fc at_look(mut x: X) ! Bad {
+    fix w = x.w
+    fix wi = x.w.to_int()
+    try x.holds(w, "look_around")
+    if !x.s.w[wi].seeks {
+        x.s.seekers += 1
+    }
+    x.s.w[wi].seeks = false
+    x.fr().go(P.Seek, 0, 0)
+    x.ok("W{w} seeks")
+}
+
+/// `seek` and `steal`: finds one, or gives up at any time.
+pub fc at_seek(mut x: X) {
+    fix wi = x.w.to_int()
+    loop v in 0..x.s.wn.to_int() {
+        if v != wi && x.s.w[v].unborn.n > 0 && x.s.w[v].lock == NO {
+            var y = x.again()
+            fix k = (y.s.w[v].unborn.n + 1) / 2
+            fix a = y.s.w[v].unborn.take()
+            fix b = if k > 1 { y.s.w[v].unborn.take() } else { NO }
+            y.fr().go(P.StealPut, a, b)
+            x.more(y.s, "steals t{a} of W{v}")
+        }
+    }
+    x.fr().go(P.SeekEnd, 0, 0)
+    x.go_on()
+}
+
+/// `steal`, then `seek`.
+pub fc at_steal_put(mut x: X) ! Bad {
+    fix f = x.f
+    fix w = x.w
+    fix wi = x.w.to_int()
+    if x.s.w[wi].lock != NO {
+        return
+    }
+    try x.nowhere(f.a, "unborn")
+    x.s.w[wi].unborn.put(f.a)
+    if f.b != NO {
+        x.s.w[wi].unborn.put(f.b)
+    }
+    x.fr().go(P.Loop, 0, 0)
+    x.fr().push(P.Help, 1, 0)
+    x.ok("puts what it stole into W{w}")
+}
+
+/// `seek`.
+pub fc at_seek_end(mut x: X) {
+    x.s.seekers -= 1
+    x.fr().go(P.LookLock, 0, 0)
+    x.ok("seeks no longer")
+}
+
+/// `look_around`: goes to sleep unless there is mail.
+pub fc at_look_lock(mut x: X) {
+    fix w = x.w
+    fix wi = x.w.to_int()
+    fix me = x.me
+    if x.s.w[wi].lock != NO {
+        return
+    }
+    fix k = x.s.w[wi]
+    if k.inbox.n + k.back.n + k.unborn.n > 0 || (k.held && k.recall) {
+        x.fr().go(P.Loop, 0, 0)
+        if x.c.m != M.MailLeavesAll {
+            x.fr().push(P.Scan, 0, 0)
+        }
+        return x.ok("W{w} has mail")
+    }
+    x.s.w[wi].asleep = true
+    x.s.w[wi].lock = me
+    x.fr().go(P.LookCount, 0, 0)
+    x.ok("W{w} goes to sleep")
+}
+
+/// `look_around`.
+pub fc at_look_count(mut x: X) {
+    fix w = x.w
+    fix wi = x.w.to_int()
+    x.s.sleepers += 1
+    x.s.w[wi].lock = NO
+    x.fr().go(P.LookScan, 0, 0)
+    if x.c.m == M.SleepNoScan {
+        x.fr().go(P.Sleep, 0, 0)
+    }
+    x.ok("W{w} is counted as asleep")
+}
+
+/// `look_around`, one worker a step. b: 1 when something is left there.
+pub fc at_look_scan(mut x: X) {
+    fix f = x.f
+    fix w = x.w
+    fix left = f.b | bit(x.s.w[f.a.to_int()].unborn.n > 0)
+    fix i = f.a
+    if i + 1 < x.s.wn {
+        x.fr().go(P.LookScan, i + 1, left)
+    } else {
+        x.fr().go(P.Sleep, 0, left)
+    }
+    x.ok("W{w} looks at W{i}: left {left}")
+}
+
+/// `zx_poll_wait` in `look_around`. A poke stays until it is read. The sleep is a short one when
+/// something is left, and a timer ends it too.
+pub fc at_sleep(mut x: X) {
+    fix f = x.f
+    fix w = x.w
+    fix wi = x.w.to_int()
+    var timer = false
+    loop t in 0..x.c.tasks.len() { if x.s.t[t].timer && x.s.t[t].home == w { timer = true } }
+    if x.s.w[wi].poked {
+        var y = x.again()
+        y.s.w[wi].poked = false
+        y.fr().go(P.UpLock, 0, f.b)
+        x.more(y.s, "W{w} is poked")
+    }
+    if f.b != 0 || timer {
+        x.fr().go(P.UpLock, 0, f.b)
+        x.ok("W{w} slept long enough")
+    }
+}
+
+/// `look_around`, after the sleep.
+pub fc at_up_lock(mut x: X) {
+    fix f = x.f
+    fix w = x.w
+    fix wi = x.w.to_int()
+    fix me = x.me
+    if x.s.w[wi].lock != NO {
+        return
+    }
+    if x.s.w[wi].asleep {
+        x.s.w[wi].asleep = false
+        x.s.w[wi].lock = me
+        x.fr().go(P.UpCount, 0, f.b)
+    } else {
+        x.fr().go(P.UpSeeks, 0, f.b)
+    }
+    x.ok("W{w} wakes up")
+}
+
+/// `look_around`: the second half of `rouse`.
+pub fc at_up_count(mut x: X) {
+    fix f = x.f
+    fix w = x.w
+    fix wi = x.w.to_int()
+    x.s.sleepers -= 1
+    x.s.w[wi].lock = NO
+    x.fr().go(P.UpSeeks, 0, f.b)
+    x.ok("W{w} is awake")
+}
+
+/// `look_around`: what was left is not forgotten.
+pub fc at_up_seeks(mut x: X) {
+    fix f = x.f
+    fix w = x.w
+    fix wi = x.w.to_int()
+    x.fr().go(P.Loop, 0, 0)
+    if f.b != 0 && !x.s.w[wi].seeks && x.c.m != M.LeftForgets {
+        x.s.w[wi].seeks = true
+        x.s.seekers += 1
+        return x.ok("W{w} looks again")
+    }
+    x.go_on()
+}

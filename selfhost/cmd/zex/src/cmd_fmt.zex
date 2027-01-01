@@ -1,0 +1,368 @@
+// `zex fmt [--check] [file | dir]...` and `zex fmt --stdin` (spec §39.3).
+
+import std.io
+import std.io.{Reader}
+import std.proc
+import std.test
+import std.text.{StrBuilder}
+
+import base.say.{lossy}
+import compiler.paths
+import compiler.said
+import compiler.said.{name, summary}
+import fmt
+import fmt.{Refused}
+import sys
+import sys.{File, IoError}
+
+import app.order.{sort_diags}
+import app.usage.{usage_error}
+
+const MAX_FILE: int = fmt.MAX_BYTES
+
+/// Runs the command and returns its exit code. Formatting needs the large stack of
+/// `sys.deep`: the caller has to be on it already.
+pub fc run(args: [str]): int {
+    if args.contains("--migrate") {
+        return usage_error(
+            "the option `--migrate` is gone since this version; `zex fmt` writes the short forms",
+        )
+    }
+    var (check, stdin) = (false, false)
+    var given: [str] = []
+    loop a in args {
+        match a {
+            "--check" -> { check = true }
+            "--stdin" -> { stdin = true }
+            _ if a.starts_with("-") -> return usage_error("unknown option `{a}` of `zex fmt`")
+            _ -> given.push(a)
+        }
+    }
+    if stdin {
+        if !given.is_empty() { return usage_error("`zex fmt --stdin` takes no files") }
+        return from_stdin(check)
+    }
+    var found = Found()
+    if given.is_empty() {
+        if !sys.is_file("zex.toml") {
+            return usage_error("there is no package here; name the files to format")
+        }
+        found.package("")
+    }
+    loop p in given {
+        if sys.is_file(paths.join(p, "zex.toml")) {
+            found.package(p)
+        } else if sys.is_dir(p) {
+            found.below(p)
+        } else if sys.is_file(p) {
+            found.files.push(p)
+        } else {
+            fix why = if sys.exists(p) {
+                "is not a file and not a directory"
+            } else {
+                "does not exist"
+            }
+            say("error: `{name(p)}` {why}\n")
+            return 2
+        }
+    }
+    // The same file reached by two paths would be written twice.
+    var seen = Set<str>()
+    var files: [str] = []
+    loop f in found.files {
+        fix real = sys.canonicalize(f) else f
+        if seen.contains(real) { continue }
+        seen.add(real)
+        files.push(f)
+    }
+    loop why in found.unread { say(why) }
+    var code = if found.unread.is_empty() { 0 } else { 2 }
+    fix done = all(files, check)
+    loop i in 0..files.len() {
+        match done[i] {
+            Same | Written -> {}
+            Differs -> {
+                // The errors still have to be told if nobody reads the names.
+                fix _ = said.heard("{name(files[i])}\n")
+                code = code.max(1)
+            }
+            Changed -> {
+                say("error: `{name(files[i])}` was changed while it was formatted; run `zex fmt` again\n")
+                code = code.max(1)
+            }
+            Failed(why) -> {
+                say(why)
+                code = 2
+            }
+        }
+    }
+    code
+}
+
+/// Prints to stderr, which may be closed.
+fc say(text: str) {
+    var out = sys.stderr()
+    out.write_all(text.to_bytes()) else {}
+}
+
+/// Files to format, plus errors from directories we couldn't read.
+type Found {
+    files: [str] = []
+    unread: [str] = []
+
+    /// Adds a package's files, in order.
+    fc package(mut self, dir: str) {
+        loop d in ["src", "tests", "benches"] {
+            fix p = paths.join(dir, d)
+            if sys.is_dir(p) && !is_link(p) { self.below(p) }
+        }
+    }
+
+    fc below(mut self, dir: str) {
+        fix names = sys.list_all(dir) else {
+            self.unread.push("error: cannot read `{name(dir)}`: {err.message()}\n")
+            return
+        }
+        loop n in names {
+            fix p = paths.join(dir, n)
+            // A symlink could lead outside the directory, or back into it.
+            if n.starts_with(".") || is_link(p) { continue }
+            if sys.is_dir(p) {
+                if n != "target" { self.below(p) }
+            } else if n.ends_with(".zex") && sys.is_file(p) {
+                self.files.push(p)
+            }
+        }
+    }
+}
+
+fc is_link(p: str): bool {
+    fix m = sys.link_metadata(p) else return false
+    m.is_link()
+}
+
+/// What happened to a file.
+type Outcome: Copy {
+    | Same
+    /// `--check` only.
+    | Differs
+    | Written
+    /// Somebody else changed the file in the meantime. It holds their text.
+    | Changed
+    /// With the error message.
+    | Failed(why: str)
+}
+
+fc all(files: [str], check: bool): [Outcome] {
+    // One after another: a thread of the library has 8 MiB of stack, and the deepest
+    // trees need 512.
+    files.map(fc(f) { one(f, check) })
+}
+
+fc one(f: str, check: bool): Outcome {
+    fix shown = name(f)
+    fix bytes = read_file(f) else {
+        return Outcome.Failed(why: "error: cannot read `{shown}`: {err.message()}\n")
+    }
+    fix given = text(shown, bytes) else return Outcome.Failed(why: err.message())
+    fix new = fmt.format(shown, given) else {
+        return Outcome.Failed(why: refused(shown, own err))
+    }
+    if new == given { return Outcome.Same }
+    if check { return Outcome.Differs }
+    fix done = write(f, given, new) else {
+        return Outcome.Failed(why: "error: cannot write `{shown}`: {err.message()}\n")
+    }
+    if done { Outcome.Written } else { Outcome.Changed }
+}
+
+/// Reads no more than `left` bytes of `from`.
+type Limited<R: Reader>: Reader {
+    from: R
+    left: int
+
+    pub fc read(mut self, mut into: SliceMut<u8>): int! {
+        fix most = self.left.min(into.len())
+        if most == 0 { return 0 }
+        var part = into.slice(0, most)
+        fix n = try self.from.read(mut part)
+        self.left -= n
+        n
+    }
+}
+
+fc read<R: Reader>(own from: R): bytes ! IoError {
+    var limited = Limited(from: own from, left: MAX_FILE + 1)
+    fix all = limited.read_all() else fail of_system(own err)
+    if all.len() > MAX_FILE { fail sys.other("it has more than {MAX_FILE >> 20} MiB") }
+    all
+}
+
+fc read_file(f: str): bytes ! IoError {
+    fix file = try sys.open(f, sys.READ)
+    try read(own file)
+}
+
+/// An error of `std.io` or `sys`, with the text that errors of `sys` have.
+fc of_system(own e: Error): IoError {
+    fix of_std = e as io.Failure
+    if of_std != none { return sys.of_code(of_std.code) }
+    fix of_sys = e as IoError
+    if of_sys != none { return of_sys }
+    sys.other(e.message())
+}
+
+fc text(shown: str, b: bytes): str! {
+    b.to_str() else {
+        fail error("error: `{shown}` is not UTF-8: line {bad_line(b)} has a byte that cannot be there\n  = help: save it as UTF-8 in your editor\n")
+    }
+}
+
+/// The line, from one, of the first byte that is not UTF-8.
+fc bad_line(b: bytes): int {
+    // Where the replacement characters start, the two texts differ.
+    fix good = lossy(b).to_bytes()
+    var line = 1
+    var i = 0
+    loop i < b.len() && b[i] == good[i] {
+        if b[i] == 10 { line += 1 }
+        i += 1
+    }
+    line
+}
+
+/// How many errors of a file are shown, and how many bytes of them. Every error prints
+/// its source line, and they could all be on the same huge one.
+const SHOWN: int = 100
+const SHOWN_BYTES: int = 1 << 20
+
+fc refused(shown: str, own r: Refused): str {
+    match own r {
+        Syntax(sm, found) -> {
+            var diags = own found
+            sort_diags(mut diags)
+            fix all = diags.list.len()
+            var out = StrBuilder()
+            loop n in 0..all {
+                if n == SHOWN || out.len() > SHOWN_BYTES {
+                    out.add("  = note: the first {n} of {all} are shown\n")
+                    break
+                }
+                out.add(diags.list[n].render(sm))
+            }
+            out.add(summary(diags))
+            out.to_str()
+        }
+        Internal(
+            why,
+        ) -> "internal error: zex fmt would change the meaning of {shown}: {why}\n  = note: the file is as it was; this is a bug in zex\n"
+    }
+}
+
+/// Replaces a file atomically: write the new text to a temp file alongside, then exchange
+/// the two. A crash leaves the old contents or the new, never half of each. Returns false,
+/// and leaves the file alone, if it no longer holds `old`.
+fc write(link: str, old: str, new: str): bool ! IoError {
+    // Write to the real file, not over a symlink to it.
+    fix f = try sys.canonicalize(link)
+    // A rename would happily replace a read-only file, so check that we may write to it.
+    try sys.open(f, sys.WRITE)
+    fix (tmp, file) = try beside(f)
+    fix done = replace(f, tmp, own file, old, new) else {
+        sys.remove(tmp) else {}
+        fail err
+    }
+    // After an exchange it is what the file was; after a rename it is gone.
+    sys.remove(tmp) else {}
+    done
+}
+
+fc replace(f: str, tmp: str, own file: File, old: str, new: str): bool ! IoError {
+    var t = own file
+    try t.write_all(new.to_bytes())
+    try t.set_mode((try sys.metadata(f)).mode)
+    try t.sync()
+    if try read_file(f) != old.to_bytes() { return false }
+    try put(f, tmp, old.to_bytes(), new.to_bytes())
+}
+
+/// Puts `tmp`, which holds `new`, in the place of `f`, which should hold `old`.
+///
+/// An editor may save just before that, however late we look. So exchange the two files, and look
+/// at what comes out: if it isn't what we expect, it is a save, and goes back in. That can push out
+/// a still later save, which is then seen in the same way.
+///
+/// Without such an exchange, a save between the last look and the rename is lost. So is, in any
+/// case, what an editor writes into the old file that it still has open.
+fc put(f: str, tmp: str, old: bytes, new: bytes): bool ! IoError {
+    if !try sys.swap(tmp, f) {
+        try sys.rename(tmp, f)
+        return true
+    }
+    var (expected, placed) = (old, new)
+    var ours = true
+    loop {
+        fix out = read_file(tmp) else {
+            // Give back what we cannot look at.
+            try sys.swap(tmp, f)
+            fail err
+        }
+        if out == expected { return ours }
+        ours = false
+        expected = placed
+        placed = out
+        try sys.swap(tmp, f)
+    }
+}
+
+/// Creates a temp file in the same directory as `f`. It's private to the owner, because
+/// `f` might be.
+fc beside(f: str): (str, File) ! IoError {
+    var tries = 0
+    loop {
+        fix tmp = paths.with_file_name(f, ".zex-fmt-{proc.id()}-{tries}")
+        fix file = sys.open(tmp, sys.WRITE + sys.NEW, 0o600) else {
+            // Left behind by an interrupted `zex fmt`.
+            if !err.exists() || tries >= 1000 { fail err }
+            tries += 1
+            continue
+        }
+        return (tmp, own file)
+    }
+}
+
+fc from_stdin(check: bool): int {
+    fix bytes = read(io.stdin()) else {
+        say("error: cannot read the standard input: {err.message()}\n")
+        return 2
+    }
+    fix old = text("<stdin>", bytes) else {
+        say(err.message())
+        return 2
+    }
+    fix new = fmt.format("<stdin>", old) else {
+        say(refused("<stdin>", own err))
+        return 2
+    }
+    if check { return if new == old { 0 } else { 1 } }
+    if said.heard(new) { 0 } else { 2 }
+}
+
+test "a save that comes at the last moment stays" {
+    with d = test.temp_dir() {
+        fix (f, tmp) = ("{d}/a.zex", "{d}/new")
+        fix (old, new, saved) = ("old".to_bytes(), "new".to_bytes(), "saved".to_bytes())
+        try sys.write(f, old)
+        try sys.write(tmp, new)
+        // Where the file system has no exchange, `put` works, but this isn't true.
+        assert(try sys.swap(f, tmp), "no exchange of files in {d}")
+        try sys.swap(f, tmp)
+        assert(try put(f, tmp, old, new))
+        assert(try read_file(f) == new && try read_file(tmp) == old)
+
+        try sys.write(f, saved)
+        try sys.write(tmp, new)
+        assert(!try put(f, tmp, old, new))
+        assert(try read_file(f) == saved && try read_file(tmp) == new)
+    }
+}

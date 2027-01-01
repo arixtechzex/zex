@@ -1,0 +1,414 @@
+// How we display things: the way their declaration is written, with
+// the `///` above it.
+
+import std.text.{StrBuilder}
+
+import compiler.ast.{Annotation, Field, FnDecl, Item, Member, NodeId, TypeDecl, Variant}
+import compiler.chars
+import compiler.program.{Program}
+import compiler.span.{Span}
+import compiler.types.{DefId, Ty, TyId}
+
+import app.made
+import app.names.{Names, Sym}
+import app.tame
+import app.text
+
+/// The type as it's written, or `...` in place of parts that are too long. Even a
+/// short program can have a type whose name would fill up the memory.
+pub fc ty(p: shared Program, t: TyId): str {
+    var left = 200
+    if fits(p, t, mut left) { p.ty_name(t) } else { "..." }
+}
+
+fc fits(p: shared Program, t: TyId, mut left: int): bool {
+    if left == 0 || t.n >= p.types.len() { return false }
+    left -= 1
+    match p.types.get(t) {
+        List(a) | Set(a) | Range(a) | Seq(a, _) | Lend(a, _) | Opt(a) | Shared(a) | Weak(a) |
+                Cell(a) | Raw(a) -> fits(p, a, mut left)
+        Map(a, b) | Res(a, b) | Array(a, b) -> fits(p, a, mut left) && fits(p, b, mut left)
+        Tuple(ts) | Adt(_, ts) | Iface(_, ts) -> {
+            loop t in ts.each() { if !fits(p, t, mut left) { return false } }
+            true
+        }
+        Fn(ps, r) -> {
+            loop t in ps.each() { if !fits(p, t.1, mut left) { return false } }
+            fits(p, r, mut left)
+        }
+        CFn(ps, r) -> {
+            loop t in ps.each() { if !fits(p, t, mut left) { return false } }
+            fits(p, r, mut left)
+        }
+        Poly(ms) -> ms.len() < 50 && ms.each().all(fc(m) { m.0.len() < 50 })
+        _ -> true
+    }
+}
+
+/// Whether the type contains an error, which makes it useless to display.
+pub fc is_error(p: shared Program, t: TyId): bool {
+    t.n >= p.types.len() || p.types.get(t) == Ty.Error
+}
+
+/// `t`, unless it's useless to display.
+pub fc good(p: shared Program, t: TyId?): TyId? {
+    if t == none || is_error(p, t) { none } else { t }
+}
+
+/// The signature for a type, with the actual types filled in.
+pub fc for_type(p: shared Program, t: TyId, sig: str): str {
+    var words = [("Self", ty(p, t))]
+    match p.types.get(t) {
+        Map(k, v) -> {
+            words.push(("K", ty(p, k)))
+            words.push(("V", ty(p, v)))
+        }
+        List(a) | Array(a, _) | Set(a) | Seq(a, _) | Range(a) | Shared(a) | Weak(a) | Cell(a) -> {
+            words.push(("T", ty(p, a)))
+        }
+        _ -> {}
+    }
+    made.filled(sig, words)
+}
+
+/// A declaration and the comment above it.
+pub type Shown: Copy {
+    pub code: str
+    pub doc: str = ""
+}
+
+/// Longer than any signature someone would read.
+const MAX: int = 4000
+/// The most lines of a comment.
+const MAX_LINES: int = 500
+/// The most fields and variants of a type.
+const MAX_PARTS: int = 30
+
+fc source(p: shared Program, s: Span): str {
+    fix t = p.sm.file(s.file).text
+    if text.is_range(t, s.lo, s.hi) { t.slice(s.lo, s.hi) } else { "" }
+}
+
+/// The byte where character `n` starts, if there are that many.
+pub fc nth_char(s: str, n: int): int? {
+    if s.len() <= n { return none }
+    var (at, k) = (0, 0)
+    loop c in s.chars() {
+        if k == n { return at }
+        k += 1
+        at += chars.width(c)
+    }
+    none
+}
+
+/// Removes the indentation shared by all lines but the first.
+fc unindent(of: str): str {
+    fix s = text.trim_end(of)
+    fix end = nth_char(s, MAX) else s.len()
+    fix lines = s.slice(0, end).lines().to_list()
+    var min = -1
+    loop i in 1..lines.len() {
+        fix l = lines[i]
+        if l.trim() == "" { continue }
+        fix b = l.to_bytes()
+        var n = 0
+        loop n < b.len() && (b[n] == 32 || b[n] == 9) { n += 1 }
+        if min < 0 || n < min { min = n }
+    }
+    var out = StrBuilder()
+    loop (i, l) in lines.enumerate() {
+        if i > 0 { out.add_char('\n') }
+        fix from = if i == 0 { 0 } else { min.max(0) }
+        if text.is_range(l, from, l.len()) { out.add(l.slice(from, l.len())) }
+    }
+    if end < s.len() { out.add(" ...") }
+    out.to_str()
+}
+
+/// The `///` directly above the position.
+fc doc(p: shared Program, at: Span): str {
+    fix t = p.sm.file(at.file).text
+    if !text.is_range(t, 0, at.lo) { return "" }
+    fix b = t.to_bytes()
+    // Anything on the same line as the declaration isn't a comment.
+    var end = line_start(b, at.lo)
+    var lines: [str] = []
+    loop end > 0 && lines.len() < MAX_LINES {
+        fix from = line_start(b, end - 1)
+        fix l = t.slice(from, end - 1).trim()
+        if !l.starts_with("///") { break }
+        lines.push(l.slice(if l.starts_with("/// ") { 4 } else { 3 }, l.len()))
+        end = from
+    }
+    lines.reverse()
+    tame.tame(lines.join("\n"))
+}
+
+/// Where the line that has byte `i`, or ends there, starts.
+fc line_start(b: bytes, i: int): int {
+    var k = i
+    loop k > 0 && b[k - 1] != 10 { k -= 1 }
+    k
+}
+
+/// Starts after the annotations.
+fc after(start: Span, notes: [Annotation], end: int): Span {
+    var lo = start.lo
+    loop (i, a) in notes.enumerate() { if i == 0 || a.span.hi > lo { lo = a.span.hi } }
+    Span(file: start.file, lo: lo, hi: end)
+}
+
+fc declaration(p: shared Program, start: Span, notes: [Annotation], end: int): str {
+    unindent(chars.trim_start(source(p, after(start, notes, end))))
+}
+
+fc function(p: shared Program, start: Span, notes: [Annotation], f: shared FnDecl): Shown {
+    fix body = f.body.here()
+    fix end = if body != none { body.span.lo } else { f.span.hi }
+    Shown(code: declaration(p, start, notes, end), doc: doc(p, start))
+}
+
+/// `A(b: int)`, without the leading `|`.
+fc variant(p: shared Program, v: Variant): str {
+    var s = chars.trim_start(source(p, after(v.span, v.annotations, v.span.hi)))
+    loop s.starts_with("|") { s = s.slice(1, s.len()) }
+    unindent(chars.trim_start(s))
+}
+
+/// `type A<T>: B { the fields }`, without the methods.
+fc type_decl(p: shared Program, it: Item, t: shared TypeDecl): str {
+    fix parts = match t.body {
+        Members(ms) -> parts_of(p, ms)
+        _ -> return declaration(p, it.span, it.annotations, it.span.hi)
+    }
+    var from = t.name.span.hi
+    loop g in t.generics { from = from.max(g.span.hi) }
+    loop i in t.impls { from = from.max(i.ty.span.hi) }
+    fix rest = source(p, Span(file: it.span.file, lo: from, hi: it.span.hi))
+    fix open = from + (rest.find("\{") else 0)
+    fix head = unindent(source(p, after(it.span, it.annotations, open)).trim())
+    if parts.is_empty() { return head }
+    var out = StrBuilder()
+    out.add("{head} \{\n")
+    loop (i, line) in parts.enumerate() {
+        if i == MAX_PARTS {
+            out.add("    ...\n")
+            break
+        }
+        fix b = line.to_bytes()
+        var n = b.len()
+        // Any `,` and `;`.
+        loop n > 0 && (b[n - 1] == 44 || b[n - 1] == 59) { n -= 1 }
+        out.add("    {line.slice(0, n)}\n")
+    }
+    out.add("}")
+    out.to_str()
+}
+
+fc parts_of(p: shared Program, ms: [Member]): [str] {
+    var out: [str] = []
+    loop m in ms {
+        match m {
+            Field(f) -> out.push(declaration(p, f.span, f.annotations, f.span.hi))
+            Variant(v) -> out.push("| {variant(p, v)}")
+            Method(_) -> {}
+        }
+    }
+    out
+}
+
+pub fc def(n: Names, d: DefId): Shown? {
+    fix p = n.p
+    fix def = n.def(d) else { return none }
+    fix mods = p.modules
+    if def.module >= mods.len() { return none }
+    match def.kind {
+        Fn(i) -> {
+            if i >= mods[def.module].ast.items.len() { return none }
+            with it = p.item(def.module, i) {
+                match it.kind {
+                    Fn(f) -> function(p, it.span, it.annotations, f)
+                    _ -> none
+                }
+            }
+        }
+        Method(_, i, member) -> {
+            if i >= mods[def.module].ast.items.len() { return none }
+            match mods[def.module].ast.items[i].kind {
+                Type(t) -> {
+                    match t.body {
+                        Members(ms) -> {
+                            if member >= ms.len() { return none }
+                            match ms[member] {
+                                Method(f) -> function(p, f.span, f.annotations, f)
+                                _ -> none
+                            }
+                        }
+                        _ -> none
+                    }
+                }
+                _ -> none
+            }
+        }
+        IfaceMethod(_, i, index) -> {
+            if i >= mods[def.module].ast.items.len() { return none }
+            match mods[def.module].ast.items[i].kind {
+                Interface(t) -> {
+                    if index >= t.methods.len() { return none }
+                    fix f = t.methods[index]
+                    function(p, f.span, f.annotations, f)
+                }
+                _ -> none
+            }
+        }
+        Type(i) -> {
+            if i >= mods[def.module].ast.items.len() { return none }
+            with it = p.item(def.module, i) {
+                match it.kind {
+                    Type(t) -> Shown(code: type_decl(p, it, t), doc: doc(p, it.span))
+                    _ -> none
+                }
+            }
+        }
+        Interface(i) | Const(i) | Static(i) -> {
+            if i >= mods[def.module].ast.items.len() { return none }
+            with it = p.item(def.module, i) {
+                Shown(
+                    code: declaration(p, it.span, it.annotations, it.span.hi),
+                    doc: doc(p, it.span),
+                )
+            }
+        }
+        Variant(owner, _) -> {
+            fix of = n.def(owner) else { return none }
+            fix i = match of.kind {
+                Type(i) -> i
+                _ -> return none
+            }
+            if i >= mods[def.module].ast.items.len() { return none }
+            match mods[def.module].ast.items[i].kind {
+                Type(t) -> {
+                    match t.body {
+                        Members(ms) -> {
+                            loop m in ms {
+                                match m {
+                                    Variant(v) if v.name.span == def.span -> return Shown(
+                                        code: "{of.name}.{variant(p, v)}",
+                                        doc: doc(p, v.span),
+                                    )
+                                    _ -> {}
+                                }
+                            }
+                            none
+                        }
+                        _ -> none
+                    }
+                }
+                _ -> none
+            }
+        }
+    }
+}
+
+/// A field, by the id of its declaration.
+fc field(p: shared Program, id: NodeId): Shown? {
+    fix mods = p.modules
+    loop i in 0..mods.len() {
+        loop it in mods[i].ast.items {
+            match it.kind {
+                Type(t) -> {
+                    match t.body {
+                        Members(ms) -> {
+                            loop m in ms {
+                                fix s = match m {
+                                    Field(f) -> one_field(p, f, id)
+                                    Variant(v) -> of_variant(p, v, id)
+                                    Method(_) -> none
+                                }
+                                if s != none { return s }
+                            }
+                        }
+                        _ -> {}
+                    }
+                }
+                _ -> {}
+            }
+        }
+    }
+    none
+}
+
+fc one_field(p: shared Program, f: Field, id: NodeId): Shown? {
+    if f.id != id { return none }
+    Shown(code: declaration(p, f.span, f.annotations, f.span.hi), doc: doc(p, f.span))
+}
+
+fc of_variant(p: shared Program, v: Variant, id: NodeId): Shown? {
+    match v.fields {
+        none -> none
+        fs -> {
+            loop f in fs {
+                fix s = one_field(p, f, id)
+                if s != none { return s }
+            }
+            none
+        }
+    }
+}
+
+/// What we know about a name. `given` is its type at this position, and `name` is
+/// how it's written there.
+pub fc sym(n: Names, s: Sym, name: str, given: TyId?): Shown? {
+    fix p = n.p
+    match s {
+        Local(id) -> {
+            fix t = good(p, given) else (p.lend.value_params.get(id) else p.local_tys.get(id))
+            fix known = good(p, t)
+            if known != none { return Shown(code: "{name}: {ty(p, known)}") }
+            var bounds: [str] = []
+            fix ds = n.bounds.get(id)
+            if ds != none {
+                loop d in ds.each() {
+                    fix x = n.def(d)
+                    if x != none { bounds.push(x.name) }
+                }
+            }
+            Shown(code: if bounds.is_empty() { name } else { "{name}: {bounds.join(" + ")}" })
+        }
+        Def(d) -> def(n, d)
+        Field(id) -> field(p, id)
+        Module(i) -> {
+            if i >= p.modules.len() { return none }
+            Shown(code: "module {p.modules[i].name}")
+        }
+        Label(_) -> none
+        Builtin(b) -> builtin(n, b)
+    }
+}
+
+/// `print`, `math.sqrt`, `std.math`, `int`.
+pub fc builtin(n: Names, b: str): Shown? {
+    loop f in made.FNS { if f.0 == b { return Shown(code: f.1) } }
+    // Some are declared in the library, and the compiler just knows them.
+    fix dot = b.find(".") else 0
+    if dot > 0 {
+        fix m = n.lib("std.{b.slice(0, dot)}")
+        if m != none {
+            fix d = n.top[m].get(b.slice(dot + 1, b.len()))
+            if d != none { return def(n, d) }
+        }
+    }
+    if b.starts_with("std.") { return Shown(code: "module {b}") }
+    if b.starts_with(".") { return none }
+    Shown(code: "type {b}")
+}
+
+/// A method that the compiler provides for the type.
+pub fc made_method(n: Names, t: TyId, name: str): Shown? {
+    loop of in [t, n.looked_into(t)] {
+        loop m in made.methods(n.ty(of)) {
+            if made.name_of(m) == name { return Shown(code: for_type(n.p, of, m)) }
+        }
+    }
+    none
+}

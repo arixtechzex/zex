@@ -247,16 +247,30 @@ static int remove_in(int at, const char *name) {
         return e;
     }
     e = 0;
-    /* What is removed while a directory is being read may hide other names. */
+    /* What is removed while a directory is being read may hide other names, so it is read again
+     * after each time that something was removed. A name that is already gone, because another
+     * process removed it, is skipped; it is no reason to read again, since a file system may keep
+     * listing a name that it doesn't find. If more is left, the directory can't be removed, and
+     * that is the error. */
     bool again = true;
     while (e == 0 && again) {
         again = false;
         rewinddir(d);
-        struct dirent *x;
-        while (e == 0 && (x = readdir(d)) != NULL) {
+        while (e == 0) {
+            zx_set_errno(0);
+            struct dirent *x = readdir(d);
+            if (x == NULL) {
+                /* Whether the directory is gone, only its removal can tell. */
+                e = zx_errno() == ENOENT ? 0 : zx_errno();
+                break;
+            }
             if (strcmp(x->d_name, ".") != 0 && strcmp(x->d_name, "..") != 0) {
                 e = remove_in(f, x->d_name);
-                again = true;
+                if (e == ENOENT) {
+                    e = 0;
+                } else {
+                    again = true;
+                }
             }
         }
     }
@@ -861,8 +875,9 @@ ptrdiff_t zx_os_write_pipe(int32_t file, uint8_t *from, size_t n) {
 int32_t zx_os_set_env(const int8_t *name, const int8_t *value, int32_t over) {
     static uint64_t dice;
     const char *seed = getenv("ZEX_RT_CHAOS");
-    if (seed != NULL && atoi(seed) != 0) {
-        dice = (dice + (uint64_t)atoi(seed)) * 0x9E3779B97F4A7C15ULL + 1;
+    /* Any number but 0 will do, also the largest for one that is too large. */
+    if (seed != NULL && zx_decimal(seed) != 0) {
+        dice = (dice + (uint64_t)zx_decimal(seed)) * 0x9E3779B97F4A7C15ULL + 1;
         if (dice >> 62 == 0) {
             static char *none[] = {"ZEX_LIST_CHANGES=1", NULL};
             char **all = environ;

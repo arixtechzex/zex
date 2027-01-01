@@ -1,0 +1,182 @@
+// Headers that are refused, and what may not be read or shown. A header is the attacker's.
+
+import kit.{tree, write}
+import sys
+
+import app.aid.{has, has_not, made, many, on_linux, on_windows, refused}
+
+test "headers_that_cannot_be_read" {
+    with d = tree([("a\"b.h", "int f(void);\n")]) {
+        refused(d, ["none.h"], "E1201")
+        refused(d, ["."], "E1201")
+        refused(d, ["a\"b.h"], "E1201")
+        refused(d, ["none\nint x;.h"], "E1201")
+
+        write("{d}/include.h", "#include \"not_there.h\"\nint f(void);\n")
+        fix missing = refused(d, ["include.h"], "E1201")
+        has(missing, "not_there.h")
+        has(missing, "-I")
+        // On Linux the error names the package for SQLite. It guesses none for other libraries.
+        write("{d}/sqlite.h", "#include \"no/sqlite3.h\"\n")
+        fix install = "help: install the development package of SQLite (apt: `libsqlite3-dev`, dnf: `sqlite-devel`, pacman: `sqlite`)"
+        fix sqlite = refused(d, ["none/sqlite3.h"], "E1201")
+        assert(sqlite.contains(install) == on_linux(), sqlite)
+        loop other in ["none/zlib.h", "include.h", "sqlite.h"] {
+            has_not(refused(d, [other], "E1201"), "install")
+        }
+        // Valid for the preprocessor, but not C.
+        write("{d}/type.h", "int f(unknown_t a);\nint g(void);\n")
+        has(refused(d, ["type.h"], "E1201"), "unknown_t")
+        // Text quoted from a header must not control the terminal.
+        write("{d}/escape.h", "#error \u{1b}[31m red \u{7}\n")
+        fix escape = refused(d, ["escape.h"], "E1201")
+        assert(!escape.contains("\u{1b}") && !escape.contains("\u{7}"))
+        has(made(d, ["type.h", "--no-verify"]), "// not translated: f: `unknown_t` is not known\n")
+
+        // A macro is reported where it is used, so an unused one appears in no message.
+        write("{d}/directory.h", "#include \".\"\n")
+        refused(d, ["directory.h"], "E1201")
+        write("{d}/empty.h", "")
+        refused(d, ["empty.h"], "E1204")
+        write("{d}/some.h", "int f(void);\n")
+        refused(d, ["some.h", "--allow", "g"], "E1204")
+        refused(d, ["some.h", "--block", "f"], "E1204")
+        refused(d, ["some.h", "--include", "other.h"], "E1204")
+        refused(d, ["some.h", "--enum-choice", "kind"], "E1204")
+        write(
+            "{d}/twice.h",
+            "enum kind \{ A, B = 0 };\nenum none \{ type };\nstruct s \{ enum kind a; enum none b; };\n",
+        )
+        fix twice = refused(d, ["twice.h", "--enum-choice", "kind"], "E1204")
+        has(twice, "`kind` has two names for 0")
+        refused(d, ["twice.h", "--enum-choice", "none"], "E1204")
+    }
+}
+
+test "headers_over_a_limit" {
+    fix lost = "// not translated: f: its type is too large\n"
+    with d = tree([]) {
+        write("{d}/deep.h", "int x[{"(".repeat(300)}1{")".repeat(300)}];\n")
+        refused(d, ["deep.h"], "E1202")
+        // Every type contains the previous one twice, so names double in number at each step.
+        fix twice = many(200, fc(i) { "typedef void t{i + 1}(t{i} *, t{i} *);\n" })
+        write("{d}/double.h", "typedef void t0(int);\n{twice}void f(t200 *a);\nvoid g(t3 *a);\n")
+        fix got = made(d, ["double.h"])
+        has(got, lost)
+        has(got, "pub fc g(")
+        write("{d}/stars.h", "int {"*".repeat(100)}f(void);\nint g(void);\n")
+        has(made(d, ["stars.h"]), lost)
+    }
+}
+
+/// Writes the header `n`, which has to be refused whether or not there is a file to compare with,
+/// without a word of the files that it isn't allowed to read.
+fc refuses(d: str, n: str, s: str) {
+    write("{d}/{n}", s)
+    loop args in [[n], [n, "--no-verify"], [n, "--include", "*"]] {
+        fix said = refused(d, args, "E1201")
+        if said.to_lower().contains("topsecret") { panic("{s}: {said}") }
+    }
+}
+
+/// A header may include other headers but no other file on the machine. Not a word of such a file
+/// may appear in the output or in a message.
+test "files_that_are_no_headers" {
+    // Each of these looks like something different to the preprocessor.
+    fix files = [
+        ("secret1", "topsecret : token\n"),
+        ("secret2", "int topsecret(int topsecret);\n#define TOPSECRET \"topsecret\"\n"),
+        ("secret3", "# topsecret \"\n#error topsecret\n#topsecret\n"),
+        ("secret4", "7\n"),
+        ("other/near.h", "int near_(void);\n#define NEAR 5\n"),
+    ]
+    with d = tree(files) {
+        fix a = "inc/a.h"
+        loop i in 1..=4 {
+            fix full = "{d}/secret{i}"
+            refuses(d, a, "int f(void);\n#include \"../secret{i}\"\n")
+            refuses(d, a, "int f(void);\n#include \"{full}\"\n")
+            refuses(d, a, "int f(\n#include \"{full}\"\n);\n")
+            refuses(d, a, "enum e \{ A =\n#include <{full}>\n};\n")
+            refuses(d, a, "#define F \"{full}\"\n#include F\nint f(void);\n")
+            refuses(d, "inc/sub/b.h", "int f(void);\n#include \"../a.h\"\n")
+        }
+        refuses(d, a, "int f(void);\n#include \"/etc/passwd\"\n")
+        has_not(refused(d, [a], "E1201"), "root")
+        sys.symlink("{d}/secret2", "{d}/inc/link.h") else panic(err.message())
+        refuses(d, a, "int f(void);\n#include \"link.h\"\n")
+        // Not judged by its name: what counts is where it is, and `-I` says where that may be.
+        write("{d}/{a}", "#include \"../other/near.h\"\nint f(int a[NEAR]);\n")
+        fix far = refused(d, [a], "E1201")
+        has(far, "near.h")
+        has(far, "-I")
+        fix got = made(d, [a, "-I", "other"])
+        has(got, "fc f(a: *c_int)")
+        has_not(got, "near")
+
+        // `#embed` turns a file into plain numbers, with no trace of where they came from.
+        loop s in [
+            "enum e \{ A =\n#embed \"../secret4\" limit(1)\n};\n",
+            "enum e \{ A =\n# /* */ em\\\nbed \"../secret4\" limit(1)\n};\n",
+            "#if 0\n#embed \"../secret4\"\n#endif\nint f(void);\n",
+            // Spellings that only some C compilers accept.
+            "enum e \{ A =\n#em\\\u{b}\nbed \"../secret4\" limit(1)\n};\n",
+            "enum e \{ A =\n#\0embed \"../secret4\" limit(1)\n};\n",
+            "enum e \{ A =\n#em\\\n\rbed \"../secret4\" limit(1)\n};\n",
+            "enum e \{ A =\n#\u{c}embed \"../secret4\" limit(1)\n};\n",
+        ] {
+            refuses(d, a, s)
+        }
+        fix c = "inc/sub/c.h"
+        write("{d}/{c}", "enum e \{ A =\n%:embed \"../../secret4\"\n};\n")
+        refuses(d, a, "#include \"sub/c.h\"\n")
+        // No legitimate header contains these characters, so we don't need to know their effect.
+        loop s in ["int f(void);\0\n", "int\u{b}f(void);\n"] {
+            refuses(d, a, s)
+            write("{d}/{c}", s)
+            refuses(d, a, "#include \"sub/c.h\"\n")
+        }
+        // A `#line` may name what isn't there. What is there could have been read.
+        write("{d}/{a}", "int f(void);\n#line 7 \"parser.y\"\nint g(void);\n")
+        has(made(d, [a]), "pub fc f(")
+        refuses(d, a, "int f(void);\n#line 7 \"secret2\"\nint g(void);\n")
+        write("{d}/{a}", "int f(void);\n\u{c}\nint g(void);\n")
+        has(made(d, [a]), "pub fc g(")
+
+        // On an error, the compiler quotes the source line it believes it is in.
+        loop f in ["secret2", "x:1/secret2"] {
+            write("{d}/{f}", "int topsecret(int topsecret);\nint topsecret2;\n")
+            loop wrong in [
+                "int f(unknown_t a);\n",
+                "int f(int);\nlong f(int);\n",
+                "#error wrong\n",
+                "#include \"not_there.h\"\n",
+                "static int f(void) \{ return 1 + ; }\n",
+            ] {
+                write("{d}/{a}", "int g(int);\n#line 1 \"{d}/{f}\"\n{wrong}")
+                fix said = refused(d, [a], "E1201")
+                has_not(said, "topsecret")
+                has(said, "is in no directory")
+            }
+        }
+    }
+}
+
+/// gcc writes this name into its line markers as it is, clang as `x\ty.h`. Read wrongly it is the
+/// harmless file beside it, and nobody looks at the one that was read.
+test "a_name_with_a_tab" {
+    if on_windows() { return }
+    fix files = [
+        ("secret", "int topsecret(int topsecret);\n"),
+        ("inc/xty.h", "int harmless(void);\n"),
+        ("inc/n\tr.h", "int inside(void);\n"),
+    ]
+    with d = tree(files) {
+        fix a = "inc/a.h"
+        sys.symlink("{d}/secret", "{d}/inc/x\ty.h") else panic(err.message())
+        refuses(d, a, "int f(void);\n#include \"x\ty.h\"\n")
+        // Such a name is no reason to refuse a file that may be read.
+        write("{d}/{a}", "#include \"n\tr.h\"\nint f(void);\n")
+        has(made(d, [a, "--include", "*"]), "pub fc inside(")
+    }
+}

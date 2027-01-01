@@ -3,14 +3,16 @@
 // `refused`, `failed` in zex_cli's `native.rs`.
 
 import std.mem
+import std.text.{StrBuilder}
 
 import back.again
+import back.asks.{Paused}
 import back.borrow
 import back.cgen
 import back.elab
 import back.inline
 import back.ir
-import back.ir.{Module}
+import back.ir.{FuncId, Module}
 import back.known
 import back.known_way
 import back.limits
@@ -18,21 +20,27 @@ import back.limits.{TooMuch}
 import back.print
 import back.range
 import back.rights
+import back.send
 import back.sure
+import back.tidy
 import back.verify
+import base.lists
+import sys
 
+import app.check
 import app.diag
-import app.diag.{Diagnostic}
+import app.diag.{Diagnostic, Diags}
 import app.facts.{OwnFacts}
 import app.lower
+import app.lower.{Names}
 import app.objects.{Source}
 import app.options
+import app.owner
 import app.program.{Program}
 import app.said
 import app.said.{Ended}
 import app.span
-import app.span.{FileId, Span}
-import app.sys
+import app.span.{FileId, SourceMap, Span}
 import app.times
 
 /// What the caller wants from the phases.
@@ -63,44 +71,110 @@ const BEHIND_SHARED: str = "the second check of borrows counts what is behind a 
 
 const BEHIND_SHARED_HELP: str = "give the handle itself to the code that needs what is behind it, by value (`fc run(reg: shared Cell<T>)`), and read the value out there, instead of reading it out of memory reached through a borrow (`self`, a parameter without `own`, a `with`); see `zex explain E0737`"
 
+const OVER_PAUSE: str = "each thread has this variable for itself, and after a pause the task may go on in another thread: the borrow would still show the variable of the thread it left"
+
+const OVER_PAUSE_HELP: str = "copy the value out before the call, or end the use of the borrow before it and borrow again after it; see `zex explain E0752`"
+
 const LET_THROUGH: str = "internal: the ownership check let through a borrow that does not hold: the compiler has an error, not (or not only) this program; please report it"
 
 const TOO_LARGE: str = "this function is too large for the second check of borrows, so nothing is known to be wrong, but the program is not built either: make it smaller, for instance by moving the body of a loop or of a `with` into a function of its own"
 
-/// Lowers a checked program to ZIR.
-pub fc lowered(p: shared Program, facts: shared OwnFacts): Module ! Failed {
+/// A program after the checks.
+pub type Checked {
+    pub program: shared Program
+    pub facts: shared OwnFacts
+}
+
+/// Lowers a checked program to ZIR. Also returns the program that the ZIR is of: if it uses a
+/// function of the library that was not checked, this is another one, with all of them.
+pub fc lowered(own c: Checked): (Module, Checked) ! Failed {
+    fix m = try within_limits(c)
+    if m != none { return (own m, own c) }
+    // Starts again with the whole library and the whole budget. The first try reported no error, and
+    // it checked all of the program's own functions, so an error now is one in the library, or that
+    // the budget is not enough. The first try is let go before the second starts.
+    fix (from, task) = (c.program.from_all(), c.program.task)
+    drop_all(own c)
+    fix loaded = own from else { fail Failed.Bugs(all: [UNCHECKED]) }
+    var at = sys.clock()
+    fix (found, first) = check.check(loaded, task)
+    times.say("  again: check with the whole library", at)
+    if first.has_errors() { fail refusal(first) }
+    fix whole = own found else { fail Failed.Bugs(all: [UNCHECKED]) }
+    fix p = shared own whole
+    at = sys.clock()
+    fix (facts, said) = owner.check(p)
+    times.say("  again: zex_own", at)
+    if said.has_errors() { fail refusal(said) }
+    fix all = Checked(program: own p, facts: shared own facts)
+    fix again = (try within_limits(all)) else { fail Failed.Bugs(all: [UNCHECKED]) }
+    (own again, own all)
+}
+
+fc drop_all(own _c: Checked) {}
+
+fc refusal(said: Diags): Failed {
+    Failed.Refused(
+        all: said.list.each().filter(fc(d) { d.is_error() }).map(fc(d) { d.clone() }).to_list(),
+    )
+}
+
+const UNCHECKED: str = "a function of the program was not checked for ownership"
+
+/// `none` if the program needs a function that was not checked.
+fc within_limits(c: Checked): Module? ! Failed {
+    fix (p, facts) = (c.program, c.facts)
     var m = Module.new()
+    var checked = true
     var why: Failed? = none
     fix stop = limits.within(limits.CODEGEN, p.sm.code(), fc() {
-        steps(p, facts, mut m) else { why = own err }
+        checked = steps(p, facts, mut m) else {
+            why = own err
+            true
+        }
     })
     if stop != none { fail Failed.TooMuch(at: stop) }
-    fix failed = own why else { return m }
+    fix failed = own why else {
+        if !checked { return none }
+        fix made: Module? = own m
+        return made
+    }
     fail failed
 }
 
-fc steps(p: shared Program, facts: shared OwnFacts, mut m: Module) ! Failed {
-    var raw = lower.raw(p, facts)
+/// False if `facts` lack a function that the program needs. `m` is then empty.
+fc steps(p: shared Program, facts: shared OwnFacts, mut m: Module): bool ! Failed {
+    fix made = lower.raw(p, facts) else { return false }
+    var raw = own made
+    limits.say_left("lowering")
     if !raw.bugs.is_empty() { fail Failed.Bugs(all: raw.bugs.clone()) }
     if !raw.refused.is_empty() { fail Failed.Refused(all: raw.refused.clone()) }
     m = mem.replace(mut raw.m, Module.new())
-    fix wrong = rights.check(m)
+    limits.say_left("lowering")
+    var wrong = rights.check(m)
+    lists.append(mut wrong, send.check(m, raw.starts))
     if !wrong.is_empty() {
         var all = wrong.map(fc(e) { "ZIR verify: {e}" })
         all.push(LET_THROUGH)
         fail Failed.Bugs(all: own all)
     }
+    loop f in raw.starts.all { m.sends.add(f) }
+    loop f in raw.starts.side { m.sends.add(f) }
     sure.mark(mut m, raw.sure)
+    tidy.tidy(mut m)
     elab.elab(mut m)
+    limits.say_left("elab")
     inline.inline(mut m)
+    limits.say_left("inline")
     // The check reads a copy of some functions, without the paths that no run takes.
     fix before = known_way.leave_out(mut m)
     var why: Failed? = none
-    borrows(mut m, p, raw.files) else { why = own err }
+    borrows(mut m, p, raw.files, raw.names) else { why = own err }
     known_way.put_back(mut m, own before)
     fix failed = own why else {
+        limits.say_left("borrows")
         again.again(mut m)
-        return
+        return true
     }
     fail failed
 }
@@ -113,8 +187,12 @@ fc steps(p: shared Program, facts: shared OwnFacts, mut m: Module) ! Failed {
 /// a value holds a borrow unless the check knows otherwise, and memory there is kept forever. That
 /// is an error in the program, E0737, because the check lacks the facts to accept it. It applies if
 /// the same check without those rules (`lenient`) finds nothing.
-fc borrows(mut m: Module, p: shared Program, files: [FileId?]) ! Failed {
+fc borrows(mut m: Module, p: shared Program, files: [FileId?], names: Names) ! Failed {
     fix found = borrow.check(mut m, false)
+    // First, as the other findings may be about the same borrow. The program stops here anyway.
+    if found.large.is_empty() && !found.paused.is_empty() {
+        fail Failed.Refused(all: over_pause(m, p, files, found.paused, names))
+    }
     if !found.wrong.is_empty() && found.large.is_empty() {
         fix without = borrow.check(mut m, true)
         if without.wrong.is_empty() && without.large.is_empty() {
@@ -131,10 +209,87 @@ fc borrows(mut m: Module, p: shared Program, files: [FileId?]) ! Failed {
     if !errs.is_empty() { fail Failed.Bugs(all: own errs) }
 }
 
+/// E0752 for each borrow of a `@thread_local` variable that is live while the task may pause,
+/// reported at the first call after it that may.
+fc over_pause(
+    m: Module,
+    p: shared Program,
+    files: [FileId?],
+    paused: [Paused],
+    names: Names,
+): [Diagnostic] {
+    var found = paused.clone()
+    // A call before the borrow belongs to the next iteration of a loop.
+    found.sort_by(fc(a, b) {
+        fix (x, y) = (a.func.n - b.func.n, before(a.from, b.from))
+        if x != 0 { return x }
+        if y != 0 { return y }
+        fix early = before(a.call, a.from) < 0
+        if early != (before(b.call, b.from) < 0) { return if early { 1 } else { -1 } }
+        before(a.call, b.call)
+    })
+    var said: Set<(FuncId, (int, int), str)> = Set()
+    var lines: Set<((int, int), str)> = Set()
+    var out: [Diagnostic] = []
+    loop x in found {
+        // One report per borrow, and one per variable at the same call.
+        fix (me, here) = ((x.func, x.from, x.what), (x.call, x.what))
+        if said.contains(me) { continue }
+        said.add(me)
+        if lines.contains(here) { continue }
+        lines.add(here)
+        fix at = line_span(p, files, x.call.0, x.call.1)
+        fix place = m.spans.get(x.func.n) else limits.Span()
+        fix sp = at else Span(file: FileId(n: place.file), lo: place.lo, hi: place.hi)
+        fix pauses = match x.why.what {
+            Words(w) -> w
+            End(none) -> "the end of a value of type ``"
+            End(t) -> "the end of a value of type `{names.of(p, m, t)}`"
+        }
+        var d = diag.an_error(
+            "E0752",
+            sp,
+            "{x.what} is still borrowed while {pauses} may pause the task",
+        )
+        if x.from != x.call && x.from.0 >= 0 && x.from.0 < m.files.len() {
+            d = d.with_note("{x.what} is borrowed at {m.files[x.from.0]}:{x.from.1}")
+        }
+        fix steps = x.why.steps.map(fc(s) { "`{s}`" }).join(" calls ")
+        d = d.with_note(if x.why.steps.is_empty() {
+            "it {x.why.because}"
+        } else {
+            "{steps}, which {x.why.because}"
+        })
+        out.push(d.with_note(OVER_PAUSE).with_help(OVER_PAUSE_HELP))
+    }
+    out
+}
+
+/// Orders two lines. Unknown ones come last, as in Rust, where an unknown line has the greatest
+/// number.
+fc before(a: (int, int), b: (int, int)): int {
+    if a.0 == b.0 { return a.1 - b.1 }
+    if a.0 < 0 { return 1 }
+    if b.0 < 0 { return -1 }
+    a.0 - b.0
+}
+
+/// The span of line `n` of a module's file, from its first word.
+fc line_span(p: shared Program, files: [FileId?], file: int, n: int): Span? {
+    if file < 0 { return none }
+    fix f = files.get(file) else { return none }
+    fix src = p.sm.file(f)
+    if n == 0 || n > src.line_count() { return none }
+    fix text = src.line_text(n)
+    fix start = src.line_start(n)
+    // The `x` keeps `trim` from removing anything but the indentation.
+    fix lo = start + text.len() + 1 - "{text}x".trim().len()
+    Span(file: f, lo: lo, hi: start + text.len())
+}
+
 /// The findings for one line.
 type Line {
-    file: FileId
-    line: int
+    at: Span
     said: [str]
 }
 
@@ -143,29 +298,17 @@ type Line {
 fc behind_shared(p: shared Program, files: [FileId?], found: borrow.Found): [Diagnostic]? {
     var lines: [Line] = []
     loop (file, n, what) in found.at {
-        fix f = files.get(file) else { return none }
-        if n == 0 || n > p.sm.file(f).line_count() { return none }
-        var at = -1
-        loop (i, l) in lines.enumerate() { if at < 0 && l.file == f && l.line == n { at = i } }
-        if at < 0 {
-            lines.push(Line(file: f, line: n, said: [what]))
-        } else if !lines[at].said.contains(what) {
-            lines[at].said.push(what)
+        fix sp = line_span(p, files, file, n) else { return none }
+        fix i = lists.position(lines, fc(l) { l.at == sp })
+        if i == none {
+            lines.push(Line(at: sp, said: [what]))
+        } else if !lines[i].said.contains(what) {
+            lines[i].said.push(what)
         }
     }
     var out: [Diagnostic] = []
     loop l in lines {
-        fix src = p.sm.file(l.file)
-        // The line, starting at its first word.
-        fix text = src.line_text(l.line)
-        fix start = src.line_start(l.line)
-        // The indentation, regardless of trailing whitespace.
-        fix lo = start + text.len() + 1 - "{text}x".trim().len()
-        var d = diag.an_error(
-            "E0737",
-            Span(file: l.file, lo: lo, hi: start + text.len()),
-            l.said[0],
-        )
+        var d = diag.an_error("E0737", l.at, l.said[0])
         loop i in 1..l.said.len() { d = d.with_note("and: {l.said[i]}") }
         out.push(d.with_note(BEHIND_SHARED).with_help(BEHIND_SHARED_HELP))
     }
@@ -173,8 +316,8 @@ fc behind_shared(p: shared Program, files: [FileId?], found: borrow.Found): [Dia
 }
 
 /// The passes that only pay off in a release build.
-fc release(p: shared Program, mut m: Module) ! Failed {
-    fix stop = limits.within(limits.CODEGEN, p.sm.code(), fc() {
+fc release(sm: shared SourceMap, mut m: Module) ! Failed {
+    fix stop = limits.within(limits.CODEGEN, sm.code(), fc() {
         known.known(mut m)
         range.range(mut m)
         sure.leave_out(mut m)
@@ -183,58 +326,55 @@ fc release(p: shared Program, mut m: Module) ! Failed {
 }
 
 /// Checks that a module is well-formed ZIR.
-fc verified(p: shared Program, m: Module) ! Failed {
+pub fc verified(sm: shared SourceMap, m: Module) ! Failed {
     var wrong: [str] = []
-    fix stop = limits.within(limits.CODEGEN, p.sm.code(), fc() { wrong = verify.check(m) })
+    fix stop = limits.within(limits.CODEGEN, sm.code(), fc() { wrong = verify.check(m) })
     if stop != none { fail Failed.TooMuch(at: stop) }
     if !wrong.is_empty() { fail Failed.Bugs(all: own wrong) }
 }
 
 /// Runs the phases on an error-free program, as far as `want` requires. If this fails the errors
 /// have been shown, and after verifier errors also the ZIR if `want` asks for it.
-pub fc whole(p: shared Program, facts: shared OwnFacts, want: Want): Module ! Ended {
+pub fc whole(own c: Checked, want: Want): (Module, Checked) ! Ended {
     var at = sys.clock()
-    var m = lowered(p, facts) else { fail failed(p, "", err) }
+    fix sm = c.program.sm
+    fix (made, done) = lowered(own c) else { fail failed(sm, "", err) }
+    var m = own made
     times.say("lower to ZIR, with its borrow check", at)
     at = sys.clock()
-    verified(p, m) else {
+    verified(sm, m) else {
         if want == Want.Zir { said.put(print.module(m, true)) }
-        fail failed(p, "ZIR verify: ", err)
+        fail failed(sm, "ZIR verify: ", err)
     }
     times.say("verify ZIR", at)
     if want == Want.Build(release: true) {
         at = sys.clock()
-        release(p, mut m) else { fail failed(p, "", err) }
+        release(sm, mut m) else { fail failed(sm, "", err) }
         times.say("release passes of ZIR", at)
-        verified(p, m) else { fail failed(p, "ZIR verify: ", err) }
+        verified(sm, m) else { fail failed(sm, "ZIR verify: ", err) }
     }
-    m
+    (own m, own done)
 }
 
-fc refused(p: shared Program, ds: [Diagnostic]) {
+fc refused(sm: shared SourceMap, ds: [Diagnostic]) {
     var all = diag.no_diags()
     loop d in ds { all.push(d.clone()) }
-    said.show(fc(f) { p.sm.file(f) }, all)
+    said.show(fc(f) { sm.file(f) }, all)
     said.count(all)
 }
 
+/// The error (E0439) that stops a program with too much work.
+pub fc too_much(t: TooMuch): Diagnostic {
+    fix at = Span(file: span.FileId(n: t.at.file), lo: t.at.lo, hi: t.at.hi)
+    diag.an_error("E0439", at, t.what).with_help(t.help)
+}
+
 /// Explains why there is no code for a program.
-fc failed(p: shared Program, what: str, e: Failed): Ended {
+fc failed(sm: shared SourceMap, what: str, e: Failed): Ended {
     match e {
         Bugs(all) -> { loop x in all { said.fault(none, "{what}{x}", none) } }
-        TooMuch(t) -> refused(
-            p,
-            [
-                diag
-                    .an_error(
-                        "E0439",
-                        Span(file: span.FileId(n: t.at.file), lo: t.at.lo, hi: t.at.hi),
-                        t.what,
-                    )
-                    .with_help(t.help),
-            ],
-        )
-        Refused(ds) -> refused(p, ds)
+        TooMuch(t) -> refused(sm, [too_much(t)])
+        Refused(ds) -> refused(sm, ds)
     }
     Ended(code: 2)
 }
@@ -242,13 +382,20 @@ fc failed(p: shared Program, what: str, e: Failed): Ended {
 /// The ZIR as text; `lib` includes the library's functions.
 pub fc text(m: Module, lib: bool): str { print.module(m, lib) }
 
+/// The C of a program for `zex build --emit c`, each file preceded by a line with its name.
+pub fc c_text(p: shared Program, m: shared Module, release: bool): str ! Ended {
+    var out = StrBuilder()
+    loop f in (try c_of(p, m, release)).files { out.add("// file {f.name}\n{f.text}") }
+    out.to_str()
+}
+
 /// The C files of a program; if there are none, the reason was reported (`zex_cgen::generate`).
 pub fc c_of(p: shared Program, m: shared Module, release: bool): options.Program ! Ended {
     fix at = sys.clock()
     fix made = cgen.generate(m, if release { cgen.Profile.Release } else { cgen.Profile.Debug })
     times.say("generate C", at)
     fix stop = made.too_much
-    if stop != none { fail failed(p, "", Failed.TooMuch(at: stop)) }
+    if stop != none { fail failed(p.sm, "", Failed.TooMuch(at: stop)) }
     if !made.unsupported.is_empty() {
         loop l in made.unsupported { eprint("error: {l}") }
         eprint("error: the native backend cannot build this program yet")
@@ -263,5 +410,6 @@ pub fc c_of(p: shared Program, m: shared Module, release: bool): options.Program
     options.Program(
         files: made.files.map(fc(f) { Source(name: f.name, text: f.text) }),
         lib_functions: own called,
+        c_enters: m.c_enters(),
     )
 }

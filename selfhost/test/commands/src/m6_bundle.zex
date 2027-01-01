@@ -1,0 +1,247 @@
+// `zex bundle`: the macOS app with its `Info.plist`, signature and minimum macOS version, the `.dmg`, and
+// that no tool is ever looked up in `PATH`.
+
+import std.env
+import std.path
+
+import kit.{Cmd, make_dirs, ok, program, read_text, script, tree, write, zex}
+import sys
+
+import app.common.{names, on_macos, refused, remove, symlink, write_bytes}
+
+/// `zex` in the package `d`/p, with `ZEX_HOME` next to it.
+fc zex_in(d: str, args: [str]): Cmd {
+    var c = zex(args)
+    c.dir("{d}/p")
+    loop v in ["ZEX_TARGET_DIR", "ZEX_CFLAGS", "ZEX_LDFLAGS"] { c.env_remove(v) }
+    c.env("ZEX_HOME", "{d}/home")
+    c
+}
+
+fc add_be(mut out: [u8], n: u32) {
+    fix b = n.to_be_bytes()
+    loop i in 0..4 { out.push(b[i]) }
+}
+
+fc crc(b: [u8]): u32 {
+    var c: u32 = 0xffff_ffff
+    loop x in b {
+        c = c ^ x.to_u32()
+        loop _ in 0..8 { c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 } }
+    }
+    c ^ 0xffff_ffff
+}
+
+fc chunk(mut out: [u8], name: str, data: [u8]) {
+    add_be(mut out, data.len().to_u32())
+    var all: [u8] = []
+    fix kind = name.to_bytes()
+    loop i in 0..kind.len() { all.push(kind[i]) }
+    loop x in data { all.push(x) }
+    loop x in all { out.push(x) }
+    add_be(mut out, crc(all))
+}
+
+/// The bytes that every PNG file begins with.
+const PNG_START: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+
+/// Generates a PNG of 64 by 64 pixels.
+fc png(): bytes {
+    var raw: [u8] = []
+    loop y in 0..64 {
+        raw.push(0)
+        loop x in 0..64 { loop v in [x * 4, y * 4, 128, 255] { raw.push(v.to_u8()) } }
+    }
+    // One stored deflate block, without compression: it holds up to 65,535 bytes.
+    fix n = raw.len()
+    assert(n <= 65535)
+    var z: [u8] = [0x78, 0x01, 1]
+    loop v in [n, 0xffff - n] {
+        z.push((v & 0xff).to_u8())
+        z.push((v >> 8).to_u8())
+    }
+    var (a, b) = (1, 0)
+    loop x in raw {
+        z.push(x)
+        a = (a + x.to_int()) % 65521
+        b = (b + a) % 65521
+    }
+    add_be(mut z, (b * 65536 + a).to_u32())
+    var out: [u8] = []
+    loop x in PNG_START { out.push(x) }
+    var head: [u8] = []
+    add_be(mut head, 64)
+    add_be(mut head, 64)
+    loop x in [8, 6, 0, 0, 0] { head.push(x.to_u8()) }
+    chunk(mut out, "IHDR", head)
+    chunk(mut out, "IDAT", z)
+    chunk(mut out, "IEND", [])
+    sys.of_list(own out)
+}
+
+/// Writes the package `d`/p.
+fc package(d: str, bundle: str) {
+    write("{d}/p/zex.toml", "[package]\nname = \"hello\"\nversion = \"0.2.0\"\n\n{bundle}")
+    write("{d}/p/src/main.zex", "fc main() \{\n    print(\"hi\")\n}\n")
+    write_bytes("{d}/p/icon.png", png())
+}
+
+/// Runs a tool of the system, which has to succeed. Returns what it says.
+fc tool(p: str, args: [str]): str {
+    fix r = program(p, args).run()
+    if r.code != 0 { panic("{p} {args}: exit {r.code}, signal {r.signal}\n{r.text()}") }
+    r.text()
+}
+
+test "an app and its disk image" {
+    if !on_macos() { return }
+    with d = tree([]) {
+        package(
+            d,
+            "[bundle]\nid = \"com.example.hello\"\nname = \"Hello <Zex> & co\"\nicon = \"icon.png\"\n",
+        )
+        ok(zex_in(d, ["bundle"]))
+        fix out = "{d}/p/target/release/bundle"
+        fix app = "{out}/Hello <Zex> & co.app"
+        fix plist = "{app}/Contents/Info.plist"
+        tool("/usr/bin/plutil", ["-lint", plist])
+        loop (key, want) in [
+            ("CFBundleIdentifier", "com.example.hello"),
+            ("CFBundleName", "Hello <Zex> & co"),
+            ("CFBundleExecutable", "hello"),
+            ("CFBundleShortVersionString", "0.2.0"),
+            ("LSMinimumSystemVersion", "11.0"),
+            ("CFBundleIconFile", "AppIcon"),
+        ] {
+            fix got = tool("/usr/bin/plutil", ["-extract", key, "raw", plist]).trim()
+            assert_eq((key, got), (key, want))
+        }
+        assert(sys.is_file("{app}/Contents/Resources/AppIcon.icns"))
+        // Ad hoc signature with the hardened runtime, and it verifies.
+        tool("/usr/bin/codesign", ["--verify", "--deep", "--strict", app])
+        fix shown = tool("/usr/bin/codesign", ["-dv", app])
+        assert(shown.contains("Signature=adhoc"), shown)
+        assert(shown.contains("runtime"), shown)
+        // The executable declares macOS 11 as its minimum version.
+        fix exe = "{app}/Contents/MacOS/hello"
+        fix loads = tool("/usr/bin/otool", ["-l", exe])
+        assert(loads.contains("minos 11.0"), loads)
+        assert_eq(program(exe, []).run().out_str(), "hi\n")
+        fix dmg = "{out}/Hello <Zex> & co.dmg"
+        fix info = tool("/usr/bin/hdiutil", ["imageinfo", dmg])
+        assert(info.contains("UDZO"), info)
+        tool("/usr/bin/hdiutil", ["verify", dmg])
+        // Without a Developer ID, Gatekeeper rejects the app, as expected.
+        fix r = program("/usr/sbin/spctl", ["--assess", "--type", "execute", app]).run()
+        assert(r.code != 0, r.text())
+        // Bundling again replaces the app and leaves nothing else next to it.
+        ok(zex_in(d, ["bundle", "--no-dmg"]))
+        assert_eq(names(out), ["Hello <Zex> & co.app", "Hello <Zex> & co.dmg"])
+    }
+}
+
+/// Tools of the same names placed first in `PATH` are never run.
+test "no tool comes from path" {
+    if !on_macos() { return }
+    with d = tree([]) {
+        package(d, "[bundle]\nid = \"com.example.hello\"\nicon = \"icon.png\"\n")
+        fix (fake, mark) = ("{d}/p/fake", "{d}/p/ran")
+        loop t in ["sips", "iconutil", "codesign", "hdiutil", "plutil", "ditto", "xcrun"] {
+            script("{fake}/{t}", "#!/bin/sh\necho {t} >> '{mark}'\nexit 0\n")
+        }
+        var c = zex_in(d, ["bundle"])
+        c.env("PATH", "{fake}:{env.get("PATH") else ""}")
+        ok(c)
+        assert(!sys.exists(mark), read_text(mark) else "")
+        fix app = "{d}/p/target/release/bundle/hello.app"
+        tool("/usr/bin/codesign", ["--verify", "--strict", app])
+    }
+}
+
+test "what is wrong" {
+    if !on_macos() { return }
+    with d = tree([]) {
+        fix id = "[bundle]\nid = \"com.example.x\"\n"
+        loop (bundle, code) in [
+            ("", "E1400"),
+            ("[bundle]\nname = \"x\"\n", "E1401"),
+            ("[bundle]\nid = \"hello\"\n", "E1401"),
+            ("[bundle]\nid = \"com.example.a b\"\n", "E1401"),
+            ("[bundle]\nid = \"com..example\"\n", "E1401"),
+            ("{id}name = \"a/b\"\n", "E1402"),
+            ("{id}name = \".hidden\"\n", "E1402"),
+            ("{id}version = \"1.x\"\n", "E1402"),
+            ("{id}icon = \"../icon.png\"\n", "E1403"),
+            ("{id}icon = \"/etc/hosts\"\n", "E1403"),
+            ("{id}icon = \"src/main.zex\"\n", "E1403"),
+            ("{id}icon = \"nowhere.png\"\n", "E1403"),
+            ("{id}file_types = [\"txt\"]\n", "E1406"),
+            ("{id}url_schemes = [\"hello\"]\n", "E1406"),
+        ] {
+            package(d, bundle)
+            refused(zex_in(d, ["bundle"]), [code])
+        }
+        package(d, "{id}icon = \"link.png\"\n")
+        symlink("{d}/p/icon.png", "{d}/p/link.png")
+        refused(zex_in(d, ["bundle"]), ["E1403", "symbolic link"])
+        refused(zex_in(d, ["bundle", "--target", "linux-x64"]), ["E1400"])
+        // Names that a tool would read as an option, or that display in reverse.
+        loop name in ["-verbose", "-help", "a\u{202e}gpj.app"] {
+            package(d, "{id}name = \"{name}\"\n")
+            refused(zex_in(d, ["bundle"]), ["E1402"])
+        }
+        // An icon that isn't a regular file is never opened (a FIFO would hang).
+        package(d, "{id}icon = \"pipe.png\"\n")
+        try sys.make_fifo("{d}/p/pipe.png", 0o666)
+        refused(zex_in(d, ["bundle"]), ["E1403", "not a file"])
+    }
+}
+
+/// If something can't be made, it leaves nothing behind: neither the directory that was to become the app
+/// nor the disk image. Other files there stay.
+test "what fails leaves nothing" {
+    if !on_macos() { return }
+    with d = tree([]) {
+        package(d, "[bundle]\nid = \"com.example.hello\"\nicon = \"icon.png\"\n")
+        fix out = "{d}/p/target/release/bundle"
+        write("{out}/.other.app.0.tmp/keep.txt", "keep")
+        // It starts like a PNG file but isn't one, so `sips` fails.
+        var broken: [u8] = []
+        loop x in PNG_START { broken.push(x) }
+        fix icon = "{d}/p/icon.png"
+        write_bytes(icon, sys.joined([sys.of_list(own broken), "no picture".to_bytes()]))
+        refused(zex_in(d, ["bundle"]), ["E1404"])
+        assert_eq(names(out), [".other.app.0.tmp"])
+        // The app is made, but something else is in the place of its disk image.
+        write_bytes(icon, png())
+        write("{out}/hello.dmg/keep.txt", "keep")
+        refused(zex_in(d, ["bundle"]), ["E1404"])
+        assert_eq(names(out), [".other.app.0.tmp", "hello.app", "hello.dmg"])
+        loop kept in [".other.app.0.tmp", "hello.dmg"] {
+            assert_eq(read_text("{out}/{kept}/keep.txt"), "keep")
+        }
+    }
+}
+
+/// A link in `target` never redirects the app or the disk image.
+test "no link in target is followed" {
+    if !on_macos() { return }
+    with d = tree([]) {
+        package(d, "[bundle]\nid = \"com.example.hello\"\n")
+        fix victim = "{d}/p/victim"
+        write("{victim}/precious.txt", "keep")
+        fix bundle = "{d}/p/target/release/bundle"
+        make_dirs(path.parent(bundle) else "/")
+        symlink(victim, bundle)
+        refused(zex_in(d, ["bundle"]), ["E1404", "symbolic link"])
+        assert_eq(read_text("{victim}/precious.txt"), "keep")
+        assert_eq(names(victim), ["precious.txt"])
+        // The app itself is a link.
+        remove(bundle)
+        make_dirs(bundle)
+        symlink(victim, "{bundle}/hello.app")
+        refused(zex_in(d, ["bundle"]), ["E1404", "symbolic link"])
+        assert_eq(read_text("{victim}/precious.txt"), "keep")
+        assert(!sys.exists("{victim}/Contents"))
+    }
+}

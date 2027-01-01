@@ -1,0 +1,132 @@
+// What a step of a thread works with, and the checks of what it touches.
+
+import app.program.{C, M, O, WATCH}
+import app.state.{F, How, MW, NO, S, Stack}
+
+/// What must not happen.
+pub type Bad: Error {
+    pub what: str
+    pub fc message(self): str { self.what }
+}
+
+/// Where the steps of a thread lead: the states, and what was done.
+pub type Steps = [(S, str)]
+
+/// Thread `e` in state `s`. `f`, `on` and `w` are its frame, task and worker before the step.
+pub type X {
+    pub c: shared C
+    pub s: S
+    pub e: int
+    pub me: u8
+    pub on: u8 = NO
+    pub w: u8 = NO
+    pub f: F = F()
+    who: str = ""
+    pub out: Steps = []
+    /// Set by `go_on`.
+    pub goes_on: bool = false
+
+    pub fc new(c: shared C, s: S, e: int): X { X(c: c, s: s, e: e, me: e.to_u8()) }
+
+    /// Reads the top frame of the thread, to take its step.
+    pub fc begin(mut self) {
+        fix e = self.e
+        fix on = self.s.e[e].on
+        self.on = on
+        self.w = self.s.e[e].w
+        self.f = self.fr().top()
+        self.who = if on != NO { "E{e} t{on}" } else { "E{e}" }
+        self.goes_on = false
+    }
+
+    /// The same thread in the same state, for one of several steps it can take.
+    pub fc again(self): X { X.new(self.c, self.s, self.e) }
+
+    /// The frames of what runs on this thread: the task, or the loop.
+    pub fc fr(mut self): Lend<mut Stack> {
+        fix on = self.s.e[self.e].on
+        if on != NO {
+            yield mut self.s.t[on.to_int()].fr
+        } else {
+            yield mut self.s.e[self.e].fr
+        }
+    }
+
+    pub fc holds(self, w: u8, what: str) ! Bad {
+        fix st = self.s.w[w.to_int()].st
+        if st.how == How.Active && st.who == self.me { return }
+        fail Bad(what: "E{self.e} touches W{w} ({what}) which it has not: {st.said()}")
+    }
+
+    /// Task `t` is in no queue. One in `ready` that came back from away may be in the inbox as well
+    /// (`next_in`).
+    pub fc nowhere(self, t: u8, into: str) ! Bad {
+        loop i in 0..MW {
+            fix w = self.s.w[i]
+            if into == "inbox" {
+                if w.inbox.has(t) { fail within(t, into, "inbox", i) }
+                continue
+            }
+            if w.ready.has(t) { fail within(t, into, "ready", i) }
+            if w.back.has(t) { fail within(t, into, "back", i) }
+            if w.unborn.has(t) { fail within(t, into, "unborn", i) }
+        }
+    }
+
+    /// `ready`.
+    pub fc ready(mut self, w: u8, t: u8, first: bool) ! Bad {
+        try self.holds(w, "ready")
+        fix ti = t.to_int()
+        if self.s.t[ti].away != 0 {
+            if self.c.m != M.NoWoke { self.s.t[ti].woke = true }
+            return
+        }
+        try self.nowhere(t, "ready")
+        if self.s.runs(t) { fail Bad(what: "task {t} is made ready and runs") }
+        if first {
+            self.s.w[w.to_int()].ready.put_first(t)
+        } else {
+            self.s.w[w.to_int()].ready.put(t)
+        }
+    }
+
+    /// Task `t` leaves what it does: on to what its `drop`s and `defer`s do.
+    pub fc leave(mut self, t: u8) {
+        fix ti = t.to_int()
+        fix n = self.c.tasks[ti].len()
+        var ip = self.s.t[ti].ip.to_int()
+        loop ip < n && self.c.tasks[ti][ip] != O.Drop { ip += 1 }
+        self.s.t[ti].ip = ip.to_u8()
+    }
+
+    /// `why_leave`: only what is cancelled leaves here, there is no `with timeout`.
+    pub fc leaves(self, t: u8): bool {
+        fix k = self.s.t[t.to_int()]
+        k.cancelled && (!k.shut || self.c.m == M.DropLeaves)
+    }
+
+    pub fc takes(mut self, v: u8, t: u8) ! Bad {
+        fix by = self.s.m[v.to_int()].by
+        if by != NO { fail Bad(what: "task {t} takes lock {v}, which t{by} has") }
+        self.s.m[v.to_int()].by = t
+    }
+
+    pub fc new_ex(self): int? {
+        loop i in 0..WATCH { if !self.s.e[i].made { return i } }
+        none
+    }
+
+    /// The step is taken and leads to the state as it is now.
+    pub fc ok(mut self, l: str) { self.more(self.s, l) }
+
+    /// One of several steps, which leads to `s`.
+    pub fc more(mut self, s: S, l: str) { self.out.push((s, "{self.who} {l}")) }
+
+    /// Nothing that others can see has happened yet: the step goes on with the new top frame, once the
+    /// function of the old one has returned.
+    pub fc go_on(mut self) { self.goes_on = true }
+}
+
+fc within(t: u8, into: str, n: str, i: int): Bad {
+    Bad(what: "task {t} is put into {into} and is in {n} of W{i}")
+}

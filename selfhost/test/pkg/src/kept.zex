@@ -1,0 +1,220 @@
+// What is kept of packages must be safe to use again, and what is written stays inside the package.
+// Modes and links are real here; a file of another user can't be made without root, so that is a test
+// of `pkg` itself.
+
+import std.env
+
+import kit
+import kit.{Cmd, mode, mode_of, program, script, zex_path}
+import sys
+
+import app.world.{World, read, rename, told, url, world}
+
+/// `w.d/<name>` is a link.
+fc is_link(w: World, name: str): bool {
+    fix m = sys.link_metadata("{w.d}/{name}") else { return false }
+    m.is_link()
+}
+
+/// zex doesn't write `zex.lock` or `zex.toml` if it is a link that leaves the package. A link to
+/// another file in the same package is fine.
+test "a_lock_that_leads_out_of_the_package_is_not_written" {
+    fix lock = "# Written by zex. Do not edit.\nlock = 1\n"
+    with w = world() {
+        w.app("victim", "", "fc main() \{}\n")
+        w.write("victim/zex.lock", lock)
+        loop (name, f) in [("lib1", "f"), ("lib2", "g")] {
+            w.toml(name, "")
+            w.write("{name}/src/lib.zex", "pub fc {f}(): int \{ 1 }\n")
+        }
+        w.app(
+            "shop",
+            "[dependencies]\nlib1 = \{ path = \"../lib1\" }\n",
+            "import lib1\nfc main() \{ print(lib1.f()) }\n",
+        )
+        fix shop = "{w.d}/shop"
+        try sys.symlink("../victim/zex.lock", "{shop}/zex.lock")
+        // If nothing was written, no change may be announced.
+        assert(!w.fails("update --offline", "E1121").contains("+ lib1"))
+        assert_eq(w.read("victim/zex.lock"), lock)
+        assert(is_link(w, "shop/zex.lock"))
+        // The same for `zex.toml`, with `zex add`.
+        try sys.remove("{shop}/zex.lock")
+        rename("{shop}/zex.toml", "{w.d}/shop.toml")
+        try sys.symlink("../shop.toml", "{shop}/zex.toml")
+        assert(!w.fails("add --path ../lib2 --offline", "E1121").contains("+ lib2"))
+        assert(!w.read("shop.toml").contains("lib2"))
+        // A link inside the package is written through, as an editor would do.
+        try sys.remove("{shop}/zex.toml")
+        rename("{w.d}/shop.toml", "{shop}/real.toml")
+        try sys.symlink("real.toml", "{shop}/zex.toml")
+        w.zex("update --offline")
+        assert(is_link(w, "shop/zex.toml"))
+        assert(sys.is_file("{shop}/zex.lock"))
+    }
+}
+
+/// Packages aren't stored where others can write either. That is an error, and it explains how to
+/// fix the directory.
+test "packages_are_not_kept_where_others_can_write" {
+    with w = world() {
+        fix home = "{w.d}/zex-home"
+        kit.make_dirs(home)
+        mode(home, 0o775)
+        fix said = w.fails("add {url("x")} --tag v1.0.0", "E1122")
+        assert(said.contains("chmod go-w"), said)
+        assert_eq(mode_of(home), 0o775)
+    }
+}
+
+/// A release of `gp`, whose `seven()` returns `n`.
+fc release(w: World, version: str, n: int) {
+    w.release("gp", version, "", "pub fc seven(): i32 \{ {n} }\n")
+}
+
+/// `gp` 0.1.0, and a `shop` that prints `gp.seven()`.
+fc with_gp(): Lend<World> {
+    with w = world() {
+        release(w, "0.1.0", 7)
+        w.app("shop", "", "import gp\nfc main() \{ print(gp.seven()) }\n")
+        yield w
+    }
+}
+
+fc add_gp(): str { "add {url("gp")} --tag v0.1.0" }
+
+/// `zex` in `shop`, started with this umask.
+fc with_umask(w: World, umask: str, line: str): Cmd {
+    var c = program("/bin/sh", ["-c", "umask {umask}; exec \"$0\" \"$@\"", zex_path()])
+    c.args(line.split(" ").to_list())
+    w.set(mut c, "shop")
+    c
+}
+
+/// The repositories that are kept in `ZEX_HOME/git`.
+fc kept(w: World): [str] {
+    kit.sorted_entries("{w.d}/zex-home/git").filter(fc(p) { sys.is_dir(p) })
+}
+
+/// Every entry of `ZEX_HOME` whose mode isn't the one zex sets: 0700 for directories and 0600 for
+/// files. Package files stored in `pkg/` are 0400, because they are never written again.
+fc other_modes(w: World): [str] {
+    fix home = "{w.d}/zex-home"
+    var wrong: [str] = []
+    var todo = [home]
+    loop {
+        fix p = todo.pop() else { break }
+        fix m = sys.link_metadata(p) else panic("{p}: {err.message()}")
+        fix of_package = p.starts_with("{home}/pkg/") && m.mode == 0o400
+        fix want = if m.is_dir() { 0o700 } else if m.is_file() { 0o600 } else { 0 }
+        if m.mode != want && !(m.is_file() && of_package) { wrong.push("{m.mode:o} {p}") }
+        if m.is_dir() {
+            loop n in sys.list_all(p) else panic("{p}: {err.message()}") { todo.push("{p}/{n}") }
+        }
+    }
+    wrong
+}
+
+/// The one line that says that a repository is fetched again.
+fc says_again(said: str) {
+    fix again = said.lines().filter(fc(l) { l.contains("again") }).to_list()
+    assert(again.len() == 1 && again[0].contains("is not only yours"), said)
+}
+
+/// The repository zex keeps for a git package in `ZEX_HOME/git` must not take its modes from the
+/// umask. Under `umask 000` and `umask 002`, every directory in `ZEX_HOME` is still 0700 and every
+/// file 0600.
+test "a_kept_repository_has_its_own_modes_whatever_the_umask" {
+    loop umask in ["000", "002"] {
+        with w = with_gp() {
+            told(with_umask(w, umask, add_gp()).run(), true)
+            assert_eq(told(with_umask(w, umask, "run").run(), true), "7\n")
+            assert((try sys.list_all("{w.d}/zex-home/git")).len() >= 2)
+            assert_eq((umask, other_modes(w)), (umask, []))
+        }
+    }
+}
+
+/// A repository in `ZEX_HOME/git` that contains a link or a fifo isn't reused: zex says so in one
+/// line and fetches it again. Neither zex nor git creates links or fifos there, and a link could make
+/// git read data that somebody else wrote, for example through `objects/info/alternates`, so the
+/// repository can't be trusted.
+test "a_kept_repository_with_a_link_or_a_fifo_is_fetched_again" {
+    loop what in ["link", "fifo"] {
+        with w = with_gp() {
+            w.zex(add_gp())
+            assert_eq(kept(w).len(), 1)
+            fix info = "{kept(w)[0]}/objects/info"
+            kit.make_dirs(info)
+            if what == "link" {
+                kit.make_dirs("{w.d}/elsewhere")
+                try sys.symlink("{w.d}/elsewhere", "{info}/alternates")
+            } else {
+                try sys.make_fifo("{info}/fifo", 0o644)
+            }
+            release(w, "0.2.0", 8)
+            says_again(w.zex("update"))
+            assert_eq((what, w.zex("run")), (what, "8\n"))
+            assert_eq((what, other_modes(w)), (what, []))
+        }
+    }
+}
+
+/// zex creates the directory for a repository in `ZEX_HOME/git` itself, with mode 0700, before
+/// running `git init`. git would create it with the umask's mode (0775 under `umask 002`) and only
+/// fix that afterwards, which leaves a moment in which a group member could get in. Here the first
+/// `git` in `PATH` is a wrapper that logs the directory's mode when `git init` starts, then runs the
+/// real git.
+test "a_new_kept_repository_is_only_yours_before_git_runs" {
+    fix places = ["/usr/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git"]
+    fix there = places.filter(fc(g) { sys.exists(g) })
+    assert(!there.is_empty(), "these tests need `git`")
+    with w = with_gp() {
+        fix log = "{w.d}/log"
+        fix text = r"""
+            #!/bin/sh
+            dir=; prev=
+            for a; do [ "$prev" = --git-dir ] && dir=$a; prev=$a; done
+            case " $* " in *' init '*)
+              m=$(/usr/bin/stat -c '%a' "$dir" 2>/dev/null || /usr/bin/stat -f '%Lp' "$dir" 2>/dev/null || echo none)
+              echo "init $m $dir" >> 'LOG';;
+            esac
+            exec REAL "$@"
+
+            """
+        script("{w.d}/bin/git", text.replace("LOG", log).replace("REAL", there[0]))
+        var c = with_umask(w, "002", add_gp())
+        c.env("PATH", "{w.d}/bin:{env.get("PATH") else ""}")
+        told(c.run(), true)
+        fix inits = kit.read_text(log) else ""
+        fix of_kept = inits.lines().filter(fc(l) { l.contains("/zex-home/git/") }).to_list()
+        assert(!of_kept.is_empty(), "no `git init` of a kept repository: {inits}")
+        loop l in of_kept { assert(l.starts_with("init 700 "), l) }
+        assert_eq(other_modes(w), [])
+    }
+}
+
+/// A repository in `ZEX_HOME/git` that others could write isn't reused. Here its config file is
+/// group-writable, as `umask 002` could have left it, and a group member has changed it to run a
+/// program of theirs. zex says so in one line and fetches the repository again, and the planted
+/// program never runs.
+test "a_kept_repository_others_could_change_is_fetched_again" {
+    with w = with_gp() {
+        told(with_umask(w, "002", add_gp()).run(), true)
+        assert_eq(kept(w).len(), 1)
+        fix (git, config) = ("{w.d}/zex-home/git", "{kept(w)[0]}/config")
+        mode(git, 0o750)
+        mode(config, 0o664)
+        fix (planted, mark) = ("{w.d}/planted.sh", "{w.d}/MARK")
+        script(planted, "#!/bin/sh\necho \"ran: $*\" >> '{mark}'\nexit 1\n")
+        fix more = "[url \"ssh://evil.invalid/\"]\n\tinsteadOf = {url("gp")}\n[core]\n\tsshCommand = {planted}\n"
+        kit.write(config, "{read(config)}{more}")
+        release(w, "0.2.0", 8)
+        fix said = w.zex("update")
+        assert(!sys.exists(mark), kit.read_text(mark) else "")
+        says_again(said)
+        assert_eq(w.zex("run"), "8\n")
+        mode(git, 0o700)
+        assert_eq(other_modes(w), [])
+    }
+}

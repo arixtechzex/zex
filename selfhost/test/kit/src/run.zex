@@ -1,0 +1,220 @@
+// Runs a program under a limit of time and one of memory, and looks at what it did.
+
+import std.env
+import std.mem
+import std.path
+import std.thread
+
+import base.say.{lossy}
+import guard.child
+import guard.child.{BUILD, Limits, RUN}
+import sys
+
+import app.gate.{gate_env}
+
+/// The `zex` under test: `ZEX_TEST_ZEX`.
+pub fc zex_path(): str {
+    fix p = env.get("ZEX_TEST_ZEX") else ""
+    if !path.is_absolute(p) {
+        panic("ZEX_TEST_ZEX has to be the absolute path of the `zex` under test; it is `{p}`")
+    }
+    p
+}
+
+fc limits_for(program: str): Limits {
+    match path.name(program) else "" {
+        "zex" | "cc" | "clang" | "gcc" | "sh" | "leaks" | "nm" | "otool" -> BUILD
+        _ -> RUN
+    }
+}
+
+/// A program to run.
+pub type Cmd {
+    program: str
+    words: [str]
+    vars: {str: str}
+    at: str = ""
+    fed: bytes? = none
+    most: Limits
+
+    pub fc arg(mut self, a: str) { self.words.push(a) }
+    pub fc args(mut self, list: [str]) { loop a in list { self.words.push(a) } }
+    pub fc env(mut self, name: str, value: str) { self.vars[name] = value }
+    pub fc env_remove(mut self, name: str) { self.vars.remove(name) }
+    /// It sees only the variables that are set after this.
+    pub fc env_clear(mut self) { self.vars = {} }
+    /// Where it runs.
+    pub fc dir(mut self, p: str) { self.at = p }
+    /// What it reads. Without this it has no input.
+    pub fc input(mut self, b: bytes) { self.fed = b }
+    pub fc limits(mut self, secs: int, mb: int) {
+        self.most = Limits(secs: secs.to_u64(), mb: mb.to_u64())
+    }
+
+    pub fc start(self): Running! {
+        var child = try sys.launch(self.program, self.words, self.vars, self.at, true)
+        fix fed = feed(mem.take(mut child.input), self.fed)
+        fix out = drained(mem.take(mut child.out))
+        fix err = drained(mem.take(mut child.err))
+        Running(child: own child, fed: own fed, out: own out, err: own err, most: self.most)
+    }
+
+    /// Fails if it can't be started or exceeds a limit.
+    pub fc try_run(self): Ran! {
+        var r = try self.start()
+        r.finish()
+    }
+
+    /// `try_run`, for a test that has nothing to do then.
+    pub fc run(self): Ran { self.try_run() else panic("{self.program}: {err.message()}") }
+}
+
+/// Writes `fed` in a thread of its own, since the program may write before it has read everything.
+fc feed(own input: sys.Pipe?, fed: bytes?): thread.Thread<void>? {
+    var to = own input else { return none }
+    fix text = fed else { return none }
+    // A program that doesn't read its input may have ended, which is no error.
+    thread.spawn(own fc() { to.write_all(text) else {} })
+}
+
+fc drained(own p: sys.Pipe?): thread.Thread<bytes>? {
+    var from = own p else { return none }
+    thread.spawn(own fc(): bytes { from.read_to_end() else "".to_bytes() })
+}
+
+/// A program that was started.
+pub type Running {
+    child: sys.Launched
+    /// Writes its input.
+    fed: thread.Thread<void>?
+    out: thread.Thread<bytes>?
+    err: thread.Thread<bytes>?
+    most: Limits
+
+    pub fc id(self): int { self.child.id() }
+
+    pub fc is_done(mut self): bool! { (try self.child.ended()) != none }
+
+    pub fc kill(self) { self.child.kill() }
+
+    /// Waits until it ends. Stops it if it takes too long or too much memory; whatever it started
+    /// itself keeps running, and may hold its pipes open, so then their readers get only a moment to
+    /// end.
+    pub fc finish(mut self): Ran! {
+        fix (end, _) = child.wait(mut self.child, self.most) else {
+            loop _ in 0..50 {
+                if is_over(self.out) && is_over(self.err) { break }
+                sys.sleep(2_000_000)
+            }
+            fail err
+        }
+        fix out = try all_of(mem.take(mut self.out))
+        fix err = try all_of(mem.take(mut self.err))
+        // Otherwise the leak check of a test could count what this thread still holds.
+        fix fed = mem.take(mut self.fed)
+        if fed != none { try fed.join() }
+        fix r = Ran(
+            code: if end.signal == 0 { end.code } else { -1 },
+            signal: end.signal,
+            out: out,
+            err: err,
+        )
+        if r.signal == 9 && r.out.len() + r.err.len() == 0 { fail error(NOT_STARTED) }
+        r
+    }
+}
+
+fc is_over(t: thread.Thread<bytes>?): bool { t == none || t.is_done() }
+
+/// macOS scans a new program when it first starts and occasionally refuses one, if several
+/// processes start the same file at once or the file is being replaced at that moment.
+const NOT_STARTED: str = "killed by signal 9 when it started, or before it said anything. On macOS, look for `Security policy would not allow process` in the log of the system (`log show --last 10m`)"
+
+fc all_of(own from: thread.Thread<bytes>?): bytes! {
+    fix t = own from else { return "".to_bytes() }
+    t.join()
+}
+
+/// How a program ended and what it wrote.
+pub type Ran {
+    /// The exit code; -1 if a signal ended it.
+    pub code: int
+    /// The signal that ended it, or 0.
+    pub signal: int
+    pub out: bytes
+    pub err: bytes
+
+    pub fc out_str(self): str { lossy(self.out) }
+    pub fc err_str(self): str { lossy(self.err) }
+    /// Both, for a message.
+    pub fc text(self): str { "{self.out_str()}{self.err_str()}" }
+}
+
+/// Any program, with the variables of the test.
+pub fc program(p: str, args: [str]): Cmd {
+    Cmd(program: p, words: args.clone(), vars: env.vars(), most: limits_for(p))
+}
+
+/// The `zex` under test. It passes the limits on to the program that `zex test` runs.
+pub fc zex(args: [str]): Cmd {
+    gate_env()
+    var c = program(zex_path(), args)
+    c.most = BUILD
+    c.env("ZEX_CHILD_LIMITS", RUN.env_value())
+    c
+}
+
+test "what a program did" {
+    var c = program("sh", ["-c", "cat; echo wrong >&2; exit 3"])
+    c.input("text".to_bytes())
+    fix r = c.run()
+    assert_eq((r.code, r.signal, r.out_str(), r.err_str()), (3, 0, "text", "wrong\n"))
+    fix s = program("sh", ["-c", "echo $$; kill -15 $$"]).run()
+    assert_eq((s.code, s.signal), (-1, 15))
+}
+
+test "a program that writes more than a pipe holds, on both, while it is fed" {
+    var c = program("sh", ["-c", "cat; /usr/bin/head -c 300000 /dev/zero >&2"])
+    c.input("0123456789".repeat(30_000).to_bytes())
+    fix r = c.run()
+    assert_eq((r.code, r.out.len(), r.err.len()), (0, 300_000, 300_000))
+}
+
+test "variables and the folder" {
+    var c = program("sh", ["-c", "echo $KIT_A $KIT_B; pwd -P"])
+    c.env("KIT_A", "a b")
+    c.env("KIT_B", "gone")
+    c.env_remove("KIT_B")
+    c.dir("/usr")
+    assert_eq(c.run().out_str(), "a b\n/usr\n")
+    var alone = program("/bin/sh", ["-c", "echo $KIT_A $KIT_B"])
+    alone.env("KIT_A", "gone")
+    alone.env_clear()
+    alone.env("KIT_B", "b")
+    assert_eq(alone.run().out_str(), "b\n")
+}
+
+test "one that takes too long is stopped" {
+    var c = program("sleep", ["30"])
+    c.limits(1, 100)
+    fix from = sys.clock()
+    c.try_run() else {
+        assert_eq(err.message(), "stopped: it ran longer than 1 seconds")
+        assert(sys.clock() - from < 10_000_000_000)
+        return
+    }
+    assert(false)
+}
+
+test "one that takes too much memory is stopped" {
+    // About 100 MB, and then it waits.
+    var c = program("/usr/bin/perl", ["-e", "$x = \"a\" x (100 << 20); sleep 20"])
+    c.limits(20, 50)
+    c.try_run() else {
+        fix why = err.message()
+        assert(why.starts_with("stopped: it used "), why)
+        assert(why.ends_with(" MB, over the ceiling of 50 MB"), why)
+        return
+    }
+    assert(false)
+}

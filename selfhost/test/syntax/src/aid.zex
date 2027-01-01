@@ -1,0 +1,117 @@
+// What the tests of the lexer and the parser share.
+
+import std.sync.{Mutex}
+
+import compiler.ast.{Module}
+import compiler.build.{BuildCfg}
+import compiler.diag
+import compiler.diag.{Diags}
+import compiler.lexer
+import compiler.parser
+import compiler.span
+import compiler.span.{SourceMap}
+import compiler.token.{Tok, Token}
+import sys.deep
+
+import app.printer
+
+/// `deep.run` takes a function that captures nothing, so the job is here until it runs. At most one:
+/// it is a list because zex 0.1.0 ends with an internal error if a function value is assigned to a
+/// `static var` directly.
+static var JOBS: [fc()] = []
+static LOCK: Mutex<int> = Mutex.new(0)
+
+extern "C" fc go() {
+    // SAFETY: `on_big_stack` holds `LOCK` and waits for this function to return.
+    fix f = unsafe { JOBS.pop() } else { return }
+    f()
+}
+
+/// `f()` on the stack that `zex` itself uses. A test has 8 MiB, not enough for the deepest trees.
+pub fc on_big_stack<T>(own f: fc(): T): T {
+    with _ = LOCK.lock() {
+        fix kept: shared Cell<[T]> = shared Cell([])
+        fix to = kept
+        // SAFETY: the lock is held, so no other test touches `JOBS`.
+        unsafe { JOBS.push(own fc() { with v = to.edit() { v.push(f()) } }) }
+        deep.run(go) else panic(err.message())
+        var got: T? = none
+        with v = kept.edit() { got = v.pop() }
+        got else panic("no result")
+    }
+}
+
+/// The diagnostics as `E0201 3:7`.
+pub fc codes(sm: SourceMap, d: Diags): [str] {
+    d.list.map(fc(x) {
+        fix (l, c) = sm.file(x.span.file).line_col(x.span.lo)
+        "{x.code} {l}:{c}"
+    })
+}
+
+/// A parsed text.
+pub type Parsed {
+    pub tree: Module
+    pub diags: Diags
+    pub codes: [str]
+    /// How many node ids it took.
+    pub ids: int
+}
+
+pub fc module_of(src: str): Parsed {
+    on_big_stack(own fc(): Parsed {
+        var sm = span.source_map()
+        fix f = sm.add("t.zex", src)
+        var d = diag.no_diags()
+        var next = 0
+        fix m = parser.parse_module_with(src, f, mut next, mut d, BuildCfg())
+        fix all = codes(sm, d)
+        Parsed(tree: own m, diags: own d, codes: own all, ids: next)
+    })
+}
+
+/// The printed tree and the codes.
+pub fc parse(src: str): (str, [str]) {
+    fix p = module_of(src)
+    (printer.module(p.tree), p.codes.clone())
+}
+
+/// The printed tree of a text without diagnostics.
+pub fc tree_of(src: str): str {
+    fix (t, e) = parse(src)
+    assert(e.is_empty(), "unexpected diagnostics {e} for {src}")
+    t
+}
+
+/// The printed statements of `src` as the body of `main`.
+pub fc body(src: str): str {
+    fix out = tree_of("fc main() \{\n{src}\n}")
+    fix start = out.find("\{") else panic("no body: {out}")
+    out.slice(start + 1, out.len() - 2)
+}
+
+pub fc body_errs(src: str): [str] { parse("fc main() \{\n{src}\n}").1 }
+
+pub fc only_codes(errs: [str]): [str] { errs.map(fc(e) { e.split(" ").first() else "" }) }
+
+/// The tokens and the codes. This has to stand before the first function with `Tok` in its
+/// signature; `compiler.token` says why.
+fc tokens(src: str): ([Token], [str]) {
+    var sm = span.source_map()
+    fix f = sm.add("t.zex", src)
+    var d = diag.no_diags()
+    fix all = lexer.lex(src, f, mut d)
+    (own all, codes(sm, d))
+}
+
+pub fc toks(src: str): ([Tok], [str]) {
+    fix (all, errs) = tokens(src)
+    (all.map(fc(t) { t.tok }), own errs)
+}
+
+/// `assert_eq` that also says what was compared.
+pub fc same<T: Eq + Display>(got: T, want: T, of: str) {
+    if got != want { panic("for {of}:\n   got {got}\nwanted {want}") }
+}
+
+pub fc lex_codes(src: str): [str] { toks(src).1 }

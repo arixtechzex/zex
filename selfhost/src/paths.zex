@@ -1,68 +1,166 @@
 // Splits paths like Rust's `std::path::Path`, which differs from `std.path`: the name of `a/.` is
 // `a`, `..` is kept, and `join` with an empty path appends a slash. Nothing here accesses the disk,
 // except that `absolute` asks for the current directory.
+//
+// The functions that end in `_on` get as their last argument whether the path is one of Windows, so
+// that their tests run on every system. There `/` and `\` both separate, and the first component is
+// everything up to the first name: `C:\`, `\\host\share\` or `\\?\C:\`. `\a` and `C:a` are not absolute:
+// the first one leaves out the drive, the second one starts at the current directory of that drive.
 
-import std.env
+import std.fs
+import std.test
 
-import app.sys
-import app.sys.{IoError}
+import sys
+import sys.{IoError}
 
-/// The position of a component: `/` (only the first), `.` (only the first), `..` or a name.
+import app.chars
+
+fc here(): bool { const if build.os == "windows" { true } else { false } }
+
+/// What a path starts with before its first name.
+type Root: Copy {
+    /// Its length in bytes, with the separator after it.
+    len: int = 0
+    /// Whether the path is absolute.
+    whole: bool = false
+    /// Only `C:`, without a separator.
+    drive: bool = false
+    /// `\\?\`: in such a path only `\` separates, and `.` and `..` are names like others.
+    verbatim: bool = false
+}
+
+fc root_of(p: str, windows: bool): Root {
+    fix b = p.to_bytes()
+    if !windows {
+        fix is = b.len() > 0 && b[0] == 47
+        return Root(len: if is { 1 } else { 0 }, whole: is)
+    }
+    if !is_sep(b, 0) || !is_sep(b, 1) {
+        if has_drive(b, 0) {
+            fix whole = is_sep(b, 2)
+            return Root(len: if whole { 3 } else { 2 }, whole: whole, drive: !whole)
+        }
+        return Root(len: if is_sep(b, 0) { 1 } else { 0 })
+    }
+    fix verbatim = p.starts_with("\\\\?\\")
+    var end = 0
+    if verbatim && p.starts_with("\\\\?\\UNC\\") {
+        end = share_end(b, 8, true)
+    } else if verbatim {
+        end = name_end(b, 4, true)
+    } else if b.len() > 3 && b[2] == 46 && is_sep(b, 3) {
+        end = name_end(b, 4, false)
+    } else {
+        end = share_end(b, 2, false)
+        // Without the name of a computer and of what it shares, it is the root of the drive.
+        fix host = name_end(b, 2, false)
+        if host == 2 || end == host { return Root(len: 1) }
+    }
+    fix sep = if verbatim { end < b.len() } else { is_sep(b, end) }
+    Root(len: if sep { end + 1 } else { end }, whole: true, verbatim: verbatim)
+}
+
+fc is_sep(b: bytes, i: int): bool { i < b.len() && (b[i] == 47 || b[i] == 92) }
+
+/// Whether `C:` is there.
+fc has_drive(b: bytes, i: int): bool {
+    if i + 1 >= b.len() || b[i + 1] != 58 { return false }
+    (b[i] >= 65 && b[i] <= 90) || (b[i] >= 97 && b[i] <= 122)
+}
+
+/// The end of the name that starts at `i`.
+fc name_end(b: bytes, i: int, verbatim: bool): int {
+    var end = i
+    loop end < b.len() && b[end] != 92 && (verbatim || b[end] != 47) { end += 1 }
+    end
+}
+
+/// The end of `host\share`, which starts at `i`, or of `host` if no share follows.
+fc share_end(b: bytes, i: int, verbatim: bool): int {
+    fix host = name_end(b, i, verbatim)
+    if host == b.len() { return host }
+    fix end = name_end(b, host + 1, verbatim)
+    if end == host + 1 { host } else { end }
+}
+
+/// The position of a component: the root (only the first), `.` (only the first), `..` or a name.
 type Part: Copy {
     lo: int
     hi: int
+    root: bool = false
 }
 
 /// The components, without empty ones and without `.` except at the start.
-fc parts(p: str): [Part] {
+fc parts(p: str, windows: bool): [Part] {
     fix b = p.to_bytes()
+    fix root = root_of(p, windows)
     var out: [Part] = []
-    if b.len() > 0 && b[0] == 47 { out.push(Part(lo: 0, hi: 1)) }
-    var i = 0
+    if root.len > 0 { out.push(Part(lo: 0, hi: root.len, root: true)) }
+    var i = root.len
     loop i < b.len() {
-        if b[i] == 47 {
-            i += 1
-            continue
-        }
         fix lo = i
-        loop i < b.len() && b[i] != 47 { i += 1 }
+        i = if windows { name_end(b, i, root.verbatim) } else { slash(b, i) }
         fix dot = i - lo == 1 && b[lo] == 46
-        if !dot || lo == 0 { out.push(Part(lo: lo, hi: i)) }
+        fix first = lo == root.len && (lo == 0 || root.drive)
+        if i > lo && (!dot || first || root.verbatim) { out.push(Part(lo: lo, hi: i)) }
+        i += 1
     }
     out
 }
 
+/// The position of the next `/`, or the end.
+fc slash(b: bytes, i: int): int {
+    var end = i
+    loop end < b.len() && b[end] != 47 { end += 1 }
+    end
+}
+
 /// `Path::components`, each as a string.
-pub fc components(p: str): [str] { parts(p).map(fc(x) { p.slice(x.lo, x.hi) }) }
+pub fc components(p: str): [str] { components_on(p, here()) }
 
-/// Whether a component is a name: not `/`, `.` or `..`.
-pub fc is_name(c: str): bool { c != "/" && c != "." && c != ".." }
+pub fc components_on(p: str, windows: bool): [str] {
+    parts(p, windows).map(fc(x) { p.slice(x.lo, x.hi) })
+}
 
-pub fc is_absolute(p: str): bool { p.starts_with("/") }
+/// Whether a component is a name: not the root, `.` or `..`.
+pub fc is_name(c: str): bool { is_name_on(c, here()) }
+
+pub fc is_name_on(c: str, windows: bool): bool {
+    root_of(c, windows).len == 0 && c != "." && c != ".."
+}
+
+pub fc is_absolute(p: str): bool { is_absolute_on(p, here()) }
+
+pub fc is_absolute_on(p: str, windows: bool): bool { root_of(p, windows).whole }
 
 /// `Path::file_name`
-pub fc file_name(p: str): str? {
-    fix x = parts(p).last() else { return none }
+pub fc file_name(p: str): str? { file_name_on(p, here()) }
+
+pub fc file_name_on(p: str, windows: bool): str? {
+    fix x = parts(p, windows).last() else { return none }
     fix c = p.slice(x.lo, x.hi)
-    if is_name(c) { return c }
-    none
+    if x.root || c == "." || c == ".." { none } else { c }
 }
 
 /// `Path::parent`: `none` for the root and the empty path; empty for a bare name.
-pub fc parent(p: str): str? {
-    fix all = parts(p)
+pub fc parent(p: str): str? { parent_on(p, here()) }
+
+pub fc parent_on(p: str, windows: bool): str? {
+    fix all = parts(p, windows)
     fix n = all.len()
-    if n == 0 || p.slice(all[n - 1].lo, all[n - 1].hi) == "/" { return none }
+    if n == 0 || all[n - 1].root { return none }
     if n == 1 { return "" }
     p.slice(0, all[n - 2].hi)
 }
 
 /// `Path::ancestors`: the path itself, followed by each parent.
-pub fc ancestors(p: str): [str] {
+pub fc ancestors(p: str): [str] { ancestors_on(p, here()) }
+
+pub fc ancestors_on(p: str, windows: bool): [str] {
     var out = [p]
     var at = p
     loop {
-        fix up = parent(at) else { break }
+        fix up = parent_on(at, windows) else { break }
         out.push(up)
         at = up
     }
@@ -70,16 +168,49 @@ pub fc ancestors(p: str): [str] {
 }
 
 /// `Path::join`
-pub fc join(a: str, b: str): str {
-    if is_absolute(b) { return b }
-    if a == "" || a.ends_with("/") { return a + b }
-    "{a}/{b}"
+pub fc join(a: str, b: str): str { join_on(a, b, here()) }
+
+pub fc join_on(a: str, b: str, windows: bool): str {
+    fix (root, other) = (root_of(a, windows), root_of(b, windows))
+    if other.whole || other.drive { return b }
+    if !windows { return if a == "" || a.ends_with("/") { a + b } else { "{a}/{b}" } }
+    if root.verbatim && b != "" { return join_verbatim(a, b) }
+    if other.len > 0 { return top(a) + b }
+    fix all = a.to_bytes()
+    if a == "" || is_sep(all, all.len() - 1) || (root.drive && root.len == a.len()) { return a + b }
+    "{a}\\{b}"
+}
+
+/// The drive or share of a path of Windows, without the separator after it.
+fc top(p: str): str {
+    fix n = root_of(p, true).len
+    p.slice(0, if n > 0 && is_sep(p.to_bytes(), n - 1) { n - 1 } else { n })
+}
+
+/// After `\\?\` the system takes every name as it is, so `.` and `..` have to go.
+fc join_verbatim(a: str, b: str): str {
+    var all = components_on(a, true)
+    all[0] = top(a)
+    loop x in parts(b, true) {
+        fix c = b.slice(x.lo, x.hi)
+        if x.root {
+            loop all.len() > 1 { all.pop() }
+        } else if c == ".." {
+            fix last = all[all.len() - 1]
+            if all.len() > 1 && last != "." && last != ".." { all.pop() }
+        } else if c != "." {
+            all.push(c)
+        }
+    }
+    if all.len() == 1 { all[0] + "\\" } else { all.join("\\") }
 }
 
 /// `Path::with_file_name`
-pub fc with_file_name(p: str, name: str): str {
-    if file_name(p) == none { return join(p, name) }
-    join(parent(p) else "", name)
+pub fc with_file_name(p: str, name: str): str { with_file_name_on(p, name, here()) }
+
+pub fc with_file_name_on(p: str, name: str, windows: bool): str {
+    if file_name_on(p, windows) == none { return join_on(p, name, windows) }
+    join_on(parent_on(p, windows) else "", name, windows)
 }
 
 /// The position of the dot before a name's extension, or -1 if it has none.
@@ -94,26 +225,32 @@ fc dot(name: str): int {
 }
 
 /// `Path::file_stem`
-pub fc file_stem(p: str): str? {
-    fix n = file_name(p) else { return none }
+pub fc file_stem(p: str): str? { file_stem_on(p, here()) }
+
+pub fc file_stem_on(p: str, windows: bool): str? {
+    fix n = file_name_on(p, windows) else { return none }
     fix i = dot(n)
     if i < 0 { return n }
     n.slice(0, i)
 }
 
 /// `Path::extension`
-pub fc extension(p: str): str? {
-    fix n = file_name(p) else { return none }
+pub fc extension(p: str): str? { extension_on(p, here()) }
+
+pub fc extension_on(p: str, windows: bool): str? {
+    fix n = file_name_on(p, windows) else { return none }
     fix i = dot(n)
     if i < 0 { return none }
     n.slice(i + 1, n.len())
 }
 
 /// `Path::with_extension`; an empty `ext` removes the extension.
-pub fc with_extension(p: str, ext: str): str {
-    fix n = file_name(p) else { return p }
+pub fc with_extension(p: str, ext: str): str { with_extension_on(p, ext, here()) }
+
+pub fc with_extension_on(p: str, ext: str, windows: bool): str {
+    fix n = file_name_on(p, windows) else { return p }
     fix i = dot(n)
-    fix all = parts(p)
+    fix all = parts(p, windows)
     fix at = all[all.len() - 1].lo
     fix stem = p.slice(0, at + if i < 0 { n.len() } else { i })
     if ext == "" { stem } else { "{stem}.{ext}" }
@@ -121,40 +258,267 @@ pub fc with_extension(p: str, ext: str): str {
 
 /// `Path::strip_prefix`: what follows `base`, or `none` if `p` is not inside it. Compares whole
 /// components.
-pub fc strip_prefix(p: str, base: str): str? {
-    fix (a, b) = (parts(p), parts(base))
+pub fc strip_prefix(p: str, base: str): str? { strip_prefix_on(p, base, here()) }
+
+/// Names are compared with their case on Windows too, only the letter of a drive is not. `C:\a` is
+/// not inside `C:`, which is another directory; for Rust it is.
+pub fc strip_prefix_on(p: str, base: str, windows: bool): str? {
+    fix (a, b) = (parts(p, windows), parts(base, windows))
     if b.len() > a.len() { return none }
     loop i in 0..b.len() {
-        if p.slice(a[i].lo, a[i].hi) != base.slice(b[i].lo, b[i].hi) { return none }
+        fix (x, y) = (p.slice(a[i].lo, a[i].hi), base.slice(b[i].lo, b[i].hi))
+        if a[i].root != b[i].root { return none }
+        fix equal = if a[i].root && windows { root_text(x) == root_text(y) } else { x == y }
+        if !equal { return none }
     }
     if a.len() == b.len() { return "" }
     p.slice(a[b.len()].lo, a[a.len() - 1].hi)
 }
 
+/// The same text for each way to write one root of Windows.
+fc root_text(root: str): str {
+    fix r = root_of(root, true)
+    fix s = if r.verbatim { root } else { root.replace("/", "\\") }
+    fix at = if r.verbatim { 4 } else { 0 }
+    fix b = s.to_bytes()
+    // `\\?\C:x\` has no drive.
+    fix alone = has_drive(b, at) && (b.len() == at + 2 || b[at + 2] == 92)
+    fix t = if alone {
+        s.slice(0, at) + s.slice(at, at + 1).to_upper() + s.slice(at + 1, s.len())
+    } else {
+        s
+    }
+    if r.whole && !t.ends_with("\\") { t + "\\" } else { t }
+}
+
 /// `==` for two paths: component by component.
-pub fc same(a: str, b: str): bool {
-    fix rest = strip_prefix(a, b) else { return false }
+pub fc same(a: str, b: str): bool { same_on(a, b, here()) }
+
+pub fc same_on(a: str, b: str, windows: bool): bool {
+    fix rest = strip_prefix_on(a, b, windows) else { return false }
     rest == ""
 }
 
 /// `Path::starts_with`
-pub fc starts_with(p: str, base: str): bool { strip_prefix(p, base) != none }
+pub fc starts_with(p: str, base: str): bool { starts_with_on(p, base, here()) }
 
-/// `std::path::absolute`: removes `.` and double slashes, but keeps `..` and links.
+pub fc starts_with_on(p: str, base: str, windows: bool): bool {
+    strip_prefix_on(p, base, windows) != none
+}
+
+/// `std::path::absolute`: removes `.` and double slashes, but keeps `..` and links. On Windows
+/// `..` goes too, as the system does it there.
 pub fc absolute(p: str): str ! IoError {
+    fix cwd = if p == "" || is_absolute(p) { "" } else { try sys.cwd() }
+    try absolute_on(p, cwd, here())
+}
+
+/// `absolute` with `cwd` as the current directory.
+pub fc absolute_on(p: str, cwd: str, windows: bool): str ! IoError {
     if p == "" { fail sys.other("cannot make an empty path absolute") }
-    var all = components(p)
+    if windows { return try absolute_there(p, cwd) }
+    var all = components_on(p, false)
     var out = "/"
-    if !is_absolute(p) {
-        out = env.cwd() else { fail sys.other(err.message()) }
+    if !is_absolute_on(p, false) {
+        out = cwd
         if all[0] == "." { all.remove(0) }
     } else {
         all.remove(0)
         // Two leading slashes may have a special meaning.
         if p.starts_with("//") && !p.starts_with("///") { out = "//" }
     }
-    loop c in all { out = join(out, c) }
+    loop c in all { out = join_on(out, c, false) }
     if p.ends_with("/") && !out.ends_with("/") { "{out}/" } else { out }
+}
+
+/// What `GetFullPathNameW` makes of a path, except for the names of devices, which stay.
+fc absolute_there(p: str, cwd: str): str ! IoError {
+    fix root = root_of(p, true)
+    if root.verbatim { return p }
+    fix start = p.slice(0, root.len)
+    var out = cwd
+    if root.whole {
+        out = start.replace("/", "\\")
+    } else if root.drive {
+        // Only the system knows the current directory of another drive.
+        if root_text(top(cwd)) != root_text(start) {
+            fail sys.other("the current directory of `{start}` is not known")
+        }
+    } else if root.len > 0 {
+        out = top(cwd) + "\\"
+    }
+    fix b = p.to_bytes()
+    fix ends = is_sep(b, b.len() - 1)
+    fix all = parts(p, true)
+    loop (i, x) in all.enumerate() {
+        fix c = p.slice(x.lo, x.hi)
+        if x.root || c == "." { continue }
+        if c == ".." {
+            out = parent_on(out, true) else out
+            continue
+        }
+        fix name = trimmed(c, i == all.len() - 1 && !ends)
+        if name != "" { out = join_on(out, name, true) }
+    }
+    if ends && !out.ends_with("\\") { "{out}\\" } else { out }
+}
+
+/// A name as Windows takes it: without a single dot at its end, and the last one of a path without
+/// any dots and spaces there.
+fc trimmed(c: str, last: bool): str {
+    if !last {
+        return if c.ends_with(".") && !c.ends_with("..") { c.slice(0, c.len() - 1) } else { c }
+    }
+    var n = c.len()
+    fix b = c.to_bytes()
+    loop n > 0 && (b[n - 1] == 46 || b[n - 1] == 32) { n -= 1 }
+    c.slice(0, n)
+}
+
+/// An absolute path without the `\\?\` that Windows puts in front when it's asked for the real path
+/// of something: other programs, and people, don't expect it. Unchanged if the path needs it.
+pub fc plain(p: str): str { plain_on(p, here()) }
+
+pub fc plain_on(p: str, windows: bool): str {
+    if !windows || !p.starts_with("\\\\?\\") { return p }
+    fix unc = p.starts_with("\\\\?\\UNC\\")
+    fix rest = p.slice(if unc { 8 } else { 4 }, p.len())
+    fix short = if unc { "\\\\{rest}" } else { rest }
+    if short.len() >= 240 || !root_of(short, true).whole { return p }
+    // Only if it still means the same: a name like `con` or `a.` doesn't.
+    var names = rest.split("\\").to_list()
+    if !unc { names.remove(0) }
+    if names.len() > 1 && names[names.len() - 1] == "" { names.pop() }
+    fix bare = !unc && names.len() == 1 && names[0] == ""
+    if bare || names.each().all(is_usual) { short } else { p }
+}
+
+/// The other way round from `plain`, for an absolute path: with the `\\?\`.
+pub fc long(p: str): str { long_on(p, here()) }
+
+pub fc long_on(p: str, windows: bool): str {
+    if !windows || p.starts_with("\\\\?\\") { return p }
+    if p.starts_with("\\\\") { "\\\\?\\UNC\\{p.slice(2, p.len())}" } else { "\\\\?\\{p}" }
+}
+
+/// A source file's path as messages and programs name it: with `/` on every system, so that the same
+/// project gives the same text, and without the `\\?\` of Windows. Not for opening the file.
+pub fc shown(p: str): str { shown_on(p, here()) }
+
+pub fc shown_on(p: str, windows: bool): str {
+    fix s = sys.shown(plain_on(p, windows))
+    if windows { s.replace("\\", "/") } else { s }
+}
+
+/// The real path of `p`, as people write it: without the `\\?\` it gets on Windows, if it means the
+/// same without.
+pub fc real_path(p: str): str ! IoError { plain(try sys.canonicalize(p)) }
+
+/// Where `path` really is, if that's inside `dir` or `dir` itself. `none` if it's elsewhere, or if
+/// anything about it can't be found out.
+///
+/// Open the path that comes back, or hand on that one, not `path`: a link in it could lead elsewhere
+/// by then.
+///
+/// The system says what the path means, with links, case and short names. Both are then compared by
+/// parts. If the file isn't there, the system is asked about the nearest directory above it that is;
+/// what follows has to be plain names.
+///
+/// Limit: a hard link to a file outside is a file inside like any other.
+pub fc within(path: str, dir: str): str? {
+    fix windows = here()
+    fix whole = sys.canonicalize(dir) else { return none }
+    var new: [str] = []
+    var at = path
+    var real = ""
+    loop {
+        real = sys.canonicalize(at) else {
+            // A link that leads nowhere is there too.
+            if !err.not_found() || is_there(at) { return none }
+            fix n = file_name(at) else { return none }
+            if windows && !is_usual(n) { return none }
+            new.push(n)
+            fix up = parent(at) else { return none }
+            at = if up == "" { "." } else { up }
+            continue
+        }
+        break
+    }
+    // A file in place of a directory, or a stream of a file on Windows.
+    if new.len() > 0 && !sys.is_dir(real) { return none }
+    if windows && has_stream(real) { return none }
+    if rest_of(real, whole) == none { return none }
+    var out = plain(real)
+    loop {
+        fix n = new.pop() else { break }
+        out = join(out, n)
+    }
+    out
+}
+
+/// Whether something is there, including a link that leads nowhere.
+fc is_there(p: str): bool {
+    sys.link_metadata(p) else { return false }
+    true
+}
+
+/// Whether a path of Windows names a stream of a file: `a.txt:other`.
+fc has_stream(p: str): bool {
+    parts(p, true).each().any(fc(x) { !x.root && p.slice(x.lo, x.hi).contains(":") })
+}
+
+/// Whether the text `s`, which someone else may have written, starts where it's put: no root, no
+/// drive, no other computer. The same on every system, so that a package means the same on all.
+///
+/// Ask this first, and only then the system: on Windows a look at `//host/share` already tells that
+/// computer who the user is.
+pub fc is_relative(s: str): bool {
+    !s.starts_with("/") && !s.contains(":") && !s.contains("\\") && !s.chars().any(chars.is_control)
+}
+
+/// Where the text `s` in `dir` really is, if that's inside, as `within` has it. What isn't relative
+/// is not inside, and the system isn't asked about it.
+pub fc inside(dir: str, s: str): str? {
+    // `join` would put an absolute one in the place of `dir`.
+    if !is_relative(s) { return none }
+    within(join(dir, s), dir)
+}
+
+/// The rest of `path` after `dir`, if it's inside. Both have to be real paths already, as
+/// `real_path` gives them. Only a long one has a `\\?\` in front on Windows, and that makes no
+/// difference here.
+pub fc rest_of(path: str, dir: str): str? { rest_of_on(path, dir, here()) }
+
+pub fc rest_of_on(path: str, dir: str, windows: bool): str? {
+    strip_prefix_on(long_on(path, windows), long_on(dir, windows), windows)
+}
+
+/// Whether a file made with this name on Windows gets this name.
+fc is_usual(n: str): bool {
+    fix barred = n.chars().any(fc(c) {
+        match c {
+            '\\' | '/' | ':' | '<' | '>' | '"' | '|' | '?' | '*' -> true
+            _ -> chars.is_control(c)
+        }
+    })
+    n != "" && !barred && !n.ends_with(" ") && !n.ends_with(".") && !is_device(n)
+}
+
+/// Whether Windows takes this name for a device, which it does in every directory and with any
+/// ending.
+pub fc is_device(name: str): bool {
+    fix low = name.to_lower()
+    var stem = low.split(".").first() else ""
+    loop stem.ends_with(" ") { stem = stem.slice(0, stem.len() - 1) }
+    match stem {
+        "con" | "prn" | "aux" | "nul" | "conin$" | "conout$" | "clock$" -> { return true }
+        _ -> {}
+    }
+    if !stem.starts_with("com") && !stem.starts_with("lpt") { return false }
+    fix rest = stem.slice(3, stem.len()).chars().to_list()
+    if rest.len() != 1 { return false }
+    fix c = rest[0]
+    (c >= '0' && c <= '9') || c == '¹' || c == '²' || c == '³'
 }
 
 test "paths as Rust has them" {
@@ -183,4 +547,270 @@ test "paths as Rust has them" {
     assert(strip_prefix("/ab", "/a") == none && starts_with("/a/b", "/a"))
     assert_eq(absolute("/a/./b//../c/") else "none", "/a/b/../c/")
     assert_eq(absolute("//a") else "none", "//a")
+}
+
+/// `none` as a text, so that a row of a table can have it.
+fc or_none(p: str?): str { p else "none" }
+
+test "what a path of Windows starts with" {
+    // The path, its components, and whether it is absolute.
+    fix all: [(str, [str], bool)] = [
+        ("C:\\a\\b", ["C:\\", "a", "b"], true),
+        ("c:/a//b/./", ["c:/", "a", "b"], true),
+        ("C:\\", ["C:\\"], true),
+        ("C:", ["C:"], false),
+        ("C:a\\b", ["C:", "a", "b"], false),
+        ("C:.\\a", ["C:", ".", "a"], false),
+        ("\\a", ["\\", "a"], false),
+        ("/a", ["/", "a"], false),
+        ("\\\\host\\share\\a", ["\\\\host\\share\\", "a"], true),
+        ("//host/share/a", ["//host/share/", "a"], true),
+        ("\\\\host\\share", ["\\\\host\\share"], true),
+        ("\\\\host", ["\\", "host"], false),
+        ("\\\\host\\\\a", ["\\", "host", "a"], false),
+        ("\\\\?\\C:\\a\\.\\b/c", ["\\\\?\\C:\\", "a", ".", "b/c"], true),
+        ("\\\\?\\UNC\\host\\share\\a", ["\\\\?\\UNC\\host\\share\\", "a"], true),
+        ("\\\\?\\Volume\{1}\\a", ["\\\\?\\Volume\{1}\\", "a"], true),
+        ("//?/C:/a", ["//?/C:/", "a"], true),
+        ("\\\\.\\COM42", ["\\\\.\\COM42"], true),
+        (".\\a\\..", [".", "a", ".."], false),
+        ("a\\.\\đ/b", ["a", "đ", "b"], false),
+        ("1:\\a", ["1:", "a"], false),
+        ("", [], false),
+    ]
+    loop (p, want, whole) in all {
+        assert_eq(components_on(p, true), want)
+        assert_eq(is_absolute_on(p, true), whole)
+    }
+    // Elsewhere these are names.
+    assert_eq(components_on("C:\\a/b", false), ["C:\\a", "b"])
+    assert(!is_absolute_on("C:\\a", false) && is_name_on("C:\\", false))
+    assert(!is_name_on("C:\\", true) && !is_name_on("\\\\h\\s\\", true) && is_name_on("a", true))
+}
+
+test "names and parents on Windows" {
+    fix all = [
+        ("C:\\a\\b.zex", "b.zex", "C:\\a"),
+        ("C:\\a", "a", "C:\\"),
+        ("C:\\", "none", "none"),
+        ("C:a", "a", "C:"),
+        ("C:", "none", "none"),
+        ("\\\\h\\s\\a", "a", "\\\\h\\s\\"),
+        ("\\\\h\\s", "none", "none"),
+        ("a/b\\", "b", "a"),
+        ("a", "a", ""),
+        ("a\\..", "none", "a"),
+    ]
+    loop (p, name, up) in all {
+        assert_eq(or_none(file_name_on(p, true)), name)
+        assert_eq(or_none(parent_on(p, true)), up)
+    }
+    assert_eq(ancestors_on("C:\\a/b", true), ["C:\\a/b", "C:\\a", "C:\\"])
+    assert_eq(or_none(file_stem_on("C:\\x.y\\b.zex", true)), "b")
+    assert_eq(or_none(extension_on("C:\\x.y\\b", true)), "none")
+    assert_eq(with_extension_on("C:\\x.y\\b.zex\\", "c", true), "C:\\x.y\\b.c")
+    assert_eq(with_file_name_on("C:\\a\\b", "c", true), "C:\\a\\c")
+    assert_eq(with_file_name_on("C:a", "c", true), "C:c")
+}
+
+test "join on Windows" {
+    fix all = [
+        ("C:\\a", "b", "C:\\a\\b"),
+        ("C:\\a", "b/c", "C:\\a\\b/c"),
+        ("C:\\a/", "b", "C:\\a/b"),
+        ("C:\\", "b", "C:\\b"),
+        ("C:", "b", "C:b"),
+        ("C:\\a", "D:\\b", "D:\\b"),
+        ("C:\\a", "D:b", "D:b"),
+        ("C:\\a", "\\b", "C:\\b"),
+        ("\\\\h\\s\\a", "/b", "\\\\h\\s/b"),
+        ("\\\\h\\s", "b", "\\\\h\\s\\b"),
+        ("C:\\a", "\\\\h\\s\\b", "\\\\h\\s\\b"),
+        ("a", "", "a\\"),
+        ("", "a", "a"),
+        ("\\\\?\\C:\\a", "b/../c/./d", "\\\\?\\C:\\a\\c\\d"),
+        ("\\\\?\\C:\\a", "../../..", "\\\\?\\C:\\"),
+        ("\\\\?\\C:\\a", "/b", "\\\\?\\C:\\b"),
+        ("\\\\?\\UNC\\h\\s", "b", "\\\\?\\UNC\\h\\s\\b"),
+    ]
+    loop (a, b, want) in all { assert_eq(join_on(a, b, true), want) }
+}
+
+test "what is inside on Windows" {
+    fix all = [
+        ("C:\\a\\b\\c", "C:\\a", "b\\c"),
+        ("c:/a/b", "C:\\a\\", "b"),
+        ("C:\\a", "C:/a", ""),
+        ("C:\\A\\b", "C:\\a", "none"),
+        ("C:\\ab", "C:\\a", "none"),
+        ("D:\\a\\b", "C:\\a", "none"),
+        ("C:a", "C:\\", "none"),
+        ("C:a", "c:", "a"),
+        ("\\a", "C:\\", "none"),
+        ("//h/s/a", "\\\\h\\s", "a"),
+        ("\\\\h\\t\\a", "\\\\h\\s", "none"),
+        ("\\\\?\\c:\\a", "\\\\?\\C:\\", "a"),
+        ("\\\\?\\C:\\a", "C:\\", "none"),
+    ]
+    loop (p, base, want) in all { assert_eq(or_none(strip_prefix_on(p, base, true)), want) }
+    assert(same_on("C:/a\\b/", "c:\\a\\b", true) && !same_on("C:\\a", "C:\\b", true))
+    assert(starts_with_on("C:\\a", "C:\\", true) && !starts_with_on("C:\\", "C:\\a", true))
+}
+
+test "absolute on Windows" {
+    fix all = [
+        ("a\\b", "C:\\w\\a\\b"),
+        (".\\a/./b\\", "C:\\w\\a\\b\\"),
+        ("..\\..\\..\\a", "C:\\a"),
+        ("\\a", "C:\\a"),
+        ("c:a", "C:\\w\\a"),
+        ("D:/a//b/../c", "D:\\a\\c"),
+        ("\\\\h\\s\\..\\a", "\\\\h\\s\\a"),
+        ("C:\\a.\\b. .", "C:\\a\\b"),
+        ("\\\\?\\C:\\a\\..", "\\\\?\\C:\\a\\.."),
+        (".", "C:\\w"),
+    ]
+    loop (p, want) in all { assert_eq(absolute_on(p, "C:\\w", true) else err.message(), want) }
+    absolute_on("D:a", "C:\\w", true) else { return }
+    panic("the current directory of D: is not known")
+}
+
+test "with and without the prefix for long paths" {
+    fix all = [
+        ("\\\\?\\C:\\a\\b", "C:\\a\\b"),
+        ("\\\\?\\C:\\", "C:\\"),
+        ("\\\\?\\UNC\\h\\s\\a", "\\\\h\\s\\a"),
+    ]
+    loop (p, want) in all {
+        assert_eq(plain_on(p, true), want)
+        assert_eq(long_on(want, true), p)
+        assert_eq(plain_on(p, false), p)
+        assert_eq(long_on(want, false), want)
+    }
+    fix deep = "\\\\?\\C:\\{"a".repeat(240)}"
+    loop p in [
+        "\\\\?\\C:\\con",
+        "\\\\?\\C:\\a\\nul.txt",
+        "\\\\?\\C:\\a.\\b",
+        "\\\\?\\C:\\a ",
+        "\\\\?\\C:",
+        "\\\\?\\C:\\a\\..\\b",
+        "\\\\?\\C:\\a/b",
+        "\\\\?\\Volume\{1}\\a",
+        "\\\\?\\UNC\\?\\C:\\a",
+        "\\\\?\\UNC\\.\\a",
+        deep,
+        "C:\\a",
+        "\\\\h\\s",
+        "a",
+    ] {
+        assert_eq(plain_on(p, true), p)
+    }
+    assert(is_device("COM1.txt") && is_device("nul ") && is_device("lpt²"))
+    assert(!is_device("com") && !is_device("com10") && !is_device("console"))
+}
+
+test "a long path is in a short one" {
+    fix all = [
+        ("C:\\p\\src\\a", "C:\\p", "src\\a"),
+        ("\\\\?\\C:\\p\\src\\a", "C:\\p", "src\\a"),
+        ("C:\\p\\src\\a", "\\\\?\\C:\\p", "src\\a"),
+        ("\\\\?\\UNC\\h\\s\\p\\src\\a", "\\\\h\\s\\p", "src\\a"),
+        ("\\\\?\\C:\\pp\\src\\a", "C:\\p", "none"),
+        ("\\\\?\\D:\\p\\src\\a", "C:\\p", "none"),
+    ]
+    loop (path, dir, want) in all { assert_eq(or_none(rest_of_on(path, dir, true)), want) }
+    assert_eq(or_none(rest_of_on("/p/src/a", "/p", false)), "src/a")
+    assert_eq(or_none(rest_of_on("/pp/src/a", "/p", false)), "none")
+    assert_eq(shown_on("\\\\?\\C:\\a\\b", true), "C:/a/b")
+    assert_eq(shown_on("/a\\b", false), "/a\\b")
+}
+
+/// The table of what `within` promises, above the current directory.
+fc table(): str {
+    fix at = sys.cwd() else panic(err.message())
+    loop up in ancestors(at) {
+        fix p = join(up, "tests/paths/within.txt")
+        if sys.is_file(p) { return fs.read_str(p) else panic(err.message()) }
+    }
+    panic("tests/paths/within.txt is not above {at}")
+}
+
+test "what is inside, by the table" {
+    fix windows = here()
+    with made = test.temp_dir() {
+        // As people write it: `{base}` stands after a `\\?\` of its own.
+        fix base = try real_path(made)
+        loop d in ["in", "in/sub", "out", "in-more"] { try sys.make_dir(join(base, d), 0o700) }
+        loop f in ["in/a.txt", "in/a long name.txt", "in/sub/b.txt", "out/c.txt", "in-more/d.txt"] {
+            try fs.write_str(join(base, f), f)
+        }
+        if windows { try fs.write_str(join(base, "in/a.txt:there"), "x") }
+        loop (to, at) in [("out", "in/way"), ("in/sub", "in/turn"), ("nowhere", "in/gone")] {
+            try sys.symlink(join(base, to), join(base, at))
+        }
+        fix folds = sys.exists(join(base, "IN/A.TXT"))
+        fix short = sys.exists(join(base, "in/ALONGN~1.TXT"))
+        fix cut = if windows { 2 } else { 0 }
+        fix (drive, rooted) = (base.slice(0, cut), base.slice(cut, base.len()))
+        fix dir = join(base, "in")
+        var wrong: [str] = []
+        var asked = 0
+        loop l in table().lines() {
+            if !l.starts_with("\"") { continue }
+            fix row = l.split(" | ").to_list()
+            assert_eq(row.len(), 4)
+            fix applies = match row[1] {
+                "all" -> true
+                "unix" -> !windows
+                "windows" -> windows
+                "folds" -> folds
+                "short" -> short
+                _ -> panic(l)
+            }
+            if !applies { continue }
+            asked += 1
+            fix text = row[0].slice(1, row[0].len() - 1)
+            fix full = text.replace("\{base}", base).replace("\{drive}", drive)
+            // Put together as text: what `join` tidies up is what the table asks about.
+            fix alone = text.contains("\{") || text.starts_with("\\\\")
+            fix path = if alone { full.replace("\{rooted}", rooted) } else { "{base}/{text}" }
+            fix got = within(path, dir)
+            fix right = if row[2] == "no" {
+                got == none
+            } else {
+                got != none && same(got, join(base, row[2]))
+            }
+            if !right { wrong.push("{l}\n    got {or_none(got)}") }
+        }
+        assert(asked > 20 && wrong.is_empty(), wrong.join("\n"))
+    }
+}
+
+test "what is not relative is not looked at" {
+    // `is_relative` takes only the text, so it can't have asked another computer.
+    loop s in ["a.c", "c/a.c", "./a.c", "c/../a.c", "../a.c", "", "a b/é.c"] {
+        assert(is_relative(s), s)
+    }
+    loop s in [
+        "/etc",
+        "//host/s/x",
+        "\\\\host\\s",
+        "c:/a",
+        "c:a",
+        "a\\b",
+        "\\\\?\\c:\\a",
+        "a:b",
+        "a\0b",
+    ] {
+        assert(!is_relative(s), s)
+        assert(inside(".", s) == none, s)
+    }
+    with d = test.temp_dir() {
+        try sys.make_dir(join(d, "in"), 0o700)
+        fix p = join(d, "in")
+        assert(inside(d, "in") != none && within(p, d) != none)
+        // It is there and inside, and not relative all the same.
+        assert(inside(d, p) == none && inside(d, "../x") == none)
+    }
 }

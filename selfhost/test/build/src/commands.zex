@@ -1,0 +1,144 @@
+// What `build`, `run`, `test`, `clean` and `doctor` do with a small package.
+
+import std.net
+
+import kit.{Ran, make_dirs, ok, program, tree, write}
+import sys
+
+import app.aid.{c_dir, check_output, ending, zex_in}
+
+const UNCHANGED: str = r"""
+    import app.m
+    fc main() {
+        fix unused = 1
+        print(m.f())
+    }
+
+    """
+
+/// An unchanged program isn't compiled again, and every kind of change is noticed.
+test "unchanged" {
+    fix toml = "[package]\nname = \"p\"\n"
+    with d = tree([("p/zex.toml", toml), ("p/src/main.zex", UNCHANGED)]) {
+        fix module = fc(n: int): str {
+            "pub fc f(): int \{ {n} }\ntest \"tab\\t\" \{ assert(f() > 0) }\n"
+        }
+        fix run = fc(): (str, str) {
+            fix r = zex_in(d, ["run", "p"]).run()
+            (r.out_str(), r.err_str())
+        }
+        write("{d}/p/src/m.zex", module(1))
+        fix first = run()
+        fix gen = c_dir("{d}/p/target/debug/p")
+        fix c = "{gen}/program.c"
+        assert_eq(first.0, "1\n")
+        assert(first.1.contains("W0002"), first.1)
+        assert(sys.is_file("{gen}/front.txt"))
+
+        // With the generated C deleted, only a real build would bring it back.
+        sys.remove(c) else panic(err.message())
+        assert(run() == first)
+        assert(!sys.exists(c))
+
+        write("{d}/p/src/m.zex", module(2))
+        assert_eq(run().0, "2\n")
+        assert(sys.exists(c))
+
+        // Replace the executable, then change the manifest.
+        write("{d}/p/target/debug/p", "#!/bin/sh\necho other\n")
+        assert_eq(run().0, "2\n")
+        sys.remove(c) else panic(err.message())
+        write("{d}/p/zex.toml", "{toml}unsafe = \"deny\"\n")
+        assert_eq(run().0, "2\n")
+        assert(sys.exists(c))
+
+        // Test names survive a cached build, and a new file adds its own tests.
+        fix tests = fc(): str { zex_in(d, ["test", "p"]).run().out_str() }
+        fix one = tests()
+        assert(one.contains("m :: tab"), one)
+        fix again = tests()
+        assert(again.contains("1 passed"), again)
+        write("{d}/p/src/n.zex", "test \"new\" \{ assert(false) }\n")
+        fix two = tests()
+        assert(two.contains("1 passed, 1 failed"), two)
+    }
+}
+
+/// Builds go to `target/`, `zex clean` removes that and only what zex made; `zex doctor` recognizes
+/// the machine the tests run on.
+test "build clean doctor" {
+    with d = tree([]) {
+        fix run = fc(args: [str]): Ran { zex_in(d, args).run() }
+        assert_eq(run(["new", "app"]).code, 2)
+        assert_eq(run(["new", "shop"]).code, 0)
+        fix built = run(["build", "shop"])
+        assert(built.code == 0, "{ending(built)}\n{built.err_str()}")
+        assert_eq(built.out_str(), "shop/target/debug/shop\n")
+        fix hello = program("{d}/shop/target/debug/shop", []).run().out_str()
+        assert_eq(hello, "Hello, Zex!\n")
+
+        fix toaster = run(["build", "--target", "toaster", "shop"])
+        assert_eq((toaster.code, toaster.out_str()), (2, ""))
+        assert(toaster.err_str().contains("unknown target `toaster`"), toaster.err_str())
+
+        assert_eq(run(["clean", "shop"]).code, 0)
+        assert(!sys.exists("{d}/shop/target") && sys.exists("{d}/shop/src"))
+        assert_eq(run(["clean", "shop"]).out_str(), "nothing to remove\n")
+        make_dirs("{d}/shop/target/mine")
+        assert_eq(run(["build", "shop"]).code, 0)
+        fix cleaned = run(["clean", "shop"])
+        assert(cleaned.code == 0, cleaned.err_str())
+        fix said = cleaned.out_str()
+        assert(said.contains("stays: zex did not make it"), said)
+        assert(sys.exists("{d}/shop/target/mine"))
+        assert(!sys.exists("{d}/shop/target/debug"))
+
+        // Several programs, then a package with only a library.
+        write("{d}/shop/src/bin/pay.zex", "fc main() \{ print(\"paid\") }\n")
+        fix both = "shop/target/debug/shop\nshop/target/debug/pay\n"
+        assert_eq(run(["build", "shop"]).out_str(), both)
+        assert_eq(run(["run", "shop"]).out_str(), "Hello, Zex!\n")
+        assert_eq(run(["run", "--bin", "pay", "shop"]).out_str(), "paid\n")
+        fix sell = run(["run", "--bin", "sell", "shop"])
+        assert_eq(sell.code, 2)
+        assert(sell.err_str().contains("there are `shop`, `pay`"), sell.err_str())
+        assert_eq(run(["new", "--lib", "parts"]).code, 0)
+        fix parts = run(["build", "parts"])
+        assert_eq((parts.code, parts.out_str()), (0, ""))
+        assert_eq(run(["run", "parts"]).code, 2)
+        fix tested = run(["test", "parts"]).out_str()
+        assert(tested.ends_with("1 passed, 0 failed, 0 skipped\n"), tested)
+
+        fix doctor = ok(zex_in(d, ["doctor"]))
+        fix lines = doctor.lines().to_list()
+        assert(lines[0].contains(" ok "), doctor)
+        // Building for this machine needs only its C compiler.
+        fix here = lines.filter(fc(l) { l.contains("this machine") })
+        assert(!here.is_empty() && here[0].contains(" ok "), doctor)
+        assert(!sys.exists("{d}/target"))
+    }
+}
+
+/// A test that fails because no port is free reports how many sockets were in use.
+test "no port tells the sockets" {
+    // Keep one open so the count isn't zero.
+    fix open = try net.listen("127.0.0.1:0")
+    fix failed = fc(said: str): str {
+        fix r = Ran(code: 0, signal: 0, out: "".to_bytes(), err: said.to_bytes())
+        check_output(r, "ok\n", 0) else { return err.message() }
+        panic("it passed")
+    }
+    loop m in [
+        "Can't assign requested address (os error 49)",
+        "Cannot assign requested address",
+        "Address already in use",
+    ] {
+        fix e = failed(m)
+        fix after = e.split("the machine has ").to_list()
+        assert(after.len() == 2, e)
+        fix n = int.parse(after[1].slice(0, after[1].find(" ") else 0)) else 0
+        assert(n > 0, e)
+    }
+    assert(!failed("connection refused").contains("TIME_WAIT"))
+    assert(open.addr() != "")
+}

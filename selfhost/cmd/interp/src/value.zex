@@ -1,0 +1,768 @@
+// Runtime values.
+//
+// Converting `T` to `T?` or `T!` changes nothing: `none` is `Value.None` and an error is
+// `Value.Fail`. A refined value (`Age`) is just its base value.
+//
+// Everything with contents is behind an `Rc`, and what can change or be taken out is in a
+// `Cell` there. The number of handles decides when a value is destroyed (`Interp.release`),
+// so a value is copied only by `clone`.
+
+import std.mem
+import std.text.{StrBuilder}
+
+import base.rc.{Rc, Weak}
+import base.wide.{Wide}
+import compiler.ast.{NodeId}
+import compiler.types.{DefId, IntK, TyId}
+
+/// Storage behind a name.
+pub type Slot = Rc<SlotObj>
+
+pub type SlotObj: Drop {
+    pub val: Cell<Value>
+    /// The field or element this slot stands for while it's borrowed with `mut`. A view
+    /// created from the name modifies that place (§19).
+    pub of: Place?
+
+    fc drop(mut self) {
+        fix v = take(self.val)
+        if holds(v) { drop_all([own v]) }
+    }
+}
+
+pub fc slot(own v: Value): Slot { Rc.new(SlotObj(val: Cell(own v), of: none)) }
+
+/// A slot holding the value of the place `of`.
+pub fc slot_of(own v: Value, own of: Place): Slot { Rc.new(SlotObj(val: Cell(own v), of: own of)) }
+
+/// What is in the slot.
+pub fc get(s: Slot): Value { get_in(s.body.v.val) }
+
+/// What is in the cell.
+pub fc get_in(c: Cell<Value>): Value { with v = c.read() { v.clone() } }
+
+/// Puts `v` into the cell and gives what was there.
+pub fc replace(c: Cell<Value>, own v: Value): Value {
+    with old = c.edit() { mem.replace(mut old, own v) }
+}
+
+pub fc take(c: Cell<Value>): Value { replace(c, Value.Void) }
+
+pub fc take_list(c: Cell<[Value]>): [Value] {
+    with old = c.edit() { mem.replace(mut old, []) }
+}
+
+/// A local of a running call, or one that a closure captured.
+pub type Named: Clone {
+    pub id: NodeId
+    pub slot: Slot
+    /// Whether it's a borrow name.
+    pub borrows: bool
+}
+
+/// The locals of a running call, oldest first. There are few, so a list is quicker than a map.
+pub type Frame: Clone {
+    pub names: [Named] = []
+    /// How many of them are borrow names.
+    pub borrows: int = 0
+
+    /// Where the local `id` is, or -1.
+    pub fc find(self, id: NodeId): int {
+        var i = self.names.len()
+        loop i > 0 {
+            i -= 1
+            if self.names[i].id == id { return i }
+        }
+        -1
+    }
+
+    /// Adds a local that isn't there yet.
+    pub fc add(mut self, id: NodeId, own s: Slot, borrows: bool) {
+        self.names.push(Named(id: id, slot: own s, borrows: borrows))
+        if borrows { self.borrows += 1 }
+    }
+
+    /// Takes out local `i`.
+    pub fc cut(mut self, i: int): Slot {
+        fix Named(_, s, borrows) = own self.names.remove(i)
+        if borrows { self.borrows -= 1 }
+        s
+    }
+}
+
+/// A place that can be read and written (§11).
+pub type Place: Clone {
+    | Slot(s: Slot)
+    | Field(a: Rc<Cell<AdtObj>>, i: int)
+    | List(l: Rc<ListObj>, i: Wide)
+    | MapKey(m: Rc<MapObj>, k: Value)
+    /// The value of an existing entry.
+    | MapAt(m: Rc<MapObj>, i: int)
+    /// A slot, accessed through the place it stands for (`SlotObj.of`).
+    | Thru(s: Slot)
+    | Tuple(p: Place, i: int)
+}
+
+pub type Value: Clone {
+    | Void
+    | Bool(b: bool)
+    | Int(n: Wide, k: IntK)
+    | Float(f: f64, is_f32: bool)
+    | Char(c: char)
+    | Str(s: str)
+    | Bytes(b: bytes)
+    /// The memory of a string under construction (`alloc.text.Text`), which only `lib/` can hold.
+    | Text(t: Rc<Cell<StrBuilder>>)
+    /// In nanoseconds.
+    | Duration(ns: int)
+    /// In bytes.
+    | Size(n: int)
+    | None
+    /// An error value (`fail e`).
+    | Fail(e: Rc<Cell<Value>>)
+    | Tuple(t: Rc<Cell<[Value]>>)
+    | List(l: Rc<ListObj>)
+    | Map(m: Rc<MapObj>)
+    | Set(m: Rc<MapObj>)
+    | Range(r: Rc<RangeV>)
+    | Seq(s: Rc<SeqCell>)
+    | Adt(a: Rc<Cell<AdtObj>>)
+    | Fn(d: DefId)
+    | Builtin(name: str)
+    | Closure(c: Rc<ClosureObj>)
+    /// `shared x` (§20.2): copies share the contents, which are read-only.
+    | Shared(s: Rc<SharedObj>)
+    /// `s.weak()` (§20.3).
+    | Weak(w: Weak<SharedObj>)
+    /// `Cell(x)` (§20.4): contents modified through a checked borrow.
+    | Cell(c: Rc<CellObj>)
+    /// In a `mut` field of a view: the place it borrows (§19). Never occurs anywhere else,
+    /// and reading the field reads that place.
+    | Ref(p: Rc<Place>)
+
+    pub fc is_none(self): bool {
+        match self {
+            None -> true
+            _ -> false
+        }
+    }
+
+    pub fc as_int(self): Wide {
+        match self {
+            Int(n, _) -> n
+            Char(c) -> Wide.of(c.to_int())
+            _ -> Wide.of(0)
+        }
+    }
+
+    pub fc as_bool(self): bool {
+        match self {
+            Bool(b) -> b
+            _ -> false
+        }
+    }
+
+    pub fc as_str(self): str {
+        match self {
+            Str(s) -> s
+            _ -> ""
+        }
+    }
+}
+
+pub fc of_int(n: int): Value { Value.Int(n: Wide.of(n), k: IntK.Int) }
+
+pub fc of_wide(n: Wide): Value { Value.Int(n: n, k: IntK.Int) }
+
+pub fc list(own items: [Value]): Value { Value.List(l: Rc.new(new_list(own items))) }
+
+pub fc tuple(own items: [Value]): Value { Value.Tuple(t: Rc.new(Cell(own items))) }
+
+pub fc failed(own e: Value): Value { Value.Fail(e: Rc.new(Cell(own e))) }
+
+pub fc seq(own s: SeqState): Value { Value.Seq(s: Rc.new(SeqCell(state: Cell(own s)))) }
+
+pub fc shared_of(own v: Value): Value { Value.Shared(s: Rc.new(SharedObj(val: Cell(own v)))) }
+
+pub fc cell_of(own v: Value): Value {
+    Value.Cell(c: Rc.new(CellObj(val: slot(own v), readers: Cell(0), writing: Cell(false))))
+}
+
+pub fc adt(own o: AdtObj): Value { Value.Adt(a: Rc.new(Cell(own o))) }
+
+/// The contents of a `shared` value, through all levels.
+pub fc unshare(own v: Value): Value {
+    var at = own v
+    loop {
+        fix inner = match at {
+            Shared(s) -> with x = s.body.v.val.read() { x.clone() }
+            _ -> { break }
+        }
+        at = own inner
+    }
+    at
+}
+
+pub type ListObj: Drop {
+    pub items: Cell<[Value]>
+    /// Number of iterations over this list in progress.
+    pub iterating: Cell<int>
+    /// A fixed array (`[T; N]`, §24.1). It's copied if its items are.
+    pub fixed: bool
+
+    pub fc len(self): int { self.items.read().len() }
+
+    fc drop(mut self) {
+        fix items = take_list(self.items)
+        if !items.is_empty() { drop_all(own items) }
+    }
+}
+
+pub fc new_list(own items: [Value]): ListObj {
+    ListObj(items: Cell(own items), iterating: Cell(0), fixed: false)
+}
+
+pub fc new_array(own items: [Value]): ListObj {
+    ListObj(items: Cell(own items), iterating: Cell(0), fixed: true)
+}
+
+/// A map in insertion order. Also used for sets, with `Void` values.
+pub type MapData {
+    pub keys: [Value] = []
+    pub vals: [Value] = []
+    /// Lookup id of each key.
+    pub ids: [Key] = []
+    index: {Key: int} = {}
+    /// Entries whose key has a user-defined `hash` or `eq`, by hash.
+    owned: {u64: [int]} = {}
+
+    pub fc new(): MapData { MapData() }
+
+    /// Entries that might have this key, oldest first. For a `Key.Own`, the program's `eq`
+    /// has to decide between them.
+    pub fc spots(self, id: Key): [int] {
+        match id {
+            Own(h) -> { self.owned.get(h) else [] }
+            _ -> {
+                fix i = self.index.get(id) else { return [] }
+                [i]
+            }
+        }
+    }
+
+    /// Adds an entry for a key that isn't in the map.
+    pub fc add(mut self, id: Key, own k: Value, own v: Value) {
+        fix i = self.keys.len()
+        match id {
+            Own(h) -> {
+                var at: [int] = self.owned.get(h) else []
+                at.push(i)
+                self.owned[h] = own at
+            }
+            _ -> { self.index[id.clone()] = i }
+        }
+        self.ids.push(id.clone())
+        self.keys.push(own k)
+        self.vals.push(own v)
+    }
+
+    /// Removes entry `i`.
+    pub fc take(mut self, i: int): (Value, Value) {
+        fix id = self.ids.remove(i)
+        match id {
+            Own(h) -> {
+                var at: [int] = self.owned.get(h) else []
+                at = at.filter(fc(x) { x != i })
+                self.owned[h] = own at
+            }
+            _ -> { self.index.remove(id) }
+        }
+        loop (_, x) in mut self.index { if x > i { x -= 1 } }
+        loop (_, all) in mut self.owned {
+            loop j in 0..all.len() { if all[j] > i { all[j] -= 1 } }
+        }
+        fix k = self.keys.remove(i)
+        fix v = self.vals.remove(i)
+        (own k, own v)
+    }
+
+    pub fc len(self): int { self.keys.len() }
+
+    /// The keys and the values.
+    pub fc apart(own self): ([Value], [Value]) {
+        var all = own self
+        fix keys = mem.replace(mut all.keys, [])
+        (own keys, mem.replace(mut all.vals, []))
+    }
+}
+
+pub type MapObj {
+    pub data: Cell<MapData>
+    pub iterating: Cell<int>
+}
+
+pub fc map_obj(own data: MapData): MapObj { MapObj(data: Cell(own data), iterating: Cell(0)) }
+
+pub type SharedObj: Drop {
+    /// Taken out when the last handle is destroyed.
+    pub val: Cell<Value>
+
+    fc drop(mut self) {
+        fix v = take(self.val)
+        if holds(v) { drop_all([own v]) }
+    }
+}
+
+/// Contents of a `Cell` and its current borrows (§20.4).
+pub type CellObj {
+    pub val: Slot
+    /// Number of `read()` borrows in progress.
+    pub readers: Cell<int>
+    /// Whether an `edit()` borrow is in progress.
+    pub writing: Cell<bool>
+}
+
+pub type RangeV {
+    pub lo: Value
+    pub hi: Value
+    pub inclusive: bool
+}
+
+pub type AdtObj: Drop {
+    /// The record or choice.
+    pub ty: DefId
+    /// For a choice, the variant.
+    pub variant: DefId?
+    pub fields: [Value]
+    /// The full type including type arguments, if known where the value was created. `as`
+    /// uses this to distinguish `Box<int>` from `Box<str>`.
+    pub of: TyId?
+
+    pub fc take_fields(mut self): [Value] { mem.replace(mut self.fields, []) }
+
+    fc drop(mut self) { if !self.fields.is_empty() { drop_all(self.take_fields()) } }
+}
+
+pub type ClosureObj {
+    /// The closure literal.
+    pub expr: NodeId
+    pub captured: Cell<Frame>
+    /// Whether it modifies its captures.
+    pub changes: bool
+    /// Whether it's currently running.
+    pub busy: Cell<bool>
+}
+
+// ---- sequences
+
+/// Marks a collection as being iterated over for as long as this lives.
+pub type Lock: Drop {
+    list: Rc<ListObj>?
+    map: Rc<MapObj>?
+
+    pub fc of_list(l: Rc<ListObj>): Lock {
+        add(l.body.v.iterating, 1)
+        Lock(list: l.clone(), map: none)
+    }
+
+    pub fc of_map(m: Rc<MapObj>): Lock {
+        add(m.body.v.iterating, 1)
+        Lock(list: none, map: m.clone())
+    }
+
+    fc drop(mut self) {
+        fix l = self.list
+        if l != none { add(l.body.v.iterating, -1) }
+        fix m = self.map
+        if m != none { add(m.body.v.iterating, -1) }
+    }
+}
+
+fc add(c: Cell<int>, n: int) {
+    fix now = c.get() + n
+    c.set(if now < 0 { 0 } else { now })
+}
+
+pub type Part: Copy, Eq {
+    | Keys
+    | Values
+    | Pairs
+}
+
+/// What a range iterates over.
+pub type RKind: Copy {
+    | Int(k: IntK)
+    | Char
+}
+
+pub type SeqCell {
+    pub state: Cell<SeqState?>
+
+    pub fc take(self): SeqState? { with s = self.state.edit() { mem.replace(mut s, none) } }
+}
+
+/// A call to a sequence function that hasn't started yet (§18.2).
+pub type GenCall {
+    pub f: DefId
+    pub me: Slot?
+    pub args: [Slot]
+}
+
+pub type SeqState {
+    /// Integers (or chars) from `cur` to `last` inclusive, by `step`.
+    | Range(cur: Wide, last: Wide, step: Wide, kind: RKind)
+    | List(list: Rc<ListObj>, i: int, lock: Lock)
+    | MapIter(map: Rc<MapObj>, i: int, part: Part, lock: Lock)
+    | Items(items: [Value], i: int)
+    | Map(s: SeqState, f: Value)
+    | Filter(s: SeqState, f: Value)
+    | TakeWhile(s: SeqState, f: Value, done: bool)
+    | SkipWhile(s: SeqState, f: Value, skipping: bool)
+    | Take(s: SeqState, n: Wide)
+    | Skip(s: SeqState, n: Wide)
+    | Enumerate(s: SeqState, n: Wide)
+    | FlatMap(s: SeqState, f: Value)
+    | Chunks(s: SeqState, n: int)
+    | Gen(call: GenCall)
+}
+
+pub fc seq_items(own items: [Value]): SeqState { SeqState.Items(items: own items, i: 0) }
+
+pub fc seq_list(l: Rc<ListObj>): SeqState {
+    SeqState.List(list: l.clone(), i: 0, lock: Lock.of_list(l))
+}
+
+pub fc seq_map(m: Rc<MapObj>, part: Part): SeqState {
+    SeqState.MapIter(map: m.clone(), i: 0, part: part, lock: Lock.of_map(m))
+}
+
+/// The value at position `n`. For a range of characters, `none` if that code point isn't a
+/// character (the surrogates).
+pub fc range_val(n: Wide, kind: RKind): Value? {
+    match kind {
+        Int(k) -> Value.Int(n: n, k: k)
+        Char -> {
+            fix c = (n.to_int() else -1).to_char() else { return none }
+            Value.Char(c: c)
+        }
+    }
+}
+
+// ---- keys
+
+/// A map key or set element in hashable form (§15, rule 9).
+pub type Key: Clone, Eq, Hash {
+    | Void
+    | None
+    | Bool(b: bool)
+    | Int(n: Wide)
+    | Float(bits: u64)
+    | Char(c: char)
+    | Str(s: str)
+    | Bytes(b: bytes)
+    | Duration(ns: int)
+    | Size(n: int)
+    | Tuple(ks: [Key])
+    | List(ks: [Key])
+    | Adt(ty: DefId, variant: int, ks: [Key])
+    /// Hash computed by the program's own `hash`.
+    | Own(h: u64)
+    | Other
+}
+
+pub fc key_of(v: Value): Key {
+    match v {
+        Void -> Key.Void
+        None -> Key.None
+        Bool(b) -> Key.Bool(b: b)
+        Int(n, _) -> Key.Int(n: n)
+        Float(f, _) -> Key.Float(bits: bits_of(f))
+        Char(c) -> Key.Char(c: c)
+        Str(s) -> Key.Str(s: s)
+        Bytes(b) -> Key.Bytes(b: b)
+        Duration(d) -> Key.Duration(ns: d)
+        Size(n) -> Key.Size(n: n)
+        Tuple(t) -> Key.Tuple(ks: keys_of(t.body.v))
+        List(l) -> Key.List(ks: keys_of(l.body.v.items))
+        Shared(s) -> with x = s.body.v.val.read() { key_of(x) }
+        Adt(a) -> with o = a.body.v.read() {
+            Key.Adt(ty: o.ty, variant: number(o.variant), ks: o.fields.map(fc(f) { key_of(f) }))
+        }
+        _ -> Key.Other
+    }
+}
+
+pub fc bits_of(f: f64): u64 {
+    // SAFETY: both have 8 bytes, and every pattern of bits is a `u64`
+    unsafe { mem.transmute<f64, u64>(f) }
+}
+
+/// `b` as a string even if it isn't UTF-8. `std.compress` collects its output in a `Text` and takes
+/// only bytes out of it.
+pub fc as_text(b: bytes): str {
+    // SAFETY: both have the same layout, and whoever gets such a string only copies its bytes, as in
+    // a native program
+    unsafe { mem.transmute<bytes, str>(b) }
+}
+
+/// A variant as part of a key: -1 for a record.
+pub fc number(variant: DefId?): int { if variant == none { -1 } else { variant.n } }
+
+fc keys_of(c: Cell<[Value]>): [Key] { with xs = c.read() { xs.map(fc(x) { key_of(x) }) } }
+
+// ---- copies
+
+/// Copies a value of a `Copy` type, so that later changes to one don't show in the other.
+/// Values that move are shared, as §12 allows.
+pub fc fresh(own v: Value, is_copy: fc(DefId): bool): Value {
+    fix new: Value? = match v {
+        Adt(a) -> with o = a.body.v.read() {
+            if is_copy(o.ty) {
+                adt(AdtObj(
+                    ty: o.ty,
+                    variant: o.variant,
+                    fields: fresh_all(o.fields, is_copy),
+                    of: o.of,
+                ))
+            } else {
+                none
+            }
+        }
+        List(l) -> with xs = l.body.v.items.read() {
+            if l.body.v.fixed && copyable(xs, is_copy) {
+                Value.List(l: Rc.new(new_array(fresh_all(xs, is_copy))))
+            } else {
+                none
+            }
+        }
+        // If it contains something that moves, keep the same tuple, since it may be on record
+        // as the owner.
+        Tuple(t) -> with xs = t.body.v.read() {
+            if copyable(xs, is_copy) && xs.each().any(fc(x) { is_new(x) }) {
+                tuple(fresh_all(xs, is_copy))
+            } else {
+                none
+            }
+        }
+        _ -> none
+    }
+    new else v
+}
+
+fc fresh_all(xs: [Value], is_copy: fc(DefId): bool): [Value] {
+    xs.map(fc(x) { if is_new(x) { fresh(x.clone(), is_copy) } else { x.clone() } })
+}
+
+fc is_new(v: Value): bool {
+    match v {
+        Adt(_) | Tuple(_) | List(_) -> true
+        _ -> false
+    }
+}
+
+/// Whether all items of a fixed array are `Copy`.
+fc copyable(items: [Value], is_copy: fc(DefId): bool): bool {
+    items.each().all(fc(v) {
+        match v {
+            Adt(a) -> with o = a.body.v.read() { is_copy(o.ty) }
+            Tuple(t) -> with xs = t.body.v.read() { copyable(xs, is_copy) }
+            List(l) -> with xs = l.body.v.items.read() { l.body.v.fixed && copyable(xs, is_copy) }
+            Map(_) | Set(_) | Seq(_) | Closure(_) | Cell(_) | Fail(_) -> false
+            _ -> true
+        }
+    })
+}
+
+// ---- text
+
+/// Shortest text that parses back to the same number (§14). A program that is built writes
+/// its floats the same way.
+pub fc float_str(f: f64, is_f32: bool): str { if is_f32 { "{f.to_f32()}" } else { "{f}" } }
+
+fc duration_units(): [(str, int)] {
+    [
+        ("d", 86_400_000_000_000),
+        ("h", 3_600_000_000_000),
+        ("m", 60_000_000_000),
+        ("s", 1_000_000_000),
+        ("ms", 1_000_000),
+        ("us", 1_000),
+        ("ns", 1),
+    ]
+}
+
+fc size_units(): [(str, int)] {
+    [("tb", 1 << 40), ("gb", 1 << 30), ("mb", 1 << 20), ("kb", 1 << 10), ("b", 1)]
+}
+
+fc unit_str(n: int, units: [(str, int)], zero: str): str {
+    if n == 0 { return zero }
+    loop (u, k) in units { if n % k == 0 { return "{n / k}{u}" } }
+    "{n}"
+}
+
+pub fc duration_str(ns: int): str { unit_str(ns, duration_units(), "0s") }
+
+pub fc size_str(b: int): str { unit_str(b, size_units(), "0b") }
+
+/// A string or char literal as shown inside a collection.
+pub fc quote_str(s: str, q: char): str {
+    var out = StrBuilder()
+    out.add_char(q)
+    loop c in s.chars() {
+        match c {
+            '\n' -> out.add("\\n")
+            '\r' -> out.add("\\r")
+            '\t' -> out.add("\\t")
+            '\0' -> out.add("\\0")
+            '\\' -> out.add("\\\\")
+            _ -> {
+                if c == q { out.add("\\") }
+                out.add_char(c)
+            }
+        }
+    }
+    out.add_char(q)
+    out.to_str()
+}
+
+// ---- the end of a value
+
+// Dropping the head of a chain of a million records (`next: Node?`) drops the whole chain.
+// Left to itself every link would take a call, and the stack would run out where a program
+// that is built panics or succeeds. So whatever a value holds alone is taken out and dropped
+// in a loop, one value at a time.
+
+/// Whether the value can hold others that are dropped with it.
+fc holds(v: Value): bool {
+    match v {
+        Adt(_) | List(_) | Tuple(_) | Fail(_) | Shared(_) | Cell(_) -> true
+        _ -> false
+    }
+}
+
+/// Drops the values and everything they hold alone, without recursion.
+fc drop_all(own values: [Value]) {
+    var todo = own values
+    loop {
+        fix v = todo.pop() else { return }
+        match v {
+            Adt(a) -> {
+                if a.is_only() { with o = a.body.v.edit() { put(mut todo, o.take_fields()) } }
+            }
+            List(l) -> { if l.is_only() { put(mut todo, take_list(l.body.v.items)) } }
+            Tuple(t) -> { if t.is_only() { put(mut todo, take_list(t.body.v)) } }
+            Fail(e) -> { if e.is_only() { todo.push(take(e.body.v)) } }
+            Shared(s) -> { if s.is_only() { todo.push(take(s.body.v.val)) } }
+            Cell(c) -> {
+                if c.is_only() && c.body.v.val.is_only() {
+                    todo.push(take(c.body.v.val.body.v.val))
+                }
+            }
+            _ -> {}
+        }
+    }
+}
+
+fc put(mut todo: [Value], own more: [Value]) { loop x in own more { todo.push(own x) } }
+
+fc record(n: int, own fields: [Value]): Value {
+    adt(AdtObj(ty: DefId(n: n), variant: none, fields: own fields, of: none))
+}
+
+fc none_copy(_d: DefId): bool { false }
+
+fc all_copy(_d: DefId): bool { true }
+
+test "units" {
+    assert_eq(duration_str(0), "0s")
+    assert_eq(duration_str(1_500_000_000), "1500ms")
+    assert_eq(duration_str(-7_200_000_000_000), "-2h")
+    assert_eq(duration_str(86_400_000_000_001), "86400000000001ns")
+    assert_eq(size_str(0), "0b")
+    assert_eq(size_str(3 << 20), "3mb")
+    assert_eq(size_str(1025), "1025b")
+}
+
+test "floats" {
+    assert_eq(float_str(0.1, false), "0.1")
+    assert_eq(float_str(1e21, false), "1e21")
+    assert_eq(float_str(1.5e-9, false), "1.5e-9")
+    assert_eq(float_str(100000000000000000000.0, false), "100000000000000000000")
+    assert_eq(float_str(-0.0, false), "-0")
+    assert_eq(float_str((0.1).to_f32().to_f64(), true), "0.1")
+}
+
+test "quoted text" {
+    assert_eq(quote_str("a\"b\\\n\t", '"'), "\"a\\\"b\\\\\\n\\t\"")
+    assert_eq(quote_str("'\"", '\''), "'\\'\"'")
+}
+
+test "a map keeps the order of what was put in" {
+    var m = MapData.new()
+    loop i in 0..4 { m.add(Key.Int(n: Wide.of(i)), of_int(i), of_int(i * 10)) }
+    m.add(Key.Own(h: 9), of_int(4), of_int(40))
+    m.add(Key.Own(h: 9), of_int(5), of_int(50))
+    assert_eq(m.spots(Key.Own(h: 9)), [4, 5])
+    fix (k, v) = m.take(1)
+    assert(k.as_int().is(1) && v.as_int().is(10))
+    assert_eq(m.spots(Key.Int(n: Wide.of(1))).len(), 0)
+    assert_eq(m.spots(Key.Int(n: Wide.of(3))), [2])
+    assert_eq(m.spots(Key.Own(h: 9)), [3, 4])
+    m.take(3)
+    assert_eq(m.spots(Key.Own(h: 9)), [3])
+    assert_eq(m.len(), 4)
+}
+
+test "keys" {
+    fix a = record(1, [of_int(1), Value.Str(s: "x")])
+    assert(key_of(a) == key_of(shared_of(record(1, [of_int(1), Value.Str(s: "x")]))))
+    assert(key_of(a) != key_of(record(2, [of_int(1), Value.Str(s: "x")])))
+    assert(
+        key_of(Value.Float(f: 0.0, is_f32: false)) != key_of(Value.Float(f: -0.0, is_f32: false)),
+    )
+    assert(key_of(list([of_int(1)])) != key_of(tuple([of_int(1)])))
+}
+
+test "a copy of a Copy type is another one" {
+    fix a = record(1, [of_int(1)])
+    fix same = fresh(a.clone(), none_copy)
+    fix other = fresh(a.clone(), all_copy)
+    match (own a, own same, own other) {
+        (Adt(x), Adt(y), Adt(z)) -> assert(x.same(y) && !x.same(z))
+        _ -> panic("not records")
+    }
+}
+
+test "a frame keeps the order in which its locals came" {
+    var f = Frame()
+    loop i in 0..4 { f.add(NodeId(n: 10 + i), slot(of_int(i)), i % 2 == 1) }
+    assert(f.find(NodeId(n: 12)) == 2 && f.find(NodeId(n: 9)) == -1 && f.borrows == 2)
+    assert(get(f.cut(1)).as_int().is(1) && f.borrows == 1)
+    f.add(NodeId(n: 11), slot(of_int(7)), false)
+    assert_eq(f.names.map(fc(x) { x.id.n }), [10, 12, 13, 11])
+}
+
+test "a collection knows who walks it" {
+    fix l = Rc.new(new_list([of_int(1)]))
+    if true {
+        fix _s = seq_list(l)
+        assert_eq(l.body.v.iterating.get(), 1)
+    }
+    assert_eq(l.body.v.iterating.get(), 0)
+}
+
+test "a million values in each other end in a loop" {
+    var v = Value.Void
+    loop i in 0..1_000_000 {
+        v = match i % 5 {
+            0 -> list([own v])
+            1 -> tuple([own v])
+            2 -> failed(own v)
+            3 -> shared_of(own v)
+            _ -> record(1, [own v])
+        }
+    }
+    fix l = Rc.new(new_list([own v]))
+    drop_all(take_list(l.body.v.items))
+}

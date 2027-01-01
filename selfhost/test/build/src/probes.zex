@@ -1,0 +1,121 @@
+// Stack probes in the machine code of a program.
+
+import kit.{ok, program}
+
+import app.aid.{is_macos}
+
+/// The disassembly of `exe`.
+pub fc machine_code(exe: str): str {
+    ok(if is_macos() { program("otool", ["-tV", exe]) } else { program("objdump", ["-d", exe]) })
+}
+
+/// Counts the stack probes in the machine code of `exe`: calls to `___chkstk_darwin` on macOS, and
+/// on Linux the page touches written by `-fstack-clash-protection` (arm64: `str xzr, [sp…`, x86-64
+/// gcc: `orq $0x0,(%rsp)`, clang: `movq $0x0,(%rsp)`). The count is only compared with a build by
+/// the same compiler without extra flags, which must have some. A wrong pattern therefore fails the
+/// test instead of passing it.
+pub fc probe_sites(exe: str): int {
+    fix marks = if is_macos() { ["___chkstk_darwin"] } else { ["xzr, [sp", "$0x0,(%rsp)"] }
+    machine_code(exe).lines().filter(fc(l) {
+        marks.each().any(fc(m) { l.contains(m) })
+    }).count()
+}
+
+/// Counts the stack probes in the function `frame` of the program `forms.OVERWRITE`, given its
+/// disassembly. Only functions whose name starts with `zx_f_p_frame` count (gcc may split off a
+/// `zx_f_p_frame.part.0`), because sanitizer libraries contain probes too. Only the exact
+/// instruction counts, because `str xzr, [sp, #…]` also zeroes locals. `none` if there is no such
+/// function.
+///
+/// Measured on Linux ARM64, on 40 builds with probes and 40 of the same C without:
+/// - gcc 13.3 probes with `str xzr, [sp, #1024]`: 2 to 7 times in a program with probes, never in
+///   the 20 without;
+/// - clang 18 probes with `str xzr, [sp]`: at least once with probes and never without, apart from
+///   hundreds in sanitizer libraries;
+/// - matching any `xzr, [sp` is useless: 68 in a gcc debug program with probes, 65 without.
+///
+/// On macOS a probe is a call to `___chkstk_darwin`. For x86-64 see `probe_x86_64`.
+pub fc frame_probes(text: str): int? {
+    fix arm = const if build.arch == "aarch64" { true } else { false }
+    count_in_frame(text, fc(code, before) {
+        if is_macos() {
+            code.ends_with("___chkstk_darwin")
+        } else if arm {
+            code.ends_with(" str xzr, [sp]") || code.ends_with(" str xzr, [sp, #1024]")
+        } else {
+            probe_x86_64(code, before)
+        }
+    })
+}
+
+/// Whether `code` is a stack probe on x86-64, given the instruction `before` it. gcc writes `orq
+/// $0x0,(%rsp)`. clang writes `movq $0x0,(%rsp)`, which can also just zero a local at the top of
+/// the stack (gcc 13.3 does that in the release program without probes). So `movq` counts only
+/// right after the stack pointer moved down by a page.
+fc probe_x86_64(code: str, before: str): bool {
+    if !code.ends_with(" $0x0,(%rsp)") { return false }
+    fix words = code.split(" ").to_list()
+    fix op = words[words.len() - 2]
+    fix moved = before.contains(" sub") && before.ends_with(" $0x1000,%rsp")
+    op.starts_with("or") || op.starts_with("mov") && moved
+}
+
+/// Counts the instructions in the `zx_f_p_frame…` functions of `text` that `probe` accepts. It gets
+/// each instruction and the one before it.
+fc count_in_frame(text: str, probe: fc(str, str): bool): int? {
+    var found = 0
+    var seen = false
+    var inside = false
+    var before = ""
+    loop l in text.lines() {
+        // otool prints `_name:`, objdump prints `0000000000001234 <name>:`.
+        if l.ends_with(":") {
+            fix words = l.slice(0, l.len() - 1).replace("<", " ").split(" ").to_list()
+            var name = words[words.len() - 1]
+            loop name.starts_with("_") { name = name.slice(1, name.len()) }
+            inside = name.starts_with("zx_f_p_frame")
+            if inside { seen = true }
+            continue
+        }
+        // A long program has a million lines, and few of them matter.
+        if !inside { continue }
+        fix code = l.replace("\t", " ").split(" ").filter(fc(w) { w != "" }).to_list().join(" ")
+        if probe(code, before) { found += 1 }
+        before = code
+    }
+    if seen { found } else { none }
+}
+
+const OFF: str = r"""
+    0000000000002fb0 <zx_f_p_frame.cold>:
+        2fb0:	mov    $0x4,%esi
+
+    00000000000090e0 <zx_f_p_frame>:
+        90e4:	48 81 ec 30 d0 12 13 	sub    $0x1312d030,%rsp
+        90fc:	31 c0                	xor    %eax,%eax
+        90fe:	48 c7 04 24 00 00 00 	movq   $0x0,(%rsp)
+        9105:	00 
+        9106:	48 83 fe 03          	cmp    $0x3,%rsi
+
+    """
+
+const ON: str = r"""
+    0000000000004b00 <zx_f_p_frame>:
+        4b09:	48 81 ec 00 10 00 00 	sub    $0x1000,%rsp
+        4b10:	48 83 0c 24 00       	orq    $0x0,(%rsp)
+        4b15:	4c 39 dc             	cmp    %r11,%rsp
+        4b18:	75 ef                	jne    4b09 <zx_f_p_frame+0x9>
+        4b1a:	48 83 ec 30          	sub    $0x30,%rsp
+        4b34:	48 c7 04 24 00 00 00 	movq   $0x0,(%rsp)
+
+    """
+
+/// Real output for `frame` from gcc 13.3 on Ubuntu 24.04, release, without and with probes, and the
+/// probe loop from clang.
+test "a local that is set to 0 is no probe" {
+    fix count = fc(text: str): int? { count_in_frame(text, fc(c, b) { probe_x86_64(c, b) }) }
+    loop (text, probes) in [(OFF, 0), (ON, 1), (ON.replace("orq ", "movq"), 1)] {
+        assert_eq(count(text) else -1, probes)
+    }
+    assert(count(ON.replace("zx_f_p_frame", "zx_f_p_other")) == none)
+}

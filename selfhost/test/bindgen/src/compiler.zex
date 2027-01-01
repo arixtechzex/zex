@@ -1,0 +1,184 @@
+// What the C compiler finds out, and one that ends early.
+
+import kit.{Cmd, Ran, note, ok, program, script, tree, write}
+import sys
+
+import app.aid.{bindgen, built_in, cc, has, made, on_linux, refusal, text}
+
+/// `zex bindgen a.h` in `d`, with the program `cc` as the C compiler.
+fc with_cc(d: str, cc: str): Cmd {
+    var c = bindgen(d, ["a.h"])
+    c.env("CC", cc)
+    c
+}
+
+/// `@link` looks a function up by name, so one that the library exports under another name isn't
+/// translated. The assembly output of the C compiler shows the real name.
+test "names_for_the_linker" {
+    // Only in a spot that bindgen doesn't read.
+    fix hidden = "static inline void a(void) \{ extern int f(int) __asm__(\"another_name\"); }\n"
+    with d = tree([
+        ("a.h", "{hidden}int f(int a);\nint g(int a);\n"),
+        ("a.c", "#include \"a.h\"\nint call(void) \{ return f(1); }\n"),
+    ]) {
+        fix words = "exec {cc()} -w -S -o - \"$1\""
+        fix asm = ok(program("sh", ["-c", words, "sh", "{d}/a.c"]))
+        // C compilers disagree on whether the second declaration gets the name too.
+        fix other = asm.contains("another_name")
+        fix got = made(d, ["a.h"])
+        fix lost = "// not translated: f: the library has it by another name\n"
+        assert(got.contains(lost) == other, got)
+        assert(got.contains("pub fc f(") != other, got)
+        has(got, "pub fc g(")
+    }
+}
+
+/// `CC` may be a script without a `#!` line. The shell runs it.
+test "a_compiler_that_is_a_script_without_a_first_line" {
+    if built_in() {
+        note("a script as `CC`: not tested, this `zex` has no `zex-bindgen` beside it")
+        return
+    }
+    with d = tree([("a.h", "int f(int a);\n")]) {
+        fix want = made(d, ["a.h"])
+        script("{d}/cc.sh", "echo run >> '{d}/runs'\nexec {cc()} \"$@\"\n")
+        loop path in ["{d}/cc.sh", "./cc.sh"] {
+            assert_eq(ok(with_cc(d, path)), want)
+            // It was this script that ran, and no other compiler.
+            has(text("{d}/runs"), "run\n")
+            sys.remove("{d}/runs") else panic("{d}/runs: {err.message()}")
+        }
+    }
+}
+
+/// Which files a header may read is checked with the list that the C compiler gives. If that list
+/// cannot be read, the header is refused: an empty one would pass every check.
+test "the_files_that_the_compiler_read" {
+    with d = tree([("a.h", "")]) {
+        with other = tree([("secret.h", "int secret;\n")]) {
+            write("{d}/a.h", "#include \"{other}/secret.h\"\nint f(void);\n")
+            loop (name, change, code, why) in [
+                ("same.sh", "cat", "E1201", "secret.h"),
+                ("ends.sh", "awk '\{ printf \"%s\\r\\n\", $0 }'", "E1201", "secret.h"),
+                ("none.sh", "grep -v '^# '", "E1205", "that it read the header"),
+            ] {
+                script(
+                    "{d}/{name}",
+                    "#!/bin/sh\ncase \" $* \" in *' -E '*) {cc()} \"$@\" | {change} ;; *) exec {cc()} \"$@\" ;; esac\n",
+                )
+                fix said = refusal(with_cc(d, "{d}/{name}"), name, code)
+                has(said, why)
+                assert(!said.contains("int secret"), said)
+            }
+        }
+    }
+}
+
+/// Whether there is a process of that number, or with a `-` before it, of that group.
+fc is_alive(pid: str): bool {
+    program("sh", ["-c", "kill -s 0 -- \"$1\" 2>/dev/null", "sh", pid]).run().code == 0
+}
+
+/// Waits until `what` holds.
+fc soon(what: fc(): bool) {
+    fix end = sys.clock() + 60_000_000_000
+    loop !what() {
+        assert(sys.clock() < end, "not after 60 seconds")
+        sys.sleep(20_000_000)
+    }
+}
+
+/// The C compiler and its child processes end together with `zex`, even if `zex` is killed and
+/// can't clean up. After a normal run nothing is left behind.
+test "the_compiler_ends_with_zex" {
+    // Stands in for the compiler, which is first asked for its version.
+    fix start = "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\n"
+    with d = tree([("a.h", "int f(void);\n")]) {
+        // Its own process id, that of its child, and that of the process group.
+        fix pids = "echo $$ $! $(ps -o pgid= -p $$) > new && mv new pids\n"
+        script("{d}/slow.sh", "{start}sleep 600 &\n{pids}wait\n")
+        var running = with_cc(d, "{d}/slow.sh").start() else panic(err.message())
+        soon(fc() { sys.exists("{d}/pids") })
+        fix list = text("{d}/pids").trim().split(" ").to_list()
+        assert_eq(list.len(), 3)
+        loop p in list { assert(is_alive(p), "{list}") }
+        running.kill()
+        // Killed without a word, which `finish` takes for a program that did not start.
+        fix r = running.finish() else {
+            Ran(code: -1, signal: 9, out: "".to_bytes(), err: "".to_bytes())
+        }
+        assert(r.signal == 9, r.text())
+        soon(fc() { !list.each().any(fc(p) { is_alive(p) }) })
+
+        fix group = "echo $(ps -o pgid= -p $$) >> groups\n"
+        script("{d}/well.sh", "{start}{group}exec {cc()} \"$@\"\n")
+        ok(with_cc(d, "{d}/well.sh"))
+        fix groups = text("{d}/groups").lines().to_list()
+        assert(groups.len() >= 2, "{groups}")
+        loop g in groups { assert(!is_alive(g.trim()), "{g} is left") }
+    }
+}
+
+/// The same with the real compiler, which waits for a file that never comes. `gcc` and Apple's
+/// `cc` leave the work to a child.
+test "a_compiler_that_waits_ends_with_zex" {
+    with d = tree([("a.h", "#include \"fifo.h\"\nint f(void);\n")]) {
+        try sys.make_fifo("{d}/fifo.h", 0o600)
+        fix group = "echo $(ps -o pgid= -p $$) > new && mv new group\n"
+        fix start = "#!/bin/sh\n[ \"$1\" = --version ] || \{ {group}}\n"
+        script("{d}/cc.sh", "{start}exec {cc()} \"$@\"\n")
+        var running = with_cc(d, "{d}/cc.sh").start() else panic(err.message())
+        soon(fc() { sys.exists("{d}/group") })
+        fix all = "-{text("{d}/group").trim()}"
+        // Time for the child to start.
+        sys.sleep(1_000_000_000)
+        assert(is_alive(all) && !(try running.is_done()), "it doesn't wait")
+        running.kill()
+        soon(fc() { !is_alive(all) })
+        fix _ = running.finish() else { return }
+    }
+}
+
+/// If a signal stops the C compiler, or a program it started, that doesn't mean it rejected the
+/// header, whichever of its runs that happens in.
+test "a_compiler_that_is_stopped" {
+    fix gcc = "echo 'gcc: fatal error: Killed signal terminated program cc1' >&2; exit 1"
+    with d = tree([("a.h", "#define N 7\nint f(void);\n")]) {
+        fix sh = "{d}/cc.sh"
+        // It expands the header, then the constants, then checks the result.
+        loop run in ["-v", "-E", "-S"] {
+            loop how in ["kill -KILL $$", gcc] {
+                fix find = "for a; do case $a in -v|-E|-S) [ \"$k\" ] || k=$a;; esac; done"
+                fix stop = "[ \"$k\" = {run} ] && \{ {how}; }"
+                script(sh, "#!/bin/sh\n{find}\n{stop}\nexec {cc()} \"$@\"\n")
+                has(refusal(with_cc(d, sh), "{run} {how}", "E1131"), "SIGKILL")
+            }
+        }
+        // When `zex bindgen` has limited its memory, a crash isn't blamed on the compiler.
+        script(sh, "#!/bin/sh\n[ \"$1\" = --version ] || kill -ABRT $$\nexec {cc()} \"$@\"\n")
+        fix said = with_cc(d, sh).run().err_str()
+        has(said, "crashed with SIGABRT")
+        fix limited = said.contains("`zex bindgen` lets the C compiler use 4096 MB")
+        assert(limited == on_linux(), said)
+        assert(said.contains("another version") != limited, said)
+    }
+}
+
+/// Real compilers with less memory than a header needs: clang crashes, while gcc prints a message
+/// and exits as for a C error. Neither means that the header is wrong. Only Linux has the limit.
+test "a_compiler_without_memory" {
+    if !on_linux() { return }
+    fix (open, close) = ("D(".repeat(26), ")".repeat(26))
+    with d = tree([("a.h", "#define D(x) x x\nint a; {open}int f(void);{close}\n")]) {
+        var seen = 0
+        loop cc in ["gcc", "clang"] {
+            program(cc, ["--version"]).try_run() else { continue }
+            seen += 1
+            fix limit = "[ \"$1\" = --version ] || ulimit -v 614400"
+            script("{d}/{cc}", "#!/bin/sh\n{limit}\nexec {cc} \"$@\"\n")
+            fix said = refusal(with_cc(d, "{d}/{cc}"), cc, "E1131")
+            has(said, "`zex bindgen` lets the C compiler use 4096 MB")
+        }
+        assert(seen > 0, "neither gcc nor clang is here")
+    }
+}

@@ -1,0 +1,310 @@
+// Several `zex` at once on one `target/`. One that builds there holds a shared lock on
+// `target/.zex-stamp.lock`, and one that removes something holds it alone.
+//
+// Five tests here need the switches for tests, which hold a `zex` at a certain moment.
+
+import std.mem
+
+import kit.{Cmd, Running, note, read_text, tree, write}
+import sys
+
+import app.aid.{Helper, PROGRAM, SEC, bytes_of, cc, ended, fifo, folder, good, has, helper}
+import app.aid.{lacks, link, no_switches, project, refused, remove, saying, sh, text_of}
+import app.aid.{until, write_bytes, zex}
+
+/// The lock of `target/`, opened as `zex` does.
+fc lock_of(p: str): sys.File {
+    sys.open("{p}/target/.zex-stamp.lock", sys.WRITE) else panic(err.message())
+}
+
+/// Holds it as a `zex` that builds would, until the file is dropped.
+fc held(p: str): sys.File {
+    fix f = lock_of(p)
+    f.lock(for_all: true) else panic(err.message())
+    f
+}
+
+/// Two different `ZEX_HOME`s, say from a shell and an editor, share one `target/`. A running build
+/// holds a shared lock. A `zex` that doesn't find its own stamp there waits for that build to
+/// finish before it removes anything, and both builds come out right.
+test "a_build_waits_for_the_others_before_it_removes" {
+    with d = tree([]) {
+        fix p = project(d, "p")
+        good(zex(p, ["build", "a.zex"]))
+        // A slow C compiler that signals when it has started.
+        fix (slow, begun) = ("{d}/slow.sh", "{d}/begun")
+        fix wait = "case \"$*\" in *' -c '*) : > '{begun}'; sleep 3;; esac"
+        sh(slow, "{wait}\nexec {cc()} \"$@\"")
+        write("{p}/a.zex", "{PROGRAM}// changed\n")
+        var a = zex(p, ["build", "a.zex"])
+        a.env("CC", slow)
+        var first = helper(a)
+        until("it compiles", fc() { sys.exists(begun) })
+        {
+            fix free = lock_of(p).try_lock() else panic(err.message())
+            assert(!free, "a zex that builds does not hold the lock")
+        }
+        var b = zex(p, ["build", "a.zex"])
+        b.env("ZEX_HOME", "{d}/home2")
+        var second = helper(b)
+        fix (x, y) = (first.finish(), second.finish())
+        assert(x.code == 0, x.text())
+        assert(y.code == 0, y.text())
+    }
+}
+
+/// Changes the stamp in `p`'s `target/` so that `zex` no longer knows it. Returns the good one.
+fc old_stamp(p: str): bytes {
+    fix s = "{p}/target/.zex-stamp"
+    fix b = bytes_of(s)
+    var changed: [u8] = []
+    loop i in 0..b.len() { changed.push(if i == 0 { b[0] ^ 1 } else { b[i] }) }
+    write_bytes(s, sys.of_list(own changed))
+    b
+}
+
+/// One `zex` waits to clean `target/` while others build there, holding the shared lock one after
+/// another without a gap. It must notice that the stamp has become valid again and build alongside
+/// them. If it only kept asking for the exclusive lock, it would time out after a minute.
+test "a_zex_that_waits_sees_that_target_is_good_again" {
+    if no_switches("a_zex_that_waits_sees_that_target_is_good_again") { return }
+    with d = tree([]) {
+        fix p = project(d, "p")
+        good(zex(p, ["build", "a.zex"]))
+        // Stands in for another `zex` that builds for as long as this test runs.
+        fix lock = held(p)
+        fix stamp = old_stamp(p)
+        fix (said, hook) = ("{d}/said", folder("{d}/hook"))
+        var c = saying(p, ["build", "a.zex"], said)
+        c.env("ZEX_DEBUG_CLEAN", hook)
+        c.env("ZEX_DEBUG_LOCK_WAIT", "20000")
+        var a = helper(c)
+        until("zex says that it waits", fc() { (read_text(said) else "").contains("zex waits") })
+        // The last thing a cleaning `zex` does is write the new stamp.
+        write_bytes("{p}/target/.zex-stamp", stamp)
+        fix r = a.finish()
+        assert(r.code == 0, text_of(said))
+        assert(!sys.exists("{hook}/cleans"), "it cleaned a good target/")
+        mem.drop(own lock)
+    }
+}
+
+/// Eight `zex` start at once on a `target/` with an old stamp, and the first compilation takes
+/// longer than a `zex` is willing to wait. Exactly one of them cleans, the others don't wait for
+/// the slow build, and all succeed.
+test "eight_zex_on_an_old_target_clean_it_once" {
+    if no_switches("eight_zex_on_an_old_target_clean_it_once") { return }
+    eight_zex(false)
+}
+
+/// The same on a file system with exclusive locks only, such as NFSv4 when the file isn't open for
+/// reading. Failing to get a shared lock must not lead `zex` to clean without holding any lock.
+test "eight_zex_clean_once_without_shared_locks" {
+    if no_switches("eight_zex_clean_once_without_shared_locks") { return }
+    eight_zex(true)
+}
+
+fc eight_zex(no_shared: bool) {
+    with d = tree([]) {
+        fix p = project(d, "p")
+        loop i in 0..8 { write("{p}/p{i}.zex", PROGRAM) }
+        good(zex(p, ["build", "p0.zex"]))
+        old_stamp(p)
+        fix (slow, first, hook) = ("{d}/slow.sh", "{d}/first", folder("{d}/hook"))
+        // Only the very first C compiler run is slow: 15 s, where a `zex` waits for 10 s.
+        fix wait = "case \"$*\" in *' -c '*) mkdir '{first}' 2>/dev/null && sleep 15;; esac"
+        sh(slow, "{wait}\nexec {cc()} \"$@\"")
+        var all: [Helper] = []
+        loop i in 0..8 {
+            var c = zex(p, ["run", "p{i}.zex"])
+            c.env("CC", slow)
+            c.env("ZEX_DEBUG_CLEAN", hook)
+            c.env("ZEX_DEBUG_LOCK_WAIT", "10000")
+            if no_shared { c.env("ZEX_DEBUG_NO_SHARED", "1") }
+            all.push(helper(c))
+        }
+        var bad: [str] = []
+        loop i in 0..8 {
+            fix r = all[i].finish()
+            if r.code != 0 || !r.out_str().starts_with("3 ") {
+                bad.push("p{i}: exit {r.code}, signal {r.signal} {r.err_str()}")
+            }
+        }
+        assert(sys.exists(first), "no build was slow")
+        assert(bad.is_empty(), "{bad.len()} of 8:\n{bad.join("\n")}")
+        assert_eq(text_of("{hook}/cleans"), "clean\n")
+    }
+}
+
+/// Another `zex` cleans just after this one saw the old stamp, but before this one has the
+/// exclusive lock. Once it holds the lock it must check the stamp again, and not remove what the
+/// other has already started to build.
+test "a_target_that_another_zex_just_cleaned_is_not_cleaned_again" {
+    if no_switches("a_target_that_another_zex_just_cleaned_is_not_cleaned_again") { return }
+    with d = tree([("hook/unlocked", "")]) {
+        fix (p, hook) = (project(d, "p"), "{d}/hook")
+        good(zex(p, ["build", "a.zex"]))
+        fix stamp = old_stamp(p)
+        var c = zex(p, ["build", "a.zex"])
+        c.env("ZEX_DEBUG_CLEAN", hook)
+        var a = helper(c)
+        until("a zex saw the old stamp", fc() { sys.exists("{hook}/unlocked.here") })
+        write_bytes("{p}/target/.zex-stamp", stamp)
+        remove("{hook}/unlocked")
+        fix r = a.finish()
+        assert(r.code == 0, r.text())
+        assert(!sys.exists("{hook}/cleans"), "it cleaned a good target/")
+    }
+}
+
+/// If a `zex` is killed halfway through removing an old `target/`, the old stamp is still there.
+/// The next `zex` therefore cleans from the start, and one that was waiting takes over.
+test "a_clean_that_was_killed_is_done_again" {
+    if no_switches("a_clean_that_was_killed_is_done_again") { return }
+    with d = tree([("hook/half", "")]) {
+        fix (p, hook, said) = (project(d, "p"), "{d}/hook", "{d}/said")
+        good(zex(p, ["run", "a.zex"]))
+        old_stamp(p)
+        fix stamp = "{p}/target/.zex-stamp"
+        fix old = bytes_of(stamp)
+        var c = zex(p, ["run", "a.zex"])
+        c.env("ZEX_DEBUG_CLEAN", hook)
+        var a = helper(c)
+        until("a zex has removed a part", fc() { sys.exists("{hook}/half.here") })
+        var second = saying(p, ["run", "a.zex"], said)
+        second.env("ZEX_DEBUG_CLEAN", hook)
+        var b = helper(second)
+        until("the second zex waits", fc() { (read_text(said) else "").contains("zex waits") })
+        a.kill()
+        a.finish()
+        assert(bytes_of(stamp) == old, "the stamp changed too early")
+        remove("{hook}/half")
+        fix r = b.finish()
+        assert(r.code == 0 && r.out_str().starts_with("3 "), text_of(said))
+        // Cleaned from the start.
+        assert_eq(text_of("{hook}/cleans"), "clean\nclean\n")
+        assert(bytes_of(stamp) != old, "the old stamp stays")
+        good(c)
+        // A good `target/` isn't cleaned.
+        assert_eq(text_of("{hook}/cleans"), "clean\nclean\n")
+    }
+}
+
+/// A `zex` that has to wait for the lock on `target/` says so right away, with the possible causes,
+/// and continues once the lock is free.
+test "a_zex_that_waits_for_the_lock_says_why" {
+    with d = tree([]) {
+        fix (p, said) = (project(d, "p"), "{d}/said")
+        good(zex(p, ["build", "a.zex"]))
+        // Hold the shared lock, as a `zex` started from within `zex test` would.
+        fix lock = held(p)
+        var c = saying(p, ["build", "a.zex"], said)
+        c.env("ZEX_HOME", "{d}/home2")
+        var b = helper(c)
+        fix start = sys.clock()
+        loop !(read_text(said) else "").contains("\n") {
+            assert(sys.clock() - start < 50 * SEC, "a zex that waits says nothing")
+            sys.sleep(10_000_000)
+        }
+        fix lines = fc(): [str] { text_of(said).lines().to_list() }
+        fix first = lines()[0]
+        assert(first.starts_with("zex waits: another zex holds `"), first)
+        has(first, ".zex-stamp.lock`")
+        has(first, "with another `ZEX_HOME`")
+        mem.drop(own lock)
+        assert_eq(b.finish().code, 0)
+        loop l in lines().slice(1, lines().len()) { lacks(l, "zex waits") }
+    }
+}
+
+fc started(c: Cmd): Running { c.start() else panic(err.message()) }
+
+/// `zex clean` and `zex run` at the same time on one `target/`, 30 times. `zex clean` holds the
+/// exclusive lock while it removes files and deletes the lock file last. A `zex` that had to wait,
+/// or whose lock file was deleted in the meantime, checks everything again. So the run always
+/// prints the right output, clean never fails, and any `target/` left behind has its stamp.
+test "clean_and_run_at_once_do_not_get_in_the_way" {
+    with d = tree([]) {
+        fix p = project(d, "p")
+        fix t = "{p}/target"
+        loop round in 0..30 {
+            good(zex(p, ["run", "a.zex"]))
+            var clean = started(zex(p, ["clean"]))
+            var run = started(zex(p, ["run", "a.zex"]))
+            fix (ran, cleaned) = (ended(mut run), ended(mut clean))
+            fix right = ran.code == 0 && ran.out_str().starts_with("3 ")
+            assert(
+                right,
+                "round {round}: run: exit {ran.code}, signal {ran.signal} {ran.err_str()}",
+            )
+            assert(cleaned.code == 0, "round {round}: clean: {cleaned.err_str()}")
+            fix whole = !sys.exists(t) || sys.exists("{t}/.zex-stamp")
+            assert(whole, "round {round}: a target without its stamp")
+        }
+    }
+}
+
+/// Two `zex clean` and two `zex run` at the same time on one `target/`, 30 times. No clean may fail
+/// (if `target/` is already gone there is nothing to do), no run may fail to build, and any
+/// `target/` left behind has its stamp. If a clean removes a program just as it starts, macOS kills
+/// it with `SIGKILL`. That is a known limit, so it is counted here but not treated as a failure.
+test "two_cleans_and_two_runs_at_once_do_not_get_in_the_way" {
+    with d = tree([]) {
+        fix p = project(d, "p")
+        fix t = "{p}/target"
+        var bad: [str] = []
+        var killed = 0
+        loop round in 0..30 {
+            good(zex(p, ["run", "a.zex"]))
+            var all: [(str, Running)] = []
+            loop what in ["clean", "run", "clean", "run"] {
+                fix args = if what == "run" { ["run", "a.zex"] } else { ["clean"] }
+                all.push((what, started(zex(p, args))))
+            }
+            loop i in 0..all.len() {
+                fix what = all[i].0
+                fix r = ended(mut all[i].1)
+                fix right = r.code == 0 && (what == "clean" || r.out_str().starts_with("3 "))
+                if right { continue }
+                fix gone = r.code == 128 + 9 || r.signal == 9
+                if what == "run" && gone && r.out.is_empty() {
+                    killed += 1
+                } else {
+                    bad.push(
+                        "round {round}: {what}: exit {r.code}, signal {r.signal} {r.err_str()}",
+                    )
+                }
+            }
+            if sys.exists(t) && !sys.exists("{t}/.zex-stamp") {
+                bad.push("round {round}: a target without its stamp")
+            }
+        }
+        note("runs killed as a clean removed the program: {killed} of 60")
+        assert(bad.is_empty(), "{bad.len()} bad of 30 rounds:\n{bad.join("\n")}")
+    }
+}
+
+/// If the lock file in `target/` is a link, or not a plain file, `zex` stops with E1126 instead of
+/// building without a lock, and leaves the link target alone.
+test "a_lock_that_is_not_a_file_is_refused" {
+    loop what in ["link", "fifo", "dir"] {
+        with d = tree([("victim.txt", "precious\n")]) {
+            fix (p, victim) = (project(d, "p"), "{d}/victim.txt")
+            good(zex(p, ["build", "a.zex"]))
+            fix lock = "{p}/target/.zex-stamp.lock"
+            remove(lock)
+            match what {
+                "link" -> link(victim, lock)
+                "fifo" -> fifo(lock)
+                _ -> {
+                    folder(lock)
+                }
+            }
+            loop args in [["build", "a.zex"], ["clean"]] {
+                has(refused(zex(p, args), "E1126"), ".zex-stamp.lock` is")
+            }
+            assert_eq(text_of(victim), "precious\n")
+            assert(sys.exists("{p}/target/debug/a"), "{what}: something was removed")
+        }
+    }
+}

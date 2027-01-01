@@ -1,0 +1,213 @@
+// What the parser reports in addition to the tree (`compiler.extras`).
+
+import compiler.ast.{Block, Expr, Module}
+import compiler.build.{BuildCfg}
+import compiler.diag
+import compiler.extras.{CommentKind, Extras, Place}
+import compiler.parser
+import compiler.span
+import compiler.span.{Span}
+import kit.{read_text, root, sorted_entries}
+import sys
+
+import app.aid.{module_of, on_big_stack, only_codes}
+
+fc zex_files(dir: str, mut out: [str]) {
+    loop p in sorted_entries(dir) {
+        if sys.is_dir(p) {
+            if !p.ends_with("/target") { zex_files(p, mut out) }
+        } else if p.ends_with(".zex") {
+            out.push(p)
+        }
+    }
+}
+
+/// The tree, the number of ids used, and the messages about the file.
+fc parsed(text: str, lib: bool): (Module, int, [str]) {
+    var sm = span.source_map()
+    fix f = sm.add("t.zex", text)
+    var d = diag.no_diags()
+    var next = 0
+    fix m = parser.parse_module_with(text, f, mut next, mut d, BuildCfg(lib: lib))
+    (own m, next, d.list.map(fc(d) { d.render(sm) }))
+}
+
+/// The same with the extras.
+fc parsed_extras(text: str, lib: bool, mut x: Extras): (Module, int, [str]) {
+    var sm = span.source_map()
+    fix f = sm.add("t.zex", text)
+    var d = diag.no_diags()
+    var next = 0
+    fix m = parser.parse_module_extras(text, f, mut next, mut d, BuildCfg(lib: lib), mut x)
+    (own m, next, d.list.map(fc(d) { d.render(sm) }))
+}
+
+fc at(text: str, s: Span): str { text.slice(s.lo, s.hi) }
+
+test "the tree is the same" {
+    on_big_stack(own fc() {
+        var files: [str] = []
+        loop d in ["tests", "lib", "bench", "examples"] { zex_files("{root()}/{d}", mut files) }
+        assert(files.len() > 300, "{files.len()} files")
+        loop p in files {
+            fix text = read_text(p) else { continue }
+            fix lib = p.starts_with("{root()}/lib/")
+            var x = Extras()
+            fix (with_, ids, said) = parsed_extras(text, lib, mut x)
+            fix (without, ids2, said2) = parsed(text, lib)
+            assert(with_ == without && ids == ids2 && said == said2, p)
+            loop c in x.comments {
+                fix t = at(text, c.span)
+                assert(t.starts_with("//") || t.starts_with("/*"), t)
+            }
+            loop p in x.parens {
+                fix t = at(text, p.span)
+                assert(t.starts_with("(") && t.ends_with(")"), t)
+                assert(p.span.lo < p.inner.lo && p.inner.hi < p.span.hi)
+            }
+        }
+    })
+}
+
+test "comments" {
+    fix text = "/// doc\n//// line\nfc f() \{ // end\r\n  g(/* in */ 1) /* two\n lines */\n  /* b */ fix s = \"// \{1 /* no */}\"\n} /* open"
+    var x = Extras()
+    parsed_extras(text, false, mut x)
+    fix got = x.comments.map(fc(c) { (at(text, c.span), c.kind, c.place) })
+    assert_eq(
+        got,
+        [
+            ("/// doc", CommentKind.Doc, Place.Alone),
+            ("//// line", CommentKind.Line, Place.Alone),
+            ("// end", CommentKind.Line, Place.End),
+            ("/* in */", CommentKind.Block, Place.Inside),
+            ("/* two\n lines */", CommentKind.Block, Place.End),
+            ("/* b */", CommentKind.Block, Place.Inside),
+            ("/* open", CommentKind.Block, Place.End),
+        ],
+    )
+}
+
+test "parens" {
+    // The parser first tries the `<` as the start of type arguments.
+    fix text = "fc f() \{\n  fix x = (( 0xFF )) + a<(b)\n  fix t = (1, (2))\n}"
+    var x = Extras()
+    parsed_extras(text, false, mut x)
+    fix got = x.parens.map(fc(p) { (at(text, p.span), at(text, p.inner)) })
+    assert_eq(got, [("( 0xFF )", "0xFF"), ("(( 0xFF ))", "( 0xFF )"), ("(b)", "b"), ("(2)", "2")])
+    assert_eq(x.parens[0].expr, x.parens[1].expr)
+}
+
+test "extern blocks" {
+    fix text = "@link(\"a\")\nextern \"C\" \{\n  fc f()\n  @cold type T\n}\n@link(\"b\") extern \"C\" \{ }\nextern \"C\" fc g()\n"
+    var x = Extras()
+    fix (m, _, _) = parsed_extras(text, false, mut x)
+    fix ids = m.items.map(fc(i) { i.id })
+    assert_eq(x.externs.len(), 2)
+    fix (a, b) = (x.externs[0].clone(), x.externs[1].clone())
+    assert_eq((a.items.clone(), a.annotations), (ids.slice(0, 2), 1))
+    assert_eq((b.items.clone(), b.annotations), (ids.slice(2, 3), 1))
+    fix whole = at(text, a.span)
+    assert(whole.starts_with("@link") && whole.ends_with("}"), whole)
+    assert_eq(at(text, a.open), "\{")
+}
+
+/// How many `const if` a declaration keeps, one inside the `else` of another included, and the
+/// functions that it calls in them.
+fc kept(e: shared Expr, mut calls: [str]): int {
+    match e.kind {
+        ConstIf(_, then, none) -> 1 + kept_in(then, mut calls)
+        ConstIf(_, then, els) -> 1 + kept_in(then, mut calls) + kept(els, mut calls)
+        Block(b) -> kept_in(b, mut calls)
+        Call(f, _) -> {
+            match f.kind {
+                Name(n) -> calls.push(n.name)
+                _ -> {}
+            }
+            0
+        }
+        _ -> 0
+    }
+}
+
+fc kept_in(b: shared Block, mut calls: [str]): int {
+    var n = 0
+    loop s in b.stmts {
+        match s.kind {
+            Expr(e) -> { n += kept(e, mut calls) }
+            _ -> {}
+        }
+    }
+    n
+}
+
+/// The names of the functions, the number of `const if`, and what is called in a module.
+fc kept_of(m: Module): ([str], int, [str]) {
+    var names: [str] = []
+    var calls: [str] = []
+    var n = 0
+    loop i in m.items {
+        match i.kind {
+            Fn(f) -> {
+                names.push(f.name.name)
+                fix b = f.body.here()
+                if b != none { n += kept_in(b, mut calls) }
+            }
+            _ -> {}
+        }
+    }
+    (own names, n, own calls)
+}
+
+test "nothing is left out" {
+    fix text = "@if(build.os == \"none\")\nfc f() \{ }\n@if(oops)\nconst A = 1\nfc g() \{\n  const if build.test \{ a() } else if x \{ b() } else \{ c() }\n}"
+    var x = Extras(keep_all: true)
+    fix (tree, _, said) = parsed_extras(text, false, mut x)
+    assert_eq(said, [])
+    assert_eq(kept_of(tree), (["f", "g"], 2, ["a", "b", "c"]))
+    fix (built, _, said2) = parsed(text, false)
+    fix (names, n, _) = kept_of(built)
+    assert((!names.contains("f") && n == 0) || !said2.is_empty())
+}
+
+/// Every level is read again by all the levels around it, and a malicious program could have a
+/// great many (E0210).
+test "strings inside of strings" {
+    fix of = fc(n: int): [str] {
+        only_codes(module_of("fc main() \{ print({"\"\{".repeat(n)}1{"}\"".repeat(n)}) }\n").codes)
+    }
+    // All but the innermost have nothing but a string in them, which is a warning.
+    assert_eq(of(15), "W0005 ".repeat(14).trim().split(" ").to_list())
+    assert(of(20).contains("E0210"), "{of(20)}")
+    assert(of(100).contains("E0210"), "{of(100)}")
+    fix t = sys.clock()
+    assert(of(200_000).contains("E0210"))
+    assert(sys.clock() - t < 5_000_000_000)
+}
+
+fc too_deep(src: str): bool { only_codes(module_of(src).codes).contains("E0210") }
+
+fc chain(a: str, link: str, n: int): str { "fc f() \{ {a}{link.repeat(n)} }\n" }
+
+/// Trees that are deep even though the source isn't nested.
+test "long chains" {
+    loop (a, link) in [
+        ("a", ".b(1)"),
+        ("a", "[0]"),
+        ("a", " + a"),
+        (r"if a {}", r" else if a {}"),
+    ] {
+        // A method call adds two steps to a chain.
+        assert(!too_deep(chain(a, link, 4_900)), link)
+        assert(too_deep(chain(a, link, 11_000)), link)
+    }
+    // The depth inside a string adds to the depth around it.
+    fix half = " + a".repeat(6_000)
+    assert(too_deep("fc f() \{ \"\{a{half}}\"{half} }\n"))
+}
+
+/// `mut` before a value is an error, not silently ignored.
+test "a value is not passed" {
+    assert(!parsed("fc f(a: A<mut 3>) \{}\n", false).2.is_empty())
+    assert(parsed("fc f(a: A<mut B, 3>) \{}\n", false).2.is_empty())
+}

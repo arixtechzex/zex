@@ -1,0 +1,389 @@
+// Steps of a thread that is in a task: what the program says, and the rest of a task in
+// runtime/zex_task.c and runtime/zex_wait.c.
+
+import app.program.{M, OUT}
+import app.state.{How, MV, Mx, NO, P, Taken, bit}
+import app.thread.{Bad, X}
+
+/// The next operation of the program.
+pub fc at_op(mut x: X) ! Bad {
+    fix f = x.f
+    fix on = x.on
+    fix me = x.me
+    fix e = x.e
+    fix ip = (if e == OUT { f.a } else { x.s.t[on.to_int()].ip }).to_int()
+    fix o = x.c.op(e, on, ip) else {
+        if e == OUT {
+            x.s.e[e].made = false
+            x.fr().pop()
+            return x.ok("is over")
+        }
+        // `main` is at its end.
+        if x.c.first && on == 0 { return }
+        x.fr().go(P.End, 0, 0)
+        x.fr().push(P.In, 0, 0)
+        return x.go_on()
+    }
+    match o {
+        Work -> {
+            next(mut x)
+            x.ok("works")
+        }
+        Spin(k) -> {
+            if x.s.flags >> k & 1 == 0 { return }
+            next(mut x)
+            x.ok("sees flag {k}")
+        }
+        Set(k) -> {
+            x.s.flags |= 1 << k
+            next(mut x)
+            x.ok("sets flag {k}")
+        }
+        Spawn(t) -> {
+            next(mut x)
+            fix h = if on != NO {
+                x.s.t[on.to_int()].home
+            } else {
+                (x.c.spawns_before(ip) % x.s.wn.to_int()).to_u8()
+            }
+            x.fr().push(P.StartLock, h, t)
+            x.go_on()
+        }
+        Post(v) -> {
+            next(mut x)
+            x.fr().push(P.PostTake, v, 0)
+            x.go_on()
+        }
+        Cancel(t) -> {
+            next(mut x)
+            x.fr().push(P.StopTake, t, 0)
+            x.go_on()
+        }
+        Yield -> {
+            next(mut x)
+            x.fr().push(P.Yielded, 0, 0)
+            x.fr().push(P.In, 0, 0)
+            x.go_on()
+        }
+        Give -> {
+            next(mut x)
+            fix h = x.s.t[on.to_int()].home
+            fix st = x.s.w[h.to_int()].st
+            if st.who == me && st.how == How.InTask {
+                x.fr().push(P.OfferSet, h, 0)
+                x.fr().top().s = st
+            }
+            x.ok("is about to stand still")
+        }
+        Drop -> {
+            // Only the task's own: part of the step after it.
+            next(mut x)
+            x.s.t[on.to_int()].shut = true
+            x.go_on()
+        }
+        Lock(v) -> to_lock(mut x, v, false)
+        LockT(v) -> to_lock(mut x, v, true)
+        Unlock(v) -> {
+            fix i = v.to_int()
+            if x.s.m[i].by != on {
+                if !x.s.t[on.to_int()].shut {
+                    fail Bad(what: "task {on} gives back lock {v}, not its own")
+                }
+                next(mut x)
+                return x.go_on()
+            }
+            fix was = x.s.m[i].is
+            x.s.m[i] = Mx()
+            next(mut x)
+            if was == 2 && x.c.m != M.UnlockNoWake { x.fr().push(P.LineWake, v, 0) }
+            x.ok("gives lock {v} back, it was {was}")
+        }
+        Wait(v) -> to_wait(mut x, v, false)
+        WaitT(v) -> to_wait(mut x, v, true)
+        Join(t) -> to_wait(mut x, MV.to_u8() + t, false)
+    }
+}
+
+/// The operation is done; the next step of this thread is the one after it.
+fc next(mut x: X) {
+    if x.e == OUT {
+        x.fr().top().a += 1
+    } else {
+        x.s.t[x.on.to_int()].ip += 1
+    }
+}
+
+/// `Mutex.lock` and `lock_timeout`, up to `job.point`. 4 in b: it was told to end before this, and
+/// had to leave.
+fc to_lock(mut x: X, v: u8, timed: bool) {
+    fix told = x.leaves(x.on)
+    if told && x.c.m != M.LockNoPoint {
+        x.leave(x.on)
+        return x.ok("leaves before it takes lock {v}")
+    }
+    x.fr().push(P.LkTry, v, bit(timed) | bit(told) << 2)
+    x.ok("is to take lock {v}")
+}
+
+/// `zx_wait_in`, under the lock of what it waits for.
+fc to_wait(mut x: X, v: u8, timed: bool) {
+    fix on = x.on
+    fix q = mut x.s.v[v.to_int()]
+    if q.lock != NO { return }
+    if q.n > 0 {
+        if v.to_int() < MV { q.n -= 1 }
+        next(mut x)
+        return x.ok("has v{v}")
+    }
+    q.q.put(on)
+    fix t = mut x.s.t[on.to_int()]
+    t.taken = Taken.Rests
+    t.timed = timed
+    x.fr().push(P.WaitList, v, 0)
+    x.ok("is to wait for v{v}")
+}
+
+/// `in`. The load of the beat and the compare-exchange are one step: with `who` this thread, the
+/// beat only changes here.
+pub fc at_in(mut x: X) {
+    fix on = x.on
+    fix me = x.me
+    fix e = x.e
+    fix h = x.s.t[on.to_int()].home
+    fix k = mut x.s.w[h.to_int()]
+    x.s.t[on.to_int()].fr.pop()
+    if k.st.who == me && k.st.how == How.InTask {
+        k.st.how = How.Active
+        return x.ok("has W{h}")
+    }
+    x.s.e[e].homing = on
+    x.s.e[e].on = NO
+    x.ok("lost W{h}")
+}
+
+/// `out`.
+pub fc at_out(mut x: X) ! Bad {
+    fix on = x.on
+    fix h = x.s.t[on.to_int()].home
+    try x.holds(h, "out")
+    fix k = mut x.s.w[h.to_int()]
+    k.cur = on
+    k.st.beat += 1
+    k.st.how = How.InTask
+    x.fr().pop()
+    x.ok("goes on in W{h}")
+}
+
+/// `zx_task_yield`.
+pub fc at_yielded(mut x: X) ! Bad {
+    fix on = x.on
+    fix e = x.e
+    fix h = x.s.t[on.to_int()].home
+    try x.holds(h, "yield")
+    if x.s.t[on.to_int()].woke {
+        fail Bad(what: "internal error: task {on} that does not rest was made ready")
+    }
+    x.fr().go(P.Out, 0, 0)
+    x.s.e[e].on = NO
+    try x.nowhere(on, "ready")
+    x.s.w[h.to_int()].ready.put(on)
+    x.ok("lets others go first")
+}
+
+/// `zx_task_begin`, after the task.
+pub fc at_end(mut x: X) ! Bad {
+    fix on = x.on
+    fix e = x.e
+    fix h = x.s.t[on.to_int()].home
+    try x.holds(h, "end")
+    if x.s.t[on.to_int()].woke {
+        fail Bad(what: "internal error: task {on} that ends was made ready")
+    }
+    loop v in 0..MV { if x.s.m[v].by == on { fail Bad(what: "task {on} ends and has lock {v}") } }
+    x.fr().pop()
+    x.s.e[e].ended = on
+    x.s.e[e].on = NO
+    x.ok("ends")
+}
+
+/// `park`: the task has its worker.
+pub fc at_park(mut x: X) ! Bad {
+    fix on = x.on
+    fix e = x.e
+    fix h = x.s.t[on.to_int()].home
+    try x.holds(h, "park")
+    fix t = mut x.s.t[on.to_int()]
+    if t.woke {
+        t.woke = false
+        x.fr().go(P.Out, 0, 0)
+        return x.go_on()
+    }
+    if t.timed {
+        t.timer = true
+    }
+    x.fr().go(P.Parked, 0, 0)
+    x.s.e[e].on = NO
+    x.ok("rests")
+}
+
+/// `park`, after the rest.
+pub fc at_parked(mut x: X) ! Bad {
+    fix on = x.on
+    fix h = x.s.t[on.to_int()].home
+    try x.holds(h, "parked")
+    x.s.t[on.to_int()].timer = false
+    x.fr().go(P.Out, 0, 0)
+    x.go_on()
+}
+
+/// `zx_rest_here`.
+pub fc at_wait_list(mut x: X) {
+    fix f = x.f
+    fix on = x.on
+    fix shut = x.s.t[on.to_int()].shut && x.c.m != M.DropLeaves
+    fix t = mut x.s.t[on.to_int()]
+    if shut {
+        // Not listed: nobody can take it but who wakes it.
+        x.fr().go(P.WaitHow, f.a, 0)
+        x.fr().push(P.Park, 0, 0)
+        x.fr().push(P.In, 0, 0)
+        return x.go_on()
+    }
+    if t.rl != NO {
+        return
+    }
+    if t.cancelled {
+        if t.taken == Taken.Rests {
+            t.taken = Taken.Leave
+            x.fr().go(P.WaitHow, f.a, 0)
+            return x.ok("has to leave")
+        }
+        // Somebody woke it, and that has to arrive.
+        x.fr().go(P.WaitHow, f.a, 0)
+    } else {
+        t.listed = true
+        x.fr().go(P.WaitOff, f.a, 0)
+    }
+    x.fr().push(P.Park, 0, 0)
+    x.fr().push(P.In, 0, 0)
+    x.ok("says where it rests")
+}
+
+/// `zx_rest_here`: takes itself off the list.
+pub fc at_wait_off(mut x: X) {
+    fix f = x.f
+    fix on = x.on
+    fix t = mut x.s.t[on.to_int()]
+    if t.rl != NO {
+        return
+    }
+    t.listed = false
+    x.fr().go(P.WaitHow, f.a, 0)
+    x.ok("is off the list")
+}
+
+/// `zx_rest_here` and `zx_wait_in`: why it goes on.
+pub fc at_wait_how(mut x: X) ! Bad {
+    fix f = x.f
+    fix on = x.on
+    fix how = x.s.t[on.to_int()].taken
+    match how {
+        Rests -> fail Bad(what: "task {on} goes on and nobody woke it")
+        Woken -> {}
+        _ -> {
+            fix q = mut x.s.v[f.a.to_int()]
+            if q.lock != NO {
+                return
+            }
+            if x.c.m != M.UnlistLate {
+                q.q.remove(on)
+            }
+        }
+    }
+    fix t = mut x.s.t[on.to_int()]
+    t.taken = Taken.Rests
+    t.timed = false
+    x.fr().pop()
+    if x.fr().top().p == P.LkBack {
+        if how == Taken.Late {
+            x.fr().top().b |= 2
+        }
+    } else if how == Taken.Leave {
+        x.leave(on)
+    } else {
+        x.s.t[on.to_int()].ip += 1
+    }
+    x.ok("goes on: {how.said()}")
+}
+
+/// `zx_wait_tell` and `zx_wait_claim`. a: what for, b: 1 for the end of a job.
+pub fc at_post_take(mut x: X) {
+    fix f = x.f
+    fix me = x.me
+    fix v = f.a.to_int()
+    if x.s.v[v].lock != NO {
+        return
+    }
+    loop x.s.v[v].q.n > 0 {
+        fix t = x.s.v[v].q.take()
+        if x.s.t[t.to_int()].taken == Taken.Rests {
+            x.s.t[t.to_int()].taken = Taken.Woken
+            x.s.v[v].lock = me
+            if f.b == 1 {
+                x.s.v[v].n = 1
+                x.s.t[v - MV].done = true
+            }
+            x.fr().go(P.PostDone, f.a, f.b)
+            x.fr().push(P.Wake, t, 0)
+            return x.ok("claims t{t} for v{v}")
+        }
+    }
+    x.s.v[v].n += 1
+    if f.b == 1 {
+        x.s.v[v].n = 1
+        x.s.t[v - MV].done = true
+    }
+    x.fr().pop()
+    x.ok("v{v} is there")
+}
+
+/// `zx_wait_tell`: the unlock.
+pub fc at_post_done(mut x: X) {
+    fix f = x.f
+    fix v = f.a.to_int()
+    x.s.v[v].lock = NO
+    if f.b == 1 && x.s.v[v].q.n > 0 {
+        x.fr().go(P.PostTake, f.a, f.b)
+    } else {
+        x.fr().pop()
+    }
+    x.ok("v{v} is told")
+}
+
+/// `zx_job_stop`.
+pub fc at_stop_take(mut x: X) {
+    fix f = x.f
+    fix me = x.me
+    fix t = f.a.to_int()
+    if x.s.t[t].rl != NO {
+        return
+    }
+    x.s.t[t].cancelled = true
+    if x.s.t[t].listed && x.s.t[t].taken == Taken.Rests {
+        x.s.t[t].taken = Taken.Leave
+        x.s.t[t].rl = me
+        x.fr().go(P.StopDone, f.a, 0)
+        x.fr().push(P.Wake, f.a, 0)
+    } else {
+        x.fr().pop()
+    }
+    x.ok("cancels t{t}")
+}
+
+/// `zx_job_stop`.
+pub fc at_stop_done(mut x: X) {
+    fix f = x.f
+    x.s.t[f.a.to_int()].rl = NO
+    x.fr().pop()
+    x.ok("t{f.a} is told to leave")
+}

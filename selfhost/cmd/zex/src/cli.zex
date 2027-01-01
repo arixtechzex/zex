@@ -1,0 +1,254 @@
+// The commands: options, usage, exit codes, and running the phases in order. Port of zex_cli's
+// `main.rs` and `deps.rs`.
+
+import std.env
+import std.proc
+
+import base.lists
+import base.switches
+import compiler.backend
+import compiler.backend.{Want}
+import compiler.build.{BuildCfg}
+import compiler.doctor
+import compiler.loader.{LoadMode}
+import compiler.paths
+import compiler.said
+import compiler.said.{Ended}
+import compiler.target
+import compiler.words
+import guard.mem as counts
+import pkg
+import pkg.{Options}
+import sys
+
+import app.asked
+import app.beside
+import app.bundle
+import app.clean
+import app.cmd_fmt
+import app.cmd_pkg
+import app.deps
+import app.deps.{list_unsafe, take_flags}
+import app.explain
+import app.front
+import app.front.{Target, compile, open, target_dir}
+import app.native
+import app.new
+pub import app.start.{args, ceiling_from_env, text_args}
+import app.testing
+import app.usage.{USAGE, VERSION, split_args, take_bin, take_interp, target_path, usage_error}
+
+/// What `--version` adds in `zex_dev`, which has the switches for tests and is never shipped.
+fc shown_switches(): str { if switches.there() { " (internal-switches)" } else { "" } }
+
+/// Runs the command and returns its exit code.
+pub fc run_cli(args: [str]): int {
+    if args.is_empty() {
+        eprint(USAGE)
+        return 2
+    }
+    fix cmd = args[0]
+    if asked.interpreted(args) {
+        // `cmd/whole` has the interpreter and doesn't ask here for it. A program that is run can end
+        // with 2 itself, so this has a code of its own.
+        said.fault(
+            none,
+            "this `zex` has no `zex {cmd} --interp`",
+            "it was built from `selfhost/cmd/zex`; the one from `selfhost/cmd/whole` has it",
+        )
+        return said.MISSING
+    }
+    var rest = args.slice(1, args.len())
+    var pkgs = pkg.options_from_env()
+    match cmd {
+        "check" | "run" | "test" | "build" | "bundle" -> {
+            fix wrong = take_flags(mut rest, mut pkgs)
+            if wrong != none { return usage_error(wrong) }
+        }
+        _ -> {}
+    }
+    if cmd == "check" {
+        fix wrong = said.take_format(mut rest)
+        if wrong != none { return usage_error(wrong) }
+    }
+    match cmd {
+        "--version" | "-V" | "version" -> {
+            said.put("zex {VERSION}{shown_switches()}\n")
+            0
+        }
+        "--help" | "-h" | "help" -> {
+            said.put("{USAGE}\n")
+            0
+        }
+        "check" -> check_command(rest, pkgs)
+        "run" -> run_command(rest, pkgs)
+        "test" -> test_command(rest, pkgs)
+        "build" -> build_command(rest, pkgs)
+        "bundle" -> bundle.run(rest, pkgs)
+        "clean" -> clean.run(rest)
+        "new" -> new.run(rest)
+        "explain" -> explain.run(rest)
+        "doctor" -> {
+            if !rest.is_empty() { return usage_error("`zex doctor` takes no arguments") }
+            doctor.command(target_dir("."))
+        }
+        "fmt" -> cmd_fmt.run(rest)
+        "add" | "remove" | "update" | "vendor" -> {
+            // As it was typed: some of it goes into `zex.toml`.
+            fix typed = env.args()
+            cmd_pkg.run(cmd, typed.slice(1, typed.len()))
+        }
+        "lsp" | "bindgen" -> beside.run(cmd, args)
+        _ -> usage_error("unknown command `{cmd}`")
+    }
+}
+
+/// `zex check [--strict] [file.zex | package dir]`
+fc check_command(rest: [str], pkgs: Options): int {
+    var opts: [str] = []
+    var names: [str] = []
+    loop a in rest { if a.starts_with("-") { opts.push(a) } else { names.push(a) } }
+    loop o in opts {
+        if o != "--strict" { return usage_error("unknown option `{o}` of `zex check`") }
+    }
+    if names.len() > 1 { return usage_error("`zex check` takes at most one path") }
+    fix target = target_path(names)
+    fix cfg = BuildCfg(strict: !opts.is_empty())
+    fix t = open(target, LoadMode.Check, pkgs) else { return err.code }
+    fix done = compile(t, target, LoadMode.Check, cfg) else { return err.code }
+    // The process ends now, and freeing the program piece by piece would take a while.
+    counts.keep(own done)
+    if cfg.strict {
+        fix Target(needs: needs, ..) = own t
+        fix r = own needs else { return 0 }
+        var all = own r
+        list_unsafe(mut all)
+    }
+    0
+}
+
+fc run_command(rest: [str], pkgs: Options): int {
+    fix r = asked.program(rest, pkgs) else { return err.code }
+    native.run(r.t, r.name, r.main, BuildCfg(), r.args)
+}
+
+/// `zex build [--release] [path]` builds an executable. `--emit zir [--tests]` prints the verified
+/// ZIR of the program instead (with `--tests`, as built for `zex test`; with `--lib`, including the
+/// bodies of the library functions it uses). `--emit c` prints the generated C, which a test
+/// compares with the expected output.
+fc build_command(given: [str], pkgs: Options): int {
+    var emit_said: str? = none
+    var (release, lib) = (false, false)
+    var pgo_said: [str]? = none
+    var machine_said: str? = none
+    var mode = LoadMode.Run
+    var names: [str] = []
+    var rest = given.clone()
+    fix bin = take_bin(mut rest) else { return err.code }
+    var i = 0
+    loop i < rest.len() {
+        fix a = rest[i]
+        match a {
+            "--emit" -> {
+                i += 1
+                emit_said = rest.get(i) else { return usage_error("`--emit` takes a kind: zir, c") }
+            }
+            "--release" -> { release = true }
+            "--target" -> {
+                i += 1
+                machine_said = rest.get(i) else {
+                    return usage_error("`--target` takes a name; see `zex doctor`")
+                }
+            }
+            "--pgo" -> {
+                i += 1
+                fix text = rest.get(i) else {
+                    return usage_error("`--pgo` takes a command that uses the program")
+                }
+                pgo_said = words.of(text) else {
+                    said.fault(none, err.text, words.HELP)
+                    return 2
+                }
+            }
+            "--tests" -> { mode = LoadMode.Test }
+            "--lib" -> { lib = true }
+            _ if a.starts_with("-") -> return usage_error("unknown option `{a}` of `zex build`")
+            _ -> names.push(a)
+        }
+        i += 1
+    }
+    fix (emit, machine, pgo) = (emit_said, machine_said, own pgo_said)
+    if names.len() > 1 { return usage_error("`zex build` takes at most one path") }
+    if emit != none && emit != "zir" && emit != "c" {
+        return usage_error("unknown `--emit` kind `{emit}`")
+    }
+    if mode == LoadMode.Test && emit == none {
+        return usage_error("`--tests` goes with `--emit zir`")
+    }
+    if lib && emit == none { return usage_error("`--lib` goes with `--emit zir`") }
+    if pgo != none && (!release || emit != none) {
+        return usage_error("`--pgo` goes with `--release`, which builds a program")
+    }
+    if pgo != none && machine != none && machine != target.host() {
+        return usage_error("`--pgo` runs the program, so it has to be one for this machine")
+    }
+    fix t = open(target_path(names), mode, pkgs) else { return err.code }
+    var cfg = BuildCfg(release: release)
+    if machine != none {
+        fix for_other = target.os_arch(machine)
+        if for_other != none {
+            cfg.os = for_other.0
+            cfg.arch = for_other.1
+        }
+    }
+    if emit == none {
+        build_all(t, bin, cfg, machine, pgo: pgo) else { return err.code }
+        return 0
+    }
+    var main = t.path
+    if mode != LoadMode.Test { main = (t.one(bin) else { return err.code }).1 }
+    fix c = compile(t, main, mode, cfg) else { return err.code }
+    fix (z, done) = front.to_zir(own c, Want.Zir) else { return err.code }
+    if emit == "c" {
+        // A rejected program exits with 1, not with 2 as in a build.
+        said.put(backend.c_text(done.program, shared own z, release) else { return 1 })
+    } else {
+        said.put(backend.text(z, lib))
+    }
+    0
+}
+
+fc test_command(rest: [str], pkgs: Options): int {
+    fix a = asked.tests(rest, pkgs) else { return err.code }
+    testing.run(a.t, BuildCfg(), fc(of, name) { a.wants(of, name) })
+}
+
+/// Builds the target's programs, or just the one named `bin`. A library has none and is only
+/// checked.
+fc build_all(t: Target, bin: str?, cfg: BuildCfg, machine: str?, pgo: [str]?) ! Ended {
+    // `--pgo` runs one command, so it builds one program.
+    fix all = if bin == none && pgo == none { t.programs() } else { [try t.one(bin)] }
+    if all.is_empty() {
+        try compile(t, t.path, LoadMode.Check, cfg)
+        eprint("checked the library; it has no program to build")
+    }
+    loop (name, main) in all {
+        var b = try native.build(t, name, main, LoadMode.Run, cfg, machine, pgo: pgo)
+        fix place = b.exe.place() else {
+            said.fault(none, err.message(), none)
+            fail Ended(code: 2)
+        }
+        said.put("{place}\n")
+    }
+}
+
+test "flags before `--`" {
+    var o = Options(home: "/")
+    var args = ["--max-size", "1kb", "a", "--locked", "--", "--offline"]
+    assert(take_flags(mut args, mut o) == none)
+    assert_eq(args, ["a", "--", "--offline"])
+    assert(o.locked && !o.offline)
+    assert(o.max_bytes == 1024)
+    args = ["--max-size"]
+    assert(take_flags(mut args, mut o) != none)
+}

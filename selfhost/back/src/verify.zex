@@ -1,11 +1,15 @@
 // The ZIR verifier: types agree, edges lead to blocks, no dead value is
 // read, every owner is dropped or moved exactly once per path. Port of `verify.rs`.
 
+import base.say
+
 import app.flow
 import app.flow.{
     INIT,
     Slots,
     analyze,
+    each_operand,
+    each_term_operand,
     edge_effect,
     edges,
     moved,
@@ -130,7 +134,7 @@ view type V {
 
     /// What is known about local `l`; 0 if nothing is.
     fc state(self, st: flow.State, l: LocalId): int {
-        if l.n < self.slots.count { flow.get(st, l.n) } else { 0 }
+        if l.n < self.slots.count { st.get(l.n) } else { 0 }
     }
 
     /// Whether local `l` may hold a value.
@@ -177,20 +181,28 @@ view type V {
     }
 }
 
+/// Formatted like Rust's `{:?}`.
 fc shown(c: Const): str {
     match c {
         Void -> "Void"
         Bool(b) -> "Bool({b})"
-        Char(c) -> "Char({c})"
-        Int(v, k) -> "Int({v.to_str()}, {k.name()})"
-        Float(x, single) -> "Float({x}, {single})"
-        Str(s) -> "Str({s})"
-        Bytes(_) -> "Bytes"
+        Char(c) -> "Char({say.quoted_char(c)})"
+        Int(v, k) -> {
+            fix name = k.name()
+            "Int({v.to_str()}, {name.slice(0, 1).to_upper()}{name.slice(1, name.len())})"
+        }
+        Float(x, single) -> "Float({say.float_debug(x)}, {single})"
+        Str(s) -> "Str({say.quoted(s)})"
+        Bytes(b) -> {
+            var all: [str] = []
+            loop i in 0..b.len() { all.push("{b[i]}") }
+            "Bytes([{all.join(", ")}])"
+        }
         Duration(n) -> "Duration({n})"
         Size(n) -> "Size({n})"
-        Func(f) -> "Func({f.show()})"
-        CFunc(c) -> "CFunc({c.show()})"
-        CStr(s) -> "CStr({s})"
+        Func(f) -> "Func(FuncId({f.n}))"
+        CFunc(c) -> "CFunc(CFuncId({c.n}))"
+        CStr(s) -> "CStr({say.quoted(s)})"
     }
 }
 
@@ -236,12 +248,11 @@ fc func(v: V) {
         ways_out(v)
     }
     if !v.log.errs.read().is_empty() { return }
-    fix found = analyze(f, v.slots)
+    var found = analyze(f, v.slots)
     loop b in 0..f.blocks.len() {
-        if !found.reached[b] { continue }
+        var st = found.start(b) else { continue }
         v.at(b)
-        pay(1 + found.states[b].len() / 8)
-        var st = found.states[b].clone()
+        pay(1 + st.size() / 8)
         block_rules(v, mut st)
     }
     parts_gone(v)
@@ -352,7 +363,7 @@ fc parts_gone(v: V) {
                     full(p, mut st)
                 }
                 Forget(l) | Init(l) -> full(Place.local(l), mut st)
-                Line(..) -> {}
+                Line(..) | Tidy(_) -> {}
             }
         }
         take(v, b, term_operands(blk.term), mut st, mut bad)
@@ -472,10 +483,10 @@ fc flags_agree(v: V, pairs: [(LocalId, LocalId)]) {
         loop s in blk.stmts {
             match s {
                 Assign(p, r) -> {
-                    loop o in rvalue_operands(r) {
+                    each_operand(r, fc(o) {
                         fix l = moved(o)
                         if l != none { add(roles, l, false, false, mut out) }
-                    }
+                    })
                     fix l = p.as_local() else { continue }
                     add(roles, l, false, true, mut out)
                     match r {
@@ -485,13 +496,13 @@ fc flags_agree(v: V, pairs: [(LocalId, LocalId)]) {
                 }
                 Forget(l) -> add(roles, l, false, false, mut out)
                 Init(l) -> add(roles, l, false, true, mut out)
-                Line(..) -> {}
+                Line(..) | Tidy(_) -> {}
             }
         }
-        loop o in term_operands(blk.term) {
+        each_term_operand(blk.term, fc(o) {
             fix l = moved(o)
             if l != none { add(roles, l, false, false, mut out) }
-        }
+        })
         steps.push(own out)
     }
     // A flag starts out undefined; the entry block has to set it.
@@ -608,6 +619,7 @@ fc block_rules(v: V, mut st: flow.State) {
                     v.err("init of {l.show()}, which may still own a value")
                 }
             }
+            Tidy(_) -> v.err("a mark of a defer is left")
             Line(file, n) -> {
                 if file >= v.m.files.len() || n == 0 {
                     v.err("line {n} of file {file}, which is not there")
@@ -617,7 +629,7 @@ fc block_rules(v: V, mut st: flow.State) {
         stmt_effect(s, mut st, v.slots)
     }
     fix t = f.blocks[b].term
-    loop o in term_operands(t) { operand(v, o, st) }
+    each_term_operand(t, fc(o) { operand(v, o, st) })
     term_ty(v, t)
     ownership(v, t)
     match t {
@@ -643,8 +655,9 @@ fc block_rules(v: V, mut st: flow.State) {
     // An edge out of the function: a panic, or a call with nothing to clean up.
     if !f.blocks[b].cleanup && unwind_of(t) == none && v.m.can_panic(f, t) {
         fix e = edge_effect(t, true)
-        if e != none { flow.set(mut st, e.0.n, e.1) }
-        no_owner_left(v, st, "a panic without clean-up")
+        var out = st.copy()
+        if e != none { out.set(e.0.n, e.1) }
+        no_owner_left(v, out, "a panic without clean-up")
     }
 }
 
@@ -656,7 +669,7 @@ fc assign(v: V, p: Place, r: Rvalue, st: flow.State) {
     }
     // `&` of a whole local is fine before it holds a value: outlined code stores through it.
     loop q in rvalue_places(r) { place_ok(v, q, st, is_ref && q.proj.is_empty()) }
-    loop o in rvalue_operands(r) { operand(v, o, st) }
+    each_operand(r, fc(o) { operand(v, o, st) })
     fix l = p.as_local()
     if l != none && v.is_owner(l) && v.may_hold(st, l) {
         v.err("{l.show()} is assigned while it may still own a value")
@@ -668,7 +681,7 @@ fc assign(v: V, p: Place, r: Rvalue, st: flow.State) {
     match r {
         BinOp(..) | MakeDyn(..) -> {}
         _ -> {
-            loop o in rvalue_operands(r) { owned_arg(v, o, true, "a value that owns its parts") }
+            each_operand(r, fc(o) { owned_arg(v, o, true, "a value that owns its parts") })
         }
     }
 }
@@ -776,7 +789,7 @@ fc no_owner_left(v: V, st: flow.State, at: str) {
     }
     // Owners only, by the word of the state they are in.
     loop w in v.owners {
-        fix hit = st[w.at] & w.mask
+        fix hit = st.word_of(w.at) & w.mask
         if hit == 0 { continue }
         loop i in 0..32 {
             if (hit >> (i * 2).to_u64()) & 1 == 1 {
@@ -807,6 +820,12 @@ fc place_ok(v: V, p: Place, st: flow.State, write: bool) {
         match x {
             Index(i) -> {
                 if v.state(st, i) != INIT { v.err("index {i.show()} may not hold a value") }
+                // The checks on what a place refers to only look at its base local, so an index in
+                // it must not be anything that is owned or borrowed.
+                fix d = v.f.locals.get(i.n)
+                if d != none && v.m.ty(d.ty) != Ty.Int(k: IntK.Int) {
+                    v.err("index {i.show()} is a {v.name(d.ty)}, not an int")
+                }
             }
             _ -> {}
         }
@@ -950,6 +969,13 @@ fc rvalue_ty(v: V, r: Rvalue, dest: TyId) {
                 fix good = match m.ty(t) {
                     Box(x) | Ptr(x, _) -> x == want
                     _ -> false
+                }
+                fix owns = match m.ty(t) {
+                    Box(_) -> true
+                    _ -> false
+                }
+                if m.vtables[vt.n].lent && owns {
+                    v.err("an interface value that owns a view: {v.name(t)}")
                 }
                 if !good { v.err("dyn data {v.name(t)} for {v.name(want)}") }
             }

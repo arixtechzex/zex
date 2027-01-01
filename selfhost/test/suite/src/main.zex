@@ -1,0 +1,144 @@
+// The programs in the folders of tests/, against the `zex` in `ZEX_TEST_ZEX`:
+//
+//   suite <part>... [--zex <path>] [--filter <text>] [--jobs <n>] [--shard <i>/<n>]
+//
+// Run it inside the repository. The parts:
+//
+//   run          tests/run with `run --interp`: output, exit code, stderr
+//   native       tests/run built as debug and release, compared with `run --interp`
+//   native-only  tests/native, in every build
+//   fail         tests/fail: `check` reports exactly the errors listed
+//   attack       tests/attack: small programs that try to break memory safety
+//   late-drop    tests/late_drop
+//   zir          tests/run lowers to ZIR that the verifier accepts
+//   zir-golden   tests/zir lowers to exactly the text beside each program
+//   unrelated    a `static` with function values, added to each program of tests/run and
+//                tests/native, changes nothing for `check`
+//   generated-c  the C of tests/run and bench/zex is the one recorded in tests/generated-c.txt
+//
+// With `ZEX_TEST_KNOWN`, programs that have passed before are not run again (`known.zex`).
+//
+// Exits with 0 if all passed, 1 if a program failed, and 2 if the command is wrong. A part that
+// checked nothing is a failure.
+
+import std.env
+import std.path
+import std.proc
+
+import kit
+import kit.{filter, of_shard, parallel, some_checked}
+
+import app.attack
+import app.fails
+import app.found.{Found, stem}
+import app.part.{Part}
+import app.programs
+import app.same_c
+import app.unrelated
+import app.zir
+
+fc known(): [str] {
+    [
+        "run",
+        "native",
+        "native-only",
+        "fail",
+        "attack",
+        "late-drop",
+        "zir",
+        "zir-golden",
+        "unrelated",
+        "generated-c",
+    ]
+}
+
+fc usage(why: str): never {
+    eprint("suite: {why}")
+    eprint("usage: suite <part>... [--zex <path>] [--filter <text>] [--jobs <n>] [--shard <i>/<n>]")
+    eprint("parts: {known().join(" ")}")
+    proc.exit(2)
+}
+
+fc absolute(p: str): str {
+    path.absolute(p, env.cwd() else panic(err.message())) else panic(err.message())
+}
+
+fc main() {
+    var parts: [str] = []
+    fix args = env.args()
+    if args == ["one-program"] {
+        one_program()
+        return
+    }
+    var i = 0
+    loop i < args.len() {
+        fix a = args[i]
+        i += 1
+        fix name = match a {
+            "--zex" -> "ZEX_TEST_ZEX"
+            "--filter" -> "ZEX_TEST_FILTER"
+            "--jobs" -> "ZEX_TEST_JOBS"
+            "--shard" -> "ZEX_TEST_SHARD"
+            _ -> ""
+        }
+        if name != "" {
+            if i == args.len() { usage("`{a}` needs a value") }
+            fix v = args[i]
+            i += 1
+            env.set(name, if a == "--zex" { absolute(v) } else { v })
+            continue
+        }
+        if !known().contains(a) { usage("there is no part `{a}`") }
+        parts.push(a)
+    }
+    if parts.is_empty() { usage("no part given") }
+    // Fails now if they are wrong, not in the middle.
+    kit.zex_path()
+    kit.jobs()
+    var bad = 0
+    loop p in parts { if !done(p) { bad += 1 } }
+    if bad > 0 { proc.exit(1) }
+}
+
+/// Runs the program that `KNOWN_RUNS_PROGRAM` names, the way `native-only` does. The tests in
+/// `known_runs` start it as a separate process, because `ZEX_TEST_KNOWN` is read only once per
+/// process.
+fc one_program() {
+    fix p = env.get("KNOWN_RUNS_PROGRAM") else panic("KNOWN_RUNS_PROGRAM is not set")
+    programs.native_only(p, "{stem(p)}.built") else panic(err.message())
+}
+
+/// Runs a part and reports it.
+fc done(name: str): bool {
+    if name == "generated-c" { return same_c.check() }
+    fix all = match name {
+        "run" -> programs.run_files()
+        "native" -> programs.native_files()
+        "native-only" -> programs.native_only_files()
+        "fail" -> fails.files()
+        "attack" -> attack.files()
+        "zir" -> zir.files()
+        "zir-golden" -> zir.golden_files()
+        "unrelated" -> unrelated.files()
+        _ -> programs.late_files()
+    }
+    some_checked(all.len(), all.len(), name)
+    fix jobs = of_shard(name, all, fc(f) { f.name })
+    if name == "native" { programs.warm_up(jobs) }
+    fix results = parallel<Found, str?, Part>(jobs, Part(name: name))
+    var bad = 0
+    var empty = 0
+    loop i in 0..jobs.len() {
+        fix r = results[i] else { continue }
+        if r == programs.NOTHING {
+            empty += 1
+            continue
+        }
+        bad += 1
+        print("{jobs[i].name}: {r}\n")
+    }
+    some_checked(jobs.len(), jobs.len() - empty, name)
+    fix left = if empty == 0 { "" } else { ", {empty} with nothing to build" }
+    print("{name}: {jobs.len() - bad - empty} passed, {bad} failed{left}")
+    bad == 0
+}

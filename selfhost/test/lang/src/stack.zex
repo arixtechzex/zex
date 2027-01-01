@@ -1,0 +1,245 @@
+// A native program never writes outside its own stack.
+
+import std.path
+
+import kit.{Ran, Work, ok, parallel, program, read_text, root, script, sorted_entries}
+import kit.{tree, zex}
+import sys
+
+import app.aid.{ending, none_of, zex_in}
+
+const OVERFLOW: str = "panic: stack overflow\n"
+
+/// Every program `<kind>_<size>` in `tests/stack` has a frame of that size: a fixed array in a
+/// plain function, in a recursive one, in a closure, in a branch that isn't taken (next to a small
+/// array that is written), or forty arrays of 8 MB. It writes the first element, the last, and one
+/// at an index read from the command line. In every build mode it must print the right number or
+/// stop with "panic: stack overflow", never die from a bare signal. A non-recursive 1 MB frame fits
+/// the stack and must run; `rec_1mb` may stop, since recursion multiplies its frame. The machine
+/// code must touch the pages of a large frame in order, so that none of them skips the guard page.
+/// `wild` writes through a pointer in `unsafe` code to unmapped memory. That must stay a plain
+/// fault signal, not a stack overflow, even just below the stack. `overwrite_320mb` corrupts memory
+/// if the probes are missing (see `overwrite`).
+test "stack probes" {
+    fix all = sorted_entries("{root()}/tests/stack").filter(fc(p) { p.ends_with(".zex") })
+    assert(all.len() >= 17, "tests/stack is not all there")
+    fix results = parallel<str, str?, Probed>(all, Probed(dir: "{root()}/target/stack"))
+    var bad: [str] = []
+    loop i in 0..all.len() {
+        fix why = results[i] else { continue }
+        bad.push("{path.stem(all[i]) else ""}: {why}")
+    }
+    none_of(bad)
+}
+
+/// Builds a program of tests/stack in both modes and runs it.
+type Probed: Work<str, str?> {
+    dir: str
+
+    fc one(self, _n: int, p: str): str? {
+        loop mode in ["debug", "release"] {
+            stack_program(p, mode, "{self.dir}/{mode}") else { return "{mode}: {err.message()}" }
+        }
+        none
+    }
+}
+
+fc stack_program(p: str, mode: str, dir: str) ! {
+    var b = zex(if mode == "release" { ["build", "--release"] } else { ["build"] })
+    b.arg(p)
+    b.env("ZEX_TARGET_DIR", dir)
+    fix built = try b.try_run()
+    if built.code != 0 { fail error(built.err_str()) }
+    fix exe = built.out_str().trim()
+    match path.stem(p) else "" {
+        "wild" -> try wild_faults(exe)
+        "overwrite_320mb" -> try overwrite(exe)
+        name -> try big_frames(name, p, exe)
+    }
+}
+
+fc said(what: str, r: Ran): str {
+    "{what}{ending(r)}\n--- stdout\n{r.out_str()}--- stderr\n{r.err_str()}"
+}
+
+fc stopped(r: Ran): bool { r.code == 101 && r.out.is_empty() && r.err_str() == OVERFLOW }
+
+/// Runs a program with a large frame three ways.
+fc big_frames(name: str, p: str, exe: str) ! {
+    fix after = (read_text(p) else "").split("[int; ").to_list()
+    if after.len() < 2 { fail error("no `[int; N]`") }
+    fix n = try int.parse(after[1].slice(0, after[1].find("]") else 0))
+    // Expected output when the frame fits. It matches the interpreter and is the same for every
+    // size.
+    fix (first, last, index) = match name.slice(0, name.find("_") else name.len()) {
+        "plain" -> ("23", "23", "14")
+        "rec" -> ("12", "12", "6")
+        "clo" -> ("7", "7", "4")
+        "branch" -> ("10", "5", "5")
+        "many" -> ("40", "40", "0")
+        _ -> fail error("not a kind of tests/stack")
+    }
+    fix must_run = name == "plain_1mb" || name == "clo_1mb"
+    loop (way, i, j, want) in [
+        ("first", 0, 0, first),
+        ("last", n - 1, n - 1, last),
+        ("index", n / 2, n / 3, index),
+    ] {
+        fix r = try program(exe, ["{i}", "{j}"]).try_run()
+        fix ran = r.code == 0 && r.out_str() == "{want}\n"
+        if !(ran || stopped(r) && !must_run) { fail error(said("{way}: ", r)) }
+    }
+    if try probe_sites(exe) == 0 { fail error("no stack probe in the machine code") }
+}
+
+/// Counts the places in the machine code of `exe` that touch the pages of a large frame in order.
+/// On macOS these are loads of the address of `___chkstk_darwin`; elsewhere, moving the stack
+/// pointer by a page (gcc on arm64: 64 KiB) and storing at the new top.
+fc probe_sites(exe: str): int! {
+    fix mac = const if build.os == "macos" { true } else { false }
+    fix words = if mac { ["otool", "-tV"] } else { ["objdump", "-d", "--no-show-raw-insn"] }
+    var c = program(words[0], words.slice(1, words.len()))
+    c.arg(exe)
+    fix r = try c.try_run()
+    if r.code != 0 { fail error("{words[0]} failed: {r.err_str()}") }
+    if mac {
+        return r.out_str().lines().filter(fc(l) { l.contains("___chkstk_darwin") }).count()
+    }
+    // With one space between the words.
+    fix lines = r
+        .out_str()
+        .lines()
+        .map(fc(l) {
+            l.replace("\t", " ").split(" ").filter(fc(w) { w != "" }).to_list().join(" ")
+        })
+        .to_list()
+    var sites = 0
+    loop i in 0..lines.len() {
+        fix l = lines[i]
+        fix steps = l.contains("sub sp, sp, #0x1, lsl #12") ||
+            l.contains("sub sp, sp, #0x10, lsl #12") || l.contains("sub $0x1000,%rsp")
+        if !steps { continue }
+        fix next = lines.slice(i + 1, (i + 4).min(lines.len()))
+        fix touches = next
+            .each()
+            .any(fc(n) {
+                n.contains("str xzr, [sp") || n.contains("$0x0,(%rsp)")
+            })
+        if touches { sites += 1 }
+    }
+    sites
+}
+
+/// `tests/stack/overwrite_320mb.zex` shows what goes wrong without probes: built with clang on Linux
+/// and run without address randomization, it overwrote 25 numbers of its own List and carried on. On
+/// Linux we run it that way with a 1.2 GB List, elsewhere with a small one. It must stop with a
+/// stack overflow or give the right result.
+fc overwrite(exe: str) ! {
+    fix linux = const if build.os == "linux" { true } else { false }
+    fix arch = const if build.arch == "aarch64" { "aarch64" } else { "x86_64" }
+    var c = program(exe, [])
+    if linux && has_setarch() { c = program("setarch", [arch, "-R", exe]) }
+    c.args([if linux { "150000000" } else { "1000" }, "0", "2"])
+    fix r = try c.try_run()
+    fix ran = r.code == 0 && r.out_str() == "frame: 99\nchanged: 0, the first at -1\n"
+    if !ran && !stopped(r) { fail error(said("", r)) }
+}
+
+fc has_setarch(): bool {
+    fix r = program("setarch", ["--version"]).try_run() else { return false }
+    r.code == 0
+}
+
+/// The stack size limit in bytes, as the shell reports it; `none` if unlimited.
+fc stack_limit(): int? {
+    fix r = program("sh", ["-c", "ulimit -s"]).try_run() else { return none }
+    fix kb = int.parse(r.out_str().trim()) else { return none }
+    kb * 1024
+}
+
+/// Runs `wild` with writes to null, to the top of memory, and to addresses below the stack limit
+/// that only a raw pointer reaches: 4, 32 and 64 KiB past it (within reach of one probe, where only
+/// the pc tells a write in `unsafe` code from one in `___chkstk_darwin`), and further. Each must
+/// give the plain fault signal, never "stack overflow".
+fc wild_faults(exe: str) ! {
+    var places = ["null", "top"]
+    fix size = stack_limit()
+    if size != none {
+        loop kb in [4, 32, 64, 256, 1024, 4096] { places.push("{size + kb * 1024}") }
+    }
+    loop at in places {
+        fix r = try program(exe, [at]).try_run()
+        // SIGBUS or SIGSEGV.
+        fix faulted = [7, 10, 11].contains(r.signal)
+        if !faulted || r.err_str().contains("stack overflow") {
+            fail error(said("a write to {at}: ", r))
+        }
+    }
+}
+
+/// The flags for stack probes, as patterns of the shell.
+const FLAGS: str = "-fstack-check|-fno-stack-check|-fstack-clash-protection|-fno-stack-clash-protection"
+
+/// A C compiler that rejects the flags.
+const SAYS: str = """
+    #!/bin/sh
+    for a in "$@"; do
+      case "$a" in {FLAGS}) echo "cc: error: unrecognized command-line option '$a'" >&2; exit 1;; esac
+    done
+    exec cc "$@"
+
+    """
+
+/// One that silently drops them.
+const DROPS: str = """
+    #!/bin/sh
+    for a in "$@"; do
+      shift
+      case "$a" in {FLAGS}) ;; *) set -- "$@" "$a";; esac
+    done
+    exec cc "$@"
+
+    """
+
+/// One that keeps the flag but appends another that disables the probes. The user can't pass such a
+/// flag (E0805), so it has to come from the compiler. On macOS clang then generates code without
+/// probes; a compiler that doesn't know the flag fails.
+const REMOVES: str = "#!/bin/sh\nexec cc \"$@\" -mstack-probe-size=1073741824\n"
+
+/// A C compiler that rejects the stack probe flag, or accepts it but generates the same code as
+/// without it, must not build programs (E1101), and `zex doctor` reports it.
+test "stack probe refusal" {
+    with d = tree([("hello.zex", "fc main() \{ print(\"hello\") }\n")]) {
+        loop (name, text, reasons) in [
+            ("says", SAYS, ["does not take"]),
+            ("drops", DROPS, ["makes the same code"]),
+            ("removes", REMOVES, ["makes the same code", "does not take"]),
+        ] {
+            fix cc = "{d}/{name}"
+            script(cc, text)
+            loop release in [false, true] {
+                var c = zex(if release { ["build", "--release"] } else { ["build"] })
+                c.arg("{d}/hello.zex")
+                c.env("CC", cc)
+                c.env("ZEX_TARGET_DIR", "{d}/t-{name}")
+                fix r = c.run()
+                fix err = r.err_str()
+                assert(r.code == 2, "{name}: {ending(r)}\n{err}")
+                fix told = reasons.each().any(fc(w) { err.contains(w) })
+                assert(told && err.contains("error[E1101]"), "{name}: {err}")
+                assert(r.out.is_empty(), name)
+            }
+            var c = zex_in(d, ["doctor"])
+            c.env("CC", cc)
+            c.env_remove("ZEX_TARGET_DIR")
+            fix r = c.run()
+            fix out = r.out_str()
+            // Only the first such line counts.
+            fix line = out.lines().filter(fc(l) { l.starts_with("stack probes") }).take(1).to_list()
+            fix l = if line.is_empty() { "" } else { line[0] }
+            fix told = reasons.each().any(fc(w) { l.contains(w) })
+            assert(told && l.contains(" missing "), "{name}: {out}")
+            assert(r.code == 1, "{name}: {ending(r)}\n{out}")
+        }
+    }
+}

@@ -1,0 +1,201 @@
+// Tests `<folder>/plan/<hash>/cc`, which compiles nothing and reports what a program
+// would be made from (`src/plan.zex`).
+
+import std.fs
+import std.path
+import std.test
+
+import sys
+import sys.{Ran}
+
+import app.tool
+import app.tool.{elsewhere, both, put, read, shown, text}
+
+type Plan {
+    dir: str
+    path: str
+
+    fc new(dir: str): Plan {
+        fs.make_dirs("{dir}/gen.c/p") else panic(err.message())
+        fix p = Plan(dir: dir, path: plan(dir, []))
+        p.put("gen.c/p/a.c", C)
+        p.put("gen.c/p/rt.h", "#define ONE 1\n")
+        p
+    }
+
+    fc put(self, name: str, text: str) { put("{self.dir}/{name}", text) }
+
+    fc cc(self, args: [str]): Ran { tool.plainly(self.path, args, {}, self.dir) }
+
+    /// What the program would be made from, or why that can't be determined.
+    fc program(self, flags: [str]): str ! sys.IoError {
+        fix c = both(flags, ["-c", "gen.c/p/a.c", "-o", "a.o"])
+        loop args in [own c, ["a.o", "-o", "x", "-fstack-check"]] {
+            fix out = self.cc(args)
+            if !out.ok() { fail sys.other(text(out.err)) }
+        }
+        read("{self.dir}/x")
+    }
+
+    fc made(self, flags: [str]): str { self.program(flags) else panic(err.message()) }
+
+    fc refused(self, flags: [str]): str {
+        fix p = self.program(flags) else { return err.message() }
+        panic("not refused: {p}")
+    }
+}
+
+/// Runs `cc-store plan known` in `dir` and returns the C compiler it made.
+fc plan(dir: str, cc: [str]): str {
+    fix args = both(["plan", "known"], cc)
+    fix out = tool.tool(args, dir)
+    assert(out.ok(), shown(args, out))
+    "{dir}/{text(out.out).trim()}"
+}
+
+const C: str = "#include \"rt.h\"\n#include <stdio.h>\nint main(void) \{ return ONE; }\n"
+
+fc beside(cc: str, name: str): str { "{path.parent(cc) else panic("no folder")}/{name}" }
+
+test "everything a program is made of is in it" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix p = Plan.new(d)
+        fix first = p.made(["-O0"])
+        assert_eq(p.made(["-O0"]), first)
+        // It can't be mistaken for the real program.
+        fix run = tool.plainly("{d}/x", [], {}, "")
+        assert_eq((run.code, run.signal, run.out.len()), (1, 0, 0))
+        // A change to the C, to a header next to it whether included or not, or to a flag.
+        assert(p.made(["-O1"]) != first)
+        p.put("gen.c/p/a.c", C.replace("ONE", "TWO"))
+        assert(p.made(["-O0"]) != first)
+        p.put("gen.c/p/a.c", C)
+        p.put("gen.c/p/rt.h", "#define ONE 2\n")
+        assert(p.made(["-O0"]) != first)
+        p.put("gen.c/p/rt.h", "#define ONE 1\n")
+        p.put("gen.c/p/b.h", "\n")
+        assert(p.made(["-O0"]) != first)
+        try fs.remove("{d}/gen.c/p/b.h")
+        assert_eq(p.made(["-O0"]), first)
+    }
+}
+
+test "what is not known is refused" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix p = Plan.new(d)
+        loop flags in [["-I", "inc"], ["-include", "b.h"], ["-DX=a/b"], ["-lz"], ["-E"]] {
+            fix e = p.refused(flags)
+            assert(e.contains("is not known"), "{flags}: {e}")
+        }
+        loop include in ["\"other.h\"", "\"../a.h\"", "NAME", "<../a.h>"] {
+            p.put("gen.c/p/a.c", C.replace("\"rt.h\"", include))
+            fix e = p.refused([])
+            assert(e.contains("is not known"), "{include}: {e}")
+        }
+        // Only the line after the question for Windows is for Windows.
+        fix only = "#if defined(_WIN32)\n#include \"win.h\"\n"
+        p.put("gen.c/p/a.c", "{only}#endif\n{C}")
+        p.made([])
+        p.put("gen.c/p/a.c", "{only}#else\n#include \"other.h\"\n#endif\n{C}")
+        assert(p.refused([]).contains("is not known"))
+        // C code that `zex` didn't generate, and an object from another compiler.
+        p.put("a.c", C)
+        assert(!p.cc(["-c", "a.c", "-o", "a.o"]).ok())
+        p.put("a.o", "something\n")
+        assert(!p.cc(["a.o", "-o", "x"]).ok())
+    }
+}
+
+test "questions are answered by the real one" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix p = Plan.new(d)
+        fix version = tool.plainly("/usr/bin/cc", ["--version"], {}, "")
+        assert_eq(text(p.cc(["--version"]).out), text(version.out))
+        fix ask = ["-O0", "-S", "q.c", "-o", "q.s"]
+        p.put("q.c", "int f(void) \{ return 7; }\n")
+        loop _ in 0..2 {
+            fix out = p.cc(ask)
+            assert(out.ok(), shown(ask, out))
+            assert(read("{d}/q.s").contains("_f:"))
+            try fs.remove("{d}/q.s")
+            assert_eq((try fs.list(beside(p.path, "answers"))).len(), 1)
+        }
+        // A different question gets a different answer.
+        p.put("q.c", "int g(void) \{ return 7; }\n")
+        assert(p.cc(ask).ok())
+        assert(read("{d}/q.s").contains("_g:"))
+    }
+}
+
+/// Two runs can share a folder. A second run with another C compiler must not
+/// overwrite what the first one is using.
+test "another C compiler has a folder of its own" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix p = Plan.new(d)
+        fix all = fc(cc: str): [(bytes, int, int)] {
+            ["cc", "plan", "version"].map(fc(n) {
+                fix f = beside(cc, n)
+                fix m = sys.metadata(f) else panic("{f}: {err.message()}")
+                (sys.read(f) else panic("{f}: {err.message()}"), m.sec, m.nsec)
+            })
+        }
+        fix before = all(p.path)
+        fix first = p.made(["-O0"])
+        // The same compiler under another path counts as a different one.
+        fix real = text(before[1].0).lines().to_list()[0]
+        fix other = "{d}/other-cc"
+        put(other, "#!/bin/sh\nexec '{real}' \"$@\"\n")
+        try sys.set_mode(other, 0o755)
+        fix cc = plan(d, [other])
+        assert(cc != p.path)
+        assert(all(p.path) == before)
+        assert_eq(p.made(["-O0"]), first)
+        // The same compiler again gives the same folder, which isn't rewritten.
+        assert_eq(plan(d, []), p.path)
+        assert(all(p.path) == before)
+        assert(Plan(dir: d, path: cc).made(["-O0"]) != first)
+    }
+}
+
+test "a kept program is not written over" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix p = Plan.new(d)
+        p.made(["-O0"])
+        fix object = ["-c", "gen.c/p/a.c", "-o", "a.o"]
+        loop args in [
+            ["a.o", "-o", "y"],
+            ["-c", "gen.c/p/a.c", "-o", "y"],
+            // The way to it can be a link.
+            ["a.o", "-o", "to-y"],
+            both(object, ["-MD", "-MF", "y"]),
+        ] {
+            put("{d}/kept", "kept")
+            fs.remove("{d}/y") else {}
+            fs.remove("{d}/to-y") else {}
+            try sys.link("{d}/kept", "{d}/y")
+            try sys.symlink("y", "{d}/to-y")
+            fix out = p.cc(args)
+            assert(out.ok(), shown(args, out))
+            assert(read("{d}/kept") == "kept", "{args}")
+            assert(read("{d}/y") != "kept", "{args}")
+        }
+    }
+}
+
+test "a plan in a folder that others can write to is refused" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix p = Plan.new(d)
+        try sys.set_mode("{d}/known", 0o777)
+        assert(p.refused(["-O0"]).contains("the store is not used"))
+        fix out = tool.tool(["plan", "known"], d)
+        assert(out.code == 2, shown(["plan"], out))
+        try sys.set_mode("{d}/known", 0o700)
+        p.made(["-O0"])
+    }
+}

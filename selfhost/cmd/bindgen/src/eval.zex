@@ -1,0 +1,197 @@
+// Integer constant expressions in C: `enum` values, array lengths, macros. Nothing gets
+// executed. Anything we aren't sure about is an error, and the C compiler is asked to
+// confirm the rest. The expressions themselves are read by `parse.Parser.value`.
+
+import base.wide
+import base.wide.{Wide}
+import compiler.kept
+import compiler.num
+
+import app.types.{Num}
+
+pub type Val: Copy, Eq {
+    pub v: Wide
+    pub n: Num
+}
+
+/// Why something isn't understood.
+pub type Why: Error, Copy {
+    pub text: str
+
+    pub fc message(self): str { self.text }
+}
+
+pub fc no(why: str): Why { Why(text: why) }
+
+pub fc int_of(v: bool): Val { Val(v: if v { wide.ONE } else { wide.ZERO }, n: Num.Int) }
+
+/// Larger types come later, and unsigned ones after signed ones.
+const RANKS: [Num; 6] = [Num.Int, Num.UInt, Num.Long, Num.ULong, Num.LongLong, Num.ULongLong]
+
+fc rank(n: Num): int {
+    loop i in 0..RANKS.len() { if RANKS[i] == n { return i } }
+    0
+}
+
+/// Types smaller than `int` are promoted to `int`.
+pub fc widened(a: Val): Val { Val(v: a.v, n: if a.n.size() < 4 { Num.Int } else { a.n }) }
+
+/// Wraps a value that's out of range for an unsigned type. For signed types there's no
+/// rule that always holds.
+pub fc fit(v: Wide, n: Num): Val ! Why { try fit_on(v, n, kept.on_windows()) }
+
+pub fc fit_on(v: Wide, n: Num, windows: bool): Val ! Why {
+    if n.fits_on(v, windows) { return Val(v: v, n: n) }
+    if !n.is_unsigned() { fail no("a number outside its type") }
+    // What is left after dividing by a power of two, also for a negative number.
+    Val(v: v & ((wide.ONE << (n.size_on(windows) * 8)) - wide.ONE), n: n)
+}
+
+/// The type of a `sizeof`
+pub fc size_t(windows: bool): Num { if windows { Num.ULongLong } else { Num.ULong } }
+
+/// Converts both to the type in which they're computed.
+pub fc both(x: Val, y: Val): (Val, Val) ! Why { try both_on(x, y, kept.on_windows()) }
+
+pub fc both_on(x: Val, y: Val, windows: bool): (Val, Val) ! Why {
+    fix (a, b) = (widened(x), widened(y))
+    var n = RANKS[rank(a.n).max(rank(b.n))]
+    // `long long` with `unsigned long`: neither can hold the other. On Windows also `long` with
+    // `unsigned int`.
+    fix size = n.size_on(windows)
+    if a.n.is_unsigned() && a.n.size_on(windows) == size ||
+            b.n.is_unsigned() && b.n.size_on(windows) == size {
+        n = match n {
+            Long -> Num.ULong
+            LongLong -> Num.ULongLong
+            _ -> n
+        }
+    }
+    (try fit_on(a.v, n, windows), try fit_on(b.v, n, windows))
+}
+
+pub fc binary(op: str, x: Val, y: Val): Val ! Why {
+    if op == "<<" || op == ">>" {
+        fix (a, b) = (widened(x), widened(y))
+        fix bits = a.n.size() * 8
+        if a.v.is_neg() || b.v.is_neg() || b.v >= Wide.of(bits) {
+            fail no("a shift that C does not define")
+        }
+        fix by = b.v.must_int()
+        if op == ">>" { return try fit(a.v >> by, a.n) }
+        // Below 2^127: `a` is below 2^64.
+        fix v = a.v << by
+        // `1 << 31`: all compilers shift into the sign bit.
+        fix sign = a.n.is_signed() && (v >> (bits - 1)).is(1)
+        return try fit(if sign { v - (wide.ONE << bits) } else { v }, a.n)
+    }
+    fix (a, b) = try both(x, y)
+    fix (l, r, n) = (a.v, b.v, a.n)
+    match op {
+        // Of two unsigned numbers the product may lose its sign, but not its lower half.
+        "*" -> try fit(l * r, n)
+        "/" | "%" if r.is_zero() -> fail no("a division by zero")
+        "/" -> try fit(l / r, n)
+        "%" -> try fit(l % r, n)
+        "+" -> try fit(l + r, n)
+        "-" -> try fit(l - r, n)
+        "&" -> try fit(l & r, n)
+        "^" -> try fit(l ^ r, n)
+        "|" -> try fit(l | r, n)
+        "<" -> int_of(l < r)
+        ">" -> int_of(l > r)
+        "<=" -> int_of(l <= r)
+        ">=" -> int_of(l >= r)
+        "==" -> int_of(l == r)
+        "!=" -> int_of(l != r)
+        "&&" -> int_of(!l.is_zero() && !r.is_zero())
+        _ -> int_of(!l.is_zero() || !r.is_zero())
+    }
+}
+
+pub fc level(op: str): int? {
+    match op {
+        "||" -> 1
+        "&&" -> 2
+        "|" -> 3
+        "^" -> 4
+        "&" -> 5
+        "==" | "!=" -> 6
+        "<" | ">" | "<=" | ">=" -> 7
+        "<<" | ">>" -> 8
+        "+" | "-" -> 9
+        "*" | "/" | "%" -> 10
+        _ -> none
+    }
+}
+
+/// `0x1Full`. Characters like `'a'` are handled separately.
+pub fc number(text: str): Val ! Why {
+    // Letters that aren't ASCII are no digits, whatever becomes of them.
+    fix t = text.replace("'", "").to_lower()
+    fix (all, base) = if t.starts_with("0x") {
+        (t.slice(2, t.len()), 16)
+    } else if t.starts_with("0b") {
+        (t.slice(2, t.len()), 2)
+    } else if t.len() > 1 && t.starts_with("0") {
+        (t.slice(1, t.len()), 8)
+    } else {
+        (t, 10)
+    }
+    fix b = all.to_bytes()
+    var i = 0
+    loop i < b.len() && b[i] != 117 && b[i] != 108 { i += 1 }
+    fix (un, long) = match all.slice(i, all.len()) {
+        "" -> (false, 0)
+        "u" -> (true, 0)
+        "l" -> (false, 1)
+        "ul" | "lu" -> (true, 1)
+        "ll" -> (false, 2)
+        "ull" | "llu" -> (true, 2)
+        _ -> fail no("a number that is not read")
+    }
+    var digits = all.slice(0, i)
+    if digits == "" && base == 8 { digits = "0" }
+    fix v = Wide.of_u64(digits_of(digits, base) else { fail no("a number that is not read") })
+    // Pick the first type that fits. Without a `u` suffix that's a signed one, although for
+    // bases other than ten an unsigned type is fine too.
+    loop i in 0..RANKS.len() {
+        fix sign_fits = if i % 2 == 1 { un || base != 10 } else { !un }
+        if i / 2 >= long && sign_fits && RANKS[i].fits(v) { return Val(v: v, n: RANKS[i]) }
+    }
+    fail no("a number that is too large")
+}
+
+/// The value of digits that all belong to `base`; `none` if there are none or if it has
+/// more than 64 bits.
+fc digits_of(s: str, base: int): u64? {
+    if s == "" { return none }
+    fix b = s.to_bytes()
+    var v: u64 = 0
+    loop i in 0..b.len() {
+        fix d = num.digit(b[i].to_int())
+        if d >= base { return none }
+        fix more = v.checked_mul(base.to_u64()) else { return none }
+        v = more.checked_add(d.to_u64()) else { return none }
+    }
+    v
+}
+
+/// `'a'`, `'\n'`: a single ASCII character.
+pub fc character(t: bytes): Val ! Why {
+    fix n = t.len()
+    var c = -1
+    if n == 3 && t[0] == 39 && t[2] == 39 && t[1] < 128 { c = t[1].to_int() }
+    if n == 4 && t[0] == 39 && t[1] == 92 && t[3] == 39 {
+        c = match t[2] {
+            110 -> 10
+            116 -> 9
+            114 -> 13
+            48 -> 0
+            92 | 39 | 34 -> t[2].to_int()
+            _ -> -1
+        }
+    }
+    if c < 0 { fail no("a character that is not read") }
+    Val(v: Wide.of(c), n: Num.Int)
+}

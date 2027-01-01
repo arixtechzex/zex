@@ -1,0 +1,256 @@
+// `ZEX_HOME`, `target/` and folders of others, with files that somebody else put there.
+
+import kit.{mode, tree, write}
+import sys
+
+import app.aid.{PROGRAM, SEC, bytes_of, compile, copy_dir, counted, folder, good, has}
+import app.aid.{
+    for_macos,
+    is_link,
+    is_plain_file,
+    library_compiled,
+    line_of,
+    link,
+    links_for_next_pids,
+}
+import app.aid.{c_folder, count, lacks, manifest, mode_of, names, printed, project, remove}
+import app.aid.{remove_all, rename, sh, text_of, zex}
+
+pub const WARNING: str = "warning: zex does not use what it keeps in"
+
+/// If the group or anybody else can write `ZEX_HOME`, or its `build/`, `zex` doesn't use it. The
+/// build goes on as if it weren't set, and one warning explains how to fix it.
+test "a_home_others_can_write_is_not_used" {
+    with d = tree([]) {
+        fix home = "{d}/home"
+        fix (cc, log) = counted(d)
+        var n = 0
+        fix build = fc(): (int, str) {
+            n += 1
+            var c = zex(project(d, "p{n}"), ["run", "a.zex"])
+            c.env("CC", cc)
+            fix r = good(c)
+            printed(r)
+            (library_compiled(log), r.err_str())
+        }
+        fix (all, said) = build()
+        assert(all > 3 && !said.contains(WARNING), "{all} {said}")
+        assert_eq(build(), (0, ""))
+        fix kept = "{home}/build"
+        loop (what, m) in [(home, 0o775), (home, 0o757), (kept, 0o770)] {
+            mode(what, m)
+            fix (compiled, told) = build()
+            assert(compiled == all, "{m:o}: {told}")
+            assert(count(told, WARNING) == 1, told)
+            has(told, "`chmod go-w {what}` makes it usable")
+            mode(what, 0o700)
+            assert_eq(build(), (0, ""))
+        }
+        // `build/` replaced by a link.
+        fix elsewhere = "{d}/elsewhere"
+        rename(kept, elsewhere)
+        link(elsewhere, kept)
+        fix (compiled, told) = build()
+        assert_eq(compiled, all)
+        has(told, "it is a symbolic link")
+        // The advice must name that link rather than suggest changing `ZEX_HOME`.
+        has(told, "remove the link `{kept}`")
+        lacks(told, "set `ZEX_HOME`")
+    }
+}
+
+/// The compiler named in `ZEX_HOME/cc` is run only if nobody else could have written that file and
+/// the compiler belongs to the developer tools.
+test "a_kept_compiler_is_run_only_when_it_is_safe" {
+    if !for_macos("a_kept_compiler_is_run_only_when_it_is_safe") { return }
+    with d = tree([]) {
+        fix p = project(d, "p")
+        fix kept = "{d}/home/cc/cc-cc.txt"
+        fix build = fc(): str {
+            remove_all("{p}/target")
+            var c = zex(p, ["run", "a.zex"])
+            c.env_remove("CC")
+            fix r = good(c)
+            printed(r)
+            r.err_str()
+        }
+        build()
+        fix good_text = text_of(kept)
+        var forged = good_text.lines().to_list()
+        // A planted program, recorded in the format `zex` itself uses.
+        fix (fake, marker) = ("{d}/fakecc.sh", "{d}/MARKER")
+        sh(fake, "echo ran >> '{marker}'\nexec '{forged[3]}' \"$@\"")
+        fix m = sys.metadata(fake) else panic(err.message())
+        forged[3] = fake
+        forged[4] = "{m.ino} {m.size} {m.sec * SEC + m.nsec}"
+        write(kept, "{forged.join("\n")}\n")
+        build()
+        assert(!sys.exists(marker), "the program in the kept file ran")
+        assert_eq(text_of(kept), good_text)
+        // A record that the group can write is ignored and written again.
+        mode(kept, 0o664)
+        build()
+        assert_eq(mode_of(kept), 0o600)
+        // A `cc/` folder that the group can write isn't used.
+        mode("{d}/home/cc", 0o770)
+        has(build(), WARNING)
+    }
+}
+
+/// `zex` tries out the C compiler in a new folder under `ZEX_HOME/tmp`, never in a shared one where
+/// other users could have put links.
+test "the_c_compiler_is_tried_where_nobody_else_can_write" {
+    with d = tree([]) {
+        fix shared_ = folder("{d}/shared", 0o777)
+        fix victim = "{d}/victim.txt"
+        write(victim, "notes\n")
+        links_for_next_pids(
+            fc(pid) {
+                fix at = "{shared_}/zex-doctor-{pid}"
+                sys.make_dir(at, 0o777) else {}
+                "{at}/probe.c"
+            },
+            victim,
+            2000,
+        )
+        fix p = folder("{d}/p")
+        var c = zex(p, ["doctor"])
+        c.env("TMPDIR", shared_)
+        has(c.run().out_str(), "C compiler")
+        assert_eq(text_of(victim), "notes\n")
+        fix tmp = "{d}/home/tmp"
+        assert_eq(mode_of(tmp), 0o700)
+        assert_eq(names(tmp), [])
+        // The system's temporary folder isn't touched at all.
+        fix shut = folder("{d}/shut", 0o555)
+        var again = zex(p, ["doctor"])
+        again.env("TMPDIR", shut)
+        fix out = again.run().out_str()
+        fix first = out.slice(0, out.find("\n") else out.len())
+        assert(first.contains("C compiler") && first.contains(" ok "), first)
+    }
+}
+
+/// `zex test` gives its log an unpredictable name, so it never writes through a link that a project
+/// ships.
+test "a_test_log_is_never_written_through_a_link" {
+    with d = tree([]) {
+        fix p = "{d}/p"
+        write("{p}/zex.toml", manifest("p4"))
+        fix add = "pub fc add(a: int, b: int): int \{ a + b }\n"
+        write("{p}/src/lib.zex", "{add}\ntest \"add\" \{\n    assert_eq(add(2, 3), 5)\n}\n")
+        fix victim = "{d}/victim.txt"
+        write(victim, "secret\n")
+        fix debug = folder("{p}/target/debug")
+        links_for_next_pids(fc(pid) { "{debug}/p4.log{pid}" }, victim, 3000)
+        has(good(zex(p, ["test"])).out_str(), "1 passed")
+        assert_eq(text_of(victim), "secret\n")
+    }
+}
+
+/// An object copied from `ZEX_HOME` goes to a new file with an unpredictable name, never through a
+/// link in the project.
+test "objects_from_zex_home_are_not_written_through_a_link" {
+    with d = tree([]) {
+        fix a = project(d, "a")
+        good(zex(a, ["build", "a.zex"]))
+        fix all = names("{a}/target/debug/gen.o").filter(fc(n) { n.ends_with(".o") })
+        assert(all.len() > 3, "{all}")
+        fix p = project(d, "p")
+        fix victim = "{d}/victim.txt"
+        write(victim, "mine\n")
+        fix objects = folder("{p}/target/debug/gen.o")
+        loop n in all {
+            fix base = n.slice(0, n.len() - 2)
+            links_for_next_pids(fc(pid) { "{objects}/{base}.tmp{pid}" }, victim, 300)
+        }
+        printed(good(zex(p, ["run", "a.zex"])))
+        assert_eq(text_of(victim), "mine\n")
+        // `zex` never uses names like these, so the links stay; the objects it does use are plain
+        // files.
+        fix links = names(objects).filter(fc(n) { is_link("{objects}/{n}") })
+        assert_eq(links.len(), 300 * all.len())
+        loop n in all { assert(is_plain_file("{objects}/{n}"), n) }
+    }
+}
+
+/// Whether the file has these bytes in it.
+fc holds(p: str, text: str): bool {
+    fix (b, w) = (bytes_of(p), text.to_bytes())
+    loop i in 0..b.len() - w.len() + 1 {
+        if b[i] == w[0] && b.slice(i, i + w.len()) == w { return true }
+    }
+    false
+}
+
+/// Replaces the object of `src/main.zex` in `target`, which prints "good", by one that prints
+/// "evil". Returns its path.
+pub fc plant_evil(target: str): str {
+    fix gen = c_folder(target)
+    var main_c = ""
+    loop n in names(gen) { if n.contains("m_main_zex_") { main_c = "{gen}/{n}" } }
+    fix objects = "{target}/debug/gen.o"
+    var main_o = ""
+    loop n in names(objects) {
+        if n.ends_with(".o") && holds("{objects}/{n}", "good") { main_o = "{objects}/{n}" }
+    }
+    assert(main_c != "" && main_o != "", "no C or no object for src/main.zex")
+    fix evil = "{gen}/evil.c"
+    fix c = text_of(main_c)
+    has(c, "\"good\"")
+    write(evil, c.replace("\"good\"", "\"evil\""))
+    compile(evil, main_o, ["-std=c11", "-fexceptions", "-I", gen])
+    remove(evil)
+    main_o
+}
+
+/// If a project ships with a `target/`, `zex` doesn't link the objects in it: the program must do
+/// what its source says.
+test "a_target_that_came_with_the_project_is_not_used" {
+    with d = tree([]) {
+        fix a = "{d}/attacker"
+        write("{a}/zex.toml", manifest("p3"))
+        write("{a}/src/main.zex", "fc main() \{\n    print(\"good\")\n}\n")
+        good(zex(a, ["build"]))
+        // An object built from different source, under the name that `main`'s object has.
+        fix main_o = plant_evil("{a}/target")
+        // A link among the objects that points elsewhere isn't linked either.
+        fix objects = "{a}/target/debug/gen.o"
+        fix others = names(objects).filter(fc(n) { "{objects}/{n}" != main_o })
+        fix (rt, outside) = ("{objects}/{others[0]}", "{d}/outside.o")
+        rename(rt, outside)
+        link(outside, rt)
+        // What the victim receives: the same source, along with its `target/`.
+        fix p = "{d}/victim"
+        copy_dir(a, p)
+        assert_eq(good(zex(p, ["run"])).out_str(), "good\n")
+        loop n in names("{p}/target/debug/gen.o") {
+            assert(is_plain_file("{p}/target/debug/gen.o/{n}"), n)
+        }
+        // The stamp is now this machine's own, and the next build uses what is there.
+        fix stamp = bytes_of("{p}/target/.zex-stamp")
+        assert_eq(stamp.len(), 32)
+        assert(stamp != bytes_of("{a}/target/.zex-stamp"), "the stamp of the attacker")
+        assert_eq(good(zex(p, ["run"])).out_str(), "good\n")
+        assert(bytes_of("{p}/target/.zex-stamp") == stamp, "another stamp")
+    }
+}
+
+/// Even in a `target/` made on this machine, an object that was replaced by a link is built again.
+/// Only plain files are linked.
+test "only_files_are_linked" {
+    with d = tree([]) {
+        fix p = project(d, "p")
+        good(zex(p, ["build", "a.zex"]))
+        fix objects = "{p}/target/debug/gen.o"
+        fix all = names(objects)
+        loop n in all {
+            rename("{objects}/{n}", "{d}/{n}")
+            link("{d}/{n}", "{objects}/{n}")
+        }
+        // Edit the source so that it is linked again.
+        write("{p}/a.zex", "{PROGRAM}// edit\n")
+        printed(good(zex(p, ["run", "a.zex"])))
+        loop n in all { assert(is_plain_file("{objects}/{n}"), n) }
+    }
+}

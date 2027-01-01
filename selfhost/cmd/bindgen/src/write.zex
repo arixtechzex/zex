@@ -1,0 +1,793 @@
+// Writes the Zex source, and the C that lets the C compiler check it.
+
+import std.mem
+import std.text.{StrBuilder}
+
+import base.wide.{Wide}
+import compiler.ast.{ImportKind, ItemKind}
+import compiler.chars
+import compiler.check
+import compiler.diag.{no_diags}
+import compiler.embed
+import compiler.parser
+import compiler.span.{FileId}
+import compiler.token.{Kw}
+
+import app.eval.{Why, no}
+import app.lex
+import app.macros.{Constant, Value}
+import app.options.{Options, is_shown, shown}
+import app.parse.{Body, Func, Tag, TagKind, Unit}
+import app.types
+import app.types.{CONST, NORETURN, Num, Q, RESTRICT, TagId, Ty, TyId, VOLATILE}
+
+pub type Made {
+    /// Number of functions, types and constants translated.
+    pub fns_done: int = 0
+    pub types_done: int = 0
+    pub consts_done: int = 0
+    /// What wasn't translated, and why.
+    pub lost: [(str, str)] = []
+    /// Function names.
+    pub fns: [str] = []
+    /// The Zex source below the header comment.
+    pub text: str = ""
+    /// C code without macros that fails to compile if the Zex source is wrong.
+    pub check: str = ""
+}
+
+/// Names predefined in every Zex module, and those this file imports.
+fc taken(): Set<str> {
+    var out = Set<str>()
+    out.add("Self")
+    out.add("main")
+    loop (name, src) in embed.LIB {
+        if name != "prelude" { continue }
+        var diags = no_diags()
+        var next = 0
+        fix m = parser.parse_module(src, FileId(n: 0), mut next, mut diags)
+        loop it in m.items {
+            if !it.is_pub { continue }
+            match it.kind {
+                Fn(x) -> out.add(x.name.name)
+                Type(x) -> out.add(x.name.name)
+                Interface(x) -> out.add(x.name.name)
+                Const(x) -> out.add(x.name.name)
+                Import(x) -> match x.kind {
+                    Names(ns) -> { loop n in ns { out.add(n.name) } }
+                    Alias(n) -> out.add(n.name)
+                    Plain -> { if x.path.len() > 0 { out.add(x.path[x.path.len() - 1].name) } }
+                }
+                _ -> {}
+            }
+        }
+    }
+    loop n in check.BUILTIN_FNS { out.add(n) }
+    loop n in check.BUILTIN_TYPE_NAMES { out.add(n) }
+    loop n in types.ALL { out.add(n.info().1) }
+    loop n in ["c_void", "transmute", "null"] { out.add(n) }
+    out
+}
+
+/// Whether `s` is a valid name in both C and Zex.
+fc is_name(s: str): bool {
+    fix b = s.to_bytes()
+    if b.is_empty() || s == "_" || lex.is_digit(b[0]) { return false }
+    loop i in 0..b.len() { if !lex.is_alnum(b[i]) && b[i] != 95 { return false } }
+    Kw.from_word(s) == none
+}
+
+/// Name for a parameter or field, as close to the C one as possible.
+fc inner_name(c: str?, i: int, mut seen: Set<str>): str {
+    var name = "p{i + 1}"
+    if c != none {
+        if is_name(c) {
+            name = c
+        } else if is_name(c + "_") {
+            name = c + "_"
+        }
+    }
+    loop seen.contains(name) { name = name + "_" }
+    seen.add(name)
+    name
+}
+
+/// The declaration of a name in the check for a pointer to a function that doesn't
+/// return; empty once it's written.
+type Never {
+    ty: TyId
+    decl: str
+}
+
+view type Writer {
+    u: Unit
+    o: Options
+    /// Names that already mean something in Zex.
+    own taken: Set<str>
+    /// Names declared by this file.
+    own used: Set<str>
+    /// What we use from `std.c`.
+    own imports: Set<str>
+    /// The types used so far, and those we still have to write.
+    own tags: {TagId: str}
+    own queue: [TagId]
+    /// Last number appended to a name that was taken.
+    own numbers: {str: int}
+    /// Whether `extern fc` is used.
+    fns: bool = false
+    /// Pointers to functions that don't return get a name in the check, and this collects
+    /// their declarations. gcc only accepts the attribute in a declaration, and not behind
+    /// another `*`.
+    own never: [Never]
+    own check: StrBuilder
+    own made: Made
+
+    /// Puts the parts in order.
+    fc file(mut self, types: str, consts: str, opaque: [str], fns: str): str {
+        var helpers = ""
+        if self.fns {
+            self.imports.add("c_void")
+            fix null = self.free("null_fn")
+            fix addr = self.free("fn_addr")
+            helpers = """
+                /// The null pointer as a function of C, where C takes it for "none". `F` is an
+                /// `extern fc`; the place where the result is used says which.
+                pub unsafe fc {null}<F>(): F \{ transmute<*c_void, F>(null()) }
+
+                /// The address of a function of C, an `extern fc`: one that comes from C may be
+                /// null, and then it must not be called.
+                pub unsafe fc {addr}<F>(own f: F): *c_void \{ transmute<F, *c_void>(own f) }
+                """
+        }
+        var imports = ""
+        if !self.imports.is_empty() {
+            var names: [str] = []
+            loop n in self.imports { names.push(n) }
+            names.sort()
+            imports = "import std.c.\{{names.join(", ")}}\n"
+        }
+        if self.fns {
+            imports = imports + "import std.mem.\{transmute}\nimport core.ptr.\{null}\n"
+        }
+        // Each block has one library, and even an empty block links it.
+        var block = StrBuilder()
+        fix empty = opaque.is_empty() && fns == ""
+        fix n = self.o.link.len()
+        loop i in 0..n {
+            block.add("@link({quoted(self.o.link[i])})\n")
+            if i + 1 < n || empty { block.add("extern \"C\" \{}\n\n") }
+        }
+        if !empty {
+            block.add("extern \"C\" \{\n")
+            loop n in opaque { block.add("    pub type {n}\n") }
+            if !opaque.is_empty() && fns != "" { block.add("\n") }
+            block.add("{fns}}\n")
+        }
+        var lost = StrBuilder()
+        loop (n, why) in self.made.lost { lost.add("// not translated: {n}: {why}\n") }
+        var parts: [str] = []
+        loop p in [imports, types, consts, block.to_str(), helpers, lost.to_str()] {
+            // None of them starts with a space.
+            fix text = p.trim()
+            if text != "" { parts.push(text) }
+        }
+        parts.join("\n\n") + "\n"
+    }
+
+    fc lose(mut self, name: str, why: str) {
+        self.made.lost.push((shown(name, 80), shown(why, 200)))
+    }
+
+    fc check_c(mut self, called: str, c: str) {
+        fix name = shown(called, 80).replace("\\", "")
+        loop i in 0..self.never.len() {
+            if self.never[i].decl == "" { continue }
+            self.check.add("# 1 \"zex bindgen: {name}\"\n{self.never[i].decl};\n")
+            self.never[i].decl = ""
+        }
+        self.check.add("# 1 \"zex bindgen: {name}\"\n{c};\n")
+    }
+
+    fc assert_c(mut self, name: str, c: str) {
+        self.check_c(name, "_Static_assert({c}, \"zex bindgen\")")
+    }
+
+    fc func(mut self, f: Func): str ! Why {
+        fix bad = f.bad
+        if bad != none { fail no(bad) }
+        if f.body { fail no("it has its body in the header: a library need not have it") }
+        if !is_name(f.name) || self.taken.contains(f.name) {
+            fail no("its name means something else in Zex")
+        }
+        if f.variadic && f.params.is_empty() { fail no("it has no parameter before `...`") }
+        // Check this before writing anything for it.
+        loop p in f.params.each() { try self.fits(p.ty.ty, false) }
+        try self.fits(f.ret.ty, true)
+        var seen = Set<str>()
+        var ps: [str] = []
+        loop i in 0..f.params.len() {
+            fix p = f.params[i]
+            fix name = inner_name(p.name, i, mut seen)
+            ps.push("{name}: {self.ty(p.ty.ty)}")
+        }
+        if f.variadic { ps.push("...") }
+        fix ret = match self.u.types.get(f.ret.ty) {
+            Void -> if f.noreturn { ": never" } else { "" }
+            _ -> ": " + self.ty(f.ret.ty)
+        }
+        "pub fc {f.name}({ps.join(", ")}){ret}"
+    }
+
+    /// Whether a value of type `t` can be passed to C and back, or why it can't. `void` is
+    /// only allowed as a result.
+    fc fits(self, t: TyId, ret: bool) ! Why {
+        match self.u.types.get(t) {
+            Void if ret -> {}
+            Array(..) -> fail no("an array as a value")
+            BadPtr(why) -> fail no(why)
+            Tag(id) -> {
+                try self.u.layout(t)
+                if self.u.tags[id.n].known_as() == none { fail no("a type without a name") }
+            }
+            Ptr(q) -> match self.u.types.get(q.ty) {
+                Void -> {}
+                Tag(id) -> {
+                    fix t = self.u.tags[id.n]
+                    if t.known_as() == none {
+                        fail no("{t.kind.an()} `{t.kind.word()}` without a name")
+                    }
+                    // Nothing tells us how large it is.
+                    fix valued = match t.body {
+                        Enum(..) -> true
+                        _ -> false
+                    }
+                    if t.kind == TagKind.Enum && !valued {
+                        fail no("an `enum` whose values are not known")
+                    }
+                }
+                Array(..) -> fail no("a pointer to an array")
+                Fn(_, _, true) -> fail no("a pointer to a function with `...`")
+                Fn(back, params, _) -> {
+                    loop p in params.each() { try self.fits(p.ty, false) }
+                    try self.fits(back.ty, true)
+                }
+                _ -> try self.fits(q.ty, false)
+            }
+            _ -> { fix _ = try self.u.layout(t) }
+        }
+    }
+
+    /// The Zex type for `t`. Only call this once `fits` or `layout` has said that there is
+    /// one.
+    fc ty(mut self, t: TyId): str {
+        match self.u.types.get(t) {
+            Num(n) -> self.num(n)
+            Fixed(name, _) -> name
+            Bool -> "bool"
+            Array(q, none) -> "[{self.ty(q.ty)}; 0]"
+            Array(q, n) -> "[{self.ty(q.ty)}; {n}]"
+            Tag(id) -> self.tag(id)
+            Ptr(q) -> match self.u.types.get(q.ty) {
+                Fn(back, params, _) -> {
+                    self.fns = true
+                    var ps: [str] = []
+                    loop p in params.each() { ps.push(self.ty(p.ty)) }
+                    fix ret = match self.u.types.get(back.ty) {
+                        Void -> if q.quals & NORETURN != 0 { ": never" } else { "" }
+                        _ -> ": " + self.ty(back.ty)
+                    }
+                    "extern fc({ps.join(", ")}){ret}"
+                }
+                _ -> "*" + self.ty(q.ty)
+            }
+            Void | Fn(..) | Bad(_) | BadPtr(_) -> {
+                self.imports.add("c_void")
+                "c_void"
+            }
+        }
+    }
+
+    fc num(mut self, n: Num): str {
+        fix name = n.info().1
+        self.imports.add(name)
+        name
+    }
+
+    /// The name of a type. Makes sure that the type gets written.
+    fc tag(mut self, id: TagId): str {
+        fix old = self.tags.get(id)
+        if old != none { return old }
+        fix t = self.u.tags[id.n]
+        fix known = t.known_as()
+        var name = ""
+        if known != none {
+            name = self.tag_name(id, t, known)
+        } else {
+            match t.body {
+                // Only its names get written.
+                Enum(_, n) -> { name = self.num(n) }
+                _ -> {}
+            }
+        }
+        self.tags[id] = name
+        self.queue.push(id)
+        name
+    }
+
+    fc tag_name(mut self, id: TagId, t: Tag, name: str): str {
+        // C keeps tags separate from other names.
+        var other = self.u.vars.contains(name) || self.u.is_func(name) ||
+            self.u.consts.contains(name) || self.taken.contains(name)
+        fix q = self.u.typedefs.get(name)
+        if q != none {
+            fix same = match self.u.types.get(q.ty) {
+                Tag(i) -> i == id
+                _ -> false
+            }
+            if !same { other = true }
+        }
+        if is_name(name) && !other { return self.free(name) }
+        var out = StrBuilder()
+        loop c in name.chars() {
+            fix n = c.to_int()
+            if n < 128 && (lex.is_alnum(n.to_u8()) || c == '_') {
+                out.add_char(c)
+            } else {
+                out.add("_")
+            }
+        }
+        self.free("{t.kind.word()}_{out.to_str()}")
+    }
+
+    /// `name`, with a number appended if it's taken.
+    fc free(mut self, name: str): str {
+        var out = name
+        var first = true
+        loop {
+            fix c = self.u.is_func(out) || self.u.consts.contains(out)
+            fix ours = first || !self.u.typedefs.contains(out)
+            if !c && ours && !self.taken.contains(out) && self.claim(out) { return out }
+            first = false
+            fix n = (self.numbers.get(name) else 1) + 1
+            self.numbers[name] = n
+            out = "{name}_{n}"
+        }
+    }
+
+    /// Declares `name`. Off if this file already has it.
+    fc claim(mut self, name: str): bool {
+        if self.used.contains(name) { return false }
+        self.used.add(name)
+        true
+    }
+
+    /// Whether something in this file can have the name `name`, which it then has.
+    fc is_ours(mut self, name: str): bool {
+        is_name(name) && !self.taken.contains(name) && self.claim(name)
+    }
+
+    /// `typedef`: another name for a type, unless it's the only one.
+    fc alias(mut self, name: str, q: Q): str? ! Why {
+        match self.u.types.get(q.ty) {
+            Void -> fail no("another name for `void`")
+            Fn(..) -> fail no("a function; pointers to it are `extern fc`")
+            Array(..) -> { try self.u.layout(q.ty) }
+            Tag(id) -> {
+                fix t = self.u.tags[id.n]
+                fix known = t.known_as() else ""
+                if known == name {
+                    self.tag(id)
+                    return none
+                }
+                fix sized = match t.body {
+                    Fields(..) | Enum(..) -> true
+                    _ -> false
+                }
+                if !sized {
+                    fail no("another name for `{known}`, of which the size is not known")
+                }
+            }
+            _ -> try self.fits(q.ty, false)
+        }
+        if !self.is_ours(name) { fail no("its name means something else in Zex") }
+        fix ty = self.ty(q.ty)
+        fix c = self.c_type(q.ty)
+        if c != none {
+            self.assert_c(name, "__builtin_types_compatible_p({name}, {c})")
+        } else {
+            fix (size, _) = try self.u.layout(q.ty)
+            self.assert_c(name, "sizeof({name}) == {size}")
+        }
+        self.made.types_done += 1
+        fix line: str? = "pub type {name} = {ty}\n"
+        line
+    }
+
+    /// The type `id` with its contents, or `none` if only its name is used.
+    fc body(mut self, id: TagId): str? ! Why {
+        fix t = self.u.tags[id.n]
+        fix name = self.tags.get(id) else ""
+        fix known = t.known_as() else ""
+        match t.body {
+            Enum(vs, n) -> {
+                fix s: str? = try self.names(name, t, vs, n)
+                s
+            }
+            Fields(fs, size, align) -> {
+                fix c = t.in_c()
+                self.assert_c(known, "sizeof({c}) == {size} && _Alignof({c}) == {align}")
+                var s = StrBuilder()
+                s.add("@repr(c)\npub type {name} \{\n")
+                var seen = Set<str>()
+                loop i in 0..fs.len() {
+                    fix f = fs[i]
+                    fix field = inner_name(f.name, i, mut seen)
+                    // All pointers have the same size, so a record can hold one even if Zex has
+                    // no type for its target.
+                    var note = ""
+                    fix ty = self.field(f.ty.ty) else {
+                        note = " // not the type of C: {shown(err.text, 200)}"
+                        self.imports.add("c_void")
+                        "*c_void"
+                    }
+                    s.add("    pub {field}: {ty}{note}\n")
+                    fix at = "(({c} *)0)->{f.name}"
+                    fix place = "__builtin_offsetof({c}, {f.name}) == {f.at}"
+                    self.assert_c(known, "{place} && sizeof({at}) == {f.size}")
+                    // This can declare a name in the check, whether or not the type is compared.
+                    fix same = self.c_type(f.ty.ty) else { continue }
+                    if note != "" { continue }
+                    self.assert_c(known, "__builtin_types_compatible_p(__typeof__({at}), {same})")
+                }
+                self.made.types_done += 1
+                s.add("}\n")
+                fix all: str? = s.to_str()
+                all
+            }
+            Lost(why) -> {
+                self.lose(known, "what is in the `{t.kind.word()}`: {why}")
+                self.made.types_done += 1
+                none
+            }
+            None -> {
+                self.made.types_done += 1
+                none
+            }
+        }
+    }
+
+    /// The type of a field. An error for a pointer to something Zex can't express.
+    fc field(mut self, t: TyId): str ! Why {
+        match self.u.types.get(t) {
+            Ptr(_) | BadPtr(_) -> try self.fits(t, false)
+            Array(q, none) -> return "[{try self.field(q.ty)}; 0]"
+            Array(q, n) -> return "[{try self.field(q.ty)}; {n}]"
+            _ -> {}
+        }
+        self.ty(t)
+    }
+
+    /// An `enum`, as either a number plus one constant per name, or a choice.
+    fc names(mut self, name: str, t: Tag, vs: shared [(str, Wide)], n: Num): str ! Why {
+        fix known = t.known_as()
+        var choice = false
+        if known != none {
+            fix c = t.in_c()
+            choice = self.o.enum_choice.contains(known)
+            fix size = n.size()
+            self.assert_c(known, "sizeof({c}) == {size} && _Alignof({c}) == {size}")
+            self.made.types_done += 1
+        }
+        var s = StrBuilder()
+        if choice {
+            fix called = shown(name, 80)
+            var seen = Set<str>()
+            s.add("@repr({n.info().1})\npub type {name} \{\n")
+            loop (v, i) in vs.each() {
+                fix number = i.to_str()
+                if seen.contains(number) {
+                    fail no("`{called}` has two names for {number}, which no choice has")
+                }
+                seen.add(number)
+                if !is_name(v) { fail no("`{called}` has a name that cannot be one in Zex") }
+                self.assert_c(v, "{v} == {c_int(i, n)}")
+                s.add("    | {v} = {number}\n")
+            }
+            if n == Num.Char || n == Num.Long || n == Num.ULong || vs.is_empty() {
+                fail no("`{called}` cannot be a choice: its numbers")
+            }
+            s.add("}\n")
+            return s.to_str()
+        }
+        var ty = self.num(n)
+        if known != none {
+            s.add("pub type {name} = {ty}\n")
+            ty = name
+        }
+        loop (v, i) in vs.each() {
+            // If it's blocked, we don't want it as part of something else either.
+            if starts_with_one(v, self.o.block) { continue }
+            if !self.is_ours(v) {
+                self.lose(v, "its name means something else in Zex")
+                continue
+            }
+            self.assert_c(v, "{v} == {c_int(i, n)}")
+            s.add("pub const {v}: {ty} = {i.to_str()}\n")
+            self.made.consts_done += 1
+        }
+        s.to_str()
+    }
+
+    /// A macro, or `none` if something else already has the name.
+    fc constant(mut self, c: Constant): str? ! Why {
+        // `#define f(x) g(x)` for a function, `#define A A` for an `enum`.
+        if self.u.is_func(c.name) || self.u.vars.contains(c.name) ||
+                self.u.consts.contains(c.name) {
+            return none
+        }
+        fix v = c.value else { fail no(c.text) }
+        if !self.is_ours(c.name) { fail no("its name means something else in Zex") }
+        fix (ty, zex) = match v {
+            Text(s) -> {
+                self.assert_c(c.name, "sizeof({c.text}) == {s.len() + 1}")
+                ("str", quoted(s))
+            }
+            Int(v) -> {
+                self.number(c, c_int(v.v, v.n), v.n)
+                (self.num(v.n), v.v.to_str())
+            }
+            Float(v, n) -> {
+                fix f = if n == Num.Float { "f" } else { "" }
+                self.number(c, "({v}{f})", n)
+                (self.num(n), v)
+            }
+        }
+        self.made.consts_done += 1
+        fix line: str? = "pub const {c.name}: {ty} = {zex}"
+        line
+    }
+
+    /// Checks that the C behind `c` equals `v` and has the type `n`.
+    fc number(mut self, c: Constant, v: str, n: Num) {
+        fix ty = "_Generic(({c.text}), {n.info().0}: 1, default: 0)"
+        self.assert_c(c.name, "({c.text}) == {v} && {ty}")
+    }
+
+    // ------------------------------------------------------------------- C
+
+    /// Declares `f` the way we understood it.
+    fc c_func(mut self, f: Func): str {
+        fix params = shared f.params.map(fc(p) { p.ty })
+        fix inner = self.c_params(f.name, params, f.variadic)
+        self.c_decl(f.ret, inner)
+    }
+
+    fc c_params(mut self, inner: str, params: shared [Q], variadic: bool): str {
+        var ps: [str] = []
+        loop p in params.each() { ps.push(self.c_decl(p, "")) }
+        if variadic { ps.push("...") }
+        if ps.is_empty() { ps.push("void") }
+        "{inner}({ps.join(", ")})"
+    }
+
+    /// The type `t` where C expects just a type, or `none` if it has no name.
+    fc c_type(mut self, t: TyId): str? {
+        var of = t
+        loop {
+            match self.u.types.get(of) {
+                Array(q, _) -> { of = q.ty }
+                Tag(id) if self.u.tags[id.n].known_as() == none -> return none
+                Bad(_) | BadPtr(_) -> return none
+                _ -> break
+            }
+        }
+        self.c_decl(Q(ty: t, quals: 0), "")
+    }
+
+    /// Name for the pointer `t` to `f`, a function that doesn't return.
+    fc c_never(mut self, t: TyId, f: Q): str {
+        fix name = "zex_never_{t.n}"
+        loop i in 0..self.never.len() { if self.never[i].ty == t { return name } }
+        fix d = self.c_decl(Q(ty: f.ty, quals: 0), "(*{name})")
+        self.never.push(Never(ty: t, decl: "typedef {d} __attribute__((noreturn))"))
+        name
+    }
+
+    /// Declares `inner` as a `q`. Types are at most `limits.DEPTH` deep.
+    fc c_decl(mut self, q: Q, inner: str): str {
+        var quals = ""
+        if q.quals & CONST != 0 { quals = "const " }
+        if q.quals & VOLATILE != 0 { quals = quals + "volatile " }
+        if q.quals & RESTRICT != 0 { quals = quals + "__restrict " }
+        fix name = match self.u.types.get(q.ty) {
+            Void -> "void"
+            Bool -> "_Bool"
+            Num(n) | Fixed(_, n) -> n.info().0
+            Tag(id) -> self.u.tags[id.n].in_c()
+            Ptr(to) -> {
+                if to.quals & NORETURN != 0 { return "{quals}{self.c_never(q.ty, to)} {inner}" }
+                fix pointer = "*{quals}{inner}"
+                return match self.u.types.get(to.ty) {
+                    Fn(..) | Array(..) -> self.c_decl(to, "({pointer})")
+                    _ -> self.c_decl(to, pointer)
+                }
+            }
+            Fn(ret, params, variadic) -> {
+                fix f = self.c_params(inner, params, variadic)
+                return self.c_decl(ret, f)
+            }
+            Array(of, none) -> {
+                return self.c_decl(Q(ty: of.ty, quals: of.quals | q.quals), "{inner}[0]")
+            }
+            Array(of, n) -> {
+                return self.c_decl(Q(ty: of.ty, quals: of.quals | q.quals), "{inner}[{n}]")
+            }
+            // Neither of these is ever part of a comparison.
+            Bad(_) | BadPtr(_) -> ""
+        }
+        "{quals}{name} {inner}"
+    }
+}
+
+/// `wanted` has the files whose declarations were asked for.
+pub fc write(u: Unit, macros: [Constant], wanted: Set<int>, o: Options): Made ! Why {
+    var w = Writer(
+        u: u,
+        o: o,
+        taken: taken(),
+        used: Set<str>(),
+        imports: Set<str>(),
+        tags: {},
+        queue: [],
+        numbers: {},
+        never: [],
+        check: StrBuilder(),
+        made: Made(),
+    )
+    w.check.add(numbers())
+    // Functions go first, since their names can't change.
+    var fns = StrBuilder()
+    loop f in u.funcs {
+        if !f.files.each().any(fc(n) { wanted.contains(n) }) || !keep(o, f.name) { continue }
+        fix s = w.func(f) else {
+            w.lose(f.name, err.text)
+            continue
+        }
+        fns.add("    {s}\n")
+        fix c = w.c_func(f)
+        // The symbol must already exist, otherwise there's nothing to compare.
+        w.check_c(f.name, "_Static_assert(sizeof(&{f.name}) == 8, \"\");\n{c}")
+        w.used.add(f.name)
+        w.made.fns.push(f.name)
+        w.made.fns_done += 1
+    }
+    // Types, in the order of the header.
+    var types: [(int, str)] = []
+    loop t in u.typedef_list {
+        if !wanted.contains(t.file) || !keep(o, t.name) { continue }
+        fix s = w.alias(t.name, t.ty) else {
+            w.lose(t.name, err.text)
+            none
+        }
+        if s != none { types.push((t.pos, s)) }
+    }
+    loop id in u.done {
+        fix t = u.tags[id.n]
+        if !wanted.contains(t.file) { continue }
+        fix known = t.known_as()
+        fix named = known != none && keep(o, known)
+        fix inside = match t.body {
+            Enum(vs, _) -> vs.each().any(fc(v) { keep(o, v.0) })
+            _ -> false
+        }
+        if named || inside { w.tag(id) }
+        // Otherwise nobody would find out that its names are missing.
+        match t.body {
+            Lost(why) if known == none && t.kind == TagKind.Enum -> w.lose(
+                "an `enum` without a name",
+                why,
+            )
+            _ -> {}
+        }
+    }
+    var opaque: [(int, str)] = []
+    var at = 0
+    // Writing one can add others.
+    loop at < w.queue.len() {
+        fix id = w.queue[at]
+        at += 1
+        fix pos = u.tags[id.n].pos
+        fix s = try w.body(id)
+        if s != none { types.push((pos, s)) } else { opaque.push((pos, w.tags.get(id) else "")) }
+    }
+    types.sort_by(fc(a, b) { a.0.compare(b.0) })
+    opaque.sort_by(fc(a, b) { if a.0 != b.0 { a.0.compare(b.0) } else { a.1.compare(b.1) } })
+    loop n in o.enum_choice {
+        var found = false
+        loop (id, _) in w.tags {
+            fix t = u.tags[id.n]
+            fix known = t.known_as() else { continue }
+            if t.kind == TagKind.Enum && known == n { found = true }
+        }
+        if !found { fail no("there is no `enum` of the name `{shown(n, 80)}`") }
+    }
+    var consts = StrBuilder()
+    loop c in macros {
+        fix s = w.constant(c) else {
+            w.lose(c.name, err.text)
+            none
+        }
+        if s != none { consts.add("{s}\n") }
+    }
+    loop l in u.lost { if wanted.contains(l.file) && keep(o, l.name) { w.lose(l.name, l.why) } }
+    // Keep one-line declarations together.
+    var text = StrBuilder()
+    var before = 1
+    loop (_, t) in types {
+        fix body = t.trim()
+        var lines = 0
+        loop _ in body.lines() { lines += 1 }
+        if lines.max(before) > 1 && text.len() > 0 { text.add("\n") }
+        text.add("{body}\n")
+        before = lines
+    }
+    fix names = opaque.map(fc(x) { x.1 })
+    fix all = w.file(text.to_str(), consts.to_str(), names, fns.to_str())
+    var made = mem.replace(mut w.made, Made())
+    made.text = all
+    made.check = w.check.to_str()
+    made
+}
+
+fc starts_with_one(n: str, list: [str]): bool {
+    loop p in list { if n.starts_with(p) { return true } }
+    false
+}
+
+/// Whether `--allow` and `--block` let the name through.
+pub fc keep(o: Options, n: str): bool {
+    (o.allow.is_empty() || starts_with_one(n, o.allow)) && !starts_with_one(n, o.block)
+}
+
+/// `s` as a Zex string literal.
+fc quoted(s: str): str {
+    var out = StrBuilder()
+    out.add("\"")
+    loop c in s.chars() {
+        match c {
+            '"' | '\\' | '{' -> {
+                out.add("\\")
+                out.add_char(c)
+            }
+            '\n' -> out.add("\\n")
+            '\t' -> out.add("\\t")
+            '\r' -> out.add("\\r")
+            _ if is_shown(c) -> out.add_char(c)
+            _ -> out.add(chars.hex_escape(c))
+        }
+    }
+    out.add("\"")
+    out.to_str()
+}
+
+const LEAST: int = -9223372036854775807 - 1
+
+/// `v` as a C expression of type `n`.
+pub fc c_int(v: Wide, n: Num): str {
+    fix c = n.info().0
+    fix small = v.to_int() else { return "(({c}){v.to_str()}ULL)" }
+    // C has no negative literals, only a minus applied to a positive one.
+    if small == LEAST { "(({c})(-9223372036854775807LL - 1))" } else { "(({c}){small}LL)" }
+}
+
+/// Checks that the number types are what `std.c` says they are.
+fc numbers(): str {
+    var s = StrBuilder()
+    s.add("# 1 \"zex bindgen: the numbers of C\"\n")
+    loop n in types.ALL {
+        fix (c, _, size) = n.info()
+        s.add("_Static_assert(sizeof({c}) == {size}, \"{c}\");\n")
+    }
+    s.add("_Static_assert(sizeof(void *) == 8 && sizeof(_Bool) == 1, \"pointers\");\n")
+    s.to_str()
+}

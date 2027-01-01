@@ -1,0 +1,162 @@
+// `zex-interp`, `zex-fmt` and `zex-pkg` are links to `zex`, and `zex-bindgen` is one to `zex-lsp`. Under
+// each of these names they are what was a program of its own.
+
+import std.path
+
+import kit.{Cmd, program, read_text, tree, write, zex_path}
+import sys
+
+const NAMES: [(str, str); 4] = [
+    ("zex-interp", "zex"),
+    ("zex-fmt", "zex"),
+    ("zex-pkg", "zex"),
+    ("zex-bindgen", "zex-lsp"),
+]
+
+/// The program `name` (`zex` or `zex-lsp`) that is tested.
+fc of_package(name: str): str {
+    if name == "zex" { zex_path() } else { "{path.parent(zex_path()) else ""}/{name}" }
+}
+
+/// `name`, a link to its program in the folder `links`, started in the empty folder `in`.
+fc named(d: str, name: str, args: [str]): Cmd {
+    fix at = "{d}/links/{name}"
+    if !sys.exists(at) {
+        fix to = if name == "zex-bindgen" { "zex-lsp" } else { "zex" }
+        sys.symlink(of_package(to), at) else panic("{at}: {err.message()}")
+    }
+    var c = program(at, args)
+    c.dir("{d}/in")
+    c.env("ZEX_HOME", "{d}/home")
+    c
+}
+
+/// The first line of stderr is `says`, it ends with 2, and stdout stays empty.
+fc refuses(d: str, name: str, args: [str], says: str) {
+    fix r = named(d, name, args).run()
+    fix first = r.err_str().lines().to_list().get(0) else ""
+    assert(
+        r.code == 2 && first == says && r.out_str() == "",
+        "{name} {args}: exit {r.code}\n{r.out_str()}\n{r.err_str()}",
+    )
+}
+
+/// What each answered as a program of its own. None of them had `--version` or `--help`.
+test "every name has its own command line" {
+    with d = tree([("in/.keep", ""), ("links/.keep", "")]) {
+        fix all: [[str]] = [[], ["--version"], ["--help"], ["nonsense"]]
+        loop args in all {
+            refuses(
+                d,
+                "zex-interp",
+                args,
+                "error: `zex-interp` has the commands `run` and `test`, and `zex` starts it",
+            )
+        }
+        loop o in ["--version", "--help"] {
+            refuses(d, "zex-fmt", [o], "error: unknown option `{o}` of `zex fmt`")
+            refuses(d, "zex-bindgen", [o], "error: unknown option `{o}` of `zex bindgen`")
+        }
+        refuses(d, "zex-fmt", [], "error: there is no package here; name the files to format")
+        refuses(d, "zex-fmt", ["nonsense"], "error: `nonsense` does not exist")
+        refuses(d, "zex-bindgen", [], "error: `zex bindgen` takes one header")
+        refuses(d, "zex-bindgen", ["nonsense"], "error[E1201]: header cannot be read")
+        refuses(d, "zex-pkg", [], "")
+        loop a in ["--version", "--help", "nonsense"] {
+            refuses(d, "zex-pkg", [a], "error: there is no package here: no zex.toml")
+        }
+    }
+}
+
+/// Each does its work, and none of the others has to lie beside it.
+test "every name does its work" {
+    with d = tree([("in/a.zex", "fc  main() \{\nprint(7) }\n"), ("links/.keep", "")]) {
+        fix run = named(d, "zex-interp", ["run", "a.zex"]).run()
+        assert_eq((run.code, run.out_str()), (0, "7\n"))
+        fix fmt = named(d, "zex-fmt", ["--check", "a.zex"]).run()
+        assert_eq(fmt.code, 1)
+        write("{d}/in/h.h", "int one(void);\n")
+        fix bound = named(d, "zex-bindgen", ["h.h"]).run()
+        assert(bound.code == 0 && bound.out_str().contains("fc one(): "), bound.err_str())
+        write("{d}/in/zex.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\n")
+        write("{d}/in/src/main.zex", "fc main() \{}\n")
+        write("{d}/b/zex.toml", "[package]\nname = \"b\"\nversion = \"0.1.0\"\n")
+        write("{d}/b/src/lib.zex", "pub fc two(): int \{ 2 }\n")
+        fix added = named(d, "zex-pkg", ["add", "--path", "../b"]).run()
+        assert_eq(added.code, 0)
+        assert((read_text("{d}/in/zex.toml") else "").contains("b = "))
+    }
+}
+
+/// `zex doctor` names the links that are not there, and that alone is no failure.
+test "doctor says which names are missing" {
+    with d = tree([("in/.keep", ""), ("links/.keep", "")]) {
+        sys.copy(zex_path(), "{d}/links/zex") else panic(err.message())
+        sys.copy(of_package("zex-lsp"), "{d}/links/zex-lsp") else panic(err.message())
+        loop (n, to) in NAMES {
+            if n != "zex-fmt" { sys.symlink(to, "{d}/links/{n}") else panic(err.message()) }
+        }
+        fix before = named(d, "zex", ["doctor"]).run()
+        fix line = before.out_str().lines().find(fc(l) { l.starts_with("other names") }) else ""
+        assert(
+            before.code == 0 && line.contains(" missing ") && line.contains(" zex-fmt: "),
+            before.out_str(),
+        )
+        // One that leads to another program is missing too.
+        sys.copy(zex_path(), "{d}/links/zex-fmt") else panic(err.message())
+        assert(named(d, "zex", ["doctor"]).run().out_str().contains(" zex-fmt: "))
+        sys.remove("{d}/links/zex-fmt") else panic(err.message())
+        sys.symlink("zex", "{d}/links/zex-fmt") else panic(err.message())
+        fix after = named(d, "zex", ["doctor"]).run()
+        assert(after.code == 0 && !after.out_str().contains("other names"), after.out_str())
+    }
+}
+
+/// `zex lsp` and `zex bindgen` start the program beside `zex`. One of that name on `PATH` is not taken for
+/// it, and without it they and `zex doctor` say so.
+test "the other program is beside zex" {
+    with d = tree([("in/.keep", ""), ("links/.keep", ""), ("path/.keep", "")]) {
+        sys.copy(zex_path(), "{d}/links/zex") else panic(err.message())
+        write("{d}/path/zex-lsp", "#!/bin/sh\necho the wrong one\n")
+        sys.set_mode("{d}/path/zex-lsp", 0o755) else panic(err.message())
+        loop cmd in ["lsp", "bindgen"] {
+            var c = named(d, "zex", [cmd])
+            c.env("PATH", "{d}/path")
+            fix r = c.run()
+            assert(
+                r.code == 2 && r.out_str() == "" && r.err_str().contains("error: cannot start `") &&
+                    r.err_str().contains("/links/zex-lsp`"),
+                "{cmd}: exit {r.code}\n{r.out_str()}\n{r.err_str()}",
+            )
+        }
+        fix said = named(d, "zex", ["doctor"]).run()
+        assert(
+            said.code == 0 && said.out_str().contains("zex-lsp           missing "),
+            said.out_str(),
+        )
+        // A link is not taken: in a directory where all can write, anybody could have made it.
+        sys.symlink("{d}/path/zex-lsp", "{d}/links/zex-lsp") else panic(err.message())
+        fix link = named(d, "zex", ["lsp"]).run()
+        assert(link.code == 2 && link.out_str() == "", link.out_str())
+        assert(link.err_str().contains("it is not a file of the owner of `zex`"), link.err_str())
+        sys.remove("{d}/links/zex-lsp") else panic(err.message())
+        sys.copy(of_package("zex-lsp"), "{d}/links/zex-lsp") else panic(err.message())
+        assert(!named(d, "zex", ["doctor"]).run().out_str().contains("zex-lsp "))
+        write("{d}/in/h.h", "int one(void);\n")
+        fix bound = named(d, "zex", ["bindgen", "h.h"]).run()
+        assert(bound.code == 0 && bound.out_str().contains("fc one(): "), bound.err_str())
+        // What it refuses, it refuses in the same words as under its own name.
+        fix wrong = named(d, "zex", ["bindgen", "--nonsense"]).run()
+        assert(
+            wrong.code == 2 &&
+                wrong.err_str().contains("unknown option `--nonsense` of `zex bindgen`"),
+        )
+        fix word = named(d, "zex", ["lsp", "bindgen"]).run()
+        assert(word.code == 2 && word.err_str().contains("unknown option `bindgen` of `zex lsp`"))
+        fix server = named(d, "zex", ["lsp", "--nonsense"]).run()
+        assert(
+            server.code == 2 &&
+                server.err_str().contains("unknown option `--nonsense` of `zex lsp`"),
+        )
+    }
+}

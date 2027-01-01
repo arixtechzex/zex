@@ -1,0 +1,298 @@
+// The lines that say which files preprocessed C came from: `# 12 "file" 1 3`, or
+// `#line 12 "file"`. Two parts of zex ask which files the C compiler read, and a file that only one
+// of them sees would go unchecked. Port of zex_guard's `marker.rs`.
+
+import sys
+
+import app.kept
+
+/// What a line of preprocessed C says about files.
+pub type Line {
+    /// Nothing.
+    | Text
+    | Marker(m: Marker)
+    /// It begins with `#`, and isn't what a preprocessor writes.
+    | Odd
+}
+
+pub type Marker {
+    pub name: bytes
+    /// The number that the next line has in it.
+    pub line: u64
+    /// Whether the numbers 1 to 4 come after the name. 1: the file begins here. 3: it's one of the
+    /// system.
+    pub flags: [bool; 4]
+
+    /// Whether it's no file, but a name of the compiler's own.
+    pub fc is_own(self): bool {
+        loop n in ["<built-in>", "<command line>", "<command-line>", "<stdin>"] {
+            if self.name == n.to_bytes() { return true }
+        }
+        false
+    }
+
+    /// The path with exactly these bytes, or `none` where a path can't have them. One that is only
+    /// like it could be another file.
+    pub fc path(self): str? { path_on(self.name, kept.on_windows()) }
+}
+
+fc path_on(name: bytes, windows: bool): str? {
+    // Windows has only names that are text.
+    if windows { name.to_str() else { return none } }
+    sys.path_of(name)
+}
+
+/// The largest number of a line; a larger one is taken for it. No file has either.
+const MOST: u64 = 0xffff_ffff_ffff_ffff
+
+/// `u8::is_ascii_whitespace`
+fc is_space(c: u8): bool { c == 32 || c == 9 || c == 10 || c == 12 || c == 13 }
+
+fc is_digit(c: u8): bool { c >= 48 && c <= 57 }
+
+fc is_letter(c: u8): bool { c >= 65 && c <= 90 || c >= 97 && c <= 122 }
+
+/// The first position from `i` on where there is something else than blanks.
+fc after_blanks(b: bytes, i: int): int {
+    var at = i
+    loop at < b.len() && is_space(b[at]) { at += 1 }
+    at
+}
+
+/// Reads one line, without its `\n`. On Windows a `\r` may be left at the end.
+pub fc read(line: bytes): Line {
+    if line.len() == 0 || line[0] != 35 { return Line.Text }
+    var end = line.len()
+    loop is_space(line[end - 1]) { end -= 1 }
+    var i = 1
+    loop i < end && is_letter(line[i]) { i += 1 }
+    match line.slice(1, i).to_str() else "" {
+        "" | "line" -> {}
+        "define" | "undef" | "pragma" | "ident" -> { return Line.Text }
+        _ -> { return Line.Odd }
+    }
+    i = after_blanks(line, i)
+    fix from = i
+    var number: u64 = 0
+    loop i < end && is_digit(line[i]) {
+        // Too big a number is one that no file has.
+        fix d = (line[i] - 48).to_u64()
+        number = if number > (MOST - d) / 10 { MOST } else { number * 10 + d }
+        i += 1
+    }
+    if i == from { return Line.Odd }
+    fix start = after_blanks(line, i).min(end)
+    fix (name, rest) = unquote(line.slice(start, end)) else { return Line.Odd }
+    var flags = [false; 4]
+    var at = after_blanks(rest, 0)
+    loop at < rest.len() {
+        fix c = rest[at]
+        fix alone = at + 1 == rest.len() || is_space(rest[at + 1])
+        if !alone || c < 49 || c > 52 { return Line.Odd }
+        flags[c.to_int() - 49] = true
+        at = after_blanks(rest, at + 1)
+    }
+    Line.Marker(m: Marker(name: name, line: number, flags: flags))
+}
+
+/// Whether a compiler that gets `line` in preprocessed C could take it for a directive that isn't
+/// one of those `read` knows. Macros can make a `#`: the preprocessor writes a blank in front of it,
+/// and clang obeys it all the same. A `\` at the end joins the next line, so what that one says
+/// can't be told from it alone.
+pub fc hides_directive(line: bytes): bool {
+    var end = line.len()
+    if end > 0 && line[end - 1] == 13 { end -= 1 }
+    // For clang a `\r` ends a line, too.
+    var lo = 0
+    loop lo <= end {
+        var hi = lo
+        loop hi < end && line[hi] != 13 { hi += 1 }
+        if hides(line.slice(lo, hi), lo == 0) { return true }
+        lo = hi + 1
+    }
+    false
+}
+
+/// `hides_directive` for what is between two `\r`; `first` if it's what the line begins with.
+fc hides(l: bytes, first: bool): bool {
+    fix blank = fc(c: u8): bool { c == 0 || c == 32 || c == 9 || c == 11 || c == 12 }
+    var from = 0
+    loop from < l.len() && blank(l[from]) { from += 1 }
+    var to = l.len()
+    loop to > from && blank(l[to - 1]) { to -= 1 }
+    fix word = l.slice(from, to)
+    fix known = first && from == 0
+    begins(word, "#") && !known || begins(word, "%:") || begins(word, "??=") || ends(word, "\\") ||
+        ends(word, "??/")
+}
+
+fc begins(b: bytes, s: str): bool {
+    b.len() >= s.len() && b.slice(0, s.len()) == s.to_bytes()
+}
+
+fc ends(b: bytes, s: str): bool {
+    b.len() >= s.len() && b.slice(b.len() - s.len(), b.len()) == s.to_bytes()
+}
+
+/// Decodes the string literal at the start of `s`, and returns what follows it as well. `none` if
+/// there is none, if it has no end, or if an escape in it isn't known: then its bytes aren't
+/// either.
+///
+/// clang writes `\\`, `\"`, `\n`, `\t`, and every byte that isn't printable ASCII (part of an `é`, a
+/// `\r`) as `\ooo`; gcc leaves most of them alone.
+pub fc unquote(s: bytes): (bytes, bytes)? {
+    fix n = s.len()
+    if n == 0 || s[0] != 34 { return none }
+    var out: [u8] = []
+    var i = 1
+    loop i < n {
+        fix c = s[i]
+        i += 1
+        if c == 34 { return (sys.of_list(own out), s.slice(i, n)) }
+        if c != 92 {
+            out.push(c)
+            continue
+        }
+        if i == n { return none }
+        fix e = s[i].to_int()
+        i += 1
+        match e {
+            // `\`, `"`, `'`, `?`
+            92 | 34 | 39 | 63 -> out.push(e.to_u8())
+            110 -> out.push(10)
+            116 -> out.push(9)
+            114 -> out.push(13)
+            97 -> out.push(7)
+            98 -> out.push(8)
+            102 -> out.push(12)
+            118 -> out.push(11)
+            // Up to three octal digits
+            48..=55 -> {
+                var v = e - 48
+                var k = 0
+                loop k < 2 && i < n && s[i] >= 48 && s[i] <= 55 {
+                    v = v * 8 + s[i].to_int() - 48
+                    i += 1
+                    k += 1
+                }
+                if v > 255 { return none }
+                out.push(v.to_u8())
+            }
+            _ -> { return none }
+        }
+    }
+    none
+}
+
+test "a name is read back whole" {
+    fix odd = sys.of_list([255, 0, 120, 1, 56, 83, 52])
+    fix cases: [(str, bytes?)] = [
+        ("/a/b.c", "/a/b.c".to_bytes()),
+        ("/w/\\303\\251/x.c", "/w/\u{e9}/x.c".to_bytes()),
+        ("/w/t\\tab/n\\nl/x.c", "/w/t\tab/n\nl/x.c".to_bytes()),
+        ("/w/c\\015r/x.c", "/w/c\rr/x.c".to_bytes()),
+        ("/w/q\\\"uo\\\\te/x.c", "/w/q\"uo\\te/x.c".to_bytes()),
+        ("/w/\\377\\0x\\18\\1234", sys.joined(["/w/".to_bytes(), odd])),
+        ("\\a\\b\\f\\v\\r\\'\\?", sys.of_list([7, 8, 12, 11, 13, 39, 63])),
+        ("", "".to_bytes()),
+        // C has these, and no compiler writes them here.
+        ("\\x41", none),
+        ("\\u00e9", none),
+        ("\\q", none),
+        ("\\400", none),
+    ]
+    loop (text, want) in cases {
+        fix got = unquote("\"{text}\" 1".to_bytes())
+        if want == none {
+            assert(got == none, text)
+        } else {
+            fix (name, rest) = got else panic(text)
+            assert(name == want && rest == " 1".to_bytes(), text)
+        }
+    }
+    loop s in ["", "a", "\"", "\"a", "\"a\\", "\"a\\\""] {
+        assert(unquote(s.to_bytes()) == none, s)
+    }
+}
+
+test "a path of a marker" {
+    fix odd = sys.joined(["/w/".to_bytes(), sys.of_list([255])])
+    loop windows in [false, true] {
+        assert_eq(path_on("/w/é".to_bytes(), windows) else "?", "/w/é")
+    }
+    assert(path_on(odd, true) == none)
+    assert(sys.raw(path_on(odd, false) else "") == odd)
+}
+
+test "directives that macros made" {
+    loop l in [
+        " #",
+        " # include \"x\"",
+        "\t#include \"x\"",
+        "\u{b}\u{c}\0# include \"x\"",
+        "%: include \"x\"",
+        " %:include \"x\"",
+        "??= include \"x\"",
+        "int a; \\",
+        "#define P \\ ",
+        "%??/\r",
+        "int a;\r# include \"x\"",
+    ] {
+        assert(hides_directive(l.to_bytes()), l)
+    }
+    loop l in [
+        "",
+        " ",
+        "\r",
+        "int a;\r",
+        "# 1 \"x.h\" 1",
+        "#define H #",
+        "#pragma pack(1)\r",
+        "f(\"#\", \" \\\\\");",
+        "a % b ? c : d",
+    ] {
+        assert(!hides_directive(l.to_bytes()), l)
+    }
+}
+
+/// A line as text, to compare.
+fc told(l: Line): str {
+    match l {
+        Text -> "text"
+        Odd -> "odd"
+        Marker(m) -> {
+            fix f = m.flags
+            "{m.line} {kept.lossy(m.name)} {f[0]} {f[1]} {f[2]} {f[3]}"
+        }
+    }
+}
+
+test "lines" {
+    fix (without, first) = ("false false false false", "true false false false")
+    loop (line, want) in [
+        ("int a;", "text"),
+        ("", "text"),
+        ("#define x \"", "text"),
+        ("#pragma pack(1)", "text"),
+        ("# 1 \"x.h\"", "1 x.h {without}"),
+        ("#line 1 \"x.h\"", "1 x.h {without}"),
+        ("#line 120 \"x.h\"", "120 x.h {without}"),
+        ("# 99999999999999999999 \"x.h\"", "18446744073709551615 x.h {without}"),
+        ("# 18446744073709551615 \"x.h\"", "18446744073709551615 x.h {without}"),
+        ("# 18446744073709551614 \"x.h\"", "18446744073709551614 x.h {without}"),
+        ("#\t1 \"x.h\" 1", "1 x.h {first}"),
+        ("# 1\t\"x.h\"\t1\r", "1 x.h {first}"),
+        ("# 1 \"a b\" 3 1 4", "1 a b true false true true"),
+        ("#", "odd"),
+        ("##", "odd"),
+        ("# \r", "odd"),
+        ("# 1", "odd"),
+        ("# \"x.h\"", "odd"),
+        ("# 1 \"x.h", "odd"),
+        ("# 1 \"x.h\" 5", "odd"),
+        ("# 1 \"x.h\" 1x", "odd"),
+        ("# include \"x.h\"", "odd"),
+    ] {
+        assert_eq(told(read(line.to_bytes())), want)
+    }
+}

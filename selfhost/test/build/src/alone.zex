@@ -1,0 +1,184 @@
+// Whether C programs run at all with a flag, without zex; and which forms of `ZEX_CFLAGS` may go
+// without running.
+
+import kit.{Cmd, after, program, tree, write}
+import sys
+
+import app.aid.{cc, ending, is_linux}
+
+/// Starts `exe`, on Linux with fixed addresses. The empty C program is started the same way as the
+/// program under test, so its result applies to that one too.
+pub fc start(exe: str): Cmd {
+    if is_linux() { program("setarch", ["-R", exe]) } else { program(exe, []) }
+}
+
+/// How a C program behaves when built with some flag, without zex.
+pub type Alone: Clone {
+    | Runs
+    /// It builds, but exits with something other than 0 or never ends.
+    | Fails(why: str)
+    | NotBuilt(why: str)
+
+    fc runs(self): bool {
+        match self {
+            Runs -> true
+            _ -> false
+        }
+    }
+
+    fc fails(self): str? {
+        match self {
+            Fails(why) -> why
+            _ -> none
+        }
+    }
+}
+
+/// Time limit for an empty program, which normally takes less than a second. macOS scans each new
+/// program before its first run, one at a time, and next to other tests that has taken more than 2
+/// seconds. A program that hangs uses up the full limit.
+const EMPTY_SECS: int = 15
+
+/// The C program `text`, in the folder `d`.
+fc c_alone(d: str, name: str, flag: str, text: str, secs: int): Alone {
+    fix (c, exe) = ("{d}/{name}.c", "{d}/{name}.exe")
+    write(c, text)
+    fix made = program(cc(), [flag, c, "-o", exe]).run()
+    if made.code != 0 {
+        fix said = made.err_str().lines().to_list()
+        return Alone.NotBuilt(why: if said.is_empty() { "" } else { said[0] })
+    }
+    var it = start(exe)
+    it.limits(secs, 2048)
+    fix r = it.try_run() else {
+        return Alone.Fails(why: "an empty C program is {err.message()}")
+    }
+    if r.code == 0 { return Alone.Runs }
+    Alone.Fails(why: "an empty C program ends with {ending(r)}")
+}
+
+/// The empty one.
+pub fc empty_alone(d: str, flag: str): Alone {
+    fix name = "alone{flag.replace("=", "-").replace(",", "-")}"
+    c_alone(d, name, flag, "int main(void) \{ return 0; }\n", EMPTY_SECS)
+}
+
+test "a c program alone says how it ends" {
+    with d = tree([]) {
+        fix how = fc(name: str, body: str, secs: int): Alone {
+            fix from = sys.clock()
+            fix how = c_alone(d, name, "-O0", "int main(void) \{ {body} }\n", secs)
+            print("{name}: {(sys.clock() - from) / 1_000_000} ms")
+            how
+        }
+        assert(how("ends", "return 0;", EMPTY_SECS).runs())
+        fix three = how("fails", "return 3;", EMPTY_SECS).fails() else "it does not end with 3"
+        assert(three.contains("exit status: 3"), three)
+        fix hangs = "for (volatile int i = 0;; i++) \{}"
+        fix endless = how("hangs", hangs, 2).fails() else "it ends"
+        assert(endless.contains("longer than 2 seconds"), endless)
+        fix no = how("no", "return x;", 2)
+        assert(!no.runs() && no.fails() == none)
+    }
+}
+
+/// The first error in `zex`'s output and its note, which quotes the C compiler.
+pub fc first_error(err: str): str {
+    var error = ""
+    loop l in err.lines() {
+        if error == "" {
+            if l.starts_with("error") { error = l }
+            continue
+        }
+        fix note = after(l.trim(), "= note: ") else { continue }
+        return "{error}: {note}"
+    }
+    if error == "" { "no error is told" } else { error }
+}
+
+/// The summary that a run reports about the forms.
+pub fc told(ran: int, not_run: [str], not_built: [str]): str {
+    fix built = ran + not_run.len()
+    var all = [
+        "switches: {built + not_built.len()} forms, {built} built, {ran} run; {not_run.len()} not run, as no C program runs with that here; {not_built.len()} not built",
+    ]
+    loop l in not_run { all.push("  not run: {l}") }
+    loop l in not_built { all.push("  not built: {l}") }
+    all.join("\n")
+}
+
+test "a form that is not run is told" {
+    assert_eq(
+        told(3, ["-a (debug): it hangs"], ["-b (release): E0805"]),
+        "switches: 5 forms, 4 built, 3 run; 1 not run, as no C program runs with that here; 1 not built\n  not run: -a (debug): it hangs\n  not built: -b (release): E0805",
+    )
+}
+
+/// The forms that may go without running on `os`, with the observed reason. Any other form that
+/// doesn't run is an error, even if the machine was just too busy: less was tested.
+fc may_be_left(os: str): [(str, str)] {
+    match os {
+        // macOS 26.6.2 on ARM64, Apple clang 17.0.0.
+        "macos" -> [
+            ("-fsanitize=address", "hangs before main"),
+            ("-fsanitize=address,undefined", "hangs before main"),
+            ("-fsanitize=thread", "crashes before main"),
+            ("-fsanitize=leak", "clang has none for this system"),
+        ]
+        // Ubuntu 24.04 on x86-64 and ARM64.
+        "linux" -> [("-gline-tables-only", "gcc 13.3 has none")]
+        _ -> []
+    }
+}
+
+/// A form that was built, and whether it ran.
+pub type Seen {
+    pub flags: str
+    pub how: str
+    pub ran: bool
+}
+
+/// Returns the problems with forms that didn't run on `os`, and the forms that ran although they
+/// are on its list.
+pub fc left_out(os: str, forms: [Seen]): ([str], [str]) {
+    fix list = may_be_left(os)
+    var bad: [str] = []
+    loop f in forms {
+        if f.ran || list.each().any(fc(l) { l.0 == f.flags }) { continue }
+        bad.push("{f.flags} ({f.how}) was not run, and has to on {os}")
+    }
+    var back: [str] = []
+    loop (flags, why) in list {
+        fix all = forms.each().filter(fc(f) { f.flags == flags }).count()
+        fix ran = forms.each().filter(fc(f) { f.flags == flags && f.ran }).count()
+        if all > 0 && ran == all {
+            back.push(
+                "switches: {flags} runs here: take it off the list of {os}, which says: {why}",
+            )
+        }
+    }
+    (own bad, own back)
+}
+
+test "only a form on the list may be left out" {
+    fix of = fc(os: str, forms: [Seen]): (str, str) {
+        fix (bad, back) = left_out(os, forms)
+        (bad.join("; "), back.join("; "))
+    }
+    fix seen = fc(flags: str, how: str, ran: bool): Seen { Seen(flags: flags, how: how, ran: ran) }
+    fix address = fc(debug: bool, release: bool): [Seen] {
+        fix f = "-fsanitize=address"
+        [seen(f, "debug", debug), seen(f, "release", release), seen("-O1", "debug", true)]
+    }
+    // On Linux it has to run in both builds; on macOS it doesn't have to.
+    assert_eq(of("linux", address(true, true)), ("", ""))
+    fix want = "-fsanitize=address (release) was not run, and has to on linux"
+    assert_eq(of("linux", address(true, false)), (want, ""))
+    assert_eq(of("macos", address(false, false)), ("", ""))
+    assert_eq(of("macos", address(true, false)), ("", ""))
+    fix (bad, back) = of("macos", address(true, true))
+    assert(bad == "" && back.contains("-fsanitize=address runs here"), "{bad} {back}")
+    // A form without a sanitizer has to run everywhere, and on any other system so does every form.
+    assert(of("macos", [seen("-O1", "debug", false)]).0 != "")
+    assert(of("freebsd", address(false, true)).0 != "")
+}

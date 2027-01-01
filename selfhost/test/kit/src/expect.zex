@@ -1,0 +1,173 @@
+// What a program should have done.
+
+import std.text.{StrBuilder}
+
+import app.run.{Cmd, Ran}
+
+/// Runs it, and fails unless it exits with 0. Returns its stdout.
+pub fc ok(c: Cmd): str {
+    fix r = c.run()
+    if r.code != 0 { panic("exit {r.code}, signal {r.signal}\n{r.text()}") }
+    r.out_str()
+}
+
+/// Runs it, and fails unless it exits with 2, as `zex` does for an error, and says each of `said`.
+pub fc fails(c: Cmd, said: [str]) {
+    fix r = c.run()
+    fix text = r.text()
+    if r.code != 2 { panic("exit {r.code}, signal {r.signal}, expected 2\n{text}") }
+    loop s in said { if !text.contains(s) { panic("it does not say `{s}`\n{text}") } }
+}
+
+/// Runs a `zex test`, and fails unless `n` tests passed and none failed or was skipped.
+pub fc passed(c: Cmd, n: int) {
+    fix out = ok(c)
+    fix want = "{n} passed, 0 failed, 0 skipped"
+    if !out.lines().any(fc(l) { l == want }) { panic("no line `{want}`\n{out}") }
+}
+
+/// Fails if stderr doesn't contain `s`.
+pub fc stderr_has(r: Ran, s: str) {
+    fix err = r.err_str()
+    if !err.contains(s) { panic("stderr does not contain `{s}`\n{err}") }
+}
+
+/// Fails at the first line that differs.
+pub fc same_text(got: str, want: str) {
+    if got == want { return }
+    fix (g, w) = (got.split("\n").to_list(), want.split("\n").to_list())
+    loop i in 0..g.len().max(w.len()) {
+        fix a = if i < g.len() { "`{g[i]}`" } else { "nothing" }
+        fix b = if i < w.len() { "`{w[i]}`" } else { "nothing" }
+        if a != b { panic("line {i + 1} is {a}, expected {b}") }
+    }
+}
+
+/// An error or a warning of `zex`.
+pub type Diag {
+    pub code: str
+    /// `line:column`
+    pub at: str
+    pub is_error: bool
+}
+
+/// The diagnostics in what `zex` wrote to stderr.
+pub fc diagnostics(err: str): [Diag] {
+    var out: [Diag] = []
+    // One whose position has not come yet.
+    var code = ""
+    var is_error = false
+    loop line in err.lines() {
+        fix rest = after(line, "error[") else after(line, "warning[")
+        if rest != none {
+            fix end = rest.find("]")
+            if end != none {
+                code = rest.slice(0, end)
+                is_error = line.starts_with("error[")
+            }
+            continue
+        }
+        if code == "" { continue }
+        fix place = after(line.trim(), "--> ") else { continue }
+        // The path may have colons too.
+        fix parts = place.split(":").to_list()
+        fix n = parts.len()
+        fix at = if n < 2 { ":{place}" } else { "{parts[n - 2]}:{parts[n - 1]}" }
+        out.push(Diag(code: code, at: at, is_error: is_error))
+        code = ""
+    }
+    out
+}
+
+/// What follows `start` in a text that begins with it.
+pub fc after(s: str, start: str): str? {
+    if s.starts_with(start) { s.slice(start.len(), s.len()) } else { none }
+}
+
+/// Replaces test durations such as `(12ms)` with `(3ms)`, so that timing doesn't matter.
+pub fc normalize(s: str): str {
+    var out = StrBuilder()
+    fix lines = s.split("\n").to_list()
+    loop i in 0..lines.len() {
+        if i > 0 { out.add("\n") }
+        fix l = lines[i]
+        fix at = if l.starts_with("ok    ") && l.trim().ends_with("ms)") {
+            last(l, " (")
+        } else {
+            none
+        }
+        if at == none { out.add(l) } else { out.add("{l.slice(0, at)} (3ms)") }
+    }
+    out.to_str()
+}
+
+/// Where `what` occurs last.
+fc last(s: str, what: str): int? {
+    var at: int? = none
+    var from = 0
+    loop {
+        fix i = s.slice(from, s.len()).find(what) else { return at }
+        at = from + i
+        from += i + what.len()
+    }
+}
+
+/// Output and exit code, minus one intended difference: a native program that overflows its stack
+/// doesn't know its position in the source.
+pub fc outcome(r: Ran): (str, str, int) {
+    fix so = "panic: stack overflow\n"
+    fix err = r.err_str()
+    fix at = err.find(so)
+    (r.out_str(), if at == none { err } else { err.slice(0, at + so.len()) }, r.code)
+}
+
+/// Fails unless the program printed `expected` and exited with `code`, and each line of `err_sub`
+/// is somewhere in its stderr.
+pub fc check_output(r: Ran, expected: str, code: int, err_sub: str?) ! {
+    fix (out, err) = (normalize(r.out_str()), r.err_str())
+    var problems: [str] = []
+    if out != normalize(expected) {
+        problems.push("stdout differs\n--- expected\n{expected}--- got\n{out}")
+    }
+    if r.code != code {
+        fix why = if r.signal == 0 { "" } else { " (signal {r.signal})" }
+        problems.push("exit code {r.code}{why}, expected {code}")
+    }
+    loop line in (err_sub else "").lines() {
+        if line != "" && !err.contains(line) { problems.push("stderr does not contain\n{line}") }
+    }
+    if err.split("panic: deadlock: ").to_list().len() > 2 {
+        problems.push("the deadlock is told more than once")
+    }
+    if problems.is_empty() { return }
+    fail error("{problems.join("\n")}\n--- stderr\n{err}")
+}
+
+test "diagnostics" {
+    fix said = "error[E0401]: mismatched types\n  --> a:b.zex:3:14\n   |\nwarning[W0102]: x\n   = note\n --> c.zex:7:1\nerror: could not compile: 1 error\n"
+    fix ds = diagnostics(said).map(fc(d) { "{d.code} {d.at} {d.is_error}" })
+    assert_eq(ds, ["E0401 3:14 true", "W0102 7:1 false"])
+}
+
+test "durations don't matter, anything else does" {
+    assert_eq(
+        normalize("ok    a (b) (12ms)\nFAIL  a (12ms)\n"),
+        "ok    a (b) (3ms)\nFAIL  a (12ms)\n",
+    )
+    fix r = Ran(
+        code: 1,
+        signal: 0,
+        out: "ok    a (12ms)\n".to_bytes(),
+        err: "panic: x\n  at 1\n".to_bytes(),
+    )
+    try check_output(r, "ok    a (7ms)\n", 1, "panic: x\n")
+    loop (out, code, err) in [
+        ("ok    b (12ms)\n", 1, ""),
+        ("ok    a (12ms)\n", 0, ""),
+        ("ok    a (12ms)\n", 1, "panic: y"),
+    ] {
+        var red = false
+        check_output(r, out, code, err) else { red = true }
+        assert(red)
+    }
+}

@@ -1,0 +1,216 @@
+// Formatted programs do what they did before, and formatting accepts all Zex code there is here.
+
+import std.path
+import std.text.{StrBuilder}
+
+import kit.{Work, make_dirs, of_shard, parallel, read_text, root, sorted_entries, tree, write, zex}
+import sys
+
+import app.aid.{QUIET, fmt, name_of, none_of, put, read, said, text, zex_in}
+
+/// Copies a folder, without build output; only the `.zex` files if `zex_only`. Returns how many
+/// files that were.
+fc copy(from: str, to: str, zex_only: bool): int {
+    var n = 0
+    make_dirs(to)
+    loop p in sorted_entries(from) {
+        fix name = name_of(p)
+        if sys.is_dir(p) {
+            if name != "target" { n += copy(p, "{to}/{name}", zex_only) }
+        } else if sys.is_file(p) && (!zex_only || p.ends_with(".zex")) {
+            put("{to}/{name}", read(p))
+            n += 1
+        }
+    }
+    n
+}
+
+/// The programs in `tests/run` behave the same after formatting.
+test "programs_do_the_same" {
+    with d = tree([]) {
+        copy("{root()}/tests/run", d, false)
+        fix programs = sorted_entries(d).filter(fc(p) {
+            sys.is_dir(p) || p.ends_with(".zex")
+        })
+        assert_eq(fmt(d, programs), QUIET)
+        fix said: [str] = parallel(programs, Same())
+        none_of(said)
+        assert(programs.len() > 190, "{programs.len()} programs")
+        print("{programs.len()} programs")
+    }
+}
+
+/// How the result of a program from `tests/run` differs from its expected files, by the same rules
+/// as for the unformatted one; nothing if it doesn't.
+type Same: Work<str, str> {
+    fc one(self, n: int, p: str): str {
+        wrong(p) else { return "{p}: {err.message()}" }
+        ""
+    }
+}
+
+fc wrong(p: str) ! {
+    fix is_dir = sys.is_dir(p)
+    fix stem = if is_dir { "{p}/expected" } else { p.slice(0, p.len() - ".zex".len()) }
+    var c = zex([])
+    fix words = lines("{p}/test.args")
+    if words.is_empty() {
+        c.args(["run", "--interp", p, "--"])
+        if !is_dir { c.args(lines("{stem}.args")) }
+    } else {
+        c.args([words[0], "--interp"])
+        c.args(words.slice(1, words.len()))
+        c.dir(p)
+    }
+    c.env("ZEX_TARGET_DIR", "{path.parent(p) else "/"}/target/{name_of(p)}")
+    // Bytes, since one of them isn't valid UTF-8.
+    c.input(sys.read("{stem}.in") else "".to_bytes())
+    fix (code, out, err) = said(try c.try_run())
+    fix want = try int.parse((read_text("{stem}.exit") else "0").trim())
+    if code != want { fail error("exit {code}, not {want}\n{err}") }
+    fix wanted = read_text("{stem}.out")
+    if wanted == none || no_places(out) != no_places(wanted) {
+        fail error("prints something else:\n{out}")
+    }
+    fix got = no_places(err)
+    loop l in no_places(read_text("{stem}.err") else "").lines() {
+        if !got.contains(l) { fail error("says\n{got}and not\n{l}") }
+    }
+}
+
+/// The lines of a file that are not empty; none if it isn't there.
+fc lines(p: str): [str] { (read_text(p) else "").lines().filter(fc(l) { l != "" }).to_list() }
+
+/// Removes the line and column after file names, which formatting can change, and any durations.
+fc no_places(s: str): str {
+    var out = StrBuilder()
+    loop (i, part) in s.split(".zex:").enumerate() {
+        if i == 0 {
+            out.add(part)
+            continue
+        }
+        out.add(".zex:")
+        var at = 0
+        fix b = part.to_bytes()
+        loop at < b.len() && (is_digit(b[at]) || b[at] == COLON) { at += 1 }
+        out.add(part.slice(at, part.len()))
+    }
+    var all = StrBuilder()
+    loop l in out.to_str().lines() {
+        var end = l.len()
+        if l.ends_with("ms)") {
+            end -= 3
+            fix b = l.to_bytes()
+            loop end > 0 && is_digit(b[end - 1]) { end -= 1 }
+        }
+        all.add(l.slice(0, end))
+        all.add("\n")
+    }
+    all.to_str()
+}
+
+const COLON: u8 = 58
+
+fc is_digit(b: u8): bool { b >= 48 && b <= 57 }
+
+test "places and durations are left out" {
+    assert_eq(no_places("a.zex:12:3: x\nok    t (15ms)\n"), "a.zex: x\nok    t (\n")
+    assert_eq(no_places("b (ms)\n1:2"), "b (\n1:2\n")
+}
+
+/// Writes the programs of `tests/attack`, which has many per file, and of `tests/zir_borrow` as
+/// single files in `d`.
+fc attacks(d: str): [str] {
+    var all: [(str, str)] = []
+    loop p in sorted_entries("{root()}/tests/zir_borrow") {
+        if p.ends_with(".zex") { all.push((name_of(p), text(p))) }
+    }
+    loop p in sorted_entries("{root()}/tests/attack") {
+        loop part in text(p).split("//# ").skip(1) {
+            fix at = part.find("\n") else panic("{p}: a program without a text")
+            fix name = "{path.stem(p) else ""}.{part.slice(0, at)}.zex"
+            all.push((name, part.slice(at + 1, part.len())))
+        }
+    }
+    var made: [str] = []
+    loop (name, program) in all {
+        write("{d}/{name}", program)
+        made.push("{d}/{name}")
+    }
+    made.sort()
+    made
+}
+
+/// They must give the same errors after formatting, or behave the same if they have none.
+test "attacks_do_the_same" {
+    with d = tree([]) {
+        fix all = attacks(d)
+        assert(all.len() > 1200, "{all.len()} programs")
+        fix some = of_shard("attacks_do_the_same", all, fc(p) { name_of(p) })
+        fix said: [str] = parallel(some, Unchanged(dir: d))
+        none_of(said)
+    }
+}
+
+/// What a program did: its exit code, what it printed, and the codes of the errors and warnings.
+type Did: Eq {
+    code: int
+    out: str
+    codes: [str]
+
+    fc shown(self): str { "exit {self.code}, {self.codes}\n{self.out}" }
+}
+
+type Unchanged: Work<str, str> {
+    dir: str
+
+    fc one(self, n: int, p: str): str {
+        self.changed(p) else { return "{p}: {err.message()}" }
+        ""
+    }
+
+    fc changed(self, p: str) ! {
+        // What these do to memory only shows in a compiled program.
+        fix native = text(p).contains("//native\n")
+        fix before = try self.does(p, native, "before")
+        fix (code, _, err) = said(try zex_in(self.dir, ["fmt", p]).try_run())
+        if code != 0 {
+            // It has a syntax error.
+            if before.code == 0 || err.contains("internal") { fail error(err) }
+            return
+        }
+        fix now = try self.does(p, native, "after")
+        if now != before { fail error("{before.shown()}, then {now.shown()}") }
+    }
+
+    fc does(self, p: str, native: bool, when: str): Did! {
+        var c = zex_in(self.dir, if native { ["run", p] } else { ["run", "--interp", p] })
+        c.env("ZEX_TARGET_DIR", "{self.dir}/target/{name_of(p)}.{when}")
+        fix (code, out, err) = said(try c.try_run())
+        var codes: [str] = []
+        loop l in err.lines() {
+            if !l.starts_with("error[") && !l.starts_with("warning[") { continue }
+            // A message can contain `]: ` as well.
+            fix at = l.find("]: ") else { continue }
+            codes.push(l.slice(0, at))
+        }
+        codes.sort()
+        Did(code: code, out: no_places(out), codes: own codes)
+    }
+}
+
+/// Formats a copy of all Zex code in the repository. The formatter checks its own result for each
+/// file, so success means those checks passed.
+test "the_repository" {
+    fix dirs = ["lib", "tests/run", "tests/native", "bench/zex", "examples"]
+    with d = tree([]) {
+        var n = 0
+        loop f in dirs { n += copy("{root()}/{f}", "{d}/{f}", true) }
+        assert(n > 300, "{n} files")
+        assert_eq(fmt(d, dirs), QUIET)
+        var args = ["--check"]
+        loop f in dirs { args.push(f) }
+        assert_eq(fmt(d, args), QUIET)
+        print("{n} of {n} files")
+    }
+}

@@ -1,0 +1,167 @@
+// `zex bindgen <file.h>` (spec §23).
+
+import bindgen
+import bindgen.{Options, Problem, problem}
+import compiler.diag
+import compiler.said
+import compiler.stopped
+import compiler.system
+import compiler.target
+import sys
+import sys.{Ran}
+import zex.cmd_pkg.{plain}
+import zex.usage.{VERSION, usage_error}
+
+/// Runs the command and returns its exit code. The result is checked with the large stack
+/// of `sys.deep`: the caller has to be on it already.
+pub fc run(args: [str]): int {
+    var o = Options(
+        verify: true,
+        command: "zex bindgen {sys.shown(args.join(" "))}",
+        version: VERSION,
+        env: target.tool_env(),
+        stopped: own fc(cc: str, r: Ran): Problem? { cut_short(cc, r) },
+    )
+    var headers: [str] = []
+    var machine: str? = none
+    var i = 0
+    loop i < args.len() {
+        fix x = args[i]
+        fix next = args.get(i + 1)
+        i += 1
+        // `-I dir`, `-Idir`, `-D X=1`, same as a C compiler.
+        if x.starts_with("-I") || x.starts_with("-D") {
+            o.cflags.push(x)
+            if x.len() == 2 && next != none {
+                o.cflags.push(next)
+                i += 1
+            }
+            continue
+        }
+        if x == "--no-verify" {
+            o.verify = false
+            continue
+        }
+        if x == "--target" {
+            if next == none { return usage_error("`--target` takes a name; see `zex doctor`") }
+            machine = next
+            i += 1
+            continue
+        }
+        fix takes = match x {
+            "--link" | "--include" | "--allow" | "--block" | "--enum-choice" -> true
+            _ -> false
+        }
+        if !takes {
+            if x.starts_with("-") { return usage_error("unknown option `{x}` of `zex bindgen`") }
+            headers.push(x)
+            continue
+        }
+        if next == none { return usage_error("`{x}` takes a value") }
+        i += 1
+        match x {
+            "--link" -> o.link.push(next)
+            "--include" -> o.include.push(sys.shown(next))
+            "--allow" -> o.allow.push(sys.shown(next))
+            "--block" -> o.block.push(sys.shown(next))
+            _ -> o.enum_choice.push(sys.shown(next))
+        }
+    }
+    loop l in o.link {
+        if !is_library(l) {
+            return usage_error("`--link` takes the name of a library, such as `sqlite3`")
+        }
+    }
+    if headers.len() != 1 { return usage_error("`zex bindgen` takes one header") }
+    o.header = headers[0]
+    fix cc = target.cc_for(machine, false) else {
+        say("error: {err.text}\n")
+        return 2
+    }
+    var flags = cc.args.clone()
+    loop f in o.cflags { flags.push(f) }
+    o.cflags = own flags
+    // `sdk` means zex bypasses `xcrun` and sets `SDKROOT` itself. Bindgen spawns the
+    // compiler on its own, so go through `cc` instead.
+    o.cc = if cc.sdk != none { "cc" } else { cc.path }
+    fix x = bindgen.run(o) else {
+        fix there = err.code == "E1201" && system.here(machine)
+        fix install = if there { for_header(err.text) } else { none }
+        say(plain(err.code, err.text, hinted(install, err.help)))
+        return 2
+    }
+    say(x.summary)
+    if said.heard(x.text) { 0 } else { 2 }
+}
+
+/// Prints to stderr, which may be closed.
+fc say(text: str) {
+    var out = sys.stderr()
+    out.write_all(text.to_bytes()) else {}
+}
+
+/// Same character set as `@link`.
+fc is_library(l: str): bool {
+    fix fits = fc(c: char): bool {
+        (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            "_-+.".contains(c.to_str())
+    }
+    l != "" && !l.starts_with("-") && l.chars().all(fits)
+}
+
+fc cut_short(cc: str, r: Ran): Problem? {
+    var s = stopped.stopped(cc, "while it read the header", r) else { return none }
+    fix most = bindgen.memory_limit()
+    if most != none { s = s.limited(most, "`zex bindgen`") }
+    problem("E1131", diag.plain(s.note()), s.help())
+}
+
+/// The libraries of `system.for_library`, and the header of each.
+const HEADERS: [(str, str); 1] = [("sqlite3", "sqlite3.h")]
+
+/// What to install if `message` says that a header was not found (E1201), in gcc's or
+/// clang's wording. The missing header may be the one requested or one that it includes.
+fc for_header(message: str): str? {
+    loop (lib, h) in HEADERS {
+        if message.contains("/{h}`: No such file") ||
+                message.contains("cannot read `{h}`: No such file") ||
+                message.contains("fatal error: {h}: No such file") ||
+                message.contains("fatal error: '{h}' file not found") {
+            return system.for_library("the C library `{lib}` was not found")
+        }
+    }
+    none
+}
+
+/// `help`, preceded by what to install if known.
+fc hinted(install: str?, help: str?): str? {
+    if help == none { return install }
+    system.with_help(install, help)
+}
+
+test "only a header that is known and missing has a package" {
+    fix sqlite = "install the development package of SQLite (apt: `libsqlite3-dev`, dnf: `sqlite-devel`, pacman: `sqlite`)"
+    loop said in [
+        "cannot read `/usr/include/sqlite3.h`: No such file or directory (os error 2)",
+        "cannot read `sqlite3.h`: No such file or directory (os error 2)",
+        "`cc` says:\na.h:1:10: fatal error: sqlite3.h: No such file or directory",
+        "`cc` says:\na.h:1:10: fatal error: 'sqlite3.h' file not found",
+    ] {
+        assert_eq(for_header(said), sqlite)
+    }
+    loop said in [
+        "cannot read `/usr/include/zlib.h`: No such file or directory (os error 2)",
+        "cannot read `/x/my_sqlite3.h`: No such file or directory (os error 2)",
+        "cannot read `/x/sqlite3.h`: Permission denied (os error 13)",
+        "`cc` says:\nsqlite3.h:1:10: fatal error: other.h: No such file or directory",
+    ] {
+        assert(for_header(said) == none, said)
+    }
+}
+
+test "what to install comes first" {
+    assert_eq(hinted("a", "b"), "a; b")
+    assert_eq(hinted("a", none), "a")
+    assert_eq(hinted(none, "b"), "b")
+    assert(hinted(none, none) == none)
+}

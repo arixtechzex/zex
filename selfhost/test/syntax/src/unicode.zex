@@ -1,0 +1,209 @@
+// The Unicode tables of the text methods, `lib/core/unicode.zex`.
+//
+// The tables were made with those of a Rust toolchain, which there is nothing here to compare with.
+// So this pins the file by its SHA-256 and tests what must hold for any version of Unicode. Whoever
+// makes the tables again also has to renew `SUM`: `shasum -a 256 lib/core/unicode.zex`.
+
+import std.text.{StrBuilder}
+
+import compiler.sha256
+import kit.{ok, program, read_text, root, tree, zex}
+
+const SUM: str = "e0bbf8d32573509c9ead7ebed7609fa6ba18ad28c2e9bbf1a27f36e1189cc79a"
+
+fc file(): str {
+    fix p = "{root()}/lib/core/unicode.zex"
+    read_text(p) else panic("{p} cannot be read")
+}
+
+/// The numbers of the table `name`, which has as many as it says.
+fc table(text: str, name: str): [int] {
+    fix head = "\nstatic {name}: [u32; "
+    fix at = text.find(head) else panic("no table {name}")
+    fix rest = text.slice(at + head.len(), text.len())
+    fix size = rest.find("] = [") else panic("{name} has no size")
+    fix end = rest.find("\n]") else panic("{name} has no end")
+    var out: [int] = []
+    loop part in rest.slice(size + "] = [".len(), end).split(",") {
+        fix n = part.trim()
+        if n != "" { out.push(int.parse(n) else panic("{name}: {n}")) }
+    }
+    assert_eq("{out.len()}", rest.slice(0, size))
+    out
+}
+
+/// What the tables say, written out for each character.
+type Tables {
+    alpha: [bool]
+    passed: [bool]
+    cased: [bool]
+    /// What a character becomes; 0 if it has no other form of one character.
+    upper: [int]
+    lower: [int]
+    /// The capital form if it has two or three characters.
+    many: {int: [int]}
+}
+
+/// One more than the largest code point.
+const END: int = 0x110000
+
+fc of_file(text: str): Tables {
+    var many: {int: [int]} = {}
+    fix groups = table(text, "UPPER_MANY")
+    assert_eq(groups.len() % 4, 0)
+    loop i in 0..groups.len() / 4 {
+        fix g = groups.slice(4 * i, 4 * i + 4)
+        assert(i == 0 || groups[4 * i - 4] < g[0], "UPPER_MANY {g}")
+        assert(g[1] > 0 && g[2] > 0, "UPPER_MANY {g}")
+        many[g[0]] = g.slice(1, 4).filter(fc(c) { c != 0 })
+    }
+    Tables(
+        alpha: runs(text, "ALPHA"),
+        passed: runs(text, "PASSED"),
+        cased: runs(text, "CASED"),
+        upper: mapping(text, "UPPER"),
+        lower: mapping(text, "LOWER"),
+        many: own many,
+    )
+}
+
+/// A table of runs: where one begins, where it ends, where the next one begins. Ascending numbers
+/// mean that no two runs meet or overlap.
+fc runs(text: str, name: str): [bool] {
+    fix t = table(text, name)
+    assert_eq(t.len() % 2, 0)
+    var out: [bool] = []
+    loop i in 0..t.len() {
+        assert(i == 0 || t[i - 1] < t[i], "{name} at {i}: {t[i]}")
+        loop out.len() < t[i] { out.push(i % 2 == 1) }
+    }
+    assert(out.len() <= END, name)
+    loop out.len() < END { out.push(false) }
+    out
+}
+
+fc is_char(n: int): bool { (n >= 0 && n < 0xd800) || (n > 0xdfff && n < END) }
+
+/// A table of three numbers for each range: the first character times two, plus one if only every
+/// second one is meant; the last one; what the first one becomes.
+fc mapping(text: str, name: str): [int] {
+    fix t = table(text, name)
+    assert_eq(t.len() % 3, 0)
+    var out: [int] = []
+    loop _ in 0..END { out.push(0) }
+    var before = -1
+    loop i in 0..t.len() / 3 {
+        fix (first, step, last, to) = (t[3 * i] / 2, t[3 * i] % 2 + 1, t[3 * i + 1], t[3 * i + 2])
+        assert(before < first && first <= last, "{name}: {first} after {before}, to {last}")
+        assert_eq((last - first) % step, 0)
+        before = last
+        loop k in 0..(last - first) / step + 1 {
+            fix (from, d) = (first + k * step, to + k * step)
+            assert(is_char(from) && is_char(d) && from != d, "{name}: {from} becomes {d}")
+            out[from] = d
+        }
+    }
+    out
+}
+
+test "unicode tables" {
+    fix text = file()
+    fix sum = sha256.hex(text.to_bytes())
+    if sum != SUM { panic("lib/core/unicode.zex has changed; its SHA-256 is now {sum}") }
+    fix t = of_file(text)
+    loop c in 0..END {
+        assert(!(t.passed[c] && t.cased[c]), "{c}")
+        fix (up, low, many) = (t.upper[c], t.lower[c], t.many.contains(c))
+        assert(up == 0 || !many, "{c} has two capital forms")
+        if up != 0 {
+            // A capital form has no other capital form. Its small form need not be `c`, as for `ſ`,
+            // but has the same capital form.
+            assert(t.upper[up] == 0 && !t.many.contains(up), "{c}")
+            assert(t.lower[up] != 0 && t.upper[t.lower[up]] == up, "{c}")
+        }
+        if low != 0 {
+            assert(t.lower[low] == 0, "{c}")
+            fix back = t.upper[low]
+            assert(if back == 0 { t.many.contains(low) } else { t.lower[back] == low }, "{c}")
+        }
+        // U+0345, a mark written below a letter, becomes a letter of its own in capitals.
+        if (up != 0 || low != 0 || many) && c != 0x345 { assert(t.cased[c], "{c}") }
+    }
+    fix (a, capital_sigma, sigma, last_sigma) = (0x61, 0x3a3, 0x3c3, 0x3c2)
+    assert(t.alpha[a] && t.cased[a] && !t.passed[a])
+    assert_eq((t.upper[a], t.lower[0x41]), (0x41, a))
+    assert_eq(t.lower[capital_sigma], sigma)
+    assert_eq((t.upper[sigma], t.upper[last_sigma]), (capital_sigma, capital_sigma))
+    // The only character whose lowercase form is longer than one character is in no table.
+    assert_eq(t.lower[0x130], 0)
+    assert_eq("\u{130}".to_lower(), "\u{69}\u{307}")
+}
+
+/// Runs every character through the native text methods, in a program that prints the results.
+const PROGRAM: str = r"""
+    fc main() {
+        loop n in 0..0x110000 {
+            fix c = n.to_char() else { continue }
+            fix s = "{c}"
+            var what = ""
+            if c.is_alpha() { what = "{what}a" }
+            if c.is_whitespace() { what = "{what}s" }
+            if c.to_upper() != c { what = "{what} {c.to_upper().to_int()}" }
+            if c.to_lower() != c { what = "{what} {c.to_lower().to_int()}" }
+            if s.to_upper() != s { what = "{what} {s.to_upper()}" }
+            if s.to_lower() != s { what = "{what} {s.to_lower()}" }
+            fix t = "aΣ{c}"
+            if t.to_lower().slice(1, 3) == "ς" { what = "{what}f" }
+            if "{t}a".to_lower().slice(1, 3) == "ς" { what = "{what}g" }
+            if "{c}Σ".to_lower().ends_with("ς") { what = "{what}h" }
+            if what != "fg" { print("{n}{what}") }
+        }
+    }
+
+    """
+
+/// The characters with the property White_Space, which has not changed since Unicode 6.3.
+fc is_space(n: int): bool {
+    fix one = [0x20, 0x85, 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000]
+    (n >= 9 && n <= 13) || (n >= 0x2000 && n <= 0x200a) || one.contains(n)
+}
+
+fc text_of(all: [int]): str { all.map(fc(n) { "{n.to_char() else '?'}" }).join("") }
+
+/// What `PROGRAM` prints according to the tables.
+fc expected(t: Tables): str {
+    var out = StrBuilder()
+    loop n in 0..END {
+        if !is_char(n) { continue }
+        var w = StrBuilder()
+        if t.alpha[n] { w.add("a") }
+        if is_space(n) { w.add("s") }
+        fix (up, low) = (t.upper[n], t.lower[n])
+        if up != 0 { w.add(" {up}") }
+        if low != 0 { w.add(" {low}") }
+        if up != 0 { w.add(" {text_of([up])}") }
+        if t.many.contains(n) { w.add(" {text_of(t.many[n])}") }
+        if low != 0 { w.add(" {text_of([low])}") }
+        if n == 0x130 { w.add(" i\u{307}") }
+        // In `aΣc` the `Σ` ends a word unless `c` is a letter with two forms. A character that
+        // words pass over lets the `a` after it count.
+        if !t.cased[n] { w.add("f") }
+        if !t.cased[n] && !t.passed[n] { w.add("g") }
+        if t.cased[n] { w.add("h") }
+        fix what = w.to_str()
+        if what != "fg" { out.add("{n}{what}\n") }
+    }
+    out.to_str()
+}
+
+test "unicode native" {
+    fix want = expected(of_file(file()))
+    with d = tree([("all.zex", PROGRAM)]) {
+        var c = zex(["build", "--release", "{d}/all.zex"])
+        c.env("ZEX_TARGET_DIR", "{d}/out")
+        fix got = ok(program(ok(c).trim(), []))
+        fix (g, w) = (got.lines().to_list(), want.lines().to_list())
+        loop i in 0..g.len().min(w.len()) { assert_eq(g[i], w[i]) }
+        assert_eq(got.len(), want.len())
+    }
+}

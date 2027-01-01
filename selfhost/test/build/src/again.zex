@@ -1,0 +1,243 @@
+// What is built again and what isn't: programs of one name, edits between builds, another C
+// compiler, a library that changed.
+
+import std.path
+import std.thread
+
+import kit.{Cmd, note, ok, program, read_text, script, sorted_entries, tree, write}
+import sys
+
+import app.aid.{bytes_of, cc, compiled, counted, ending, gone, is_macos, names, project, refused}
+import app.aid.{text_of, write_bytes, zex_home}
+
+/// A program that prints `<w> <n>`.
+fc prints(w: str, n: int): str {
+    "fc main() \{\n    fix all = [{n}, 1]\n    print(\"{w} \{all[0]}\")\n}\n"
+}
+
+/// Two programs with the same name in one `target/`, built at the same time and one after the
+/// other. Each run gets the right one, and neither causes the other to be rebuilt.
+test "two programs of one name" {
+    with d = tree([]) {
+        fix p = "{d}/p"
+        fix (cc_sh, log) = counted(d)
+        loop n in 0..12 {
+            write("{p}/a/x.zex", prints("a", n))
+            write("{p}/b/x.zex", prints("b", n))
+            thread.scope(fc() {
+                loop w in ["a", "b", "a", "b"] {
+                    thread.spawn(fc() {
+                        fix out = ok(zex_home(p, ["run", "{w}/x.zex"], [("CC", cc_sh)]))
+                        assert_eq(out, "{w} {n}\n")
+                    })
+                }
+            })
+        }
+        compiled(log)
+        loop w in ["a", "b", "a", "b"] {
+            assert_eq(ok(zex_home(p, ["run", "{w}/x.zex"], [("CC", cc_sh)])), "{w} 11\n")
+        }
+        assert(compiled(log).is_empty())
+        fix gen = "{p}/target/debug/gen.c"
+        assert_eq(names(gen).filter(fc(n) { sys.is_dir("{gen}/{n}") }).len(), 2)
+        // The program that was built last is the one found there.
+        loop w in ["a", "b", "a"] {
+            ok(zex_home(p, ["build", "{w}/x.zex"]))
+            assert_eq(ok(program("{p}/target/debug/x", [])), "{w} 11\n")
+        }
+        assert_eq(names("{p}/target/debug"), ["gen.c", "gen.o", "x"])
+    }
+}
+
+/// Whether this path, or anything inside it, is a build record.
+fc has_front(p: str): bool {
+    if (path.name(p) else "") == "front.txt" { return true }
+    sorted_entries(p).each().any(fc(e) { has_front(e) })
+}
+
+/// `ZEX_ZIR_BORROW=off` and `report` accept programs that the second borrow check may reject.
+/// Such a build is never cached and never uses a cached one.
+test "a build without the second check is not kept" {
+    with d = tree([]) {
+        fix p = project(d, "p")
+        if !ok(zex_home(p, ["--version"])).contains("internal-switches") {
+            note("a build without the second check is not kept: not tested, this `zex` has no switches")
+            return
+        }
+        fix (cc_sh, log) = counted(d)
+        // Whether the variable was named, and how many files were compiled.
+        fix build = fc(how: str): (bool, int) {
+            var c = zex_home(p, ["build", "a.zex"], [("CC", cc_sh)])
+            c.env_remove("ZEX_ZIR_BORROW")
+            if how != "" { c.env("ZEX_ZIR_BORROW", how) }
+            fix r = c.run()
+            assert(r.code == 0, "{ending(r)}\n{r.err_str()}")
+            (r.err_str().contains("ZEX_ZIR_BORROW"), compiled(log).len())
+        }
+        loop how in ["off", "report"] {
+            gone("{p}/target")
+            // Not cached, so the message appears every time and the next build checks again.
+            assert(build(how).0, how)
+            assert(build(how).0, how)
+            assert(names("{p}/target").len() > 0)
+            assert(!has_front("{p}/target"), how)
+            assert(!build("").0)
+            // Now the build is cached, but not for a build with the variable set.
+            assert_eq(build(""), (false, 0))
+            assert(build(how).0, how)
+        }
+    }
+}
+
+/// One program that is edited between builds. A cached result for one version is never used for the
+/// other.
+test "one program with an edit in between" {
+    with d = tree([]) {
+        fix p = "{d}/p"
+        fix write_n = fc(n: int) {
+            write("{p}/x.zex", "fc main() \{ print(\"n\{{n} + 0}\") }\n")
+        }
+        // Slow enough for the other build to write in the meantime.
+        fix slow = "{d}/slow.sh"
+        script(slow, "#!/bin/sh\ncase \"$*\" in *' -c '*) sleep 0.2;; esac\nexec {cc()} \"$@\"\n")
+        fix run = fc(): str { zex_home(p, ["run", "x.zex"], [("CC", slow)]).run().out_str() }
+        loop n in 0..6 {
+            write_n(n)
+            thread.scope(fc() {
+                thread.spawn(fc() { zex_home(p, ["run", "x.zex"], [("CC", slow)]).run() })
+                thread.sleep(60ms)
+                write_n(n + 100)
+                thread.spawn(fc() { zex_home(p, ["run", "x.zex"], [("CC", slow)]).run() })
+            })
+            loop k in [n, n + 100] {
+                write_n(k)
+                assert_eq(run(), "n{k}\n")
+            }
+        }
+    }
+}
+
+test "a c compiler that was asked for and does not run" {
+    with d = tree([]) {
+        fix p = project(d, "p")
+        fix sick = "{d}/sick.sh"
+        script(sick, "#!/bin/sh\necho no licence >&2; exit 3\n")
+        loop (cc_, said) in [
+            ("no-such-cc", "`no-such-cc`, does not run: "),
+            ("{d}/gone", "gone`, does not run: "),
+            (sick, "--version`: exit status: 3"),
+        ] {
+            fix vars = [("CC", cc_)]
+            loop args in [["run", "a.zex"], ["build", "a.zex"], ["build", "--release", "a.zex"]] {
+                refused(zex_home(p, args, vars), ["variable `CC`", said])
+            }
+            fix r = zex_home(p, ["doctor"], vars).run()
+            assert_eq(r.code, 1)
+            assert(r.out_str().contains(said), r.out_str())
+            assert(!sys.exists("{p}/target"))
+        }
+        // The interpreter needs no C compiler, and an empty variable counts as unset.
+        ok(zex_home(p, ["run", "--interp", "a.zex"], [("CC", sick)]))
+        ok(zex_home(p, ["run", "a.zex"], [("CC", "")]))
+        // `CC` has to be a single program without arguments.
+        loop cc_ in ["no-such-cc -m64", " "] {
+            refused(zex_home(p, ["run", "a.zex"], [("CC", cc_)]), ["E0805", "`CC`"])
+        }
+    }
+}
+
+const LINKED_TOML: str = "[package]\nname = \"l\"\nversion = \"0.1.0\"\nzex = \"0.2\"\n\n[link]\n"
+const LINKED_MAIN: str = r"""
+    extern "C" fc c_val(): i32
+    fc main() { print(unsafe { c_val() }) }
+
+    """
+
+test "a link is done again when what it reads changes" {
+    with d = tree([]) {
+        fix p = "{d}/p"
+        fix toml = fc(libs: str) { write("{p}/zex.toml", "{LINKED_TOML}libs = [{libs}]\n") }
+        toml("\"w\"")
+        write("{p}/src/main.zex", LINKED_MAIN)
+        fix run = fc(): Cmd { zex_home(p, ["run"], [("ZEX_LIB_DIRS", "{d}/lib")]) }
+        // A library that keeps its name while its contents change.
+        fix lib = "{d}/lib/libw.a"
+        loop n in [1, 2, 3, 4, 5] {
+            write("{d}/v.c", "int c_val(void) \{ return {n}; }\n")
+            ok(program(cc(), ["-c", "-o", "{d}/w.o", "{d}/v.c"]))
+            write(lib, "")
+            gone(lib)
+            ok(program("ar", ["rcs", lib, "{d}/w.o"]))
+            assert_eq(ok(run()), "{n}\n")
+        }
+        // `CC`, `ZEX_CFLAGS` and `[link] libs` are each part of the key of a link.
+        fix log = "{d}/links"
+        fix wrap = fc(name: str): str {
+            fix each = "case \" $* \" in *' -c '* | *' -S '*) ;; *' -o '*) echo link >> '{log}';; esac"
+            script("{d}/{name}", "#!/bin/sh\n{each}\nexec {cc()} \"$@\"\n")
+            "{d}/{name}"
+        }
+        fix (one, two) = (wrap("cc1.sh"), wrap("cc2.sh"))
+        fix links = fc(c: str, flags: str): int {
+            gone(log)
+            var r = run()
+            r.env("CC", c)
+            r.env("ZEX_CFLAGS", flags)
+            assert_eq(ok(r), "5\n")
+            (read_text(log) else "").lines().count()
+        }
+        // The stack probe check doesn't link a program, so it isn't counted.
+        assert_eq(links(one, ""), 1)
+        assert_eq(links(one, ""), 0)
+        assert_eq(links(one, "-O1"), 1)
+        toml("\"w\", \"z\"")
+        write_bytes("{d}/lib/libz.a", bytes_of(lib))
+        assert_eq(links(one, "-O1"), 1)
+        assert_eq(links(two, "-O1"), 1)
+        assert_eq(links(two, "-O1"), 0)
+    }
+}
+
+/// On macOS zex directly starts the compiler that `/usr/bin/cc` would start and records which one
+/// that is. If the recorded one has disappeared or changed, zex looks it up again.
+test "the c compiler is started without xcrun" {
+    if !is_macos() {
+        note("the c compiler is started without xcrun: not tested, this is not macOS")
+        return
+    }
+    with d = tree([]) {
+        fix p = project(d, "p")
+        fix record = "{d}/home/cc/cc-cc.txt"
+        fix build = fc(): [str] {
+            gone("{p}/target")
+            var c = zex_home(p, ["run", "a.zex"])
+            c.env_remove("CC")
+            assert(ok(c).starts_with("3 "))
+            fix t = text_of(record)
+            fix lines = t.lines().to_list()
+            assert(path.is_absolute(lines[3]) && sys.is_file(lines[3]), t)
+            assert(!lines[3].starts_with("/usr/bin/"), t)
+            lines
+        }
+        fix lines = build()
+        loop (n, to) in [
+            // The path no longer exists, as after moving the developer tools.
+            (3, "/nowhere/clang"),
+            // The path exists but the file is different, as after an update.
+            (4, "0 0 0"),
+            // The SDK no longer exists.
+            (5, "SDKROOT /nowhere/MacOSX.sdk"),
+        ] {
+            var l = lines.clone()
+            l[n] = to
+            write(record, "{l.join("\n")}\n")
+            assert_eq(build(), lines)
+        }
+        // The link key says which compiler was used.
+        fix keys = sorted_entries("{p}/target/debug/gen.c").filter(fc(e) {
+            sys.exists("{e}/link.txt")
+        })
+        fix link = text_of("{keys[0]}/link.txt")
+        assert(link.lines().to_list()[1].starts_with(lines[3]), link)
+    }
+}

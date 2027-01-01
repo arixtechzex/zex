@@ -1,0 +1,1915 @@
+// The rules of `zex fmt` (spec §39.3), as a walk over the tree that consumes the tokens
+// of the file in order. The tree says what each token is for. The words themselves come
+// from the source, and so do parentheses and the spelling of literals. If tree and tokens
+// don't match, the walk stops. It never writes anything that wasn't there.
+
+import std.mem
+
+import base.lists
+import compiler.ast.{Annotation, Arg, Arm, AssignOp, BinOp, BindName, Block}
+import compiler.ast.{ClosureParam, ConstAssert, ConstDecl}
+import compiler.ast.{Expr, ExprKind, Field, FnDecl, FnQual, GenericParam, Ident, Import, ImportKind}
+import compiler.ast.{InterfaceDecl, Item, ItemKind, LoopKind, Member, Mode, Module, NodeId, Param}
+import compiler.ast.{PatKind, Pattern, RetType, SelectArm, SelectArmKind, Stmt, StmtKind, SubPat}
+import compiler.ast.{TypeArg, TypeBody, TypeDecl, TypeExpr, TypeExprKind, UnOp, UseMode, Value}
+import compiler.extras.{Comment, ExternBlock, Extras, Place}
+import compiler.span.{Span}
+import compiler.token.{Tok, Token}
+
+import app.layout.{Group, Kind, Op, slice}
+
+/// A file, as parsed and as tokens.
+pub view type File {
+    pub src: str
+    pub toks: [Token]
+    pub module: Module
+    pub extras: Extras
+}
+
+/// Returns the input for the layout, or where the tree and the tokens disagree.
+pub fc printed(f: File): ([Op], [Group])! {
+    var parens: {NodeId: int} = {}
+    loop x in f.extras.parens { parens[x.expr] = (parens.get(x.expr) else 0) + 1 }
+    var lines = [0]
+    fix b = f.src.to_bytes()
+    loop i in 0..b.len() { if b[i] == 10 { lines.push(i + 1) } }
+    var p = Printer(
+        src: f.src,
+        toks: f.toks,
+        comments: f.extras.comments,
+        parens: own parens,
+        lines: own lines,
+        ops: [],
+        groups: [],
+        open: [],
+        hugs: [],
+    )
+    p.module(f.module, f.extras.externs)
+    p.last_comments()
+    if p.lo() < f.src.len() { p.differ("the end of the file") }
+    fix wrong = p.wrong
+    if wrong != none { fail error(wrong) }
+    fix Printer(ops: ops, groups: groups, ..) = own p
+    (own ops, own groups)
+}
+
+view type Printer {
+    src: str
+    /// Newline tokens are skipped.
+    toks: [Token]
+    comments: [Comment]
+    /// Number of parentheses around an expression.
+    own parens: {NodeId: int}
+    /// Start of each source line.
+    own lines: [int]
+    /// The next token.
+    tok: int = 0
+    /// Bytes of it that are already printed: the first `>` of a `>>`.
+    part: int = 0
+    /// The next comment.
+    comment: int = 0
+    /// End of the last token.
+    last_end: int = 0
+    own ops: [Op]
+    own groups: [Group]
+    own open: [int]
+    /// Lists whose last part we're printing, until the end of its first line. The flag
+    /// says whether any bracket ends that line, or just a `{`.
+    own hugs: [(int, bool)]
+    /// No line breaks here, except for a comment.
+    flat: bool = false
+    /// The next operators come before a `{` whose contents are indented by one step, so
+    /// indent the operators by two.
+    deeper: bool = false
+    wrong: str? = none
+
+    // ---- tokens
+
+    fc skip_newlines(mut self) {
+        loop self.tok < self.toks.len() && self.toks[self.tok].tok == Tok.Newline { self.tok += 1 }
+    }
+
+    /// Where the next token starts.
+    fc lo(self): int {
+        if self.at_end() { return self.src.len() }
+        self.toks[self.tok].span.lo + self.part
+    }
+
+    fc at_end(self): bool { self.tok >= self.toks.len() || self.toks[self.tok].tok == Tok.Eof }
+
+    /// Text of the next token; empty at the end.
+    fc peek(self): str {
+        if self.at_end() { return "" }
+        fix s = self.toks[self.tok].span
+        self.text(s.lo + self.part, s.hi)
+    }
+
+    fc text(self, lo: int, hi: int): str { slice(self.src, lo, hi) }
+
+    fc differ(mut self, want: str) {
+        if self.wrong != none { return }
+        fix line = self.line(self.lo()) + 1
+        self.wrong = "line {line}: `{self.peek()}` is where {want} should be"
+    }
+
+    /// Moves past `n` bytes of the next token, or all of it.
+    fc advance(mut self, n: int) {
+        fix lo = self.lo()
+        if n < self.peek().len() {
+            self.part += n
+        } else {
+            self.tok += 1
+            self.part = 0
+            self.skip_newlines()
+        }
+        self.last_end = lo + n
+    }
+
+    /// Prints the next token, which must be `s`. Only `>` can be part of a longer one.
+    fc t(mut self, s: str) {
+        self.flush()
+        self.bare(s)
+    }
+
+    /// Same, but comments before the token are printed after it.
+    fc bare(mut self, s: str) {
+        if self.wrong != none { return }
+        fix next = self.peek()
+        if next == s || s == ">" && next.starts_with(">") {
+            self.ops.push(Op.Lit(s: s))
+            self.advance(s.len())
+        } else {
+            self.differ("`{s}`")
+        }
+    }
+
+    /// Prints the next token unchanged: a name or a literal.
+    fc word(mut self) {
+        self.flush()
+        if self.wrong != none { return }
+        fix (lo, s) = (self.lo(), self.peek())
+        if s.is_empty() { return self.differ("a word") }
+        fix hi = lo + s.len()
+        if s.contains("\n") {
+            self.first_line_ends(true)
+            self.ops.push(Op.Lines(lo: lo, hi: hi))
+        } else {
+            self.ops.push(Op.Text(lo: lo, hi: hi))
+        }
+        self.advance(s.len())
+    }
+
+    fc name(mut self, n: Ident) {
+        self.flush()
+        if self.lo() != n.span.lo { self.differ("`{n.name}`") }
+        self.word()
+    }
+
+    fc sp(mut self) { self.ops.push(Op.Space) }
+
+    /// Skips one of these tokens if it means nothing in the new layout.
+    fc skip(mut self, what: [str]) {
+        loop what.contains(self.peek()) && self.wrong == none { self.advance(1) }
+    }
+
+    /// A token followed by a space.
+    fc ts(mut self, s: str) {
+        self.t(s)
+        self.sp()
+    }
+
+    // ---- lines
+
+    /// Line number of a position, from zero.
+    fc line(self, pos: int): int {
+        fix after = partition(self.lines.len(), fc(i) { self.lines[i] <= pos })
+        after.max(1) - 1
+    }
+
+    /// Whether there's an empty line above this position.
+    fc blank_before(self, pos: int): bool {
+        fix b = self.src.to_bytes()
+        var (i, breaks) = (pos, 0)
+        loop i > 0 && is_space(b[i - 1]) {
+            i -= 1
+            if b[i] == 10 { breaks += 1 }
+            if breaks == 2 { return true }
+        }
+        false
+    }
+
+    /// The next comment, if it comes before the next token.
+    fc pending(self): Comment? {
+        fix c = try self.comments.get(self.comment)
+        if c.span.lo < self.lo() { c } else { none }
+    }
+
+    /// Whether a comment comes next that ends its line.
+    fc pending_line(self): bool {
+        fix c = self.pending() else return false
+        c.place != Place.Inside
+    }
+
+    /// Prints the comments before the next token.
+    fc flush(mut self) {
+        self.trailing()
+        var own_line = false
+        // The last one was `/* ... */` with this one following it.
+        var goes_on = false
+        var first = match self.ops.last() {
+            none -> true
+            Line(_) | Fill(_) | Else(..) | Hard(_) | Indent -> true
+            _ -> false
+        }
+        loop {
+            fix c = self.pending() else break
+            if !first && self.blank_before(c.span.lo) { self.ops.push(Op.Blank) }
+            first = false
+            own_line = c.place != Place.Inside
+            if own_line {
+                self.print_comment(c, !goes_on || c.place == Place.Alone)
+            } else {
+                self.comment += 1
+                self.inside(c)
+            }
+            goes_on = !own_line
+        }
+        if own_line && !self.at_closer() && self.blank_before(self.lo()) {
+            self.ops.push(Op.Blank)
+        }
+    }
+
+    fc at_closer(self): bool {
+        match self.peek() {
+            "" | ")" | "]" | "}" -> true
+            _ -> false
+        }
+    }
+
+    /// A comment at the end of a line, before anything after it has been printed.
+    fc trailing(mut self) {
+        match self.ops.last() {
+            none -> return
+            Hard(_) | Comment(..) -> return
+            _ -> {}
+        }
+        fix c = self.pending() else return
+        if c.place == Place.End &&
+                (c.span.lo < self.last_end || self.line(self.last_end) == self.line(c.span.lo)) {
+            self.print_comment(c, false)
+        }
+    }
+
+    fc print_comment(mut self, c: Comment, alone: bool) {
+        self.comment += 1
+        self.ops.push(Op.Comment(lo: c.span.lo, hi: c.span.hi, alone: alone))
+        loop i in (0..self.open.len()).rev() {
+            fix g = self.open[i]
+            fix was = self.groups[g].broken
+            self.groups[g].broken = true
+            if was || self.groups[g].kind == Kind.Block { break }
+        }
+    }
+
+    /// `/* ... */` with something after it on the same line.
+    fc inside(mut self, c: Comment) {
+        fix s = self.text(c.span.lo, c.span.hi)
+        match self.ops.last() {
+            Lit("(") | Lit("[") -> {}
+            _ -> self.sp()
+        }
+        self.ops.push(if s.contains("\n") {
+            Op.Lines(lo: c.span.lo, hi: c.span.hi)
+        } else {
+            Op.Text(lo: c.span.lo, hi: c.span.hi)
+        })
+        match self.peek() {
+            ")" | "]" | "," | ";" | "." | "?." -> {}
+            _ -> self.sp()
+        }
+    }
+
+    /// A possible line break.
+    fc maybe(mut self, space: bool) {
+        self.trailing()
+        if !self.flat { self.ops.push(Op.Line(space: space)) } else if space { self.sp() }
+        if space && self.comment_below() { self.ops.push(Op.Blank) }
+    }
+
+    fc fill(mut self) {
+        self.trailing()
+        if self.pending_line() { self.hard() } else { self.ops.push(Op.Fill(next: 0)) }
+    }
+
+    /// Whether a comment comes next that has an empty line above it.
+    fc comment_below(self): bool {
+        fix c = self.pending() else return false
+        c.place != Place.Inside && self.blank_before(c.span.lo)
+    }
+
+    /// The comments after the last part of something, each on its own line.
+    fc last_comments(mut self) {
+        self.trailing()
+        if self.pending_line() { self.hard() }
+        self.flush()
+    }
+
+    /// The end of a statement, member or arm. Keeps at most one empty line.
+    fc hard(mut self) {
+        self.trailing()
+        fix c = self.pending()
+        fix next = if c == none { self.lo() } else { c.span.lo }
+        self.ops.push(Op.Hard(blank: self.blank_before(next)))
+    }
+
+    // ---- groups
+
+    fc group(mut self, kind: Kind, broken: bool): int {
+        self.flush()
+        fix g = self.groups.len()
+        self.groups.push(Group(
+            kind: kind,
+            broken: broken,
+            hug: none,
+            one_word: false,
+            open: self.ops.len(),
+            close: 0,
+        ))
+        self.ops.push(Op.Open(group: g))
+        self.open.push(g)
+        g
+    }
+
+    fc end(mut self, g: int) {
+        self.groups[g].close = self.ops.len()
+        self.ops.push(Op.Close(group: g))
+        self.open.pop()
+    }
+
+    /// What was just printed, or comes next, ends the first line of a list's last part.
+    /// `brace` means it's the `{` of a block, or a long string.
+    fc first_line_ends(mut self, brace: bool) {
+        if self.hugs.is_empty() { return }
+        fix at = self.ops.len()
+        var left: [(int, bool)] = []
+        loop i in 0..self.hugs.len() {
+            fix (g, any) = self.hugs[i]
+            if !any && !brace {
+                left.push((g, any))
+                continue
+            }
+            fix hug = self.groups[g].hug
+            if hug != none { self.groups[g].hug = (hug.0, at) }
+        }
+        self.hugs = own left
+    }
+
+    /// Whether the source has this on one line without a comment.
+    fc on_one_line(self, s: Span): bool {
+        if self.line(s.lo) != self.line(s.hi) { return false }
+        fix c = self.comments.get(self.comment) else return true
+        c.span.lo >= s.hi
+    }
+
+    /// `{`, the parts, and `}`. `gap` has the tokens that can separate two parts in the
+    /// source, if it's more than line breaks.
+    fc braces<T>(mut self, parts: [T], gap: [str], each: fc(mut Printer, T)) {
+        self.t("\{")
+        self.deeper = false
+        self.first_line_ends(true)
+        self.skip(gap)
+        if parts.is_empty() && self.pending() == none { return self.t("}") }
+        self.trailing()
+        self.ops.push(Op.Indent)
+        self.ops.push(Op.Line(space: true))
+        loop i in 0..parts.len() {
+            if i > 0 { self.hard() }
+            self.flush()
+            each(mut self, parts[i])
+            if gap.contains(self.peek()) {
+                self.flush()
+                self.skip(gap)
+            }
+        }
+        if parts.is_empty() { self.flush() } else { self.last_comments() }
+        self.ops.push(Op.Dedent)
+        self.ops.push(Op.Line(space: true))
+        self.t("}")
+    }
+
+    /// Braces as a separate group.
+    fc body<T>(mut self, parts: [T], s: Span, gap: [str], each: fc(mut Printer, T)) {
+        self.flush()
+        fix flat = parts.len() <= 1 && self.on_one_line(s)
+        fix g = self.group(Kind.Block, !flat)
+        self.braces(parts, gap, each)
+        self.end(g)
+    }
+
+    /// From the next token, a `{`, to the end of `whole`.
+    fc rest_of(self, whole: Span): Span { Span(file: whole.file, lo: self.lo(), hi: whole.hi) }
+
+    fc block(mut self, b: shared Block) {
+        self.body(b.stmts, b.span, [";"], fc(mut p, s) { p.stmt(s) })
+    }
+
+    /// A list in brackets. `comma` allows a trailing comma. `hug` lets the last part take
+    /// several lines while the others don't. With `true` the first of those lines can end
+    /// in any bracket.
+    fc list<T>(
+        mut self,
+        brackets: (str, str),
+        parts: [T],
+        comma: bool,
+        hug: bool?,
+        each: fc(mut Printer, T),
+    ) {
+        fix (open, close) = brackets
+        fix g = self.group(Kind.List, false)
+        self.t(open)
+        self.deeper = false
+        self.first_line_ends(false)
+        if !parts.is_empty() || self.pending() != none {
+            self.trailing()
+            self.ops.push(Op.Indent)
+            self.maybe(false)
+            loop i in 0..parts.len() {
+                fix last = i + 1 == parts.len()
+                if last && hug != none {
+                    self.flush()
+                    fix at = self.ops.len()
+                    self.groups[g].hug = (at, at)
+                    self.hugs.push((g, hug))
+                }
+                each(mut self, parts[i])
+                if !last {
+                    self.bare(",")
+                    self.maybe(true)
+                }
+            }
+            lists.keep(mut self.hugs, fc(h) { h.0 != g })
+            self.close_list(comma && !parts.is_empty())
+        }
+        self.t(close)
+        self.end(g)
+    }
+
+    /// Between the last part of a list and the closing bracket.
+    fc close_list(mut self, comma: bool) {
+        self.skip([","])
+        if comma && !self.flat { self.ops.push(Op.Comma) }
+        self.last_comments()
+        self.ops.push(Op.Dedent)
+        self.maybe(false)
+    }
+
+    /// `<...>`: no line break before the `>`, since it would end the statement.
+    fc angles<T>(mut self, parts: [T], each: fc(mut Printer, T)) {
+        fix g = self.group(Kind.List, false)
+        self.t("<")
+        self.ops.push(Op.Indent)
+        self.maybe(false)
+        loop i in 0..parts.len() {
+            if i > 0 {
+                self.bare(",")
+                self.maybe(true)
+            }
+            each(mut self, parts[i])
+        }
+        self.ops.push(Op.Dedent)
+        self.t(">")
+        self.end(g)
+    }
+
+    // ---- declarations
+
+    fc module(mut self, m: Module, externs: [ExternBlock]) {
+        self.skip_newlines()
+        self.skip([";"])
+        // The block that starts with this item.
+        var blocks: {NodeId: int} = {}
+        loop i in 0..externs.len() {
+            fix first = externs[i].items.first() else continue
+            blocks[first] = i
+        }
+        var i = 0
+        loop i < m.items.len() {
+            if self.wrong != none { return }
+            if i > 0 { self.hard() }
+            fix it = m.items[i]
+            fix rest = m.items.len() - i
+            var n = 0
+            loop n < rest && import_of(m.items[i + n]) { n += 1 }
+            fix block = blocks.get(it.id)
+            if n > 0 {
+                self.imports(m.items, i, i + n)
+                i += n
+            } else if block != none {
+                fix b = externs[block]
+                fix n = b.items.len().min(rest)
+                self.extern_block(b, m.items, i, i + n)
+                i += n
+            } else {
+                self.flush()
+                self.item(it, 0)
+                i += 1
+            }
+            if self.peek() == ";" {
+                self.flush()
+                self.skip([";"])
+            }
+        }
+    }
+
+    /// The run of imports `all[lo..hi]`, sorted. Comments directly above an import and at
+    /// the end of its line move along with it.
+    fc imports(mut self, all: [Item], lo: int, hi: int) {
+        // Comments separated from the first import by an empty line belong to the file. If
+        // there's no such line, so do those at the very start of the file.
+        fix first = self.lo()
+        var above = self.comment
+        loop above < self.comments.len() && self.comments[above].span.lo < first { above += 1 }
+        var (from, blank) = (above, self.blank_before(first))
+        loop from > self.comment && !blank {
+            from -= 1
+            blank = self.blank_before(self.comments[from].span.lo)
+        }
+        if self.ops.is_empty() && from == self.comment { from = above }
+        if from > self.comment {
+            fix c = self.comments.get(from)
+            fix next = if c == none { first } else { c.span.lo.min(first) }
+            loop self.comment < from {
+                fix c = self.comments[self.comment]
+                if is_comment(self.ops.last()) && self.blank_before(c.span.lo) {
+                    self.ops.push(Op.Blank)
+                }
+                self.print_comment(c, true)
+            }
+            self.ops.push(Op.Hard(blank: self.blank_before(next)))
+        }
+        var rows: [Row] = []
+        loop i in lo..hi {
+            fix it = all[i]
+            var (path, plain): ([str], bool) = ([], true)
+            match it.kind {
+                Import(im) -> {
+                    path = im.path.map(fc(n) { n.name })
+                    plain = is_plain(im.kind)
+                }
+                _ -> return self.differ("an import")
+            }
+            fix group = match path.first() else "" {
+                "core" -> 0
+                "alloc" -> 1
+                "std" -> 2
+                "app" -> 4
+                _ -> 3
+            }
+            fix tok = self.token_at(it.span.lo)
+            var k = tok
+            loop k < self.toks.len() {
+                fix t = self.toks[k]
+                if t.span.lo >= it.span.hi && t.tok != Tok.Newline && t.tok != Tok.Semi { break }
+                k += 1
+            }
+            fix next = if k < self.toks.len() { self.toks[k].span.lo } else { self.src.len() }
+            fix end = self.line(it.span.hi)
+            var to = from
+            loop to < self.comments.len() {
+                fix c = self.comments[to].span
+                if c.lo >= it.span.hi && (c.lo >= next || self.line(c.lo) != end) { break }
+                to += 1
+            }
+            rows.push(Row(
+                group: group,
+                path: own path,
+                plain: plain,
+                item: i,
+                tok: tok,
+                from: from,
+                to: to,
+            ))
+            from = to
+        }
+        fix end = from
+        fix last = if lo < hi { all[hi - 1].span.hi } else { 0 }
+        rows.sort_by(fc(a, b) { a.compare(b) })
+        loop i in 0..rows.len() {
+            fix x = rows[i]
+            if i > 0 { self.ops.push(Op.Hard(blank: rows[i - 1].group != x.group)) }
+            self.tok = x.tok
+            self.part = 0
+            self.comment = x.from
+            self.flush()
+            self.item(all[x.item], 0)
+            self.trailing()
+            // More than one comment after it.
+            loop self.comment < x.to { self.print_comment(self.comments[self.comment], true) }
+        }
+        self.tok = self.token_at(last)
+        self.last_end = last
+        self.comment = end
+        self.skip_newlines()
+        self.skip([";"])
+    }
+
+    /// The first token that starts here or later.
+    fc token_at(self, pos: int): int {
+        partition(self.toks.len(), fc(i) { self.toks[i].span.lo < pos })
+    }
+
+    /// The block with the items `all[lo..hi]`. In the items of a block, the block's
+    /// annotations come after their own.
+    fc extern_block(mut self, b: ExternBlock, all: [Item], lo: int, hi: int) {
+        self.flush()
+        fix of_block = b.annotations
+        if lo < hi {
+            fix it = all[lo]
+            fix n = it.annotations.len()
+            self.annotations(it.annotations, (n - of_block).max(0), n, true)
+        }
+        self.ts("extern")
+        self.word()
+        self.sp()
+        fix empty = hi - lo == 1 && is_link(all[lo])
+        var items: [int] = []
+        if !empty { loop i in lo..hi { items.push(i) } }
+        fix span = self.rest_of(b.span)
+        self.body(items, span, [";"], fc(mut p, i) { p.item(all[i], of_block) })
+    }
+
+    /// `outer`: how many of its annotations belong to its `extern` block.
+    fc item(mut self, it: Item, outer: int) {
+        fix mine = (it.annotations.len() - outer).max(0)
+        self.annotations(it.annotations, 0, mine, true)
+        if it.is_pub { self.ts("pub") }
+        match it.kind {
+            Import(i) -> self.import_decl(i)
+            Const(c) -> self.const_decl(c)
+            Fn(f) -> self.fn_decl(f)
+            Type(t) -> self.type_decl(t, it.span)
+            Interface(i) -> self.interface_decl(i, it.span)
+            Test(t) -> {
+                self.ts("test")
+                self.word()
+                self.sp()
+                self.block(t.body)
+            }
+            Static(s) -> {
+                self.ts("static")
+                if s.is_var { self.ts("var") }
+                self.name(s.name)
+                self.ts(":")
+                self.ty(s.ty)
+                self.sp()
+                self.ts("=")
+                self.expr(s.value)
+            }
+            Link -> self.differ("a declaration")
+            AnnotationDecl(a) -> {
+                self.ts("annotation")
+                self.name(a.name)
+                self.list(("(", ")"), a.params, true, none, fc(mut p, x) { p.param(x) })
+                loop i in 0..a.targets.len() {
+                    if i == 0 {
+                        self.sp()
+                        self.t("on")
+                    } else {
+                        self.t(",")
+                    }
+                    self.sp()
+                    self.name(a.targets[i])
+                }
+            }
+            ConstAssert(c) -> self.const_assert(c)
+        }
+    }
+
+    /// `all[lo..hi]`, each on its own line or in front of the next, the way they were
+    /// written.
+    fc annotations(mut self, all: [Annotation], lo: int, hi: int, lines: bool) {
+        loop i in lo..hi {
+            fix a = all[i]
+            self.t("@")
+            self.path(a.path)
+            fix args = a.args
+            if args != none { self.args(args) }
+            self.trailing()
+            if lines && self.line(self.last_end) != self.line(self.lo()) {
+                self.ops.push(Op.Hard(blank: false))
+            } else {
+                self.sp()
+            }
+        }
+    }
+
+    fc path(mut self, segs: [Ident]) {
+        loop i in 0..segs.len() {
+            if i > 0 { self.t(".") }
+            self.name(segs[i])
+        }
+    }
+
+    fc import_decl(mut self, i: Import) {
+        self.ts("import")
+        self.path(i.path)
+        match i.kind {
+            Plain -> {}
+            Alias(n) -> {
+                self.sp()
+                self.ts("as")
+                self.name(n)
+            }
+            Names(ns) -> {
+                self.t(".")
+                self.list(("\{", "}"), ns, true, none, fc(mut p, n) { p.name(n) })
+            }
+        }
+    }
+
+    fc const_decl(mut self, c: shared ConstDecl) {
+        self.ts("const")
+        self.name(c.name)
+        self.opt_ty(c.ty)
+        self.sp()
+        self.ts("=")
+        self.expr(c.value)
+    }
+
+    fc const_assert(mut self, c: ConstAssert) {
+        self.ts("const")
+        self.t("assert")
+        self.t("(")
+        self.expr(c.cond)
+        fix m = c.message
+        if m != none {
+            self.ts(",")
+            self.expr(m)
+        }
+        self.t(")")
+    }
+
+    fc opt_ty(mut self, t: TypeExpr?) {
+        if t != none {
+            self.ts(":")
+            self.ty(t)
+        }
+    }
+
+    fc fn_decl(mut self, f: shared FnDecl) {
+        if f.is_extern && self.peek() == "extern" {
+            self.ts("extern")
+            self.word()
+            self.sp()
+        }
+        match f.qual {
+            Plain -> {}
+            Const -> self.ts("const")
+            Unsafe -> self.ts("unsafe")
+        }
+        self.ts("fc")
+        self.name(f.name)
+        self.generics(f.generics)
+        if f.variadic {
+            self.variadic(f.params)
+        } else {
+            self.list(("(", ")"), f.params, true, none, fc(mut p, x) { p.param(x) })
+        }
+        self.ret(f.ret)
+        fix b = f.body.here()
+        if b != none {
+            self.sp()
+            self.block(b)
+        }
+    }
+
+    /// `(a: T, ...)`: no comma after the dots.
+    fc variadic(mut self, params: [Param]) {
+        fix g = self.group(Kind.List, false)
+        self.t("(")
+        self.trailing()
+        self.ops.push(Op.Indent)
+        self.maybe(false)
+        loop x in params {
+            self.param(x)
+            self.bare(",")
+            self.maybe(true)
+        }
+        self.t("...")
+        self.close_list(false)
+        self.t(")")
+        self.end(g)
+    }
+
+    fc ret(mut self, r: RetType?) { if r != none { self.ret_type(r) } }
+
+    fc ret_type(mut self, r: RetType) {
+        // `: T`, or `! E` or `!` right after a space.
+        if self.peek() == ":" { self.t(":") }
+        self.sp()
+        // If a signature is too long, it's the parameters that get broken.
+        fix flat = mem.replace(mut self.flat, true)
+        match r {
+            Type(t) -> self.ty(t)
+            Bang(_) -> self.t("!")
+        }
+        self.flat = flat
+    }
+
+    fc generics(mut self, gs: [GenericParam]) {
+        if gs.is_empty() { return }
+        self.angles(gs, fc(mut p, g) {
+            if g.is_const { p.ts("const") }
+            p.name(g.name)
+            p.opt_ty(g.const_ty)
+            loop i in 0..g.bounds.len() {
+                if i == 0 {
+                    p.t(":")
+                } else {
+                    p.sp()
+                    p.t("+")
+                }
+                p.sp()
+                p.ty(g.bounds[i])
+            }
+        })
+    }
+
+    fc mode(mut self, m: Mode) {
+        match m {
+            Read -> {}
+            Mut -> self.ts("mut")
+            Own -> self.ts("own")
+            Const -> self.ts("const")
+        }
+    }
+
+    fc use_mode(mut self, m: UseMode) {
+        match m {
+            Plain -> {}
+            Mut -> self.ts("mut")
+            Own -> self.ts("own")
+        }
+    }
+
+    fc param(mut self, x: Param) {
+        self.annotations(x.annotations, 0, x.annotations.len(), false)
+        self.mode(x.mode)
+        self.name(x.name)
+        self.opt_ty(x.ty)
+        self.limits(x.where_clause, x.default)
+    }
+
+    fc limits(mut self, cond: (shared Expr)?, default: (shared Expr)?) {
+        if cond != none {
+            self.sp()
+            self.ts("where")
+            self.expr(cond)
+        }
+        if default != none {
+            self.sp()
+            self.ts("=")
+            self.expr(default)
+        }
+    }
+
+    /// `: A, B`, with as many per line as fit.
+    fc supers<T>(mut self, all: [T], each: fc(mut Printer, T)) {
+        if all.is_empty() { return }
+        fix g = self.group(Kind.Soft, false)
+        // Two steps, because what follows the `{` is indented by one.
+        self.indent(2)
+        self.ts(":")
+        loop i in 0..all.len() {
+            if i > 0 {
+                self.bare(",")
+                self.fill()
+            }
+            each(mut self, all[i])
+        }
+        self.dedent(2)
+        self.end(g)
+    }
+
+    fc indent(mut self, steps: int) { loop _ in 0..steps { self.ops.push(Op.Indent) } }
+
+    fc dedent(mut self, steps: int) { loop _ in 0..steps { self.ops.push(Op.Dedent) } }
+
+    fc type_decl(mut self, t: shared TypeDecl, whole: Span) {
+        if t.is_view { self.ts("view") }
+        self.ts("type")
+        self.name(t.name)
+        self.generics(t.generics)
+        self.supers(t.impls, fc(mut p, i) {
+            if i.is_unsafe { p.ts("unsafe") }
+            p.ty(i.ty)
+        })
+        match t.body {
+            Members(ms) -> {
+                self.sp()
+                fix s = self.rest_of(whole)
+                self.body(ms, s, [";"], fc(mut p, m) { p.member(m) })
+            }
+            Opaque -> {}
+            Alias(ty, none) -> self.alias(ty, none)
+            Alias(ty, where_clause) -> self.alias(ty, where_clause)
+        }
+    }
+
+    fc alias(mut self, ty: TypeExpr, where_clause: (shared Expr)?) {
+        self.sp()
+        self.ts("=")
+        self.ty(ty)
+        self.limits(where_clause, none)
+    }
+
+    fc member(mut self, m: Member) {
+        match m {
+            Field(f) -> self.field(f)
+            Variant(v) -> {
+                self.annotations(v.annotations, 0, v.annotations.len(), true)
+                self.ts("|")
+                self.name(v.name)
+                fix fs = v.fields
+                if fs != none {
+                    self.list(("(", ")"), fs, true, none, fc(mut p, f) { p.field(f) })
+                }
+                self.limits(none, v.value)
+            }
+            Method(f) -> self.method(f)
+        }
+    }
+
+    fc method(mut self, f: shared FnDecl) {
+        self.annotations(f.annotations, 0, f.annotations.len(), true)
+        if f.is_pub { self.ts("pub") }
+        self.fn_decl(f)
+    }
+
+    fc field(mut self, f: Field) {
+        self.annotations(f.annotations, 0, f.annotations.len(), true)
+        if f.is_pub { self.ts("pub") }
+        self.mode(f.mode)
+        self.name(f.name)
+        self.ts(":")
+        self.ty(f.ty)
+        self.limits(f.where_clause, f.default)
+    }
+
+    fc interface_decl(mut self, i: shared InterfaceDecl, whole: Span) {
+        if i.is_unsafe { self.ts("unsafe") }
+        self.ts("interface")
+        self.name(i.name)
+        self.generics(i.generics)
+        self.supers(i.supers, fc(mut p, t) { p.ty(t) })
+        self.sp()
+        fix s = self.rest_of(whole)
+        self.body(i.methods, s, [";"], fc(mut p, f) { p.method(f) })
+    }
+
+    // ---- types
+
+    fc ty(mut self, t: TypeExpr) {
+        // The tree has `(T)` as plain `T`, with the span of what's inside.
+        var groups = 0
+        loop self.peek() == "(" && self.lo() < t.span.lo && self.wrong == none {
+            self.t("(")
+            groups += 1
+        }
+        self.ty_inside(t)
+        loop _ in 0..groups { self.t(")") }
+    }
+
+    fc ty_inside(mut self, t: TypeExpr) {
+        match t.kind {
+            Path(_, args) if t.is_short_form() -> {
+                fix map = args.len() == 2
+                self.t(if map { "\{" } else { "[" })
+                loop i in 0..args.len() {
+                    if i > 0 { self.ts(":") }
+                    self.type_arg(args[i])
+                }
+                self.t(if map { "}" } else { "]" })
+            }
+            Path(segs, args) -> {
+                self.path(segs)
+                if !args.is_empty() { self.angles(args, fc(mut p, a) { p.type_arg(a) }) }
+            }
+            Tuple(ts) -> self.list(("(", ")"), ts, true, none, fc(mut p, x) { p.ty(x) })
+            Fn(is_extern, params, none) -> self.fn_type(is_extern, params)
+            Fn(is_extern, params, ret) -> {
+                self.fn_type(is_extern, params)
+                self.ret_type(ret)
+            }
+            Optional(x) -> {
+                self.ty(x)
+                self.t("?")
+            }
+            // For `fc f() ! E` the parser records a `void` that isn't in the source.
+            Result(ok, none) -> {
+                if self.peek() != "!" { self.ty(ok) }
+                self.t("!")
+            }
+            Result(ok, err) -> {
+                if self.peek() != "!" {
+                    self.ty(ok)
+                    self.sp()
+                }
+                self.ts("!")
+                self.ty(err)
+            }
+            Array(elem, len) -> {
+                self.t("[")
+                self.ty(elem)
+                self.ts(";")
+                self.expr(len)
+                self.t("]")
+            }
+            Pointer(x) -> {
+                self.t("*")
+                self.ty(x)
+            }
+            Shared(x) -> {
+                self.ts("shared")
+                self.ty(x)
+            }
+            Weak(x) -> {
+                self.ts("weak")
+                self.ty(x)
+            }
+            Error -> self.differ("a type")
+        }
+    }
+
+    fc fn_type(mut self, is_extern: bool, params: [(Mode, TypeExpr)]) {
+        if is_extern { self.ts("extern") }
+        self.t("fc")
+        self.list(("(", ")"), params, true, none, fc(mut p, x) {
+            p.mode(x.0)
+            p.ty(x.1)
+        })
+    }
+
+    fc type_arg(mut self, a: TypeArg) {
+        match a {
+            Type(m, t) -> {
+                self.mode(m)
+                self.ty(t)
+            }
+            Expr(e) -> {
+                // The parser accepts it here too but doesn't put it in the tree.
+                match self.peek() {
+                    "mut" -> self.mode(Mode.Mut)
+                    "own" -> self.mode(Mode.Own)
+                    _ -> {}
+                }
+                self.expr(e)
+            }
+        }
+    }
+
+    // ---- statements
+
+    fc stmt(mut self, s: shared Stmt) {
+        if self.wrong != none { return }
+        match s.kind {
+            Let(is_var, pat, none, value) -> {
+                self.ts(if is_var { "var" } else { "fix" })
+                self.pattern(pat)
+                self.sp()
+                self.ts("=")
+                self.value(value)
+            }
+            Let(is_var, pat, ty, value) -> {
+                self.ts(if is_var { "var" } else { "fix" })
+                self.pattern(pat)
+                self.ts(":")
+                self.ty(ty)
+                self.sp()
+                self.ts("=")
+                self.value(value)
+            }
+            Const(c) -> self.const_decl(c)
+            ConstAssert(c) -> self.const_assert(c)
+            Assign(op, place, value) -> {
+                self.expr(place)
+                self.sp()
+                self.ts(match op {
+                    Assign -> "="
+                    Add -> "+="
+                    Sub -> "-="
+                    Mul -> "*="
+                    Div -> "/="
+                    Rem -> "%="
+                    BitAnd -> "&="
+                    BitOr -> "|="
+                    BitXor -> "^="
+                    Shl -> "<<="
+                    Shr -> ">>="
+                })
+                self.value(value)
+            }
+            Loop(none, kind, body) -> self.loop_stmt(kind, body)
+            Loop(label, kind, body) -> {
+                self.name(label)
+                self.ts(":")
+                self.loop_stmt(kind, body)
+            }
+            ConstLoop(binding, iter, body) -> {
+                self.ts("const")
+                self.ts("loop")
+                self.binding(binding, self.peek() == "(")
+                self.sp()
+                self.ts("in")
+                self.cond(iter)
+                self.sp()
+                self.block(body)
+            }
+            Defer(e) -> {
+                self.ts("defer")
+                self.expr(e)
+            }
+            Yield(none) -> self.t("yield")
+            Yield(v) -> {
+                self.ts("yield")
+                self.value(v)
+            }
+            Expr(e) -> self.expr(e)
+            Error -> self.differ("a statement")
+        }
+    }
+
+    fc loop_stmt(mut self, kind: LoopKind, body: shared Block) {
+        self.ts("loop")
+        match kind {
+            Infinite -> {}
+            While(c) -> {
+                self.cond(c)
+                self.sp()
+            }
+            For(binding, tuple, mode, iter) -> {
+                self.binding(binding, tuple)
+                self.sp()
+                self.ts("in")
+                self.use_mode(mode)
+                self.cond(iter)
+                self.sp()
+            }
+        }
+        self.block(body)
+    }
+
+    fc binding(mut self, names: [BindName], tuple: bool) {
+        if tuple { self.t("(") }
+        loop i in 0..names.len() {
+            if i > 0 { self.ts(",") }
+            self.name(names[i].name)
+        }
+        if tuple { self.t(")") }
+    }
+
+    fc value(mut self, v: Value) {
+        self.use_mode(v.mode)
+        self.expr(v.expr)
+    }
+
+    // ---- expressions
+
+    /// An expression in front of a `{`.
+    fc cond(mut self, e: shared Expr) {
+        self.deeper = true
+        self.expr(e)
+        self.deeper = false
+    }
+
+    fc expr(mut self, e: shared Expr) {
+        if self.wrong != none { return }
+        fix parens = self.parens.get(e.id) else 0
+        loop _ in 0..parens { self.t("(") }
+        self.inner(e)
+        loop _ in 0..parens { self.t(")") }
+    }
+
+    /// Without the parentheses around it.
+    fc inner(mut self, e: shared Expr) {
+        match e.kind {
+            Int(_) | Float(_) | Duration(_) | Size(_) | Char(_) | Bool(_) -> self.word()
+            None | Str(_) | CStr(_) | SelfValue -> self.word()
+            Name(n) -> self.name(n)
+            Tuple(vs) -> self.list(("(", ")"), vs, false, none, fc(mut p, v) { p.value(v) })
+            List(vs) if vs.len() > 1 && all_short(vs) -> self.table(vs)
+            List(vs) -> {
+                // `a..` has to be directly before the bracket.
+                fix comma = vs.is_empty() || !is_open_range(vs[vs.len() - 1].expr)
+                self.list(("[", "]"), vs, comma, none, fc(mut p, v) { p.value(v) })
+            }
+            RepeatList(elem, count) -> {
+                self.t("[")
+                self.expr(elem)
+                self.ts(";")
+                self.expr(count)
+                self.t("]")
+            }
+            Map(kvs) -> self.list(("\{", "}"), kvs, true, none, fc(mut p, kv) {
+                p.expr(kv.0)
+                p.ts(":")
+                p.value(kv.1)
+            })
+            Unary(op, x) -> {
+                self.t(match op {
+                    Neg -> "-"
+                    Not -> "!"
+                    BitNot -> "~"
+                })
+                self.expr(x)
+            }
+            Binary(op, _, _) -> self.binary(e, level(op))
+            Range(none, none, inclusive) -> self.dots(inclusive)
+            Range(lo, none, inclusive) -> {
+                self.expr(lo)
+                self.dots(inclusive)
+            }
+            Range(none, hi, inclusive) -> {
+                self.dots(inclusive)
+                self.expr(hi)
+            }
+            Range(lo, hi, inclusive) -> {
+                self.expr(lo)
+                self.dots(inclusive)
+                self.expr(hi)
+            }
+            Else(..) -> self.or_else(e)
+            Try(x) -> {
+                self.ts("try")
+                self.expr(x)
+            }
+            Generic(..) | Call(..) | Index(..) | Field(..) -> self.postfix(e)
+            SafeField(..) | DotIndex(..) | As(..) -> self.postfix(e)
+            If(..) | ConstIf(..) -> self.if_expr(e)
+            Match(mode, scrutinee, arms) -> {
+                self.ts("match")
+                self.use_mode(mode)
+                self.cond(scrutinee)
+                self.sp()
+                fix s = self.rest_of(e.span)
+                self.body(arms, s, [",", ";"], fc(mut p, a) { p.arm(a) })
+            }
+            Block(b) -> self.block(b)
+            Closure(is_own, params, none, body) -> {
+                self.closure(is_own, params)
+                self.sp()
+                self.block(body)
+            }
+            Closure(is_own, params, ret, body) -> {
+                self.closure(is_own, params)
+                self.ret_type(ret)
+                self.sp()
+                self.block(body)
+            }
+            Return(none) -> self.t("return")
+            Return(x) -> {
+                self.ts("return")
+                self.expr(x)
+            }
+            Fail(x) -> {
+                self.ts("fail")
+                self.expr(x)
+            }
+            Break(none) -> self.t("break")
+            Break(l) -> {
+                self.ts("break")
+                self.name(l)
+            }
+            Continue(none) -> self.t("continue")
+            Continue(l) -> {
+                self.ts("continue")
+                self.name(l)
+            }
+            With(none, x, body) -> {
+                self.ts("with")
+                self.with_expr(x, body)
+            }
+            With(name, x, body) -> {
+                self.ts("with")
+                self.name(name)
+                self.sp()
+                self.ts("=")
+                self.with_expr(x, body)
+            }
+            Spawn(x) -> {
+                self.ts("spawn")
+                self.expr(x)
+            }
+            Select(arms) -> {
+                self.ts("select")
+                fix s = self.rest_of(e.span)
+                self.body(arms, s, [",", ";"], fc(mut p, a) { p.select_arm(a) })
+            }
+            Group(b) -> {
+                self.ts("group")
+                self.block(b)
+            }
+            Unsafe(b) -> {
+                self.ts("unsafe")
+                self.block(b)
+            }
+            Shared(none, x) -> {
+                self.ts("shared")
+                self.expr(x)
+            }
+            Shared(_, x) -> {
+                self.ts("shared")
+                self.ts("own")
+                self.expr(x)
+            }
+            Error -> self.differ("an expression")
+        }
+    }
+
+    fc dots(mut self, inclusive: bool) { self.t(if inclusive { "..=" } else { ".." }) }
+
+    fc closure(mut self, is_own: bool, params: [ClosureParam]) {
+        if is_own { self.ts("own") }
+        self.t("fc")
+        self.list(("(", ")"), params, true, none, fc(mut p, c) {
+            p.mode(c.mode)
+            p.name(c.name)
+            p.opt_ty(c.ty)
+        })
+    }
+
+    fc with_expr(mut self, x: shared Expr, body: shared Block) {
+        self.cond(x)
+        self.sp()
+        self.block(body)
+    }
+
+    /// Numbers and short strings, with as many per line as fit.
+    fc table(mut self, vs: [Value]) {
+        fix g = self.group(Kind.List, false)
+        self.t("[")
+        self.trailing()
+        self.ops.push(Op.Indent)
+        self.maybe(false)
+        loop i in 0..vs.len() {
+            if i > 0 {
+                self.bare(",")
+                self.fill()
+            }
+            self.value(vs[i])
+        }
+        self.close_list(true)
+        self.t("]")
+        self.end(g)
+    }
+
+    /// How many steps to indent the lines after the first.
+    fc steps(mut self): int { if mem.replace(mut self.deeper, false) { 2 } else { 1 } }
+
+    /// Operators of one level. Lines break after an operator, never before it, where the
+    /// statement would end (spec §1.2).
+    fc binary(mut self, e: shared Expr, lvl: int) {
+        var first = e
+        var rest: [(BinOp, shared Expr)] = []
+        loop {
+            fix next = match first.kind {
+                Binary(op, lhs, rhs) -> {
+                    if level(op) != lvl { break }
+                    if !rest.is_empty() && self.parens.contains(first.id) { break }
+                    rest.push((op, rhs))
+                    lhs
+                }
+                _ -> break
+            }
+            first = next
+        }
+        fix steps = self.steps()
+        fix g = self.group(Kind.Soft, false)
+        self.expr(first)
+        self.indent(steps)
+        loop i in (0..rest.len()).rev() {
+            fix (op, x) = rest[i]
+            self.sp()
+            self.bare(op.as_str())
+            self.fill()
+            self.expr(x)
+        }
+        self.dedent(steps)
+        self.end(g)
+    }
+
+    /// `a else b`. A block stays on the same line. Anything else gets its own line if
+    /// there's no room, except after a line of closing brackets.
+    fc or_else(mut self, e: shared Expr) {
+        var first = e
+        var rest: [shared Expr] = []
+        loop {
+            fix next = match first.kind {
+                Else(lhs, rhs) -> {
+                    if !rest.is_empty() && self.parens.contains(first.id) { break }
+                    rest.push(rhs)
+                    lhs
+                }
+                _ -> break
+            }
+            first = next
+        }
+        fix steps = self.steps()
+        fix g = self.group(Kind.Soft, false)
+        self.expr(first)
+        loop i in (0..rest.len()).rev() {
+            fix x = rest[i]
+            if self.flat || is_block(x) {
+                self.sp()
+                self.ts("else")
+                self.expr(x)
+                continue
+            }
+            self.trailing()
+            self.ops.push(Op.Else(next: 0, steps: steps))
+            if self.comment_below() { self.ops.push(Op.Blank) }
+            self.ts("else")
+            self.expr(x)
+            self.ops.push(Op.EndElse)
+        }
+        self.end(g)
+    }
+
+    /// `a.b(c)[d].e`. With two or more method calls, lines break before them.
+    fc postfix(mut self, e: shared Expr) {
+        var base = e
+        var links: [shared Expr] = []
+        loop {
+            fix next = match base.kind {
+                Generic(b, _) | Index(b, _) | Field(b, _) | SafeField(b, _) -> b
+                DotIndex(b, _) | Call(b, _) | As(b, _) -> b
+                _ -> break
+            }
+            if !links.is_empty() && self.parens.contains(base.id) { break }
+            links.push(base)
+            base = next
+        }
+        links.reverse()
+        var calls = 0
+        loop i in 0..links.len() {
+            if is_method_call(links, i) { calls += 1 }
+            if calls == 2 { break }
+        }
+        if calls < 2 {
+            self.expr(base)
+            loop x in links { self.link(x) }
+            return
+        }
+        fix steps = self.steps()
+        fix g = self.group(Kind.Soft, false)
+        self.expr(base)
+        self.indent(steps)
+        loop i in 0..links.len() {
+            if is_method_call(links, i) {
+                fix apart = self.dot_apart()
+                self.maybe(apart)
+            }
+            self.link(links[i])
+        }
+        self.dedent(steps)
+        self.end(g)
+    }
+
+    fc dot(mut self) {
+        fix after_line = match self.ops.last() {
+            none -> false
+            Line(_) -> true
+            _ -> false
+        }
+        if self.dot_apart() && !after_line { self.sp() }
+        self.t(".")
+    }
+
+    /// Whether the next `.` needs a space in front of it. Without one, `x as T? .f` would
+    /// have the token `?.`, and `0 .1` would be a single number.
+    fc dot_apart(self): bool {
+        fix i = self.token_before(self.tok) else return false
+        match self.toks[i].tok {
+            Question -> true
+            Int(_) -> {
+                fix dot = self.token_from(self.tok) else return false
+                fix next = self.token_from(dot + 1) else return false
+                if !is_int(self.toks[next].tok) { return false }
+                fix k = self.token_before(i) else return true
+                fix before = self.toks[k].tok
+                before != Tok.Dot && before != Tok.QDot
+            }
+            _ -> false
+        }
+    }
+
+    /// The last token before `i` that isn't a line break.
+    fc token_before(self, i: int): int? {
+        var k = i - 1
+        loop k >= 0 && self.toks[k].tok == Tok.Newline { k -= 1 }
+        if k < 0 { return none }
+        k
+    }
+
+    /// The first token from `i` on that isn't a line break.
+    fc token_from(self, i: int): int? {
+        var k = i
+        loop k < self.toks.len() && self.toks[k].tok == Tok.Newline { k += 1 }
+        if k >= self.toks.len() { return none }
+        k
+    }
+
+    /// What one link of a chain adds to its base.
+    fc link(mut self, x: shared Expr) {
+        match x.kind {
+            Generic(_, args) -> self.angles(args, fc(mut p, a) { p.type_arg(a) })
+            Call(_, args) -> self.args(args)
+            Index(_, index) -> {
+                self.t("[")
+                self.value(index)
+                self.t("]")
+            }
+            Field(_, name) -> {
+                self.dot()
+                self.name(name)
+            }
+            SafeField(_, name) -> {
+                self.t("?.")
+                self.name(name)
+            }
+            DotIndex(_, args) -> {
+                self.dot()
+                self.list(("[", "]"), args, false, none, fc(mut p, a) { p.expr(a) })
+            }
+            As(_, ty) -> {
+                self.sp()
+                self.ts("as")
+                self.ty(ty)
+            }
+            _ -> self.differ("a step of a chain")
+        }
+    }
+
+    fc args(mut self, args: [Arg]) {
+        fix n = args.len()
+        fix hug: bool? = if n == 0 { none } else { self.may_hug(args[n - 1].value.expr, n == 1) }
+        fix g = self.groups.len()
+        self.list(("(", ")"), args, true, hug, fc(mut p, a) {
+            fix name = a.name
+            if name != none {
+                p.name(name)
+                p.ts(":")
+            }
+            p.value(a.value)
+        })
+        if n == 1 {
+            self.groups[g].one_word = match args[0].value.expr.kind {
+                Str(_) | CStr(_) -> true
+                _ -> false
+            }
+        }
+    }
+
+    /// Whether a last argument can start on the line of the call and end on another. This
+    /// allows `xs.each(fc(x) {` and, if it's the only argument, also `f(match x {` or,
+    /// with `true`, `f(Point(`.
+    fc may_hug(self, e: shared Expr, alone: bool): bool? {
+        if self.parens.contains(e.id) { return none }
+        match e.kind {
+            Closure(..) -> return false
+            Str(_) -> {
+                if self.line(e.span.lo) != self.line(e.span.hi) { return false }
+                return none
+            }
+            _ -> if !alone { return none }
+        }
+        match e.kind {
+            Match(..) | If(..) | ConstIf(..) | Unsafe(_) -> return false
+            With(..) | Select(_) | Group(_) -> return false
+            List(v) -> if !v.is_empty() { return true }
+            Map(v) -> if !v.is_empty() { return true }
+            Tuple(_) -> return true
+            Call(callee, args) -> if !args.is_empty() && is_path(callee) { return true }
+            _ -> {}
+        }
+        none
+    }
+
+    /// `if ... else if ... else`: either all of its blocks are on one line or none is.
+    fc if_expr(mut self, e: shared Expr) {
+        self.flush()
+        var conds: [(shared Expr, shared Block)] = []
+        var last: (shared Block)? = none
+        var next: (shared Expr)? = e
+        var flat = true
+        loop {
+            fix x = next else break
+            fix b = match x.kind {
+                If(cond, then, none) | ConstIf(cond, then, none) -> {
+                    conds.push((cond, then))
+                    next = none
+                    then
+                }
+                If(cond, then, els) | ConstIf(cond, then, els) -> {
+                    conds.push((cond, then))
+                    next = els
+                    then
+                }
+                Block(b) -> {
+                    last = b
+                    next = none
+                    b
+                }
+                _ -> return self.differ("a block")
+            }
+            flat = flat && b.stmts.len() <= 1 && self.on_one_line(b.span)
+        }
+        fix g = self.group(Kind.Block, !flat)
+        loop i in 0..conds.len() {
+            fix (cond, then) = conds[i]
+            if i > 0 {
+                self.else_word()
+            } else if is_const_if(e) {
+                self.ts("const")
+            }
+            self.ts("if")
+            self.cond(cond)
+            self.sp()
+            self.braces(then.stmts, [";"], fc(mut p, s) { p.stmt(s) })
+        }
+        fix b = last
+        if b != none {
+            self.else_word()
+            self.braces(b.stmts, [";"], fc(mut p, s) { p.stmt(s) })
+        }
+        self.end(g)
+    }
+
+    /// The `else` of an `if`, possibly with a comment before it.
+    fc else_word(mut self) {
+        self.trailing()
+        fix c = self.pending()
+        if c != none && c.place == Place.Alone {
+            self.ops.push(Op.Hard(blank: false))
+            self.flush()
+        }
+        fix below = match self.ops.last() {
+            none -> false
+            Comment(..) | Blank -> true
+            _ -> false
+        }
+        if below { self.ops.push(Op.Hard(blank: false)) } else { self.sp() }
+        self.ts("else")
+    }
+
+    fc arm(mut self, a: Arm) {
+        fix g = self.group(Kind.Soft, false)
+        loop i in 0..a.pats.len() {
+            if i > 0 {
+                self.sp()
+                self.bare("|")
+                self.fill()
+            }
+            self.pattern(a.pats[i])
+            if i == 0 { self.indent(2) }
+        }
+        self.dedent(2)
+        self.end(g)
+        fix c = a.guard
+        if c != none {
+            self.sp()
+            self.ts("if")
+            self.expr(c)
+        }
+        self.sp()
+        self.ts("->")
+        self.expr(a.body)
+    }
+
+    fc select_arm(mut self, a: SelectArm) {
+        match a.kind {
+            Recv(none, x) -> self.expr(x)
+            Recv(name, x) -> {
+                self.name(name)
+                self.sp()
+                self.ts("=")
+                self.expr(x)
+            }
+            After(x) -> {
+                self.ts("after")
+                self.expr(x)
+            }
+            Else -> self.t("else")
+        }
+        self.sp()
+        self.ts("->")
+        self.expr(a.body)
+    }
+
+    // ---- patterns
+
+    fc pattern(mut self, x: Pattern) {
+        match x.kind {
+            Wild | None | Lit(_) -> self.word()
+            Range(_, _, inclusive) -> {
+                self.word()
+                self.dots(inclusive)
+                self.word()
+            }
+            Name(n) -> self.name(n)
+            Ctor(path, subs, rest) -> {
+                self.path(path)
+                if rest { return self.ctor_rest(subs) }
+                self.list(("(", ")"), subs, true, none, fc(mut p, s) { p.sub(s) })
+            }
+            Tuple(ps) -> self.list(("(", ")"), ps, true, none, fc(mut p, y) { p.pattern(y) })
+            Error -> self.differ("a pattern")
+        }
+    }
+
+    fc sub(mut self, s: SubPat) {
+        fix n = s.name
+        if n != none {
+            self.name(n)
+            self.ts(":")
+        }
+        self.pattern(s.pat)
+    }
+
+    /// `(a, ..)`: no comma after the dots.
+    fc ctor_rest(mut self, subs: [SubPat]) {
+        fix g = self.group(Kind.List, false)
+        self.t("(")
+        self.trailing()
+        self.ops.push(Op.Indent)
+        self.maybe(false)
+        loop s in subs {
+            self.sub(s)
+            self.bare(",")
+            self.maybe(true)
+        }
+        self.t("..")
+        self.close_list(false)
+        self.t(")")
+        self.end(g)
+    }
+}
+
+/// An import with what sorts it, and its comments.
+type Row {
+    group: int
+    path: [str]
+    plain: bool
+    item: int
+    tok: int
+    from: int
+    to: int
+
+    fc compare(self, b: Row): int {
+        if self.group != b.group { return self.group - b.group }
+        fix c = self.path.compare(b.path)
+        if c != 0 || self.plain == b.plain { return c }
+        if self.plain { -1 } else { 1 }
+    }
+}
+
+/// How many of the first of `n` things `f` holds for, if it holds for none after them.
+fc partition(n: int, f: fc(int): bool): int {
+    var (lo, hi) = (0, n)
+    loop lo < hi {
+        fix mid = (lo + hi) / 2
+        if f(mid) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// ASCII whitespace, without the vertical tab.
+fc is_space(b: u8): bool { b == 32 || b == 9 || b == 10 || b == 12 || b == 13 }
+
+fc is_comment(op: Op?): bool {
+    match op {
+        none -> false
+        Comment(..) -> true
+        _ -> false
+    }
+}
+
+fc import_of(it: Item): bool {
+    match it.kind {
+        Import(_) -> true
+        _ -> false
+    }
+}
+
+fc is_link(it: Item): bool {
+    match it.kind {
+        Link -> true
+        _ -> false
+    }
+}
+
+fc is_plain(k: ImportKind): bool {
+    match k {
+        Plain -> true
+        _ -> false
+    }
+}
+
+/// Operators on the same level form one chain.
+fc level(op: BinOp): int {
+    match op {
+        Or -> 0
+        And -> 1
+        Eq | Ne | Lt | Le -> 2
+        Gt | Ge | In | NotIn -> 2
+        BitOr -> 3
+        BitXor -> 4
+        BitAnd -> 5
+        Shl | Shr -> 6
+        Add | Sub -> 7
+        Mul | Div | Rem -> 8
+    }
+}
+
+/// Longest string, in bytes, in a list laid out as a table.
+const SHORT: int = 10
+
+/// Whether a list of these is laid out as a table, with as many per line as fit.
+fc is_short(e: shared Expr): bool {
+    match e.kind {
+        Int(_) | Float(_) -> true
+        Unary(op, x) -> op == UnOp.Neg && is_number(x)
+        Str(_) | Char(_) -> e.span.hi - e.span.lo <= SHORT
+        _ -> false
+    }
+}
+
+fc is_number(e: shared Expr): bool {
+    match e.kind {
+        Int(_) | Float(_) -> true
+        _ -> false
+    }
+}
+
+fc all_short(vs: [Value]): bool {
+    loop v in vs { if !is_short(v.expr) { return false } }
+    true
+}
+
+fc is_open_range(e: shared Expr): bool {
+    match e.kind {
+        Range(_, none, _) -> true
+        _ -> false
+    }
+}
+
+fc is_block(e: shared Expr): bool {
+    match e.kind {
+        Block(_) -> true
+        _ -> false
+    }
+}
+
+fc is_const_if(e: shared Expr): bool {
+    match e.kind {
+        ConstIf(..) -> true
+        _ -> false
+    }
+}
+
+fc is_int(t: Tok): bool {
+    match t {
+        Int(_) -> true
+        _ -> false
+    }
+}
+
+/// Whether link `i` of a chain is `.name` and gets called.
+fc is_method_call(links: [shared Expr], i: int): bool {
+    fix dot = match links[i].kind {
+        Field(..) | SafeField(..) -> true
+        _ -> false
+    }
+    if !dot { return false }
+    loop k in i + 1..links.len() {
+        match links[k].kind {
+            Generic(..) -> {}
+            Call(..) -> return true
+            _ -> return false
+        }
+    }
+    false
+}
+
+/// Whether it is a name, or fields of one: `a.b<T>.c`.
+fc is_path(callee: shared Expr): bool {
+    var f = callee
+    loop {
+        fix next = match f.kind {
+            Field(base, _) | Generic(base, _) -> base
+            Name(_) | SelfValue -> return true
+            _ -> return false
+        }
+        f = next
+    }
+}

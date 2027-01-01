@@ -1,0 +1,85 @@
+// What a function of the C library left in `errno` is still there in the next statement, also in a
+// task: other tasks fail in other ways on every worker, wait, allocate and drop.
+import std.c.{c_char, c_int}
+import std.fs
+import std.rt
+import std.sync.{Atomic}
+
+extern "C" {
+    fc close(file: c_int): c_int
+    fc rmdir(path: *c_char): c_int
+}
+
+@if(build.os == "macos") extern "C" { fc __error(): *c_int }
+@if(build.os != "macos") extern "C" { fc __errno_location(): *c_int }
+
+@if(build.os == "macos")
+fc errno(): int {
+    // SAFETY: the place belongs to this thread, and is read before the task can leave it
+    unsafe { __error().read().to_int() }
+}
+
+@if(build.os != "macos")
+fc errno(): int {
+    // SAFETY: the place belongs to this thread, and is read before the task can leave it
+    unsafe { __errno_location().read().to_int() }
+}
+
+const EBADF: int = 9
+const ENOENT: int = 2
+const ENOTDIR: int = 20
+
+const ROUNDS: int = 5000
+const TASKS: int = 24
+
+static WRONG: Atomic<int> = Atomic(0)
+
+/// `errno` after closing a file that is not open.
+fc no_file(): int {
+    // SAFETY: there is no such file, so nothing is closed
+    fix r = unsafe { close(-1) }
+    fix e = errno()
+    if r == 0 { 0 } else { e }
+}
+
+/// `errno` after removing a folder that is not there. `path` is freed after it was read.
+fc no_dir(path: str): int {
+    fix own_path = path.to_cstr()
+    // SAFETY: the path outlives the call
+    fix r = unsafe { rmdir(own_path.ptr()) }
+    fix e = errno()
+    if r == 0 { 0 } else { e }
+}
+
+fc fails(kind: int) {
+    loop i in 0..ROUNDS {
+        fix (got, want) = match (kind + i) % 3 {
+            0 -> (no_file(), EBADF)
+            1 -> (no_dir("/no/such/folder/{i}"), ENOENT)
+            _ -> (no_dir("/dev/null/{i}"), ENOTDIR)
+        }
+        if got != want { WRONG.add(1) }
+        if i % 7 == kind % 7 { rt.yield_now() }
+    }
+}
+
+/// Leaves other errors behind on the threads it comes to.
+fc noise(n: int) {
+    loop i in 0..ROUNDS / 10 {
+        fix there = fs.exists("/no/such/file/{n}/{i}")
+        assert_eq("{n} {i} {there}".split(" ").count(), 3)
+        rt.yield_now()
+    }
+}
+
+fc main() {
+    group {
+        loop i in 0..TASKS {
+            spawn fails(i)
+            spawn noise(i)
+        }
+    }
+    // The first thread, outside of any task.
+    fails(1)
+    print("wrong: {WRONG.load()}")
+}

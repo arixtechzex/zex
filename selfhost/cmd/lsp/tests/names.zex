@@ -1,0 +1,116 @@
+// Every name in a few programs of `tests/` and in the library modules they use is known.
+
+import compiler.build.{BuildCfg}
+import compiler.check.{Tables, check_tables}
+import compiler.diag
+import compiler.lexer
+import compiler.loader
+import compiler.loader.{LoadMode}
+import kit
+import lsp.check.{for_check, task_of}
+import lsp.names.{Names, Use, is_word}
+
+/// Between them they have every kind of name: types with parameters, interfaces, variants,
+/// labels, `static`, values as parameters, views, `defer`, C functions, tasks, threads,
+/// `select`, tests, and packages with modules of their own. None leaves anything out with
+/// `@if`, since nothing is known about names in there.
+const PROGRAMS: [str; 17] = [
+    "run/05_5_defer_with_a_loop.zex",
+    "run/06_2_default_drops.zex",
+    "run/07_4_interface_args.zex",
+    "run/08_own_clone.zex",
+    "run/08_safe_call_lends.zex",
+    "run/18_exits.zex",
+    "run/19_generic_views.zex",
+    "run/24_2_value_params.zex",
+    "run/25_2_static.zex",
+    "run/s13_modules",
+    "run/s36_test_all",
+    "native/21_3_tasks.zex",
+    "native/23_c_strings.zex",
+    "native/29_1_select.zex",
+    "native/36_expect_panic_in_task.zex",
+    "lsp/names",
+    "lsp/typing",
+]
+
+fc tables(p: str, os: str?): Tables? {
+    fix package = loader.open_package(p) else { return none }
+    fix (l, d) = loader.load_program(
+        p,
+        package,
+        loader.from_disk(),
+        LoadMode.Test,
+        BuildCfg(os: os),
+    ) else {
+        return none
+    }
+    if d.has_errors() { return none }
+    fix (t, _) = check_tables(for_check(own l), task_of(LoadMode.Test))
+    t
+}
+
+test "every_name_stands_for_something" {
+    // Per module, the names that refer to nothing. With tasks, a library module can
+    // have a different part of a `const if build.tasks`, and on Windows one of a
+    // `const if build.os`. So we check it with and without tasks, for this system and for
+    // Windows, and each name has to be known in one of them.
+    var bad: {str: Set<str>} = {}
+    var seen: Set<(str, bool, bool)> = Set()
+    var count = 0
+    loop name in PROGRAMS {
+        loop windows in [false, true] {
+            fix path = "{kit.root()}/tests/{name}"
+            fix t = tables(path, if windows { "windows" } else { none }) else {
+                panic("{name} has errors")
+            }
+            fix Tables(program: program, imports: imports) = own t
+            fix p = shared own program
+            fix n = Names.new(p, imports)
+            fix tasks = p.modules.each().any(fc(m) { m.name == loader.TASKS })
+            loop m in 0..p.modules.len() {
+                fix (name, at, id) = (p.modules[m].name, p.modules[m].path, p.modules[m].ast.file)
+                // `std.c` has types with `@if`.
+                if name == "std.c" || seen.contains((at, tasks, windows)) { continue }
+                seen.add((at, tasks, windows))
+                var unknown: Set<str> = Set()
+                fix uses = n.uses(m)
+                var known: {int: Use} = {}
+                loop (i, u) in uses.enumerate() {
+                    known[u.span.lo] = u
+                    if i > 0 && uses[i - 1].span.hi > u.span.lo {
+                        assert(uses[i - 1].sym == u.sym, "{at}: {uses[i - 1].span.lo}..{u.span.hi}")
+                    }
+                }
+                fix file = p.sm.file(id)
+                var said = diag.no_diags()
+                fix tokens = lexer.lex(file.text, id, mut said)
+                loop (i, k) in tokens.enumerate() {
+                    match k.tok {
+                        Ident(name) -> {
+                            count += 1
+                            fix u = known.get(k.span.lo)
+                            if (u == none || u.span != k.span) && !is_word(tokens, i) {
+                                fix (l, c) = file.line_col(k.span.lo)
+                                unknown.add("{at}:{l}:{c}: {name}")
+                            }
+                        }
+                        _ -> {}
+                    }
+                }
+                if bad.contains(at) {
+                    var both: Set<str> = Set()
+                    loop x in bad[at] { if unknown.contains(x) { both.add(x) } }
+                    bad[at] = own both
+                } else {
+                    bad[at] = own unknown
+                }
+            }
+        }
+    }
+    assert(count > 10_000, "only {count} names")
+    var rest: [str] = []
+    loop (_, b) in bad { loop x in b { rest.push(x) } }
+    rest.sort()
+    assert(rest.is_empty(), "{rest.len()} of {count}:\n{rest.join("\n")}")
+}

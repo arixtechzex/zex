@@ -87,8 +87,9 @@ typedef struct zx_arm {
 int64_t zx_chan_select(uint8_t *arms, int64_t n, int64_t ns, bool waits);
 
 /* Starts a thread, or a task, that calls the function value at `f` and owns it from
- * here on. `g`: its group, or NULL. Returns NULL if the system refuses. */
-uint8_t *zx_thread_start(uint8_t *f, uint8_t *g);
+ * here on. `g`: its group, or NULL. `stack`: bytes of stack for the thread, if they are
+ * enough to run anything. Returns NULL if the system refuses. */
+uint8_t *zx_thread_start(uint8_t *f, uint8_t *g, int64_t stack);
 uint8_t *zx_task_start(uint8_t *f, uint8_t *g);
 void zx_task_yield(void);
 int64_t zx_task_workers(void);
@@ -96,7 +97,13 @@ int64_t zx_task_workers(void);
 /* For the runtime. */
 /* Where a worker sleeps and hears about files (zex_poll.c). */
 typedef struct zx_poller {
+#if defined(_WIN32)
+    /* A completion port, and whether a poke is on its way to it (atomic). */
+    void *port;
+    int32_t poke;
+#else
     int fd, poke;
+#endif
     /* Tasks of this worker waiting for a file of this poller (atomic: a task that is away
      * changes it while another thread has the worker). */
     int32_t waits;
@@ -147,6 +154,42 @@ static inline void zx_fp_default(void) {
     }
 #endif
 }
+#if defined(_WIN32) && defined(ZX_RUNTIME)
+/* For the files of the runtime that include this, some of pthread is ours. The locks and
+ * conditions of winpthreads have memory that somebody has to free, which nobody does for the two in
+ * a `zx_thread_rest`, and a limit of theirs is up to 16 ms late. Ours are one word, 0 at the
+ * start. The threads of winpthreads take all memory of their stack at once and have no guard.
+ *
+ * Whoever signals holds the lock. Threads are joined at most once, and get only a size and
+ * whether they are detached; each may call `pthread_exit`. */
+void zx_w_mutex_lock(pthread_mutex_t *m);
+void zx_w_mutex_unlock(pthread_mutex_t *m);
+void zx_w_cond_signal(pthread_cond_t *c);
+int zx_w_thread(pthread_t *t, const pthread_attr_t *a, void *(*f)(void *), void *arg);
+void zx_w_thread_join(pthread_t t);
+__attribute__((noreturn)) void zx_w_thread_exit(void);
+/* Windows has its own guard. */
+static inline int zx_w_no_guard(size_t n) { return (int)(n & 0); }
+#undef PTHREAD_MUTEX_INITIALIZER
+#undef PTHREAD_COND_INITIALIZER
+#undef pthread_attr_setguardsize
+#define PTHREAD_MUTEX_INITIALIZER 0
+#define PTHREAD_COND_INITIALIZER 0
+#define pthread_mutex_init(m, a) ((void)(*(m) = 0))
+#define pthread_mutex_destroy(m) ((void)(m))
+#define pthread_mutex_lock(m) zx_w_mutex_lock(m)
+#define pthread_mutex_unlock(m) zx_w_mutex_unlock(m)
+#define pthread_cond_init(c, a) ((void)(*(c) = 0))
+#define pthread_cond_destroy(c) ((void)(c))
+#define pthread_cond_signal(c) zx_w_cond_signal(c)
+#define pthread_cond_wait(c, m) zx_cond_wait(c, m, ZX_NEVER)
+#define pthread_attr_setguardsize(a, n) zx_w_no_guard(n)
+#define pthread_create(t, a, f, arg) zx_w_thread(t, a, f, arg)
+#define pthread_join(t, to) zx_w_thread_join(t)
+#define pthread_exit(r) zx_w_thread_exit()
+/* Only of the thread itself, when the program ends: its handle stays. */
+#define pthread_detach(t) ((void)0)
+#endif
 void zx_cond_make(pthread_cond_t *c);
 /* Until somebody signals, or `until`. The mutex is held. */
 void zx_cond_wait(pthread_cond_t *c, pthread_mutex_t *m, int64_t until);

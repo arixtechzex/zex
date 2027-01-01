@@ -39,8 +39,10 @@ import std.text.{StrBuilder}
 
 import base.lists
 import base.say
+import base.switches
 import base.wide
 import base.wide.{Wide}
+import sys
 
 import app.annots
 import app.ast.{
@@ -88,7 +90,9 @@ import app.build.{Tier}
 import app.diag
 import app.diag.{Diagnostic, Diags}
 import app.limits
+import app.loader
 import app.manifest
+import app.parser
 import app.program
 import app.program.{
     ArgSrc,
@@ -128,6 +132,7 @@ import app.program.{
 }
 import app.span.{SourceMap, Span}
 import app.tier
+import app.times
 import app.token.{FormatSpec}
 import app.types
 import app.types.{CV, DefId, IntK, Lang, Mono, PolyMap, Ty, TyId, Types, Tys, What, Who, scan, work}
@@ -203,6 +208,11 @@ pub type FnCx {
     pub self_view: bool = false
     /// In a closure whose return type is not yet known, where `return` and `try` are not allowed.
     pub ret_unknown: bool = false
+    /// In the body of a `spawn` (spec §28): whether an error is known to leave it.
+    pub in_spawn: bool? = none
+    /// The groups open here, by the name of their variable, and whether a task that nobody
+    /// waits for can end with an error.
+    pub groups: [(str, bool)] = []
     /// In the `drop` method of a type with `Drop` (spec §17).
     pub in_drop: bool = false
     /// The function whose body is being checked.
@@ -581,6 +591,17 @@ pub type Checker {
     pub where_is_range: Set<NodeId>
     pub refine_checks: {NodeId: DefId}
     pub captures: {NodeId: Ids}
+    pub once: Set<NodeId>
+    pub lent_to_group: {NodeId: NodeId}
+    pub side_by_side: Set<NodeId>
+    /// `Program.sent`.
+    pub sent: Set<NodeId>
+    pub group_fails: Set<NodeId>
+    /// The variables that stand for a group. The end of a group counts as a use of everything its
+    /// tasks borrow, because it waits for them.
+    pub groups: Set<NodeId>
+    /// The value of a `static` is being checked: it may be a lock (spec §25.2).
+    pub in_static: bool
     pub const_tys: {DefId: TyId}
     pub local_tys: {NodeId: TyId}
     /// Method calls with a `mut self` or `own self` receiver, by call expression id.
@@ -588,6 +609,16 @@ pub type Checker {
     pub lend: LendTables
     /// Types of expressions before an implicit conversion, for those that have one.
     pub raw_tys: {NodeId: TyId}
+    /// The closure that is the body of a `spawn`, set just before `check_closure` gets to it.
+    pub spawn_body: NodeId?
+    /// Calls generated for a `spawn` whose task can end with an error.
+    pub spawn_fails: Set<NodeId>
+    /// Calls generated for a `spawn` in a `group`, with the id of the callee's name.
+    pub spawn_in: {NodeId: NodeId}
+    /// The closures passed to `thread.scope`.
+    pub scope_bodies: Set<NodeId>
+    /// Whether an error can leave the last `spawn` body that was checked.
+    pub spawn_failed: bool
     pub tests: [TestInfo]
     pub main: DefId?
 
@@ -656,6 +687,9 @@ pub type Checker {
     pub mut_view: NodeId?
     /// Arguments that are borrowed: an interface value created there owns nothing.
     pub lent_args: Set<NodeId>
+    /// The call was generated for a `select`, and its `mut` argument may be something that
+    /// cannot change.
+    pub lends_any: bool
     /// Type parameters of view types that may stand for a view.
     pub view_params: Set<NodeId>
     /// The range of types created only by `check_sizes` while following calls into generic
@@ -674,6 +708,18 @@ pub type Checker {
     pub lang_fns: (shared {str: DefId})?
     /// Field accesses on values: `a.b.c` where `a` is neither a module nor a type.
     pub values: Set<NodeId>
+    /// The first number that no node has.
+    pub next_id: int
+    /// The bodies read so far of those that the parser passed over, by the id of the function.
+    pub late: {NodeId: shared Block}
+    /// Functions whose body was passed over and has a syntax error, which was reported once.
+    broken: Set<NodeId>
+    /// The functions of the library are only checked when `check_lib_fn` is called for them.
+    pub picks: bool
+    /// Those it was called for.
+    pub picked: Set<DefId>
+    /// A function of the library that was not picked and matters for the sizes of types.
+    pub owes: DefId?
 
     pub fc new(
         mods: Mods,
@@ -692,34 +738,46 @@ pub type Checker {
             diags: diag.no_diags(),
             defs: [],
             types: Types.new(),
-            type_info: {},
+            type_info: Map.trusted_keys(),
             iface_args: {},
-            iface_info: {},
-            fn_sigs: {},
-            expr_ty: {},
-            res: {},
-            calls: {},
-            pat_variant: {},
-            pat_some: Set(),
-            opened: Set(),
-            pat_ty: {},
-            where_is_range: Set(),
-            refine_checks: {},
-            captures: {},
-            const_tys: {},
-            local_tys: {},
-            recv_modes: {},
+            iface_info: Map.trusted_keys(),
+            fn_sigs: Map.trusted_keys(),
+            expr_ty: Map.trusted_keys(),
+            res: Map.trusted_keys(),
+            calls: Map.trusted_keys(),
+            pat_variant: Map.trusted_keys(),
+            pat_some: Set.trusted_keys(),
+            opened: Set.trusted_keys(),
+            pat_ty: Map.trusted_keys(),
+            where_is_range: Set.trusted_keys(),
+            refine_checks: Map.trusted_keys(),
+            captures: Map.trusted_keys(),
+            once: Set.trusted_keys(),
+            lent_to_group: Map.trusted_keys(),
+            side_by_side: Set.trusted_keys(),
+            sent: Set.trusted_keys(),
+            group_fails: Set.trusted_keys(),
+            groups: Set.trusted_keys(),
+            in_static: false,
+            const_tys: Map.trusted_keys(),
+            local_tys: Map.trusted_keys(),
+            recv_modes: Map.trusted_keys(),
             lend: LendTables.new(),
-            raw_tys: {},
+            raw_tys: Map.trusted_keys(),
+            spawn_body: none,
+            spawn_fails: Set.trusted_keys(),
+            spawn_in: Map.trusted_keys(),
+            scope_bodies: Set.trusted_keys(),
+            spawn_failed: false,
             tests: [],
             main: none,
             mod_defs: mods.map(fc(_m) { no_defs() }),
             mscope: mods.map(fc(_m) { no_names() }),
-            param_bounds: {},
+            param_bounds: Map.trusted_keys(),
             bound_args: {},
-            alias_cache: {},
-            alias_busy: Set(),
-            const_busy: Set(),
+            alias_cache: Map.trusted_keys(),
+            alias_busy: Set.trusted_keys(),
+            const_busy: Set.trusted_keys(),
             well_known: none,
             error_ty: types.ERROR,
             cur_mod: 0,
@@ -728,35 +786,42 @@ pub type Checker {
             self_iface: none,
             gen_scope: [],
             cx: FnCx(),
-            locals: {},
-            if_false_facts: {},
+            locals: Map.trusted_keys(),
+            if_false_facts: Map.trusted_keys(),
             infos_ready: false,
             deferred: [],
-            local_consts: {},
-            where_ready: Set(),
+            local_consts: Map.trusted_keys(),
+            where_ready: Set.trusted_keys(),
             sizes: Sizes.new(),
-            named_in_where: Set(),
-            packed_binds: Set(),
-            facts: {},
+            named_in_where: Set.trusted_keys(),
+            packed_binds: Set.trusted_keys(),
+            facts: Map.trusted_keys(),
             infer_vars: [],
             allow_seq: false,
             method_targs: none,
             recv_of: none,
-            gives_self: Set(),
-            self_calls: {},
+            gives_self: Set.trusted_keys(),
+            self_calls: Map.trusted_keys(),
             drop_calls: [],
             opaque_ok: false,
             c_char_unsigned: false,
             mut_view: none,
-            lent_args: Set(),
-            view_params: Set(),
+            lent_args: Set.trusted_keys(),
+            lends_any: false,
+            view_params: Set.trusted_keys(),
             sizes_made: (0, 0),
             open_range: none,
             body_block: none,
             layouts: Cell({}),
             const_vals: ConstVals.new(),
             lang_fns: none,
-            values: Set(),
+            values: Set.trusted_keys(),
+            next_id: 0,
+            late: Map.trusted_keys(),
+            broken: Set(),
+            picks: false,
+            picked: Set.trusted_keys(),
+            owes: none,
         )
     }
 
@@ -780,6 +845,12 @@ pub type Checker {
     }
 
     pub fc tn(self, t: TyId): str { program.ty_name(self.types, self.defs, t) }
+
+    /// The names of two types for one message, qualified with their modules where two different
+    /// types would otherwise have the same name.
+    pub fc tn2(self, a: TyId, b: TyId): (str, str) {
+        program.ty_names(self.types, self.defs, self.mods, a, b)
+    }
 
     pub fc def(self, d: DefId): Def { self.defs[d.n] }
 
@@ -870,7 +941,7 @@ pub type Checker {
         loop d in self.defs {
             match d.kind {
                 IfaceMethod(owner, _, _) -> {
-                    if self.fn_decl_of(d).body != none && self.view_iface(owner) {
+                    if self.fn_decl_of(d).body.exists() && self.view_iface(owner) {
                         self_view = true
                         break
                     }
@@ -1118,8 +1189,24 @@ pub type Checker {
                 if iface == wk.eq { return self.auto_eq(t) }
                 if iface == wk.ord { return self.builtin_ord(t) }
                 if iface == wk.hash { return self.is_key_type(t) }
+                if iface == wk.send { return self.not_send(t) == none }
+                if self.is_lib(iface) {
+                    match self.def(iface).name {
+                        "AtomicInt" -> return self.is_int_or_bool(t, false)
+                        "AtomicValue" -> return self.is_int_or_bool(t, true)
+                        _ -> {}
+                    }
+                }
                 iface == wk.copy && self.is_copy(t)
             }
+        }
+    }
+
+    fc is_int_or_bool(self, t: TyId, or_bool: bool): bool {
+        match self.ty(t) {
+            Int(_) -> true
+            Bool -> or_bool
+            _ -> false
         }
     }
 
@@ -1135,6 +1222,12 @@ pub type Checker {
         // Built-in properties take precedence over the declared list: a type that cannot be copied
         // may still list `Copy`.
         if iface == wk.copy { return self.is_copy(t) }
+        if iface == wk.send { return self.not_send(t) == none }
+        // An error may leave its task, along with everything in it.
+        if (iface == wk.error || self.iface_extends(iface, wk.error)) && self.has_tasks() &&
+                args.each().any(fc(a) { self.not_send(a) != none }) {
+            return false
+        }
         fix ti = self.type_info.get(d) else { return false }
         // A type that lists `Clone`, `Eq` or `Hash` without writing the method gets the generated
         // one, which requires every field to have it. Listing the interface promises no more than
@@ -1772,10 +1865,11 @@ pub type Checker {
                     return to
                 }
                 fix name = self.def(rd).name
+                fix (want, have) = self.tn2(to, from)
                 self.err_help(
                     "E0432",
                     e.span,
-                    "expected {self.tn(to)}, found {self.tn(from)}",
+                    "expected {want}, found {have}",
                     "convert with `{name}(...)` or `{name}.check(...)`",
                 )
                 return to
@@ -1799,7 +1893,8 @@ pub type Checker {
             _ -> {}
         }
         fix help = self.mismatch_help(from, to, e)
-        fix label = "expected {self.tn(to)}, found {self.tn(from)}"
+        fix (want, have) = self.tn2(to, from)
+        fix label = "expected {want}, found {have}"
         if help != none {
             self.err_help("E0401", e.span, label, help)
         } else {
@@ -2481,6 +2576,7 @@ pub type Checker {
             hash: self.prelude("Hash"),
             clone: self.prelude("Clone"),
             copy: self.prelude("Copy"),
+            send: self.prelude("Send"),
             error: self.prelude("Error"),
             invalid: self.prelude("Invalid"),
             drop: self.prelude("Drop"),
@@ -2547,11 +2643,7 @@ pub type Checker {
     fc mod_display(self, m: ModRef): str {
         match m {
             Std(s) -> "std.{s}"
-            User(x) -> if self.mods[x].is_lib {
-                self.mods[x].name
-            } else {
-                "app.{self.mods[x].name}"
-            }
+            User(x) -> self.mods[x].shown
         }
     }
 
@@ -2589,6 +2681,26 @@ pub type Checker {
                     }
                     _ -> {}
                 }
+            }
+        }
+        // `Task` (spec §28) and the channels (spec §29) need no import. Added last, because a
+        // module may declare or import a type with the same name.
+        self.without_import(loader.TASKS, "Task")
+        loop name in parser.CHANNELS { self.without_import(loader.CHANNELS, name) }
+    }
+
+    fc lib_module(self, name: str): int? {
+        loop i in 0..self.mods.len() { if self.mods[i].lib_named(name) { return i } }
+        none
+    }
+
+    /// Makes the type `name` of library module `module` visible in modules that use tasks.
+    fc without_import(mut self, module: str, name: str) {
+        fix t = self.lib_module(module) else { return }
+        fix d = self.mod_defs[t].get(name) else { return }
+        loop m in 0..self.mods.len() {
+            if self.mods[m].ast.tasks && !self.mods[m].is_lib && !self.mscope[m].contains(name) {
+                self.mscope[m][name] = Res.Def(d: d)
             }
         }
     }
@@ -2765,11 +2877,8 @@ pub type Checker {
         fix want = self.types.intern(Ty.Iface(d: iface, ts: args))
         fix given = self.impl_args(t, iface) else types.no_tys()
         fix have = self.types.intern(Ty.Iface(d: iface, ts: given))
-        self.err(
-            "E0417",
-            span,
-            "`{self.tn(t)}` implements `{self.tn(have)}`, not `{self.tn(want)}`",
-        )
+        fix (h, w) = self.tn2(have, want)
+        self.err("E0417", span, "`{self.tn(t)}` implements `{h}`, not `{w}`")
     }
 
     /// Reports E0417 if `t` does not implement `iface`. Deferred until all type information
@@ -3938,7 +4047,7 @@ pub type Checker {
             // The interface itself comes first.
             lists.sort_by_key(mut all, fc(x) { if x.0 == id { -1 } else { x.0.n } })
             loop (i, args) in all {
-                fix bodies = self.iface_decl(i).methods.each().any(fc(m) { m.body != none })
+                fix bodies = self.iface_decl(i).methods.each().any(fc(m) { m.body.exists() })
                 fix v = args.each().find(fc(t) { bodies && self.has_view(t) }) else { continue }
                 self.err_help(
                     "E0727",
@@ -4155,7 +4264,7 @@ pub type Checker {
             fix ret = self.resolve_ret(f.ret)
             if f.is_extern || f.variadic {
                 self.extern_sig(f, ps, ret)
-            } else if f.body == none && lang_name(f.annotations, self.is_lib(d)) == none &&
+            } else if !f.body.exists() && lang_name(f.annotations, self.is_lib(d)) == none &&
                     !in_iface {
                 self.err("E0426", f.name.span, "function has no body")
             }
@@ -4412,7 +4521,7 @@ pub type Checker {
         loop i in impls.each() {
             fix methods = self.iface_info[i].methods
             loop (n, m) in methods.each() {
-                if n == name && self.fn_decl(m).body != none { found.push((i, m)) }
+                if n == name && self.fn_decl(m).body.exists() { found.push((i, m)) }
             }
         }
         var left: [(DefId, DefId)] = []
@@ -4490,10 +4599,12 @@ pub type Checker {
             fix ret = if name == "len" {
                 s.ret == types.INT
             } else {
+                // A channel's `each` yields owned elements (spec §29).
                 // `drain` may also lend each element, as in `fc drain(own self): Seq<int>`. The
                 // loop then has the element for one iteration.
                 match self.types.get(s.ret) {
-                    Seq(_, em) -> em == want || (name == "drain" && em == Mode.Read)
+                    Seq(_, em) -> em == want || (name == "drain" && em == Mode.Read) ||
+                        (name == "each" && em == Mode.Own && self.is_lib(m))
                     _ -> false
                 }
             }
@@ -4748,6 +4859,23 @@ pub type Checker {
     /// The signature that `lib/` declares for a function the interpreter implements
     /// itself.
     fc declared_sig(mut self, b: str): BSig? {
+        fix d = self.lang_fn(b) else { return none }
+        fix sig = self.fn_sigs.get(d) else { return none }
+        fix params = shared sig.params.map(fc(p) {
+            BParam(name: p.name, mode: p.mode, ty: p.ty, default: p.has_default)
+        })
+        BSig.new(params, sig.ret)
+    }
+
+    /// Whether `d` is the `lib/` function with this `@lang` name.
+    fc is_lang(mut self, d: DefId, b: str): bool {
+        if !self.is_lib(d) { return false }
+        fix f = self.lang_fn(b) else { return false }
+        f == d
+    }
+
+    /// The `lib/` function with this `@lang` name.
+    pub fc lang_fn(mut self, b: str): DefId? {
         if self.lang_fns == none {
             var m: {str: DefId} = {}
             loop i in 0..self.defs.len() {
@@ -4760,12 +4888,7 @@ pub type Checker {
             self.lang_fns = shared own m
         }
         fix fns = self.lang_fns else { return none }
-        fix d = fns.get(b) else { return none }
-        fix sig = self.fn_sigs.get(d) else { return none }
-        fix params = shared sig.params.map(fc(p) {
-            BParam(name: p.name, mode: p.mode, ty: p.ty, default: p.has_default)
-        })
-        BSig.new(params, sig.ret)
+        fns.get(b)
     }
 
     /// Whether `d` is a function rather than a method.
@@ -4880,7 +5003,7 @@ pub type Checker {
             Char | Str | Bytes | List(_) -> true
             _ -> false
         }
-        if f.body == none && !made || lang_name(f.annotations, self.is_lib(m)) == none {
+        if !f.body.exists() && !made || lang_name(f.annotations, self.is_lib(m)) == none {
             return none
         }
         fix sig = self.fn_sigs.get(m) else { return none }
@@ -5220,6 +5343,8 @@ pub type Checker {
                 span,
                 "`join` is only available on lists and sequences of `str`, found {self.tn(recv)}",
             )
+            // In `par.sum` of `lib/` the element type is the caller's, see `sums_numbers`.
+            "sum" if is_seq && self.mods[self.cur_mod].is_lib && self.is_param(el) -> {}
             "sum" if is_seq && !self.types.is_numeric(self.decay(el)) &&
                 !self.is_err(el) -> self.err(
                 "E0403",
@@ -5347,6 +5472,309 @@ pub type Checker {
         false
     }
 
+    fc is_param(self, t: TyId): bool {
+        match self.ty(t) {
+            Param(_) -> true
+            _ -> false
+        }
+    }
+
+    /// `spawn { ... }`: a call of `task.spawn` in `lib/std/rt/task.zex`.
+    fc call_spawn(mut self, e: shared Expr, callee: shared Expr, args: [Arg], hint: TyId?): TyId {
+        fix grouped = args.len() > 1
+        fix name = if grouped { "task.spawn_in" } else { "task.spawn" }
+        fix d = self.lang_fn(name) else {
+            self.err("E0750", e.span, "`spawn` needs the `std` tier")
+            return types.ERROR
+        }
+        self.res[callee.id] = Res.Def(d: d)
+        fix body = args[0].value.expr.id
+        self.spawn_body = body
+        self.once.add(body)
+        self.spawn_failed = false
+        fix t = self.call_def(e, callee, d, none, args, hint)
+        if self.spawn_failed { self.spawn_fails.add(e.id) }
+        self.spawn_failed = false
+        self.send_closure(args[0].value.expr, name)
+        if grouped {
+            match self.res.get(args[1].value.expr.id) {
+                Local(g) -> {
+                    self.lent_to_group[body] = g
+                    self.spawn_in[e.id] = callee.id
+                }
+                _ -> {}
+            }
+        }
+        t
+    }
+
+    /// Whether the call `e`, generated for a `spawn`, may stand as a statement. In a `group` it
+    /// may, and the group then ends with the task's error (spec §30.1).
+    pub fc loose_spawn(mut self, e: shared Expr): bool {
+        fix callee = self.spawn_in.get(e.id) else { return false }
+        fix thread = self.calls_lang(callee, "thread.spawn_in_fallible")
+        fix (loose, plain, name) = if thread {
+            ("thread.loose", "thread.spawn_in_fallible", parser.SCOPE)
+        } else {
+            ("task.loose", "task.spawn_in", parser.GROUP)
+        }
+        fix to = self.lang_fn(loose) else { return false }
+        fix from = self.lang_fn(plain) else { return false }
+        // A `group` may be inside a `thread.scope` or around one.
+        fix at = lists.rposition(self.cx.groups, fc(g) { g.0 == name })
+        if at != none { self.cx.groups[at].1 = true }
+        // Both have the same parameters, but each has its own type parameters.
+        self.calls_other(e, callee, to)
+        fix (old, new) = (self.type_params(from), self.type_params(to))
+        fix subs = self.lend.call_subs.get(e.id)
+        if subs != none {
+            self.lend.call_subs[e.id] = shared subs.map(fc(s) {
+                fix i = lists.position(old, fc(g) { g == s.0 })
+                (if i != none { new[i] } else { s.0 }, s.1)
+            })
+        }
+        true
+    }
+
+    /// Whether the name `callee` refers to the `lib/` function with this `@lang` name.
+    fc calls_lang(mut self, callee: NodeId, b: str): bool {
+        match self.res.get(callee) {
+            Def(d) -> self.is_lang(d, b)
+            _ -> false
+        }
+    }
+
+    /// E0853: `e` started a task or a thread that can end with an error nobody will see.
+    fc nobody_hears(mut self, e: shared Expr) {
+        fix thread = match e.kind {
+            Call(callee, _) -> {
+                self.calls_lang(callee.id, "thread.spawn_fallible") ||
+                    self.calls_lang(callee.id, "thread.spawn_sized_fallible")
+            }
+            _ -> false
+        }
+        fix (msg, help) = if thread {
+            (
+                "this thread can end with an error, and nobody will hear of it",
+                "keep the thread and `join` it, or write `fix _ = thread.spawn(...)`"
+            )
+        } else {
+            (
+                "this task can end with an error, and nobody will hear of it",
+                "keep the task and `wait` for it, or write `fix _ = spawn ...`"
+            )
+        }
+        self.err_help("E0853", e.span, msg, help)
+    }
+
+    /// Makes `e` a call of `to`, whatever its callee says.
+    fc calls_other(mut self, e: shared Expr, callee: NodeId, to: DefId) {
+        self.res[callee] = Res.Def(d: to)
+        fix c = self.calls.get(e.id)
+        if c != none {
+            self.calls[e.id] = CallInfo(kind: CallKind.Fn(d: to), args: c.args, safe: c.safe)
+        }
+    }
+
+    fc type_params(self, d: DefId): [NodeId] {
+        fix sig = self.fn_sigs.get(d) else { return [] }
+        sig.generics.map(fc(g) { g.0 })
+    }
+
+    /// The call `e` started a thread with `f` and has type `t`. If `f` returns a `T ! E`, the
+    /// thread is still a `Thread<T>`, as with tasks (spec §32.2), and the call becomes one of
+    /// `to`, which takes both `T` and `E`.
+    fc thread_fails(
+        mut self,
+        e: shared Expr,
+        callee: shared Expr,
+        f: shared Expr,
+        to: str,
+        t: TyId,
+    ): TyId {
+        fix r = self.gives(f) else { return t }
+        fix (ok, err) = match self.ty(r) {
+            Res(ok, err) -> (ok, err)
+            _ -> return t
+        }
+        fix thread = match self.ty(t) {
+            Adt(d, _) -> d
+            _ -> return t
+        }
+        fix other = self.lang_fn(to) else { return t }
+        fix ei = self.error_iface()
+        if err != ei && self.is_iface(err) {
+            self.err_help(
+                "E0411",
+                f.span,
+                "a thread fails with `Error`, but this gives {self.tn(r)}",
+                "an interface value cannot become one of another interface",
+            )
+        }
+        self.no_boxed_view(f.span, err, ei)
+        self.tier_box(f.span, err, ei)
+        self.spawn_fails.add(e.id)
+        self.calls_other(e, callee.id, other)
+        fix ps = self.type_params(other)
+        var subs: [(NodeId, TyId)] = []
+        if ps.len() > 0 { subs.push((ps[0], ok)) }
+        if ps.len() > 1 { subs.push((ps[1], err)) }
+        self.lend.call_subs[e.id] = shared own subs
+        self.types.intern(Ty.Adt(d: thread, ts: shared [ok]))
+    }
+
+    /// The return type of the function value `f`.
+    fc gives(self, f: shared Expr): TyId? {
+        fix t = self.expr_ty.get(f.id) else { return none }
+        match self.ty(t) {
+            Fn(_, r) -> r
+            _ -> none
+        }
+    }
+
+    /// `group { ... }`, as the block that the parser turned it into; see `group_expr`.
+    pub fc check_group(mut self, e: shared Expr, b: shared Block, want: Want): TyId {
+        if b.stmts.len() != 2 { return types.ERROR }
+        fix body = match b.stmts[1].kind {
+            Expr(x) -> x
+            _ -> return types.ERROR
+        }
+        fix name = if begins_with(b, parser.SCOPE) { parser.SCOPE } else { parser.GROUP }
+        if name == parser.SCOPE {
+            fix n = self.cx.closures.len()
+            if n == 0 || !self.scope_bodies.contains(self.cx.closures[n - 1].0) {
+                self.err_help(
+                    "E0858",
+                    e.span,
+                    "this is written as the closure of a `thread.scope`, but the call is of something else",
+                    "a name here hides `std.thread` or its `scope`: give one of the two another name",
+                )
+            }
+        }
+        self.push_scope()
+        self.check_stmt(b.stmts[0])
+        fix id = self.lookup_local(name)
+        if id != none {
+            self.use_local(id)
+            self.groups.add(id)
+        }
+        self.cx.groups.push((name, false))
+        fix t = self.check_expr(body, self.in_group(want))
+        fix last = self.cx.groups.pop()
+        self.pop_scope()
+        fix fails = last != none && last.1
+        if !fails || self.is_never(t) || self.is_err(t) { return t }
+        self.group_fails.add(e.id)
+        fix ei = self.error_iface()
+        fix (ok, err) = self.parts_of_res(t)
+        fix to = self.types.intern(Ty.Res(t: ok, e: ei))
+        if err != none {
+            if err != ei && self.is_iface(err) {
+                self.err_help(
+                    "E0411",
+                    body.span,
+                    "a group fails with `Error`, but this gives {self.tn(t)}",
+                    "an interface value cannot become one of another interface",
+                )
+            }
+            self.no_boxed_view(body.span, err, ei)
+            self.tier_box(body.span, err, ei)
+        }
+        to
+    }
+
+    /// The expected type of the block in a `group`. Whether a task can fail is only known after
+    /// the block has been checked.
+    fc in_group(self, want: Want): Want {
+        fix t = want.hint() else { return want }
+        match self.ty(t) {
+            Res(a, _) if a == types.VOID -> Want.Hint(t: none)
+            Res(a, _) -> Want.Hint(t: a)
+            _ -> Want.Hint(t: t)
+        }
+    }
+
+    /// `Program.is_blocking`.
+    fc is_blocking(self, d: DefId): bool {
+        fix def = self.def(d)
+        def.name == program.BLOCKING.1 && self.mods[def.module].lib_named(program.BLOCKING.0)
+    }
+
+    /// A call of a `lib/` function that runs its argument in another thread, or in several tasks
+    /// at once.
+    fc starts_thread(mut self, d: DefId, args: [Arg]) {
+        if args.len() > 0 {
+            fix f = args[0].value.expr
+            // Most of the other names are what the checker replaces `thread.spawn` with, but a
+            // program can also call them directly.
+            loop (name, of) in [
+                ("thread.spawn", "thread.spawn"),
+                ("thread.spawn_fallible", "thread.spawn"),
+                ("thread.spawn_in", "thread.spawn_in"),
+                ("thread.spawn_in_fallible", "thread.spawn_in"),
+                ("thread.loose", "thread.spawn_in"),
+            ] {
+                if self.is_lang(d, name) { self.send_closure(f, of) }
+            }
+            if self.is_blocking(d) { self.send_closure(f, "rt.blocking") }
+        }
+        loop name in ["thread.spawn_sized", "thread.spawn_sized_fallible"] {
+            if args.len() > 1 && self.is_lang(d, name) {
+                self.send_closure(args[1].value.expr, "thread.spawn")
+            }
+        }
+        loop name in program.SIDE_BY_SIDE {
+            if !self.is_lang(d, name) { continue }
+            loop a in args {
+                fix e = a.value.expr
+                if self.gives(e) != none {
+                    self.send_closure(e, name)
+                    self.side_by_side.add(e.id)
+                }
+            }
+            if name == "par.sum" { self.sums_numbers(args) }
+            return
+        }
+    }
+
+    /// `par.sum` adds what its parts return the way `sum` does, so it must be numeric.
+    fc sums_numbers(mut self, args: [Arg]) {
+        loop a in args {
+            fix e = a.value.expr
+            fix r = self.gives(e) else { continue }
+            if !self.types.is_numeric(self.decay(r)) && !self.is_err(r) {
+                self.err("E0417", e.span, "`par.sum` adds numbers, and this gives {self.tn(r)}")
+            }
+        }
+    }
+
+    /// A call that the parser generated for `what`: of the `lib/` function `to`.
+    fc call_hidden(
+        mut self,
+        e: shared Expr,
+        callee: shared Expr,
+        to: str,
+        what: str,
+        args: [Arg],
+        hint: TyId?,
+    ): TyId {
+        fix d = self.lang_fn(to) else {
+            self.err("E0750", e.span, "`{what}` needs the `std` tier")
+            return types.ERROR
+        }
+        self.res[callee.id] = Res.Def(d: d)
+        self.call_def(e, callee, d, none, args, hint)
+    }
+
+    /// Whether `t` is the library's `Atomic<bool>`.
+    fc is_atomic_bool(self, t: TyId): bool {
+        match self.ty(t) {
+            Adt(d, of) -> self.is_lib(d) && self.def(d).name == "Atomic" && of.len() > 0 &&
+                of[0] == types.BOOL
+            _ -> false
+        }
+    }
+
     fc call_name(
         mut self,
         e: shared Expr,
@@ -5375,6 +5803,21 @@ pub type Checker {
                     types.ERROR
                 }
             }
+        }
+        if name.starts_with("$") {
+            if name == parser.SPAWN { return self.call_spawn(e, callee, args, hint) }
+            fix (to, what) = if name == parser.NEW_GROUP {
+                ("task.group", "group")
+            } else if name == parser.ARM {
+                ("select.arm", "select")
+            } else if name == parser.SELECT {
+                ("select.run", "select")
+            } else if name == parser.SENT {
+                ("select.sent", "select")
+            } else {
+                ("", "")
+            }
+            if to != "" { return self.call_hidden(e, callee, to, what, args, hint) }
         }
         fix found = self.lookup_global(name)
         if found != none {
@@ -5452,6 +5895,92 @@ pub type Checker {
     }
 
     fc call_def(
+        mut self,
+        e: shared Expr,
+        callee: shared Expr,
+        d: DefId,
+        explicit: Tys?,
+        args: [Arg],
+        hint: TyId?,
+    ): TyId {
+        if self.is_lib(d) { return self.call_lib(e, callee, d, explicit, args, hint) }
+        self.call_def_in(e, callee, d, explicit, args, hint)
+    }
+
+    /// A call of something declared in `lib/`. A few of its functions start threads.
+    fc call_lib(
+        mut self,
+        e: shared Expr,
+        callee: shared Expr,
+        d: DefId,
+        explicit: Tys?,
+        args: [Arg],
+        hint: TyId?,
+    ): TyId {
+        var wanted = hint
+        // The result of these is built from existing values, so it is not `U!` just because the
+        // enclosing function can fail.
+        if hint != none && (self.is_lang(d, "par.sum") || self.is_lang(d, "par.reduce")) {
+            match self.ty(hint) {
+                Res(a, _) | Opt(a) -> { wanted = a }
+                _ -> {}
+            }
+        }
+        fix spawns = self.is_lang(d, "thread.spawn")
+        if spawns && args.len() == 2 && is_named(args[1].value.expr, parser.SCOPE) {
+            return self.thread_in_scope(e, callee, args)
+        }
+        fix scope = self.is_lang(d, "thread.scope") && args.len() == 1
+        if scope { self.scope_bodies.add(args[0].value.expr.id) }
+        // The closure, and what replaces the call if that can fail.
+        fix sized = self.is_lang(d, "thread.spawn_sized") && args.len() == 2
+        fix thread = sized || spawns && args.len() == 1
+        fix body = if sized { 1 } else { 0 }
+        if thread {
+            // Like the body of a `spawn`, it runs once and owns what it captured.
+            self.once.add(args[body].value.expr.id)
+            // `T` comes from what the closure returns, even if that is a `T!`
+            // (`thread_fails`).
+            wanted = none
+        }
+        var t = self.call_def_in(e, callee, d, explicit, args, wanted)
+        if thread {
+            fix to = if sized { "thread.spawn_sized_fallible" } else { "thread.spawn_fallible" }
+            t = self.thread_fails(e, callee, args[body].value.expr, to, t)
+        }
+        self.starts_thread(d, args)
+        if scope && !has_threads(args[0].value.expr) {
+            self.err_help(
+                "E0858",
+                args[0].span,
+                "`thread.scope` does not see which threads this starts",
+                "write the closure in the call: `thread.scope(fc() \{ ... })`",
+            )
+        }
+        t
+    }
+
+    /// `thread.spawn(f)` in the closure of a `thread.scope`, like a `spawn` in a `group`.
+    fc thread_in_scope(mut self, e: shared Expr, callee: shared Expr, args: [Arg]): TyId {
+        fix d = self.lang_fn("thread.spawn_in") else { return types.ERROR }
+        self.res[callee.id] = Res.Def(d: d)
+        fix f = args[0].value.expr
+        self.once.add(f.id)
+        fix made = self.call_def_in(e, callee, d, none, args, none)
+        fix t = self.thread_fails(e, callee, f, "thread.spawn_in_fallible", made)
+        fix owned = self.mods[self.cur_mod].ast.own_threads.contains(f.id)
+        self.send_closure(f, if owned { "thread.spawn" } else { "thread.spawn_in" })
+        match self.res.get(args[1].value.expr.id) {
+            Local(g) -> {
+                if !owned && is_closure(f) { self.lent_to_group[f.id] = g }
+                self.spawn_in[e.id] = callee.id
+            }
+            _ -> {}
+        }
+        t
+    }
+
+    fc call_def_in(
         mut self,
         e: shared Expr,
         callee: shared Expr,
@@ -5569,7 +6098,7 @@ pub type Checker {
         // At most one of them has that name, so the order does not matter.
         loop m in ti.methods.values() {
             fix n = lang_name(self.fn_decl(m).annotations, true)
-            if n != none && n == "init" { return m }
+            if n != none && (n == "init" || n == "init.const") { return m }
         }
         none
     }
@@ -6277,6 +6806,12 @@ pub type Checker {
             }
             _ -> rt
         }
+        if (name.name == "add" || name.name == "sub") && self.is_atomic_bool(recv) {
+            fix what = "{self.tn(recv)} has no method `{name.name}`"
+            self.err_help("E0403", name.span, what, "only integers are added up")
+            self.loose_args(args)
+            return types.ERROR
+        }
         fix t = self.method_on(e, base, recv, name, args, hint, safe, false)
         if safe && self.lend.lend_calls.contains(e.id) {
             // With no receiver there is nothing to lend.
@@ -6432,7 +6967,10 @@ pub type Checker {
         safe: bool,
         opened: bool,
     ): TyId {
-        fix mname = name.name
+        // A method that a `select` calls is always the library's own (see `select_expr` in the
+        // parser).
+        fix hidden = name.name.starts_with("$")
+        fix mname = if hidden { name.name.slice(1, name.name.len()) } else { name.name }
         var on = recv
         // Whether `on` is the contents of a `shared` value. This is the only place that looks
         // through one for a method call, so mutability is decided here as well.
@@ -6459,12 +6997,18 @@ pub type Checker {
                 "to destroy the value now, write `mem.drop(own {s})`",
             )
         }
-        match self.declared_as(on, mname) {
+        fix what = self.declared_as(on, mname)
+        fix declared = match what {
+            Adt(..) -> true
+            _ -> false
+        }
+        if hidden && !declared { return self.not_to_wait_for(on, base, args) }
+        match what {
             Adt(d, targs) if self.refined_base(d) == none -> {
                 fix ti = self.type_info.get(d)
                 fix m: DefId? = if ti != none { ti.methods.get(mname) } else { none }
-                if m != none {
-                    self.private_method(d, m, name)
+                if m != none && (!hidden || self.is_lib(m)) {
+                    if !hidden { self.private_method(d, m, name) }
                     self.may_copy_self(mname, on, name.span)
                     fix sig = self.fn_sigs[m]
                     fix smode = sig.self_mode else {
@@ -6510,8 +7054,12 @@ pub type Checker {
                         self.loose_args(args)
                         return types.ERROR
                     }
-                    return self.call_with(e, own c, args, hint, CallKind.Method(d: m), safe)
+                    self.lends_any = hidden && mname == "lend"
+                    fix t = self.call_with(e, own c, args, hint, CallKind.Method(d: m), safe)
+                    self.lends_any = false
+                    return t
                 }
+                if hidden { return self.not_to_wait_for(on, base, args) }
                 fix made: BSig? = match mname {
                     "to_str" -> s0(types.STR)
                     "clone" if self.auto_clone_ok(on) -> s0(on)
@@ -6528,7 +7076,17 @@ pub type Checker {
                     fix c = self.callee_from_bsig(mname, made)
                     return self.call_with(e, own c, args, hint, CallKind.Dyn(name: mname), safe)
                 }
-                if !self.no_clone(on, name) { self.no_method(on, name) }
+                if self.no_clone(on, name) {} else if (mname == "try_send" ||
+                    mname == "try_recv") && self.is_lib(d) {
+                    self.err_help(
+                        "E0403",
+                        name.span,
+                        "{self.tn(on)} has no method `{mname}`",
+                        "a `select` with `else` does it without waiting (§29.1)",
+                    )
+                } else {
+                    self.no_method(on, name)
+                }
                 self.loose_args(args)
                 return types.ERROR
             }
@@ -6546,8 +7104,7 @@ pub type Checker {
                 if m != none {
                     // `drop` is rejected as on the base (E0730).
                     if (self.fn_sigs[m].self_mode else Mode.Read) == Mode.Mut && mname != "drop" {
-                        fix t = self.tn(on)
-                        fix bt = self.tn(b)
+                        fix (t, bt) = self.tn2(on, b)
                         self.err_help(
                             "E0401",
                             base.span,
@@ -7051,7 +7608,7 @@ pub type Checker {
                 fix f = self.fn_decl(d)
                 if is_unsafe_fn(f) {
                     self.need_unsafe(e.span, "calling the `unsafe fc` `{to.name}`")
-                } else if f.is_extern && f.body == none {
+                } else if f.is_extern && !f.body.exists() {
                     self.need_unsafe(e.span, "calling the C function `{to.name}`")
                 }
             }
@@ -7319,14 +7876,26 @@ pub type Checker {
             _ -> t
         }
         if have == want || self.is_never(have) || self.is_err(have) || self.is_err(want) { return }
-        fix h = self.tn(have)
-        fix w = self.tn(want)
+        fix (h, w) = self.tn2(have, want)
         self.err_help(
             "E0401",
             x.span,
             "expected {w}, found {h}: a `mut` borrow does not convert",
             "use a variable of type {w}",
         )
+    }
+
+    /// E0855: the value in an arm of a `select` is not one it can wait for. It has its own
+    /// `recv`, `send` or `wait`, or none of them.
+    fc not_to_wait_for(mut self, recv: TyId, base: shared Expr, args: [Arg]): TyId {
+        self.err_help(
+            "E0855",
+            base.span,
+            "a `select` cannot wait for {self.tn(recv)}",
+            "it waits for a `Channel<T>`, one end of it, or a `Task<T>`",
+        )
+        self.loose_args(args)
+        types.ERROR
     }
 
     /// `mut` and `own` at the call site (spec §12, E0504–E0510).
@@ -7340,7 +7909,10 @@ pub type Checker {
         match (pmode, v.mode) {
             (Mut, Mut) -> {
                 fix s = self.snip(x.span)
-                if self.is_mut_place(x) {
+                if self.lends_any {
+                    // `own x` in an arm of a `select`: the arm moves it, and the move is checked
+                    // there, so `x` may be something that cannot change.
+                } else if self.is_mut_place(x) {
                     self.mut_borrow_check(x, false)
                 } else if !self.fixed_err("E0504", x, "`mut {s}` is not possible") {
                     self.err_help(
@@ -7682,6 +8254,9 @@ pub type Checker {
                     }
                 }
                 Discard -> {
+                    if self.spawn_fails.contains(e.id) && !self.loose_spawn(e) {
+                        self.nobody_hears(e)
+                    }
                     fix is_res = match self.ty(t) {
                         Res(..) -> true
                         _ -> false
@@ -7856,7 +8431,8 @@ pub type Checker {
                 self.c_char_ptr()
             }
             // The parser reported these forms as not yet supported (E09xx).
-            DotIndex(..) | Spawn(_) | Select(_) | Group(_) | Error -> types.ERROR
+            DotIndex(..) | Spawn(_) | Select(_) | Error -> types.ERROR
+            Group(b) -> self.check_group(e, b, want)
             // A condition the parser could not evaluate (already reported as E0437).
             ConstIf(..) -> types.ERROR
             RepeatList(elem, count) -> self.check_repeat(e, elem, count, hint)
@@ -7949,8 +8525,7 @@ pub type Checker {
         fix b = self.decay(ht)
         if self.is_err(a) || self.is_err(b) { return types.ERROR }
         if a != b || !(self.types.is_int(a) != none || a == types.CHAR) {
-            fix ln = self.tn(lt)
-            fix hn = self.tn(ht)
+            fix (ln, hn) = self.tn2(lt, ht)
             self.err(
                 "E0406",
                 e.span,
@@ -8420,7 +8995,7 @@ pub type Checker {
                         r: sig.ret,
                     ))
                 }
-                if is_unsafe_fn(f) || f.body == none {
+                if is_unsafe_fn(f) || !f.body.exists() {
                     self.unsafe_value(d, span)
                     return types.ERROR
                 }
@@ -8689,7 +9264,7 @@ pub type Checker {
         fix ts = self.type_arg_tys(args)
         fix sig = self.fn_sigs[d]
         fix f = self.fn_decl(d)
-        if is_unsafe_fn(f) || f.body == none {
+        if is_unsafe_fn(f) || !f.body.exists() {
             self.unsafe_value(d, e.span)
             return types.ERROR
         }
@@ -8793,7 +9368,7 @@ pub type Checker {
     pub fc mod_name(self, m: ModRef): str {
         match m {
             Std(s) -> "std.{s}"
-            User(x) -> "app.{self.mods[x].name}"
+            User(x) -> self.mods[x].shown
         }
     }
 
@@ -9309,8 +9884,7 @@ pub type Checker {
             self.coerce_at(v, r, pt, false)
             return
         }
-        fix want = self.tn(pt)
-        fix have = self.tn(r)
+        fix (want, have) = self.tn2(pt, r)
         self.err_help(
             "E0432",
             v.span,
@@ -9362,6 +9936,10 @@ pub type Checker {
         self.note_inserted("at", bt, e.span)
         if len != none { self.note_inserted("len", bt, e.span) }
         self.lend.lend_calls[e.id] = Mode.Read
+        match self.ty(elem) {
+            Res(..) -> self.lend.lent_errors.add(e.id)
+            _ -> {}
+        }
         self.lend.index_calls[e.id] = IndexCall(
             method: sig.method,
             len: len,
@@ -9599,8 +10177,7 @@ pub type Checker {
         fix b = self.decay(rt)
         if self.is_err(a) || self.is_err(b) { return types.BOOL }
         if a != b && !self.is_never(a) && !self.is_never(b) {
-            fix ln = self.tn(lt)
-            fix rn = self.tn(rt)
+            fix (ln, rn) = self.tn2(lt, rt)
             self.err("E0406", e.span, "cannot compare {ln} with {rn}")
             return types.BOOL
         }
@@ -9654,8 +10231,7 @@ pub type Checker {
         if elem == none { return types.BOOL }
         fix l = self.decay(lt)
         if !self.is_err(l) && l != self.decay(elem) {
-            fix ln = self.tn(lt)
-            fix cn = self.tn(ct)
+            fix (ln, cn) = self.tn2(lt, ct)
             self.err("E0406", e.span, "cannot look for {ln} in {cn}")
         } else if !self.auto_eq(elem) {
             fix tn = self.tn(elem)
@@ -9834,6 +10410,7 @@ pub type Checker {
 
     /// `try` propagates an error of type `err` out of a function that returns `ret`.
     fc try_error(mut self, e: shared Expr, err: TyId, ret: TyId) {
+        if self.cx.in_spawn != none { self.cx.in_spawn = true }
         fix e2 = match self.ty(ret) {
             Error -> return
             Res(_, e2) -> e2
@@ -9884,6 +10461,7 @@ pub type Checker {
     }
 
     fc check_fail(mut self, e: shared Expr, v: shared Expr) {
+        if self.cx.in_spawn != none { self.cx.in_spawn = true }
         if self.cx.in_drop && self.cx.closure_depth == 0 {
             self.check_expr(v, Want.Hint(t: none))
             self.err_help(
@@ -9953,6 +10531,15 @@ pub type Checker {
     }
 
     fc check_return(mut self, e: shared Expr, v: (shared Expr)?) {
+        if self.cx.in_spawn != none {
+            self.err_help(
+                "E0852",
+                e.span,
+                "`return` cannot leave a `spawn` block",
+                "the last value of the block is the result of the task; `fail` ends it with an error",
+            )
+            return
+        }
         if self.cx.defer_depth > 0 {
             if v != none { self.check_expr(v, Want.Hint(t: none)) }
             self.err("E0603", e.span, "`return` cannot leave a `defer`")
@@ -10018,8 +10605,7 @@ pub type Checker {
         if self.is_opt(a) && self.can_coerce(b, a, true) { return a }
         if self.is_opt(b) && self.can_coerce(a, b, true) { return b }
         if self.can_coerce(b, a, false) { return a }
-        fix an = self.tn(a)
-        fix bn = self.tn(b)
+        fix (an, bn) = self.tn2(a, b)
         self.err("E0401", b_expr, "the branches have different types: {an} and {bn}")
         a
     }
@@ -10221,6 +10807,16 @@ pub type Checker {
             }
             r -> self.resolve_ret_type(r)
         }
+        fix body_of = self.spawn_body
+        fix spawned = body_of != none && body_of == e.id
+        if spawned { self.spawn_body = none }
+        fix saved_groups = mem.replace(mut self.cx.groups, [])
+        fix saved_spawn = self.cx.in_spawn
+        self.cx.in_spawn = none
+        if spawned { self.cx.in_spawn = false }
+        // The result type of a task is `T!`, with `T` taken from the last value.
+        fix ei = self.error_iface()
+        fix open = self.types.intern(Ty.Res(t: types.ERROR, e: ei))
         // Switch the context to the closure.
         fix saved_ret = self.cx.ret
         fix saved_unknown = self.cx.ret_unknown
@@ -10231,6 +10827,10 @@ pub type Checker {
         self.cx.gen = none
         self.cx.ret = known_ret else types.ERROR
         self.cx.ret_unknown = known_ret == none
+        if spawned {
+            self.cx.ret = open
+            self.cx.ret_unknown = false
+        }
         self.cx.defer_depth = 0
         self.cx.closure_depth += 1
         self.cx.closures.push((e.id, []))
@@ -10240,13 +10840,18 @@ pub type Checker {
         }
         self.body_block = body.id
         var rt = types.VOID
-        if known_ret != none {
+        if spawned {
+            rt = self.spawn_result(body, ei)
+        } else if known_ret != none {
             self.check_body_block(body, known_ret)
             rt = known_ret
         } else {
             fix t = self.check_block(body, Want.Hint(t: none))
             if !self.is_never(t) { rt = t }
         }
+        if self.cx.in_spawn else false { self.spawn_failed = true }
+        self.cx.in_spawn = saved_spawn
+        self.cx.groups = own saved_groups
         self.pop_scope()
         self.body_block = saved_body
         fix (_, caps) = self.cx.closures.pop() else panic("the closure")
@@ -10258,6 +10863,42 @@ pub type Checker {
         self.cx.gen = saved_gen
         self.captures[e.id] = shared own caps
         self.fn_value_ty(shared own pts, rt, e.span)
+    }
+
+    /// The result type `T!` of the body of a `spawn`. The last value is a `T`, a `T!` or a
+    /// `T ! E`, and is converted to `T!` like the return value of a function.
+    fc spawn_result(mut self, body: shared Block, ei: TyId): TyId {
+        fix t = self.check_block(body, Want.Hint(t: none))
+        fix (ok, err) = self.parts_of_res(t)
+        if err != none { self.cx.in_spawn = true }
+        fix to = self.types.intern(Ty.Res(t: if self.is_never(t) { types.VOID } else { ok }, e: ei))
+        fix x = last_value(body) else { return to }
+        self.escape_check(x)
+        if t != to && !self.is_never(t) && t != types.VOID {
+            if err != none {
+                if self.is_iface(err) {
+                    self.err_help(
+                        "E0411",
+                        x.span,
+                        "a task fails with `Error`, but this gives {self.tn(t)}",
+                        "an interface value cannot become one of another interface",
+                    )
+                }
+                self.no_boxed_view(x.span, err, ei)
+                self.tier_box(x.span, err, ei)
+            }
+            self.raw_tys[x.id] = t
+            self.expr_ty[x.id] = to
+        }
+        to
+    }
+
+    /// `T` and `E` of a `T ! E`; any other type is returned as it is.
+    fc parts_of_res(self, t: TyId): (TyId, TyId?) {
+        match self.ty(t) {
+            Res(a, e) -> (a, e)
+            _ -> (t, none)
+        }
     }
 
     // ----------------------------------------------------------------- values
@@ -11304,7 +11945,7 @@ pub type Checker {
                 Fn(_) | Method(..) | IfaceMethod(..) -> {
                     self.ensure_wheres(WhereOwner.Fn(d: d))
                     self.fn_defaults(d)
-                    self.check_fn_body(d)
+                    if !self.picks || !self.is_lib(d) { self.check_fn_body(d) }
                 }
                 _ -> {}
             }
@@ -11321,12 +11962,43 @@ pub type Checker {
         }
     }
 
+    /// Checks the body of a function of the library, once.
+    pub fc check_lib_fn(mut self, d: DefId) {
+        if first_time(mut self.picked, d) && self.picks { self.check_fn_body(d) }
+    }
+
+    /// The body of a function of this module. Reads it if the parser passed over it.
+    pub fc body_of(mut self, f: shared FnDecl, module: int): (shared Block)? {
+        fix at = match f.body {
+            Missing -> return none
+            Here(b) -> return b
+            Later(at) -> at
+        }
+        fix known = self.late.get(f.id)
+        if known != none { return known }
+        if self.broken.contains(f.id) { return none }
+        fix file = self.sm.file(at.file)
+        fix cfg = self.mods[module].cfg
+        var said = diag.no_diags()
+        fix made = parser.body_at(file.text, at, mut self.next_id, mut said, cfg)
+        // What is left of a body with a syntax error must not be taken for it later.
+        fix wrong = said.has_errors()
+        self.diags.extend(own said)
+        fix b = made else {
+            self.broken.add(f.id)
+            return none
+        }
+        if wrong {
+            self.broken.add(f.id)
+            return none
+        }
+        self.late[f.id] = b
+        b
+    }
+
     fc check_fn_body(mut self, d: DefId) {
         fix f = self.fn_decl(d)
-        fix body = match f.body {
-            none -> return
-            b -> b
-        }
+        fix body = self.body_of(f, self.def(d).module) else { return }
         fix sig = self.fn_sigs.get(d) else { return }
         fix module = self.def(d).module
         self.with_fresh_cx(module, fc(mut c) { c.fn_body_in(d, f, body, sig) })
@@ -12808,6 +13480,7 @@ pub type Checker {
             Try(inner) -> inner
             _ -> x
         }
+        fix tried = call.id != x.id
         fix t = self.check_expr(x, Want.Hint(t: none))
         fix lends = match call.kind {
             Call(..) -> true
@@ -12818,6 +13491,19 @@ pub type Checker {
         fix mode = if lends { self.lend.lend_calls.get(call.id) } else { none }
         fix is_res = match self.ty(t) {
             Res(..) -> true
+            _ -> false
+        }
+        fix call_ty = self.expr_ty.get(call.id) else types.ERROR
+        // The `T!` that the function lends. After `try`, the error of the call itself is off.
+        fix own_error: TyId? = if self.lend.lent_errors.contains(call.id) {
+            call_ty
+        } else if is_res && tried {
+            t
+        } else {
+            none
+        }
+        fix own_none = match self.ty(call_ty) {
+            Opt(_) -> tried
             _ -> false
         }
         var el = t
@@ -12831,12 +13517,39 @@ pub type Checker {
                 )
             }
             el = types.ERROR
+        } else if own_error != none {
+            fix lent = self.tn(own_error)
+            self.err_help(
+                "E0725",
+                x.span,
+                "this function lends a value of type {lent}, which `with` cannot name",
+                if is_res && tried {
+                    "let the function fail with that error before it lends, as `Lend<T>!`"
+                } else {
+                    "use it without `with`: `call() else ...`"
+                },
+            )
+            el = types.ERROR
         } else if is_res {
             self.err_help(
                 "E0725",
                 x.span,
                 "this lending function may fail before it lends",
                 "write `with ... = try ...`",
+            )
+            el = types.ERROR
+        } else if own_none {
+            // `try` leaves before the loan starts. What is lent is only known after that, so nothing
+            // would test it, and the body would use a value that is not there.
+            self.err_help(
+                "E0725",
+                x.span,
+                "`try` in a `with` is for a function that may fail before it lends, and this one cannot",
+                if mode == Mode.Mut {
+                    "lend without `try`, and look at the value in the block: `match mut x \{ none -> ..., y -> ... }`"
+                } else {
+                    "lend without `try`, and look at the value in the block: `with x = ... \{ if x != none \{ ... } }`"
+                },
             )
             el = types.ERROR
         }
@@ -13109,9 +13822,17 @@ pub type Checker {
                         fix l = lang_name(self.fn_decl(d).annotations, self.is_lib(d)) else {
                             return false
                         }
-                        if !CONST_FNS.contains(l) { return false }
-                        args.each().all(fc(a) { self.is_const_expr(a.value.expr) })
+                        if !CONST_FNS.contains(l) && !(self.in_static && l == "init.const") {
+                            return false
+                        }
+                        args
+                            .each()
+                            .all(fc(a) {
+                                a.value.mode == UseMode.Plain && self.is_const_expr(a.value.expr)
+                            })
                     }
+                    // `Mutex(Map())` (spec §25.2).
+                    CollectionNew -> self.in_static && args.is_empty()
                     _ -> false
                 }
             }
@@ -13642,11 +14363,7 @@ pub type Checker {
             }
             fix bad = self.not_send(t)
             if bad != none && !c.is_var {
-                fix why = if bad == t {
-                    "{self.tn(t)} is not `Send`"
-                } else {
-                    "{self.tn(t)} holds {self.tn(bad)}, which is not `Send`"
-                }
+                fix why = self.send_why(t, bad)
                 self.err_help(
                     "E0436",
                     c.ty.span,
@@ -13655,7 +14372,10 @@ pub type Checker {
                 )
                 continue
             }
-            if !self.is_const_expr(c.value) {
+            self.in_static = true
+            fix known = self.is_const_expr(c.value)
+            self.in_static = false
+            if !known {
                 self.err_help(
                     "E0420",
                     c.value.span,
@@ -13668,20 +14388,48 @@ pub type Checker {
         }
     }
 
-    /// A part of `t` that is not `Send`, if any (spec §31.1): `Cell`, a view type, a function, or
-    /// an interface value, which may contain any of these.
+    // `send.rs`: what may go to another task or thread (spec §31.1).
+    //
+    // This depends on the kind of type, and every kind is listed here. `lib/` and programs
+    // write `type T: unsafe Send` for a type that holds a raw pointer but is safe to send;
+    // its type arguments must still be `Send`.
+
+    /// A part of `t` that is not `Send`, if any.
     pub fc not_send(self, t: TyId): TyId? {
+        fix mine: Set<NodeId> = Set()
         var seen: Set<DefId> = Set()
-        self.not_send_in(t, mut seen)
+        self.not_send_in(t, mine, mut seen)
     }
 
-    fc not_send_in(self, t: TyId, mut seen: Set<DefId>): TyId? {
+    /// Whether every value of the interface is `Send`, because the interface requires it. All
+    /// errors are, since the result of a task may be one: see `implements`.
+    fc send_iface(self, d: DefId): bool {
+        fix wk = self.wk()
+        d == wk.send || d == wk.error || self.iface_extends(d, wk.send) ||
+            self.iface_extends(d, wk.error)
+    }
+
+    /// `mine`: type parameters to skip, because the arguments for them are checked separately.
+    fc not_send_in(self, t: TyId, mine: Set<NodeId>, mut seen: Set<DefId>): TyId? {
         work(1, types.TYPES)
         var parts: [TyId] = []
         match self.ty(t) {
-            Cell(_) | Fn(..) | Iface(..) | Raw(_) -> return t
-            // Nothing is known about what these will be.
-            Param(_) | SelfTy -> return t
+            Cell(_) | Raw(_) -> return t
+            // A function type does not say what the function holds. A closure passed to `spawn`
+            // is checked separately (`send_closure`).
+            Fn(..) -> return t
+            Iface(d, args) -> {
+                if !self.send_iface(d) { return t }
+                loop x in args.each() { parts.push(x) }
+            }
+            Param(p) -> {
+                return if !mine.contains(p) && !self.implements(t, self.wk().send) {
+                    t
+                } else {
+                    none
+                }
+            }
+            SelfTy -> return if self.implements(t, self.wk().send) { none } else { t }
             List(a) | Set(a) | Range(a) | Opt(a) | Shared(a) | Weak(a) | Seq(a, _) | Lend(a, _) |
                     Array(a, _) -> parts.push(a)
             Map(a, b) | Res(a, b) -> {
@@ -13690,31 +14438,222 @@ pub type Checker {
             }
             Tuple(ts) -> { loop x in ts.each() { parts.push(x) } }
             Adt(d, args) -> {
+                // The arguments first, with the caller's `mine`.
+                loop a in args.each() {
+                    fix bad = self.not_send_in(a, mine, mut seen)
+                    if bad != none { return bad }
+                }
+                // If an argument violates a bound, nothing is known about the type.
                 fix info = self.type_info.get(d)
-                if info != none && info.is_view { return t }
-                loop x in args.each() { parts.push(x) }
-                if first_time(mut seen, d) && info != none {
-                    match info.shape {
-                        Record(fs) -> { loop f in fs.each() { parts.push(f.ty) } }
-                        Choice(vs) -> {
-                            loop v in vs.each() {
-                                fix fs = v.fields else { continue }
-                                loop f in fs.each() { parts.push(f.ty) }
-                            }
+                if info != none {
+                    // `Send` was checked above, where `seen` stops the recursion: an argument may
+                    // contain `t` itself.
+                    fix send = self.wk().send
+                    loop i in 0..info.generics.len().min(args.len()) {
+                        fix bs = self.param_bounds.get(info.generics[i]) else { continue }
+                        if bs.each().any(fc(b) { b != send && !self.implements(args[i], b) }) {
+                            return t
                         }
-                        Refined(b) -> parts.push(b)
-                        Opaque | Pending -> {}
                     }
                 }
+                return self.adt_not_send(t, d, mut seen)
             }
             Error | Void | Never | Bool | Char | Str | Bytes | Duration | Size | F32 | F64 |
                     Int(_) | CFn(..) | Val(_) | Poly(_) -> {}
         }
         loop p in parts {
-            fix bad = self.not_send_in(p, mut seen)
+            fix bad = self.not_send_in(p, mine, mut seen)
             if bad != none { return bad }
         }
         none
+    }
+
+    /// The same for the declaration of `d`. `t` is the type as it was encountered.
+    fc adt_not_send(self, t: TyId, d: DefId, mut seen: Set<DefId>): TyId? {
+        fix info = self.type_info.get(d) else { return t }
+        if info.is_view { return t }
+        if info.impls.contains(self.wk().send) || !first_time(mut seen, d) { return none }
+        var parts: [TyId] = []
+        match info.shape {
+            Record(fs) -> { loop f in fs.each() { parts.push(f.ty) } }
+            Choice(vs) -> {
+                loop v in vs.each() {
+                    fix fs = v.fields else { continue }
+                    loop f in fs.each() { parts.push(f.ty) }
+                }
+            }
+            Refined(b) -> parts.push(b)
+            // Its contents are unknown.
+            Opaque -> return t
+            // An error has already been reported for it.
+            Pending -> return none
+        }
+        fix mine = info.generics.each().to_set()
+        loop p in parts {
+            fix bad = self.not_send_in(p, mine, mut seen)
+            if bad != none { return bad }
+        }
+        none
+    }
+
+    /// The same for what a task of a `group` borrows. A view is allowed if everything it borrows
+    /// is `Send`. The type of a closure does not say what it borrows.
+    fc not_send_to_group(self, t: TyId, mut seen: Set<DefId>): TyId? {
+        fix nothing: Set<NodeId> = Set()
+        fix (d, args) = match self.ty(t) {
+            Adt(d, args) -> (d, args)
+            _ -> return self.not_send_in(t, nothing, mut seen)
+        }
+        fix info = self.type_info.get(d) else {
+            return self.not_send_in(t, nothing, mut seen)
+        }
+        if !info.is_view { return self.not_send_in(t, nothing, mut seen) }
+        loop a in args.each() {
+            fix bad = self.not_send(a)
+            if bad != none { return bad }
+        }
+        if !first_time(mut seen, d) { return none }
+        fix fs = match info.shape {
+            Record(fs) -> fs
+            _ -> return t
+        }
+        fix mine = info.generics.each().to_set()
+        loop f in fs.each() {
+            var fresh: Set<DefId> = Set()
+            fix bad = if self.is_view_ty(f.ty) {
+                self.not_send_to_group(f.ty, mut seen)
+            } else {
+                self.not_send_in(f.ty, mine, mut fresh)
+            }
+            if bad != none { return bad }
+        }
+        none
+    }
+
+    fc is_view_ty(self, t: TyId): bool {
+        match self.ty(t) {
+            Adt(v, _) -> {
+                fix i = self.type_info.get(v) else { return false }
+                i.is_view
+            }
+            _ -> false
+        }
+    }
+
+    /// Whether the program can start a task or a thread. Only then must an `Error` be `Send`:
+    /// otherwise it stays where it is.
+    pub fc has_tasks(self): bool {
+        self.mods.each().any(fc(m) { m.is_lib && loader.STARTERS.contains(m.name) })
+    }
+
+    /// Why `t` is not `Send`, for a message.
+    pub fc send_why(self, t: TyId, bad: TyId): str {
+        if bad == t {
+            "{self.tn(t)} is not `Send`"
+        } else {
+            "{self.tn(t)} holds {self.tn(bad)}, which is not `Send`"
+        }
+    }
+
+    /// E0854 for `Error` types that are not `Send`: an error goes to whoever waits for the task.
+    pub fc error_types_are_send(mut self) {
+        if !self.has_tasks() { return }
+        fix error = self.wk().error
+        loop i in 0..self.defs.len() {
+            fix def = self.defs[i]
+            match def.kind {
+                Type(_) -> {}
+                _ -> continue
+            }
+            types.at(def.span)
+            fix d = DefId(n: i)
+            // A view never becomes an interface value (E0726), so it stays in its task.
+            fix ti = self.type_info.get(d) else { continue }
+            if ti.is_view { continue }
+            if !ti.impls.each().any(fc(x) { x == error || self.iface_extends(x, error) }) {
+                continue
+            }
+            fix t = self.types.intern(Ty.Adt(d: d, ts: types.no_tys()))
+            var seen: Set<DefId> = Set()
+            fix bad = self.adt_not_send(t, d, mut seen) else { continue }
+            self.err_help(
+                "E0854",
+                def.span,
+                "`{def.name}` is an `Error` and holds {self.tn(bad)}, which is not `Send`",
+                "an error can leave the task it came from (§31.1): keep text or numbers in it",
+            )
+        }
+    }
+
+    /// Checks the closure `f` passed to `of`, such as `task.spawn` or `thread.spawn`: what it
+    /// holds goes to the new task, and its result comes back.
+    pub fc send_closure(mut self, f: shared Expr, of: str) {
+        fix beside = program.SIDE_BY_SIDE.contains(of)
+        fix what = match of {
+            "task.spawn" | "task.spawn_in" -> "task"
+            "thread.spawn" | "thread.spawn_in" | "rt.blocking" -> "thread"
+            _ -> if beside { "task" } else { return }
+        }
+        self.sent.add(f.id)
+        fix ret = self.gives(f) else { return }
+        fix held = self.held_by(f) else {
+            self.err_help(
+                "E0850",
+                f.span,
+                "what this function value holds is not known here, so it cannot go to another {what}",
+                if of == "rt.blocking" {
+                    "write the closure in the call: `fc() \{ ... }`"
+                } else if beside {
+                    "write the closure in the call: `fc(x) \{ ... }`"
+                } else {
+                    "write the closure in the call: `own fc() \{ ... }`"
+                },
+            )
+            return
+        }
+        loop (name, t) in held {
+            var seen: Set<DefId> = Set()
+            fix bad = if of == "task.spawn" || of == "thread.spawn" {
+                self.not_send(t)
+            } else {
+                self.not_send_to_group(t, mut seen)
+            }
+            if bad != none { self.send_err(f.span, "the {what} uses `{name}`", t, bad) }
+        }
+        fix bad = self.not_send(ret)
+        if bad != none { self.send_err(f.span, "the {what} gives a result", ret, bad) }
+    }
+
+    /// The names and types of what the function value `f` holds, or `none` if that is not
+    /// known.
+    fc held_by(self, f: shared Expr): [(str, TyId)]? {
+        var out: [(str, TyId)] = []
+        match f.kind {
+            Closure(..) -> {
+                fix ids = self.captures.get(f.id) else { return none }
+                loop id in ids.each() {
+                    fix l = self.locals.get(id) else { continue }
+                    out.push((l.name, l.ty))
+                }
+            }
+            // A module-level function holds nothing.
+            Name(_) | Field(..) -> match self.res.get(f.id) {
+                Def(_) -> {}
+                _ -> return none
+            }
+            _ -> return none
+        }
+        out
+    }
+
+    fc send_err(mut self, at: Span, who: str, t: TyId, bad: TyId) {
+        fix help = match self.ty(bad) {
+            Cell(_) -> "use a `Mutex` or an `Atomic` in place of the `Cell` (§31.2)"
+            Fn(..) -> "call the function before, or make the closure in the task"
+            Param(_) -> "ask for it: `T: Send`"
+            _ -> "make the value in the task, or send what it is made of"
+        }
+        self.err_help("E0850", at, "{who}, and {self.send_why(t, bad)}", help)
     }
 
     /// Checks every top-level constant.
@@ -14643,10 +15582,7 @@ pub type Checker {
             work(1 + sub.len(), types.TYPES)
             var map: {NodeId: TyId} = {}
             loop (g, t) in sub.each() { map[g] = t }
-            fix tys: [(TyId, Span)] = match self.sizes.tys.get(d) {
-                none -> []
-                ts -> ts.clone()
-            }
+            fix tys: [(TyId, Span)] = self.tys_in(d)
             loop (of, _) in tys {
                 fix t = self.types.subst(of, map, self_ty)
                 if self.has_params(t) { continue }
@@ -14946,7 +15882,7 @@ pub type Checker {
         fix had = self.sizes.values.get(t)
         if had != none { return had }
         work(1, types.TYPES)
-        fix b = match self.ty(t) {
+        fix b = match self.types.get(t) {
             Array(..) | Val(_) | Poly(_) -> true
             Adt(d, _) -> self.adt_has_values(d) || self.parts_have_values(t)
             _ -> self.parts_have_values(t)
@@ -15048,7 +15984,7 @@ pub type Checker {
         if had != none { return had }
         work(1, types.TYPES)
         var b = false
-        match self.ty(t) {
+        match self.types.get(t) {
             // `Self` in a default body is the type it is called on, which may be
             // large.
             Array(..) | Val(_) | Poly(_) | Param(_) | SelfTy | Adt(..) -> { b = true }
@@ -15104,6 +16040,18 @@ pub type Checker {
             at,
             SizeCall(callee: callee, sub: no_subs(), self_ty: none, span: span),
         )
+    }
+
+    /// The types in the body of `d`, with their places.
+    fc tys_in(mut self, d: DefId): [(TyId, Span)] {
+        if self.picks && !self.picked.contains(d) && self.is_lib(d) &&
+                self.fn_decl(d).body.exists() {
+            self.owes = d
+        }
+        match self.sizes.tys.get(d) {
+            none -> []
+            ts -> ts.clone()
+        }
     }
 
     /// The number of calls to generic functions in the body of `d`.
@@ -15255,10 +16203,7 @@ pub type Checker {
             }
         }
         // Implicit calls on values.
-        fix ts: [(TyId, Span)] = match self.sizes.tys.get(d) {
-            none -> []
-            ts -> ts.clone()
-        }
+        fix ts: [(TyId, Span)] = self.tys_in(d)
         loop (t, _) in ts {
             if !self.has_params(t) { continue }
             fix on = self.on_bounds(mut g, t, m)
@@ -15280,10 +16225,7 @@ pub type Checker {
         if m.parts > types.arg_parts(lib) { return true }
         if lib { return false }
         if m.depth > types.TYPE_DEPTH { return true }
-        fix ts: [(TyId, Span)] = match self.sizes.tys.get(d) {
-            none -> []
-            ts -> ts.clone()
-        }
+        fix ts: [(TyId, Span)] = self.tys_in(d)
         loop (t, _) in ts {
             if !self.has_params(t) { continue }
             match self.ty(t) {
@@ -15927,7 +16869,7 @@ pub type Checker {
         if !f.generics.is_empty() {
             self.err("E0743", f.generics[0].span, "a C function has no generic parameters")
         }
-        if f.variadic && f.body != none {
+        if f.variadic && f.body.exists() {
             self.err("E0743", f.name.span, "a function written in Zex cannot take `...`")
         }
         if f.variadic && params.is_empty() {
@@ -15969,7 +16911,7 @@ pub type Checker {
         loop a in f.annotations {
             if a.is("export") {
                 fix s = a.text()
-                if s == none || !is_c_name(s) || s == "main" {
+                if s == none || !is_c_name(s) {
                     self.err(
                         "E0744",
                         a.span,
@@ -16000,7 +16942,7 @@ pub type Checker {
         }
     }
 
-    /// Reports two functions with the same C name.
+    /// Reports names that a function cannot be exported under, and two functions with the same one.
     pub fc check_exports(mut self) {
         fix mods = self.mods
         var seen: Set<str> = Set()
@@ -16011,6 +16953,19 @@ pub type Checker {
                         loop a in f.annotations {
                             if !a.is("export") { continue }
                             fix n = a.text() else { continue }
+                            fix why: str? = if m.is_lib || !is_c_name(n) {
+                                none
+                            } else {
+                                taken_in_c(n)
+                            }
+                            if why != none {
+                                self.err_help(
+                                    "E0753",
+                                    a.span,
+                                    "a function cannot be exported as `{n}`: {why}",
+                                    "choose another name; only C sees it, in Zex the function keeps its own",
+                                )
+                            }
                             if !first_time(mut seen, n) {
                                 self.err(
                                     "E0744",
@@ -16477,6 +17432,41 @@ fc last_value(b: shared Block): (shared Expr)? {
     match b.stmts[b.stmts.len() - 1].kind {
         Expr(x) -> x
         _ -> none
+    }
+}
+
+fc is_named(e: shared Expr, name: str): bool {
+    match e.kind {
+        Name(n) -> n.name == name
+        _ -> false
+    }
+}
+
+/// Whether the variable declared at the start of the `group` block `b` is called `name`.
+fc begins_with(b: shared Block, name: str): bool {
+    if b.stmts.is_empty() { return false }
+    match b.stmts[0].kind {
+        Let(_, pat, _, _) -> match pat.kind {
+            Name(n) -> n.name == name
+            _ -> false
+        }
+        _ -> false
+    }
+}
+
+/// Whether the parser recognized `f` as the closure of a `thread.scope`.
+fc has_threads(f: shared Expr): bool {
+    fix body = match f.kind {
+        Closure(_, _, _, body) -> body
+        _ -> return false
+    }
+    if body.stmts.is_empty() { return false }
+    match body.stmts[0].kind {
+        Expr(x) -> match x.kind {
+            Group(b) -> begins_with(b, parser.SCOPE)
+            _ -> false
+        }
+        _ -> false
     }
 }
 // ======== outside the type
@@ -17173,6 +18163,86 @@ pub fc align_arg(a: Annotation): int? {
     }
 }
 
+/// The variables of the C libraries that Zex programs run with, but for those that begin with `_`.
+/// One list for every system, so that a program is refused on all of them or on none.
+const C_VARIABLES: [str; 60] = [
+    "NDR_record",
+    "argp_err_exit_status",
+    "argp_program_bug_address",
+    "argp_program_version",
+    "argp_program_version_hook",
+    "bootstrap_port",
+    "daylight",
+    "environ",
+    "errno",
+    "error_message_count",
+    "error_one_per_line",
+    "error_print_progname",
+    "getdate_err",
+    "h_errlist",
+    "h_errno",
+    "h_nerr",
+    "in6addr_any",
+    "in6addr_linklocal_allnodes",
+    "in6addr_linklocal_allrouters",
+    "in6addr_linklocal_allv2routers",
+    "in6addr_loopback",
+    "in6addr_nodelocal_allnodes",
+    "loc1",
+    "loc2",
+    "locs",
+    "mach_task_self_",
+    "mallwatch",
+    "obstack_alloc_failed_handler",
+    "obstack_exit_failure",
+    "optarg",
+    "opterr",
+    "optind",
+    "optopt",
+    "optreset",
+    "program_invocation_name",
+    "program_invocation_short_name",
+    "re_max_failures",
+    "re_syntax_options",
+    "rexecoptions",
+    "rpc_createerr",
+    "signgam",
+    "stderr",
+    "stdin",
+    "stdout",
+    "suboptarg",
+    "svc_fds",
+    "svc_fdset",
+    "svc_max_pollfd",
+    "svc_pollfd",
+    "svcauthdes_stats",
+    "sys_errlist",
+    "sys_nerr",
+    "sys_sigabbrev",
+    "sys_siglist",
+    "sys_signame",
+    "timezone",
+    "tzname",
+    "vm_page_mask",
+    "vm_page_shift",
+    "vm_page_size",
+]
+
+/// Why the C name `name` is not free for a function of the program (spec §23).
+fc taken_in_c(name: str): str? {
+    if name.starts_with("_") { return "C keeps the names that begin with `_`" }
+    if name == "main" {
+        return "it is the function that the system starts, and Zex writes that one"
+    }
+    if name.starts_with("zx_") {
+        return "the names that begin with `zx_` are those of Zex's runtime"
+    }
+    if C_VARIABLES.contains(name) {
+        return "it is a variable of the C library, and the function would take its place"
+    }
+    none
+}
+
 fc is_c_name(s: str): bool {
     if s.is_empty() { return false }
     var first = true
@@ -17230,7 +18300,11 @@ pub type Tables {
     pub imports: Imports
 }
 
-fc passes(mut c: Checker, task: Task) {
+/// Calls `check_lib_fn` for the functions of the library that the program can need. Runs after the
+/// bodies of the program.
+pub type Pick = fc(mut Checker)
+
+fc passes(mut c: Checker, task: Task, pick: Pick?) {
     c.collect_defs()
     c.collect_imports()
     c.collect_generics()
@@ -17247,8 +18321,10 @@ fc passes(mut c: Checker, task: Task) {
     c.static_annotations()
     c.check_conformance()
     c.check_consts()
+    c.error_types_are_send()
     c.check_statics()
     c.check_bodies()
+    if pick != none { pick(mut c) }
     c.run_deferred()
     c.check_sizes()
     c.drop_runs_once()
@@ -17259,7 +18335,20 @@ fc passes(mut c: Checker, task: Task) {
 /// Checks a loaded program. Returns the program if there are no errors; otherwise render the
 /// diagnostics with `loaded.sm`, which is a handle.
 pub fc check(loaded: Loaded, task: Task): (Program?, Diags) {
-    fix (t, diags) = check_tables(loaded, task)
+    of_tables(check_tables(loaded, task))
+}
+
+/// The same without the bodies of the library that `pick` does not ask for. They are in
+/// `Program.unread`. Whoever needs one after all makes the program again from `Program.from`.
+pub fc check_picked(loaded: Loaded, task: Task, pick: Pick): (Program?, Diags) {
+    fix (found, diags) = of_tables(tables_of(loaded, task, pick))
+    var p = own found else { return (none, own diags) }
+    p.from = loaded.copy()
+    (own p, own diags)
+}
+
+fc of_tables(own found: (Tables?, Diags)): (Program?, Diags) {
+    fix (t, diags) = own found
     if diags.has_errors() { return (none, own diags) }
     match own t {
         none -> (none, own diags)
@@ -17274,6 +18363,13 @@ pub fc only_ours(mut diags: Diags, theirs: [bool]) {
     lists.keep(mut diags.list, fc(d) { d.is_error() || !(theirs.get(d.span.file.n) else false) })
 }
 
+fc is_fn_def(def: Def): bool {
+    match def.kind {
+        Fn(_) | Method(..) | IfaceMethod(..) -> true
+        _ -> false
+    }
+}
+
 fc new_checker(loaded: Loaded, task: Task): Checker {
     var c = Checker.new(
         loaded.modules,
@@ -17284,33 +18380,63 @@ fc new_checker(loaded: Loaded, task: Task): Checker {
     )
     c.c_char_unsigned = loaded.c_char_unsigned
     c.require_main = task == Task.Run
+    c.next_id = loaded.next_id
     c
 }
 
 /// Whether type parameters of view types ever stand for a view is only known after checking
 /// everything. The view's methods are then checked again with that knowledge.
-fc check_all(mut c: Checker, loaded: Loaded, task: Task) {
+fc check_all(mut c: Checker, loaded: Loaded, task: Task, pick: Pick?) {
     loop {
-        passes(mut c, task)
+        c.picks = pick != none
+        passes(mut c, task, pick)
+        if c.owes != none { return }
         var views = c.params_with_views()
         var more = false
         loop v in views { if !c.view_params.contains(v) { more = true } }
         if !more { return }
-        c = new_checker(loaded, task)
+        renew(mut c, loaded, task)
         mem.swap(mut c.view_params, mut views)
     }
 }
 
+/// An empty checker that keeps the bodies read so far.
+fc renew(mut c: Checker, loaded: Loaded, task: Task) {
+    var next = new_checker(loaded, task)
+    next.next_id = c.next_id
+    mem.swap(mut next.late, mut c.late)
+    c = own next
+}
+
 /// Checks a loaded program and returns what is known about it, or nothing if the library's own
 /// types are missing, which only happens with a broken library.
-pub fc check_tables(loaded: Loaded, task: Task): (Tables?, Diags) {
+pub fc check_tables(loaded: Loaded, task: Task): (Tables?, Diags) { tables_of(loaded, task, none) }
+
+/// If `pick` left out a function that matters for the sizes of types, starts again with all of them
+/// and the whole budget. What the first try made and said is gone by then.
+fc tables_of(loaded: Loaded, task: Task, pick: Pick?): (Tables?, Diags) {
+    fix first = tables_once(loaded, task, pick)
+    if first != none { return first }
+    tables_once(loaded, task, none) else panic("nothing was left out")
+}
+
+/// `none` if `pick` left out a function that matters.
+fc tables_once(loaded: Loaded, task: Task, pick: Pick?): (Tables?, Diags)? {
+    fix at = sys.clock()
     var c = new_checker(loaded, task)
     var const_vals = KnownConsts()
     fix bytes = loaded.sm.code()
     fix done = types.within(types.CHECK, bytes, fc() {
-        check_all(mut c, loaded, task)
+        check_all(mut c, loaded, task, pick)
+        fix out = switches.left_out()
+        if !out.is_empty() { c.diags.retain(fc(d) { !out.contains(d.code) }) }
         if !c.diags.has_errors() { const_vals = c.known_consts(bytes) }
     })
+    fix missing = c.owes
+    if missing != none {
+        times.say("  in vain: `{c.def(missing).name}` of the library was not checked", at)
+        return none
+    }
     if done != none { c.diags.push(done.diagnostic()) }
     fix known = c.well_known
     var copy_tys: Set<TyId> = Set()
@@ -17320,6 +18446,16 @@ pub fc check_tables(loaded: Loaded, task: Task): (Tables?, Diags) {
         }
     }
     only_ours(mut c.diags, loaded.theirs)
+    var unread: Set<NodeId> = Set.trusted_keys()
+    if c.picks {
+        loop (i, def) in c.defs.enumerate() {
+            fix d = DefId(n: i)
+            if is_fn_def(def) && c.is_lib(d) && !c.picked.contains(d) {
+                fix f = c.fn_decl(d)
+                if f.body.exists() { unread.add(f.id) }
+            }
+        }
+    }
     // In a pattern, an optional field would only match if it has a value.
     fix main = c.main
     match own c {
@@ -17340,6 +18476,12 @@ pub fc check_tables(loaded: Loaded, task: Task): (Tables?, Diags) {
             where_is_range: where_is_range,
             refine_checks: refine_checks,
             captures: captures,
+            once: once,
+            lent_to_group: lent_to_group,
+            side_by_side: side_by_side,
+            sent: sent,
+            group_fails: group_fails,
+            groups: groups,
             const_tys: const_tys,
             local_tys: local_tys,
             error_ty: error_ty,
@@ -17348,6 +18490,7 @@ pub fc check_tables(loaded: Loaded, task: Task): (Tables?, Diags) {
             raw_tys: raw_tys,
             lend: lend,
             view_params: view_params,
+            late: late,
             ..
         ) -> {
             if known == none { return (none, own diags) }
@@ -17369,6 +18512,12 @@ pub fc check_tables(loaded: Loaded, task: Task): (Tables?, Diags) {
                 where_is_range: own where_is_range,
                 refine_checks: own refine_checks,
                 captures: own captures,
+                once: own once,
+                lent_to_group: own lent_to_group,
+                side_by_side: own side_by_side,
+                sent: own sent,
+                group_fails: own group_fails,
+                groups: own groups,
                 const_tys: own const_tys,
                 const_vals: own const_vals,
                 local_tys: own local_tys,
@@ -17382,6 +18531,10 @@ pub fc check_tables(loaded: Loaded, task: Task): (Tables?, Diags) {
                 lend: own lend,
                 view_params: own view_params,
                 root_module: loaded.roots.first() else -1,
+                late: own late,
+                unread: own unread,
+                from: none,
+                task: task,
             )
             (Tables(program: own p, imports: loaded.imports), own diags)
         }

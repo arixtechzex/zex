@@ -10,12 +10,19 @@
 #endif
 
 #define ZX_RUNTIME
+#if defined(_WIN32)
+#include "zex_win.h"
+#endif
 #include "zex_ctx.h"
 #include "zex_rt.h"
 #include "zex_wait.h"
 
 #include <errno.h>
+#if defined(_WIN32)
+#include <process.h>
+#else
 #include <poll.h>
+#endif
 #include <sched.h>
 #include <stdio.h>
 #include <time.h>
@@ -36,17 +43,197 @@ void zx_one_less(void) {
 
 void zx_lock(int32_t *l) {
     int spins = 0;
+#if defined(_WIN32)
+    int turns = 0;
+#endif
     while (__atomic_exchange_n(l, 1, __ATOMIC_ACQUIRE) != 0) {
         /* Its holder may not be running at all. */
         while (__atomic_load_n(l, __ATOMIC_RELAXED) != 0) {
             if (++spins > 64) {
+#if defined(_WIN32)
+                /* `sched_yield` leaves the processor only to threads of the same priority or a
+                 * higher one. The holder may have a lower one. */
+                Sleep(++turns > 16);
+#else
                 sched_yield();
+#endif
                 spins = 0;
             }
         }
     }
 }
 
+#if defined(_WIN32)
+int64_t zx_cpus(void) {
+    DWORD_PTR ours, all;
+    /* Both are 0 for a program on more than 64 of them, in groups. */
+    if (GetProcessAffinityMask(GetCurrentProcess(), &ours, &all) && ours != 0 && ours != all) {
+        return __builtin_popcountll(ours);
+    }
+    DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    return n > 0 ? n : 1;
+}
+
+void zx_w_mutex_lock(pthread_mutex_t *m) { AcquireSRWLockExclusive((SRWLOCK *)m); }
+void zx_w_mutex_unlock(pthread_mutex_t *m) { ReleaseSRWLockExclusive((SRWLOCK *)m); }
+_Static_assert(sizeof(pthread_mutex_t) == sizeof(SRWLOCK), "a lock is one word");
+
+/* What a thread waits with, made when it first waits. Only a timer of this kind is precise to
+ * about 1 ms; NULL on Windows 10 before 1803, which has none. */
+typedef struct waiting {
+    HANDLE event, timer;
+} waiting;
+static DWORD waiting_slot;
+
+static void WINAPI waiting_ends(void *p) {
+    waiting *w = p;
+    if (w != NULL) {
+        CloseHandle(w->event);
+        if (w->timer != NULL) {
+            CloseHandle(w->timer);
+        }
+        HeapFree(GetProcessHeap(), 0, w);
+    }
+}
+
+static void waiting_begins(void) { waiting_slot = FlsAlloc(waiting_ends); }
+
+static waiting *waiting_here(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, waiting_begins);
+    waiting *w = FlsGetValue(waiting_slot);
+    if (w != NULL) {
+        return w;
+    }
+    w = HeapAlloc(GetProcessHeap(), 0, sizeof *w);
+    HANDLE e = w != NULL ? CreateEventW(NULL, FALSE, FALSE, NULL) : NULL;
+    if (e == NULL || !FlsSetValue(waiting_slot, w)) {
+        if (e != NULL) {
+            CloseHandle(e);
+        }
+        if (w != NULL) {
+            HeapFree(GetProcessHeap(), 0, w);
+        }
+        return NULL;
+    }
+    w->event = e;
+    w->timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                      TIMER_ALL_ACCESS);
+    return w;
+}
+
+/* A condition is the list of those who wait, each in its own frame, under the lock. */
+typedef struct in_line {
+    struct in_line *next;
+    HANDLE event;
+    bool told;
+} in_line;
+
+void zx_cond_make(pthread_cond_t *c) { *c = 0; }
+
+void zx_w_cond_signal(pthread_cond_t *c) {
+    in_line *l = (in_line *)*c;
+    if (l != NULL) {
+        *c = (pthread_cond_t)l->next;
+        l->told = true;
+        SetEvent(l->event);
+    }
+}
+
+/* Until the event of `w`, or `until`. False: it wasn't the event. */
+static bool wait_event(const waiting *w, int64_t until) {
+    if (until == ZX_NEVER) {
+        return WaitForSingleObject(w->event, INFINITE) == WAIT_OBJECT_0;
+    }
+    int64_t ns = until - zx_steady_ns();
+    LARGE_INTEGER due = {.QuadPart = -((ns - 1) / 100 + 1)};
+    if (ns > 0 && w->timer != NULL && SetWaitableTimer(w->timer, &due, 0, NULL, NULL, FALSE)) {
+        HANDLE two[2] = {w->event, w->timer};
+        return WaitForMultipleObjects(2, two, FALSE, INFINITE) == WAIT_OBJECT_0;
+    }
+    int64_t ms = ns > 0 ? (ns - 1) / 1000000 + 1 : 0;
+    return WaitForSingleObject(w->event, ms < 1000000000 ? (DWORD)ms : 1000000000) ==
+           WAIT_OBJECT_0;
+}
+
+/* It may return early, as with pthread: whoever waits looks again. */
+void zx_cond_wait(pthread_cond_t *c, pthread_mutex_t *m, int64_t until) {
+    const waiting *w = waiting_here();
+    if (w == NULL) {
+        /* There is no memory for an event: the caller asks again and again. */
+        zx_w_mutex_unlock(m);
+        Sleep(1);
+        zx_w_mutex_lock(m);
+        return;
+    }
+    in_line l = {(in_line *)*c, w->event, false};
+    *c = (pthread_cond_t)&l;
+    zx_w_mutex_unlock(m);
+    bool heard = wait_event(w, until);
+    zx_w_mutex_lock(m);
+    if (l.told) {
+        if (!heard) {
+            /* Told just when time was up: the next wait isn't over because of that. */
+            ResetEvent(w->event);
+        }
+        return;
+    }
+    in_line *before = (in_line *)*c;
+    if (before == &l) {
+        *c = (pthread_cond_t)l.next;
+        return;
+    }
+    while (before->next != &l) {
+        before = before->next;
+    }
+    before->next = l.next;
+}
+
+/* What a new thread runs. */
+typedef struct thread_body {
+    void *(*f)(void *);
+    void *arg;
+} thread_body;
+
+static unsigned __stdcall thread_runs(void *p) {
+    thread_body b = *(thread_body *)p;
+    free(p);
+    b.f(b.arg);
+    return 0;
+}
+
+int zx_w_thread(pthread_t *t, const pthread_attr_t *a, void *(*f)(void *), void *arg) {
+    size_t size = 0;
+    int detached = PTHREAD_CREATE_JOINABLE;
+    pthread_attr_getstacksize(a, &size);
+    pthread_attr_getdetachstate(a, &detached);
+    thread_body *b = malloc(sizeof *b);
+    if (b == NULL) {
+        return ENOMEM;
+    }
+    *b = (thread_body){f, arg};
+    /* Of the C library, which has something to do for a thread at its start and end. */
+    uintptr_t h = _beginthreadex(NULL, (unsigned)size, thread_runs, b,
+                                 STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (h == 0) {
+        free(b);
+        return EAGAIN;
+    }
+    if (detached == PTHREAD_CREATE_DETACHED) {
+        CloseHandle((HANDLE)h);
+        h = 0;
+    }
+    *t = h;
+    return 0;
+}
+
+void zx_w_thread_join(pthread_t t) {
+    WaitForSingleObject((HANDLE)t, INFINITE);
+    CloseHandle((HANDLE)t);
+}
+
+void zx_w_thread_exit(void) { _endthreadex(0); }
+#else
 int64_t zx_cpus(void) {
 #if defined(__linux__)
     cpu_set_t set;
@@ -89,6 +276,7 @@ void zx_cond_wait(pthread_cond_t *c, pthread_mutex_t *m, int64_t until) {
     pthread_cond_timedwait(c, m, &t);
 #endif
 }
+#endif
 
 /* ------------------------------------------------------------- resting */
 
@@ -517,6 +705,19 @@ void zx_job_run(zx_job *j) {
 
 /* Nobody waited for the job that panicked. */
 static void say_panic(const char *msg, int64_t len, const char *loc) {
+#if defined(_WIN32)
+    const char *at = loc != NULL && loc[0] != '\0' ? "\n  at " : "";
+    loc = at[0] != '\0' ? loc : "";
+    size_t room = (size_t)len + strlen(loc) + 32, n = 0;
+    char *b = malloc(room);
+    if (b == NULL) {
+        return;
+    }
+    n = (size_t)snprintf(b, room, "panic: ");
+    memcpy(b + n, len > 0 ? msg : "", (size_t)len);
+    n += (size_t)len;
+    n += (size_t)snprintf(b + n, room - n, "%s%s\n", at, loc);
+#else
     char *b = NULL;
     size_t n = 0;
     FILE *f = open_memstream(&b, &n);
@@ -532,6 +733,7 @@ static void say_panic(const char *msg, int64_t len, const char *loc) {
     }
     fputc('\n', f);
     fclose(f);
+#endif
     fflush(stdout);
     /* In one piece, since others may be printing too. */
     fwrite(b, 1, n, stderr);

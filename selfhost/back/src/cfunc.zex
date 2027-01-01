@@ -47,6 +47,7 @@ import app.ir.{
     Place,
     Root,
     Rvalue,
+    TASK_START,
     Stmt,
     Terminator,
     Ty,
@@ -60,6 +61,9 @@ import app.limits.{pay}
 /// every call. The C compiler creates all the copies before discarding most of them: 300 calls with
 /// 1500 blocks took 30 seconds, versus 1 second with a separate function.
 const LARGE_CLEANUP: int = 4000
+
+/// The memory order of an `Atomic` operation when none is given.
+const SEQ: str = "__ATOMIC_SEQ_CST"
 
 /// Placeholder for the `#line` that points back at the generated file.
 pub const HERE: str = "#line @\n"
@@ -89,10 +93,22 @@ pub type Gen {
     pub by_addr: [bool]
     /// Debug build: emit `#line` directives.
     pub debug: bool
+    /// Whether the program starts threads or tasks.
+    pub contexts: bool
+    /// Whether it starts tasks.
+    pub tasks: bool
     pub errors: Cell<[str]>
 
     pub fc new(m: shared Module, debug: bool): Gen {
-        Gen(m: m, n: shared Names.new(m), by_addr: addr_taken(m), debug: debug, errors: Cell([]))
+        Gen(
+            m: m,
+            n: shared Names.new(m),
+            by_addr: addr_taken(m),
+            debug: debug,
+            contexts: m.has_contexts(),
+            tasks: m.cfuncs.each().any(fc(c) { c.lib && c.name == TASK_START }),
+            errors: Cell([]),
+        )
     }
 
     pub fc err(self, msg: str) { self.errors.edit().push(msg) }
@@ -165,9 +181,17 @@ pub type Gen {
         "ZX_FN {ret} {n.funcs[f.n]}({if ps.is_empty() { "void" } else { ps.join(", ") }})"
     }
 
-    /// The first entries of a vtable.
-    pub fc ends(self, free: FuncId, mv: FuncId?): str {
-        "\{.free = {self.n.funcs[free.n]}, .move = {if mv != none { self.n.funcs[mv.n] } else { "NULL" }}}"
+    /// The context field that holds the static `i`, in a program with more than one
+    /// context.
+    pub fc in_ctx(self, i: int): str? {
+        fix d = self.m.globals[i]
+        if d.lib && self.contexts { d.ctx } else { none }
+    }
+
+    /// The start of a vtable. Without `mv`, nothing in the program moves such a value, and
+    /// `nothing` goes in its place.
+    pub fc ends(self, free: FuncId, mv: FuncId?, nothing: str): str {
+        "\{.free = {self.n.funcs[free.n]}, .move = {if mv != none { self.n.funcs[mv.n] } else { nothing }}}"
     }
 }
 
@@ -210,12 +234,12 @@ fc addr_taken(m: shared Module): [bool] {
                             fix mv = ends.1
                             if mv != none { v[mv.n] = true }
                         }
-                        loop o in flow.rvalue_operands(r) { note(mut v, o) }
+                        flow.each_operand(r, fc(o) { note(mut v, o) })
                     }
-                    Forget(_) | Init(_) | Line(..) -> {}
+                    Forget(_) | Init(_) | Line(..) | Tidy(_) -> {}
                 }
             }
-            loop o in flow.term_operands(b.term) { note(mut v, o) }
+            flow.each_term_operand(b.term, fc(o) { note(mut v, o) })
         }
     }
     v
@@ -274,13 +298,13 @@ fc block_locals(b: Block): [LocalId] {
         match s {
             Assign(p, r) -> {
                 place_locals(p, mut v)
-                loop o in flow.rvalue_operands(r) { operand_locals(o, mut v) }
+                flow.each_operand(r, fc(o) { operand_locals(o, mut v) })
                 loop p in flow.rvalue_places(r) { place_locals(p, mut v) }
             }
-            Forget(_) | Init(_) | Line(..) -> {}
+            Forget(_) | Init(_) | Line(..) | Tidy(_) -> {}
         }
     }
-    loop o in flow.term_operands(b.term) { operand_locals(o, mut v) }
+    flow.each_term_operand(b.term, fc(o) { operand_locals(o, mut v) })
     match b.term {
         Call(c) -> place_locals(c.dest, mut v)
         Drop(d) -> {
@@ -309,7 +333,7 @@ fc block_lines(f: Func): [(int, int)] {
         loop s in f.blocks[b].stmts {
             match s {
                 Line(file, n) -> { end = (file, n) }
-                Assign(..) | Forget(_) | Init(_) -> {}
+                Assign(..) | Forget(_) | Init(_) | Tidy(_) -> {}
             }
         }
         loop s in f.blocks[b].term.successors() {
@@ -424,10 +448,15 @@ type Fc {
         self.out.add("{sig} \{\n")
         loop i in 0..n {
             fix ty = m.funcs[me].locals[i].ty
-            if self.is_void(ty) || (i > params && !used[i]) { continue }
+            fix given = i >= 1 && i <= params
+            if self.is_void(ty) || (!given && !used[i]) {
+                // Nothing can read it, and that is fine.
+                if given { self.out.add("    (void)zp_{i};\n") }
+                continue
+            }
             fix t = self.ty(ty)
             fix sp = if t.ends_with("*") { "" } else { " " }
-            if i >= 1 && i <= params {
+            if given {
                 self.out.add("    {t}{sp}{self.names[i]} = {self.param(i)};\n")
             } else {
                 self.out.add("    {t}{sp}{self.names[i]};\n")
@@ -607,7 +636,7 @@ type Fc {
                 match s {
                     Assign(p, r) -> self.assign(p, r)
                     Line(file, n) -> self.source_line((file, n))
-                    Forget(_) | Init(_) -> {}
+                    Forget(_) | Init(_) | Tidy(_) -> {}
                 }
             }
             self.terminator(b, m.funcs[me].blocks[b].term, next)
@@ -651,8 +680,13 @@ type Fc {
             }
             Global(g) -> {
                 self.u.globals.push(g)
-                e = self.n.globals[g.n]
                 t = m.globals[g.n].ty
+                fix field = self.g.in_ctx(g.n)
+                e = if field != none {
+                    "ZX_OF_CTX({self.n.tys[t.n]}, {field})"
+                } else {
+                    self.n.globals[g.n]
+                }
             }
         }
         // Set while `e` is a pointer, so that a field access uses `->`.
@@ -980,7 +1014,7 @@ type Fc {
                     fix (free, mv) = found
                     self.u.funcs.push(free)
                     if mv != none { self.u.funcs.push(mv) }
-                    fix ends = self.g.ends(free, mv)
+                    fix ends = self.g.ends(free, mv, "NULL")
                     fix tmp = self.tmp()
                     self.line("static const zx_vt {tmp} = {ends};")
                     own_env = "&{tmp}"
@@ -1124,8 +1158,8 @@ type Fc {
             Mul -> "*"
             Div -> "/"
             Rem -> return match self.m.ty(t) {
-                F32 -> "fmodf({x}, {y})"
-                F64 -> "fmod({x}, {y})"
+                F32 -> "(float)zx_fmod({x}, {y})"
+                F64 -> "zx_fmod({x}, {y})"
                 _ -> "({ct})({x} % {y})"
             }
             BitAnd -> "&"
@@ -1429,6 +1463,19 @@ type Fc {
                 }
                 "{self.n.funcs[f.n]}({xs.join(", ")})"
             }
+            C(f) if self.g.tasks && m.foreign(f) -> {
+                self.u.cfuncs.push(f)
+                fix name = self.n.cfuncs[f.n]
+                self.on_thread_stack(name, name, "", c.args, 0, dt)
+            }
+            CValue if self.g.tasks -> {
+                var ps: [str] = []
+                loop i in 1..c.args.len() { ps.push(self.ty(self.op_ty(c.args[i]))) }
+                if ps.is_empty() { ps.push("void") }
+                fix f = "(({self.ret(dt)} (*)({ps.join(", ")}))z->f)"
+                fix at = self.op(c.args[0])
+                self.on_thread_stack("value", f, at, c.args, 1, dt)
+            }
             C(f) -> {
                 self.u.cfuncs.push(f)
                 "{self.n.cfuncs[f.n]}({self.ops(c.args).join(", ")})"
@@ -1480,6 +1527,59 @@ type Fc {
             }
         }
         if self.is_void(dt) { self.line("{e};") } else { self.set(c.dest, e) }
+    }
+
+    /// A call to the program's own C code. A task runs it on its thread's stack, since the task's
+    /// own may be too small. The arguments, those in `args` starting at `from`, are passed in a
+    /// struct. `f` is what to call; `at` is the function if it is a value.
+    fc on_thread_stack(
+        mut self,
+        name: str,
+        f: str,
+        at: str,
+        args: shared [Operand],
+        from: int,
+        dt: TyId,
+    ): str {
+        var fields = ""
+        var what = name
+        // The field names and what to store in them.
+        var vals: [(str, str)] = []
+        if at != "" {
+            fields = "void *f; "
+            vals.push(("f", "(void *){at}"))
+        }
+        fix n = args.len() - from
+        loop i in 0..n {
+            fix o = args[from + i]
+            fix t = self.op_ty(o)
+            self.u.tys.push(t)
+            fix c = self.ty(t)
+            fields = "{fields}{c} a{i}; "
+            what = "{what} {c}"
+            vals.push(("a{i}", self.op(o)))
+        }
+        fix nothing = self.is_void(dt)
+        fix ret = self.ret(dt)
+        what = "{what} {ret}"
+        // The result comes last, since `vals` only has the others.
+        fields = "{fields}{if nothing { "char" } else { ret }} r;"
+        fix id = "zc_{as_word(what)}"
+        if self.u.helpers.get(id) == none {
+            var xs: [str] = []
+            loop i in 0..n { xs.push("z->a{i}") }
+            fix call = "{f}({xs.join(", ")});"
+            fix does = if nothing { call } else { "z->r = {call}" }
+            self.u.helpers.set(
+                id,
+                "struct {id} \{ {fields} };\nstatic void {id}(void *p) \{\n    struct {id} *z = p;\n    {does}\n}\n",
+            )
+        }
+        fix z = self.tmp()
+        self.line("struct {id} {z};")
+        loop (n, v) in vals { self.line("{z}.{n} = {v};") }
+        self.line("zx_task_on_thread({id}, &{z});")
+        if nothing { "(void)0" } else { "{z}.r" }
     }
 
     // ------------------------------------------------------------ drop and retain
@@ -1667,7 +1767,7 @@ type Fc {
         fix dot = name.find(".") else { return none }
         fix group = name.slice(0, dot)
         fix op = name.slice(dot + 1, name.len())
-        fix memory = group == "mem" || group == "ptr"
+        fix memory = group == "mem" || group == "ptr" || group == "atomic"
         var xs: [str] = []
         loop o in args.each() { xs.push(if memory { self.op(o) } else { self.shown(o) }) }
         fix x = xs.get(0) else ""
@@ -1693,6 +1793,37 @@ type Fc {
             "time" -> match op {
                 "now_ms" -> "zx_now_ms()"
                 "sleep" -> "zx_sleep({x})"
+                _ -> none
+            }
+            // These can leave the frame, which a plain C call never does.
+            "task" -> match op {
+                "limited" -> "zx_wait_timeout({all})"
+                "blocking" -> "zx_wait_blocking({all})"
+                "point" -> "zx_wait_point()"
+                "hold" -> "zx_ctx_hold()"
+                "free" -> "zx_ctx_free({x})"
+                "resume" -> "zx_wait_resume()"
+                "group_panic" -> "zx_job_group_panic()"
+                _ -> none
+            }
+            "atomic" -> match op {
+                "load" -> "__atomic_load_n({x}, {SEQ})"
+                "load_acquire" -> "__atomic_load_n({x}, __ATOMIC_ACQUIRE)"
+                "load_relaxed" -> "__atomic_load_n({x}, __ATOMIC_RELAXED)"
+                "store" -> "__atomic_store_n({x}, {y}, {SEQ})"
+                "store_release" -> "__atomic_store_n({x}, {y}, __ATOMIC_RELEASE)"
+                "store_relaxed" -> "__atomic_store_n({x}, {y}, __ATOMIC_RELAXED)"
+                "swap" -> "__atomic_exchange_n({x}, {y}, {SEQ})"
+                // These wrap around on signed integers too (C11 §7.17.7.5).
+                "add" -> "__atomic_fetch_add({x}, {y}, {SEQ})"
+                "sub" -> "__atomic_fetch_sub({x}, {y}, {SEQ})"
+                "compare_swap" -> {
+                    fix t = t0 else { return none }
+                    fix was = self.tmp()
+                    fix new = xs.get(2) else { return none }
+                    self.line("{self.ty(t)} {was} = {y};")
+                    "__atomic_compare_exchange_n({x}, &{was}, {new}, false, {SEQ}, {SEQ})"
+                }
                 _ -> none
             }
             "value" if op == "move" -> {
@@ -1769,7 +1900,11 @@ type Fc {
                     "to_f64" -> "(double){x}"
                     "abs" -> "fabs{f}({x})"
                     "sqrt" | "floor" | "ceil" | "round" -> "{op}{f}({x})"
-                    "min" | "max" -> "f{op}{f}({all})"
+                    "min" | "max" -> if f == "" {
+                        "zx_{op}_f64({all})"
+                    } else {
+                        "zx_{op}_f32({all})"
+                    }
                     "is_nan" -> "isnan({x})"
                     _ -> none
                 }
@@ -1848,6 +1983,18 @@ type Fc {
             _ -> none
         }
     }
+}
+
+/// Makes `s` usable in a C name: any byte but a letter or digit becomes `_` and two hex digits.
+fc as_word(s: str): str {
+    fix b = s.to_bytes()
+    var out = StrBuilder()
+    loop i in 0..b.len() {
+        fix x = b[i]
+        fix plain = (x >= 97 && x <= 122) || (x >= 65 && x <= 90) || (x >= 48 && x <= 57)
+        if plain { out.add(s.slice(i, i + 1)) } else { out.add("_{x:02x}") }
+    }
+    out.to_str()
 }
 
 fc is_one(o: Operand?): bool {

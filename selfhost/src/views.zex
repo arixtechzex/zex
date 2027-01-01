@@ -8,8 +8,13 @@
 //
 // Two kinds of owners are checked where they are created, not by type: an `own fc` (`MakeFn` of a
 // box) and an owned interface value (`MakeDyn` of a box). A view anywhere in what goes into the box
-// is E0726 at the function creating it, and the box itself is not reported again.
+// is E0726, reported at the function that creates it, and the box itself is not reported again. So
+// no owned interface value contains a view, and the vtable of a view needs no function to move it
+// to other memory (`move_glue` in `lower.zex`). The closure of a `group` task (`Func.grouped`) is
+// exempt: it may contain a view (spec §31.1), because the group outlives it and holds its borrows
+// (`back.borrow`).
 
+import back.inline.{code_of}
 import back.ir.{AdtId, Module, Operand, Rvalue, Stmt, Ty, TyId}
 import back.limits.{pay}
 
@@ -19,7 +24,7 @@ import app.span
 import app.span.{Span}
 
 /// No type, as stored in the memo.
-const NO_TYPE: TyId = TyId(n: -1)
+pub const NO_TYPE: TyId = TyId(n: -1)
 
 fc at_start(): Span { Span(file: span.FileId(n: 0), lo: 0, hi: 0) }
 
@@ -30,6 +35,37 @@ fc place(m: Module, f: int): Span {
 }
 
 fc fields_of(m: Module, a: AdtId): [TyId] { m.adts[a.n].kind.parts() }
+
+/// The types for the memory of `group` task closures, which are never reported.
+fc of_groups(m: Module, mut out: Set<TyId>) {
+    var envs: Set<TyId> = Set()
+    loop f in m.funcs {
+        loop b in f.blocks {
+            loop s in b.stmts {
+                fix (g, o) = match s {
+                    Assign(_, MakeFn(code, o, true)) -> (code_of(code), o)
+                    _ -> continue
+                }
+                if g < 0 || !m.funcs[g].grouped { continue }
+                fix p = match o {
+                    Copy(p) | Move(p) -> p
+                    Const(..) -> continue
+                }
+                fix t = m.place_ty(f, p) else { continue }
+                match m.ty(t) {
+                    Box(x) -> envs.add(x)
+                    _ -> {}
+                }
+            }
+        }
+    }
+    loop i in 0..m.tys.len() {
+        match m.ty(TyId(n: i)) {
+            Box(x) | Raw(x) if envs.contains(x) -> out.add(TyId(n: i))
+            _ -> {}
+        }
+    }
+}
 
 /// The types that contain a view where none is allowed, each once, with that view.
 fc wrong(m: Module): [(TyId, TyId)] {
@@ -128,7 +164,7 @@ fc parts(m: Module, t: TyId): [TyId] {
 
 /// A view anywhere in a value of type `t`: itself, in its fields, behind its pointers, or in its
 /// elements.
-fc view_in(m: Module, t: TyId, mut memo: {TyId: TyId}): TyId {
+pub fc view_in(m: Module, t: TyId, mut memo: {TyId: TyId}): TyId {
     fix have = memo.get(t)
     if have != none { return have }
     memo[t] = NO_TYPE
@@ -151,7 +187,7 @@ fc view_in(m: Module, t: TyId, mut memo: {TyId: TyId}): TyId {
 
 /// E0726 for each `own fc` and each owned interface value created from a box that contains a view,
 /// once per box type. Adds the reported box types to `said`.
-fc owners(m: Module, mut said: Set<TyId>, mut out: [Diagnostic]) {
+fc owners(m: Module, name: fc(TyId): str, mut said: Set<TyId>, mut out: [Diagnostic]) {
     var memo: {TyId: TyId} = {}
     loop (i, f) in m.funcs.enumerate() {
         loop b in f.blocks {
@@ -162,7 +198,11 @@ fc owners(m: Module, mut said: Set<TyId>, mut out: [Diagnostic]) {
                     _ -> continue
                 }
                 fix (o, is_fn) = match r {
-                    MakeFn(_, o, true) -> (o, true)
+                    MakeFn(code, o, owned) -> {
+                        fix g = code_of(code)
+                        if !owned || (g >= 0 && m.funcs[g].grouped) { continue }
+                        (o, true)
+                    }
                     MakeDyn(o, _) -> (o, false)
                     _ -> continue
                 }
@@ -178,11 +218,11 @@ fc owners(m: Module, mut said: Set<TyId>, mut out: [Diagnostic]) {
                 fix v = view_in(m, x, mut memo)
                 if v == NO_TYPE || said.contains(t) { continue }
                 said.add(t)
-                fix name = m.ty_name(v)
+                fix of = name(v)
                 if is_fn {
                     out.push(
                         diag
-                            .an_error("E0726", place(m, i), "`own fc` cannot take a view ({name})")
+                            .an_error("E0726", place(m, i), "`own fc` cannot take a view ({of})")
                             .with_note("an `own fc` may live longer than what the view is of (§19)")
                             .with_help(
                                 "make the view inside the closure, or write `fc` without `own`",
@@ -194,7 +234,7 @@ fc owners(m: Module, mut said: Set<TyId>, mut out: [Diagnostic]) {
                             .an_error(
                                 "E0726",
                                 place(m, i),
-                                "an interface value cannot own a view ({name})",
+                                "an interface value cannot own a view ({of})",
                             )
                             .with_help("a parameter of an interface type without `own` borrows it"),
                     )
@@ -207,7 +247,7 @@ fc owners(m: Module, mut said: Set<TyId>, mut out: [Diagnostic]) {
 /// E0727 for each static with a view anywhere in its type, whatever contains it: a tuple, `T?` and
 /// `T!` may only hold one as a local value (spec §19), and a static lives as long as the program.
 /// `statics` has the location of each declaration.
-fc in_statics(m: Module, statics: [Span], mut out: [Diagnostic]) {
+fc in_statics(m: Module, statics: [Span], name: fc(TyId): str, mut out: [Diagnostic]) {
     var memo: {TyId: TyId} = {}
     loop (i, g) in m.globals.enumerate() {
         fix v = view_in(m, g.ty, mut memo)
@@ -218,7 +258,7 @@ fc in_statics(m: Module, statics: [Span], mut out: [Diagnostic]) {
                 .an_error(
                     "E0727",
                     at,
-                    "{m.ty_name(v)} is a view type: the static `{g.name}` cannot hold it",
+                    "{name(v)} is a view type: the static `{g.name}` cannot hold it",
                 )
                 .with_help(
                     "a view is only in a local value (§19); keep what it borrows from instead",
@@ -250,12 +290,13 @@ fc seen_at(m: Module, t: TyId, adts: [Span]): Span {
 
 /// E0727 for each type in `m` that contains a view where none is allowed. `adts` has the location
 /// of each record or choice declaration. Preceded by the E0726 errors from `owners`; a box reported
-/// there is not reported again.
-pub fc check(m: Module, adts: [Span], statics: [Span]): [Diagnostic] {
+/// there is not reported again. `name` returns the name of a type for messages.
+pub fc check(m: Module, adts: [Span], statics: [Span], name: fc(TyId): str): [Diagnostic] {
     var said: Set<TyId> = Set()
     var out: [Diagnostic] = []
-    owners(m, mut said, mut out)
-    in_statics(m, statics, mut out)
+    owners(m, name, mut said, mut out)
+    of_groups(m, mut said)
+    in_statics(m, statics, name, mut out)
     loop (t, v) in wrong(m) {
         if said.contains(t) { continue }
         out.push(
@@ -263,7 +304,7 @@ pub fc check(m: Module, adts: [Span], statics: [Span]): [Diagnostic] {
                 .an_error(
                     "E0727",
                     seen_at(m, t, adts),
-                    "{m.ty_name(v)} is a view type: it cannot be in `{m.ty_name(t)}`",
+                    "{name(v)} is a view type: it cannot be in `{name(t)}`",
                 )
                 .with_help("a view is only in another view, `T?`, `T!`, a tuple, a function type, `Lend` or `Seq` (§19); keep what it borrows from instead"),
         )

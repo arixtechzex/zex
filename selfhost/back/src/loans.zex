@@ -11,10 +11,10 @@
 //   items      what a step assumes about a place
 //   borrow     the walk over one function, and over all of them
 //   rooms      owners that a region may take
-//
-// Rust keeps its sets in pages shared between copies; here they are plain lists of words. The
-// results are the same, but very long functions cost a different amount.
 
+import std.mem
+
+import app.flow.{Page, new_id, new_page}
 import app.ir.{Func, FuncId, LocalId, Operand, Place, Proj, Projs, Root, Rvalue, Stmt, TyId}
 import app.limits.{pay}
 
@@ -209,6 +209,13 @@ pub type Again: Copy {
     pub text: str
 }
 
+/// For tests: whether to record what the check knows along the way, and how (`seen.zex`).
+pub type SeenAs: Copy, Eq {
+    | Not
+    | Number
+    | Text
+}
+
 /// What the code around a body needs to know about it.
 pub type Sum {
     /// The bodies the call at the end of a block may run.
@@ -217,6 +224,66 @@ pub type Sum {
     pub needs: [Need] = []
     /// Why it must not run a second time, and where.
     pub again: Again? = none
+}
+
+/// Where function values are: what a local itself is or owns, or the memory it leads to, through a
+/// pointer or what a closure captured. The last ones stand for calls.
+pub type Node: Copy {
+    | Value(l: LocalId)
+    | Behind(l: LocalId)
+    | Call(n: int)
+}
+
+/// How a function value that came in with a parameter gets into a `static`.
+pub type Part: Copy {
+    /// The parameter itself.
+    | Value
+    /// Out of the memory that it leads to.
+    | Behind
+}
+
+/// How function values get from local to local in a function (`froms`).
+pub type Froms {
+    /// For each node, those it may have a function value from.
+    pub from: {Node: [Node]} = {}
+    /// Function and interface values created here that borrow.
+    pub lent: Set<LocalId>
+}
+
+/// What gets into a `static` (`statics.zex`).
+pub type Statics {
+    /// Parameters, numbered like locals, whose function values may get into a `static`.
+    pub into: Cell<Set<(FuncId, int, Part)>>
+    /// Parameters that may point into a `static` with function values.
+    pub leads: Cell<Set<(FuncId, int)>>
+    /// For each function, those whose check asked what it does with its parameters (`into`).
+    pub asked: Cell<{FuncId: Set<FuncId>}>
+    /// For each body, the functions around it, whose check uses what was found for the body.
+    pub around: Cell<{FuncId: [FuncId]}>
+    /// Functions to check again, as an answer that their check got has changed.
+    pub again: Cell<Set<FuncId>>
+    pub froms: Cell<{FuncId: shared Froms}>
+    /// For a type, whether a value of it holds or leads to a function value.
+    pub carry: Cell<{TyId: bool}>
+    /// The functions that values of each function type were made from.
+    pub made: {TyId: [FuncId]}
+    /// Function types with a value whose code is unknown.
+    pub unknown: Set<TyId>
+    /// Function types that may have a value nobody made as one.
+    pub elsewhere: Elsewhere
+}
+
+/// Function types that may have a value without a `MakeFn` for that type
+/// (`statics.from_elsewhere`).
+pub type Elsewhere {
+    /// From the program's own code. Such a value may be any function, even if others were made as
+    /// this type.
+    pub ours: Set<TyId>
+    /// From the library's code, for example where a list gets its memory. These count only if no
+    /// function was made as this type.
+    pub lib: Set<TyId>
+    /// A `MakeFn` whose type isn't known. Then every type may have such a value.
+    pub any: bool
 }
 
 /// An error at a step.
@@ -268,6 +335,8 @@ pub type Loan: Copy {
     pub twin: int = NO_LOAN
     /// For each `Cell` on the path, the block whose call borrowed its contents; -1 if none.
     pub guards: shared [int]
+    /// Held by a task of a group, which may use the place at any time from here on.
+    pub apart: bool = false
     pub at: At
 
     /// Whether the place is part of the root itself.
@@ -371,6 +440,10 @@ pub type Step {
     /// A call whose body is not checked for what it stores. It may keep what it is given wherever
     /// its arguments lead (`hold.rs`).
     pub open: bool = false
+    /// Passes a task to a group (`Func.grouped`).
+    pub grouped: bool = false
+    /// Passes a function value to another task or thread (`Module.sends`).
+    pub sends: bool = false
     /// Creates a `shared`, i.e. fills memory that will have more than one owner, where no borrow
     /// may stay (`Track.made_for_others`).
     pub shares: bool = false
@@ -600,52 +673,289 @@ pub type Ids {
     }
 }
 
-/// A bit set over small numbers, grown on demand.
+/// The index of the first element of a sorted list that is not less than `x`.
+fc place_in(v: [int], x: int): int {
+    var lo = 0
+    var hi = v.len()
+    loop lo < hi {
+        fix mid = (lo + hi) / 2
+        if v[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fc bit(i: int): u64 {
+    fix one: u64 = 1
+    one << (i % 64).to_u64()
+}
+
+/// Adds the numbers of the bits set in `w` to `out`, counted from `from`.
+fc bits_of(w: u64, from: int, mut out: [int]) {
+    if w == 0 { return }
+    loop k in 0..64 { if w & bit(k) != 0 { out.push(from + k) } }
+}
+
+/// The set of locals used later, out of the `n` that are tracked. Most locals live for a few
+/// statements only, so this is a sorted list for as long as that is smaller than a bitmap of `n`
+/// bits. A long function has many such locals, and a bitmap for every block and after every
+/// statement would be quadratic in its length.
 pub type Bits {
-    pub w: [u64] = []
+    n: int
+    few: [int] = []
+    /// The bitmap; `few` is empty then.
+    all: [u64] = []
+    full: bool = false
+
+    pub fc new(n: int): Bits { Bits(n: n) }
+
+    /// The size of a copy, in words.
+    pub fc size(self): int { if self.full { self.all.len() } else { self.few.len() / 2 } }
 
     pub fc has(self, i: int): bool {
-        if i / 64 >= self.w.len() { return false }
-        ((self.w[i / 64] >> (i % 64).to_u64()) & 1) == 1
+        if self.full { return self.all[i / 64] & bit(i) != 0 }
+        fix k = place_in(self.few, i)
+        k < self.few.len() && self.few[k] == i
     }
 
     pub fc add(mut self, i: int) {
-        loop self.w.len() <= i / 64 { self.w.push(0) }
-        fix one: u64 = 1
-        self.w[i / 64] = self.w[i / 64] | (one << (i % 64).to_u64())
+        if self.full {
+            self.all[i / 64] = self.all[i / 64] | bit(i)
+            return
+        }
+        fix k = place_in(self.few, i)
+        if k < self.few.len() && self.few[k] == i { return }
+        pay((self.few.len() - k) / 64)
+        self.few.insert(k, i)
+        self.fit()
     }
 
     pub fc remove(mut self, i: int) {
-        if i / 64 >= self.w.len() { return }
-        fix one: u64 = 1
-        self.w[i / 64] = self.w[i / 64] & ~(one << (i % 64).to_u64())
+        if self.full {
+            self.all[i / 64] = self.all[i / 64] & ~bit(i)
+            return
+        }
+        fix k = place_in(self.few, i)
+        if k >= self.few.len() || self.few[k] != i { return }
+        pay((self.few.len() - k) / 64)
+        self.few.remove(k)
+    }
+
+    /// Changes to a bitmap once the list would be larger.
+    fc fit(mut self) {
+        if self.full || self.few.len() * 32 <= (self.n + 63) / 64 * 64 { return }
+        pay(self.n / 64)
+        self.fill()
+    }
+
+    fc fill(mut self) {
+        loop _i in 0..(self.n + 63) / 64 { self.all.push(0) }
+        loop i in self.few { self.all[i / 64] = self.all[i / 64] | bit(i) }
+        self.few = []
+        self.full = true
     }
 
     /// Merges `o` in. Returns whether anything was added.
     pub fc join(mut self, o: Bits): bool {
-        pay(1 + o.w.len() / 16)
-        loop self.w.len() < o.w.len() { self.w.push(0) }
-        var new = false
-        loop i in 0..o.w.len() {
-            fix x = self.w[i] | o.w[i]
-            if x != self.w[i] {
-                self.w[i] = x
-                new = true
+        pay(1 + (self.size() + o.size()) / 8)
+        var grew = false
+        if !self.full && !o.full {
+            var out: [int] = []
+            var i = 0
+            loop y in o.few {
+                loop i < self.few.len() && self.few[i] < y {
+                    out.push(self.few[i])
+                    i += 1
+                }
+                if i < self.few.len() && self.few[i] == y { i += 1 } else { grew = true }
+                out.push(y)
             }
+            if !grew { return false }
+            loop i < self.few.len() {
+                out.push(self.few[i])
+                i += 1
+            }
+            self.few = own out
+            self.fit()
+            return true
+        }
+        if !self.full { self.fill() }
+        if o.full {
+            loop i in 0..self.all.len() {
+                if o.all[i] & ~self.all[i] != 0 {
+                    grew = true
+                    self.all[i] = self.all[i] | o.all[i]
+                }
+            }
+        } else {
+            loop i in o.few {
+                if self.all[i / 64] & bit(i) == 0 {
+                    grew = true
+                    self.all[i / 64] = self.all[i / 64] | bit(i)
+                }
+            }
+        }
+        grew
+    }
+
+    /// The members in increasing order. Costs no steps: only for output.
+    pub fc members(self): [int] {
+        var out = self.few.clone()
+        loop (i, w) in self.all.enumerate() { bits_of(w, i * 64, mut out) }
+        out
+    }
+}
+
+/// Words in a page of `Paged`.
+const PAGE: int = 16
+
+/// A set of item numbers whose copies share memory until one of them changes. The set grows along a
+/// long function, so copying it into every block, or comparing all of it at every join, would be
+/// quadratic in the length of the function. `flow.State` works the same way.
+pub type Paged {
+    pages: [Page] = []
+    /// Two sets with the same number, except 0, are copies that have not changed.
+    same: u64 = 0
+    /// For each page, the `id` of the page of another set that `join` merged into it last, 0 if
+    /// ours has changed in another way since.
+    took: [u64] = []
+    /// Whether no copy has the list of pages, and for each page, whether no copy has it.
+    alone: bool = true
+    mine: [bool] = []
+    /// The words of page `at` while it changes. `pages[at]` is out of date until `close`.
+    open: [u64] = []
+    at: int = -1
+
+    pub fc new(): Paged { Paged() }
+
+    pub fc has(self, x: int): bool {
+        fix w = x / 64
+        fix p = w / PAGE
+        if p >= self.pages.len() { return false }
+        fix word = if p == self.at { self.open[w % PAGE] } else { self.pages[p].w[w % PAGE] }
+        word & bit(x) != 0
+    }
+
+    pub fc add(mut self, x: int) {
+        if self.has(x) { return }
+        fix w = x / 64
+        self.change(w / PAGE)
+        self.open[w % PAGE] = self.open[w % PAGE] | bit(x)
+    }
+
+    pub fc remove(mut self, x: int) {
+        if !self.has(x) { return }
+        fix w = x / 64
+        self.change(w / PAGE)
+        self.open[w % PAGE] = self.open[w % PAGE] & ~bit(x)
+    }
+
+    /// Opens page `p` to change it.
+    fc change(mut self, p: int) {
+        if !self.alone {
+            pay(1 + self.pages.len() / 16)
+            self.alone = true
+        }
+        self.same = 0
+        loop self.pages.len() <= p {
+            self.pages.push(new_page(no_words()))
+            self.took.push(0)
+            self.mine.push(true)
+        }
+        self.took[p] = 0
+        if !self.mine[p] {
+            pay(1 + PAGE / 16)
+            self.mine[p] = true
+        }
+        if p == self.at { return }
+        self.close()
+        self.open = self.pages[p].w.map(fc(x) { x })
+        self.at = p
+    }
+
+    /// Puts the page that changes back among the others.
+    fc close(mut self) {
+        if self.at < 0 { return }
+        self.pages[self.at] = new_page(mem.replace(mut self.open, []))
+        self.at = -1
+    }
+
+    /// A copy, which shares the pages.
+    pub fc copy(mut self): Paged {
+        self.close()
+        if self.same == 0 { self.same = new_id() }
+        self.alone = false
+        loop i in 0..self.mine.len() { self.mine[i] = false }
+        self.clone()
+    }
+
+    /// A copy for a moment: this set does not change before the copy is gone.
+    pub fc brief(self): Paged {
+        var out = self.clone()
+        out.close()
+        out.alone = false
+        loop i in 0..out.mine.len() { out.mine[i] = false }
+        out
+    }
+
+    /// Merges `o` in. Returns whether anything was added.
+    pub fc join(mut self, mut o: Paged): bool {
+        if self.same != 0 && self.same == o.same { return false }
+        pay(1 + (self.pages.len() + o.pages.len()) / 16)
+        self.close()
+        o.close()
+        if self.pages.is_empty() {
+            fix some = o.pages.each().any(fc(p) { p.w.each().any(fc(w) { w != 0 }) })
+            if some { self = o.copy() }
+            return some
+        }
+        var new = false
+        loop i in 0..o.pages.len() {
+            fix y = o.pages[i]
+            fix here = i < self.pages.len()
+            if here && (self.pages[i].id == y.id || self.took[i] == y.id) { continue }
+            pay(1 + PAGE / 16)
+            var grows = false
+            loop k in 0..PAGE {
+                fix x = if here { self.pages[i].w[k] } else { 0 }
+                if y.w[k] & ~x != 0 {
+                    grows = true
+                    break
+                }
+            }
+            if grows {
+                new = true
+                self.change(i)
+                loop k in 0..PAGE { self.open[k] = self.open[k] | y.w[k] }
+                self.close()
+            }
+            if i < self.took.len() { self.took[i] = y.id }
         }
         new
     }
 
     /// The members in increasing order.
     pub fc ids(self): [int] {
-        pay(1 + self.w.len() / 16)
+        pay(1 + self.pages.len())
+        self.members()
+    }
+
+    /// The same without steps: only for output.
+    pub fc members(self): [int] {
         var out: [int] = []
-        loop (i, w) in self.w.enumerate() {
-            if w == 0 { continue }
-            loop k in 0..64 { if ((w >> k.to_u64()) & 1) == 1 { out.push(i * 64 + k) } }
+        loop p in 0..self.pages.len() {
+            loop k in 0..PAGE {
+                fix w = if p == self.at { self.open[k] } else { self.pages[p].w[k] }
+                bits_of(w, (p * PAGE + k) * 64, mut out)
+            }
         }
         out
     }
+}
+
+fc no_words(): [u64] {
+    var out: [u64] = []
+    loop _i in 0..PAGE { out.push(0) }
+    out
 }
 
 /// Which local holds what at a program point, and which loans are active.
@@ -656,7 +966,7 @@ pub type State {
     /// Borrows of cell contents that have not ended yet.
     pub cells: [int] = []
     /// What `items` can no longer assume.
-    pub unsure: Bits = Bits()
+    pub unsure: Paged = Paged()
     /// Sequences already walked, identified by their environment or by the parameter or captured
     /// variable they live in.
     pub walked: Ids = Ids()
@@ -669,9 +979,19 @@ pub type State {
     }
 
     /// A copy, charged to the budget.
-    pub fc copy(self): State {
+    pub fc copy(mut self): State {
         pay(self.size())
-        self.clone()
+        var out = self.clone()
+        out.unsure = self.unsure.copy()
+        out
+    }
+
+    /// A copy for a moment: this state does not change before the copy is gone.
+    pub fc brief(self): State {
+        pay(self.size())
+        var out = self.clone()
+        out.unsure = self.unsure.brief()
+        out
     }
 
     /// Adds `s` to what local `n` holds. Returns whether anything was added.
@@ -840,10 +1160,60 @@ pub fc conflict(acc: Acc, p: Place, w: Ways, mine: shared [int], l: Loan, begun:
     }
     fix in_cell = inside && cell && l.kind == Kind.Read
     match acc {
-        // Over before anything else happens.
-        Look -> false
+        // Over before anything else happens, unless a task is running at the same time.
+        Look -> l.apart && l.kind == Kind.Mut && (inside || !by_mut)
         Lend -> l.kind == Kind.Mut
         Write | Drop -> !in_cell && (inside || !by_mut)
         LendMut | Move -> !in_cell
+    }
+}
+
+test "the sets of a long function hold what a plain set holds" {
+    // A few members, many, and enough of them for a bitmap; items on several pages.
+    loop n in [1, 64, 65, 700, 5000] {
+        loop step in [1, 3, 64, 1100] {
+            var a = Bits.new(n)
+            var b = Bits.new(n)
+            var p = Paged()
+            var q = Paged()
+            var want: Set<int> = Set()
+            loop i in 0..n {
+                if i % step == 0 {
+                    a.add(i)
+                    p.add(i)
+                    want.add(i)
+                }
+                if i % (step + 1) == 0 {
+                    b.add(i)
+                    q.add(i)
+                }
+            }
+            assert_eq(a.members(), p.members())
+            fix one = p.copy()
+            fix first = p.members()
+            var more = false
+            loop i in 0..n {
+                assert_eq(a.has(i), want.contains(i))
+                assert_eq(p.has(i), want.contains(i))
+                if i % (step + 1) == 0 && !want.contains(i) {
+                    more = true
+                    want.add(i)
+                }
+            }
+            assert_eq(a.join(b), more)
+            assert_eq(p.join(mut q), more)
+            assert(!a.join(b) && !p.join(mut q))
+            loop i in 0..n {
+                assert_eq(a.has(i), want.contains(i))
+                assert_eq(p.has(i), want.contains(i))
+            }
+            assert_eq(one.members(), first)
+            // A member that is gone comes back with the next join.
+            a.remove(0)
+            p.remove(0)
+            assert(!a.has(0) && !p.has(0))
+            assert(a.join(b) && p.join(mut q))
+            assert_eq(a.members(), p.members())
+        }
     }
 }

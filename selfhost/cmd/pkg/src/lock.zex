@@ -1,0 +1,439 @@
+// `zex.lock` (spec §38.3), the list of packages a build is made of. Written by the
+// commands that change it. The same packages always give the same file. When reading
+// it, we don't trust it.
+
+import std.collections.{SortedMap}
+import std.text.{StrBuilder}
+
+import base.lists
+import compiler.manifest.{GitRef, Version, parse_version, valid_name}
+import compiler.span.{FileId, Span}
+import compiler.toml
+import compiler.toml.{Entry, Table, Value, quote}
+
+import app.address
+import app.files.{is_hash}
+import app.types.{Can}
+
+/// The only format so far.
+const FORMAT: int = 1
+
+/// Longer files aren't read.
+pub const MAX_BYTES: int = 1 << 20
+
+/// Identifies a package in a build: its name and major version.
+pub type Id: Copy, Ord {
+    pub name: str
+    pub major: int
+
+    pub fc compare(self, o: Id): int {
+        fix c = self.name.compare(o.name)
+        if c != 0 { c } else { self.major.compare(o.major) }
+    }
+}
+
+pub type Lock {
+    /// Take packages from `vendor/` instead of the cache.
+    pub vendor: bool = false
+    pub packages: SortedMap<Id, Locked> = SortedMap()
+
+    pub fc write(self): str {
+        var s = StrBuilder()
+        s.add("# Written by zex. Do not edit.\n")
+        s.add("lock = {FORMAT}\n")
+        if self.vendor { s.add("vendor = true\n") }
+        loop (id, p) in self.packages {
+            s.add("\n[{quote(name_of(id))}]\n")
+            s.add("version = {quote(p.version.to_str())}\n")
+            match p.from {
+                Git(url, at, commit, hash) -> {
+                    s.add("git = {quote(url)}\n")
+                    match at {
+                        Tag(t) -> s.add("tag = {quote(t)}\n")
+                        Rev(r) -> s.add("rev = {quote(r)}\n")
+                    }
+                    s.add("commit = {quote(commit)}\n")
+                    s.add("hash = {quote(hash)}\n")
+                }
+                Path(path) -> s.add("path = {quote(path)}\n")
+            }
+            s.add("dependencies = {list(p.dependencies.map(name_of))}\n")
+            s.add("features = {list(p.features.clone())}\n")
+            // A package in a directory can be different in each build.
+            if p.from.is_git() {
+                s.add("unsafe = {p.can.unsafe_code}\n")
+                s.add("extern = {p.can.extern_fns}\n")
+                s.add("c = {p.can.c_code}\n")
+            }
+        }
+        s.to_str()
+    }
+}
+
+pub type Locked {
+    pub version: Version
+    pub from: From
+    /// The packages it needs, each of which is in the file too.
+    pub dependencies: [Id] = []
+    /// The features that are on.
+    pub features: [str] = []
+    pub can: Can = Can()
+    /// Its table in the file.
+    pub span: Here = Here()
+}
+
+pub type From: Copy {
+    /// `hash` is `sha256:...`.
+    | Git(url: str, at: GitRef, commit: str, hash: str)
+    /// Relative to the package being built.
+    | Path(path: str)
+
+    pub fc is_git(self): bool {
+        match self {
+            Git(..) -> true
+            Path(_) -> false
+        }
+    }
+}
+
+/// A position in the file. Ignored when comparing two locks.
+pub type Here: Copy {
+    pub at: Span = Span(file: FileId(n: 0), lo: 0, hi: 0)
+
+    pub fc eq(self, _: Here): bool { true }
+}
+
+pub fc name_of(id: Id): str { "{id.name} {id.major}" }
+
+fc id_of(s: str): Id? {
+    fix (name, n) = address.split_first(s, " ") else { return none }
+    fix major = u32_of(n) else { return none }
+    if valid_name(name) && "{major}" == n { Id(name: name, major: major) } else { none }
+}
+
+/// A number of 32 bits, in digits only.
+fc u32_of(s: str): int? {
+    fix b = s.to_bytes()
+    if b.is_empty() { return none }
+    var n = 0
+    loop i in 0..b.len() {
+        if b[i] < 48 || b[i] > 57 { return none }
+        n = n * 10 + b[i].to_int() - 48
+        if n > 0xFFFF_FFFF { return none }
+    }
+    n
+}
+
+fc list(own xs: [str]): str {
+    var all = xs.map(quote)
+    all.sort()
+    lists.dedup(mut all)
+    "[{all.join(", ")}]"
+}
+
+// ------------------------------------------------------------------ reading
+
+/// Parses the text of a `zex.lock`, or says what is wrong and where (E1114).
+pub fc read(text: str, file: FileId): Lock ! toml.Fail {
+    fix tables = try toml.parse(text, file)
+    fix start = Span(file: file, lo: 0, hi: 0)
+    if tables.is_empty() { fail wrong(start, "the file is empty") }
+    fix no_format = "the file starts with `lock = {FORMAT}`"
+    fix format = find(tables[0].entries, "lock")
+    if format == none { fail wrong(start, no_format) }
+    match format.val {
+        Int(n) if n == FORMAT -> {}
+        Int(n) if n >= 2 -> {
+            fail wrong(
+                format.span,
+                "this is format {n}, and this Zex knows {FORMAT}: use a newer one",
+            )
+        }
+        _ -> { fail wrong(start, no_format) }
+    }
+    try known(tables[0].entries, ["lock", "vendor"])
+    var lock = Lock()
+    fix vendor = find(tables[0].entries, "vendor")
+    if vendor != none { lock.vendor = try boolean(vendor) }
+    loop (i, t) in tables.enumerate() {
+        if i == 0 { continue }
+        fix id = if t.path.len() == 1 { id_of(t.path[0].text) } else { none }
+        if id == none {
+            fail wrong(t.span, "a table is named `[\"name 1\"]`, with a large number")
+        }
+        lock.packages.set(id, try package(t, id))
+    }
+    loop (id, p) in lock.packages {
+        loop d in p.dependencies {
+            if d == id || !lock.packages.contains(d) {
+                fail wrong(p.span.at, "it needs `{name_of(d)}`, which has no table here")
+            }
+        }
+    }
+    lock
+}
+
+fc wrong(at: Span, msg: str): toml.Fail { toml.Fail(span: at, msg: msg) }
+
+fc find(es: [Entry], key: str): Value? {
+    loop e in es { if e.key.text == key { return e.value.clone() } }
+    none
+}
+
+fc known(es: [Entry], keys: [str]) ! toml.Fail {
+    loop e in es {
+        if !keys.contains(e.key.text) {
+            fail wrong(e.key.span, "there is no key `{e.key.text}` here")
+        }
+    }
+}
+
+fc boolean(v: Value): bool ! toml.Fail {
+    match v.val {
+        Bool(b) -> b
+        _ -> { fail wrong(v.span, "this is `true` or `false`") }
+    }
+}
+
+fc text_of(v: Value): str ! toml.Fail {
+    match v.val {
+        Str(s) -> s
+        _ -> { fail wrong(v.span, "this is a text") }
+    }
+}
+
+/// A string for which `check` has no complaint.
+fc checked(v: Value, check: fc(str): str?): str ! toml.Fail {
+    fix s = try text_of(v)
+    fix why = check(s)
+    if why != none { fail wrong(v.span, why) }
+    s
+}
+
+fc texts(v: Value): [(str, Span)] ! toml.Fail {
+    match v.val {
+        Array(xs) -> {
+            var out: [(str, Span)] = []
+            loop x in xs { out.push((try text_of(x), x.span)) }
+            out
+        }
+        _ -> { fail wrong(v.span, "this is a list of texts") }
+    }
+}
+
+fc need(t: Table, key: str): Value ! toml.Fail {
+    find(t.entries, key) else { fail wrong(t.span, "this package has no `{key}`") }
+}
+
+fc package(t: Table, id: Id): Locked ! toml.Fail {
+    fix v = try need(t, "version")
+    fix parsed = parse_version(try text_of(v))
+    fix version = if parsed != none && parsed.major == id.major {
+        parsed
+    } else {
+        fail wrong(v.span, "this is no version {id.major} of it")
+    }
+    fix path = find(t.entries, "path")
+    fix from = if path != none {
+        try known(t.entries, ["version", "dependencies", "features", "path"])
+        From.Path(path: try checked(path, address.check_path))
+    } else {
+        try git_source(t, version)
+    }
+    var dependencies: [Id] = []
+    loop (s, span) in try texts(try need(t, "dependencies")) {
+        dependencies.push(
+            id_of(s) else {
+                fail wrong(span, "a package is written as `name 1`, with a large number")
+            },
+        )
+    }
+    dependencies.sort()
+    lists.dedup(mut dependencies)
+    var features = (try texts(try need(t, "features"))).map(fc(x) { x.0 })
+    features.sort()
+    lists.dedup(mut features)
+    fix can = if path != none {
+        Can()
+    } else {
+        Can(
+            unsafe_code: try boolean(try need(t, "unsafe")),
+            extern_fns: try boolean(try need(t, "extern")),
+            c_code: try boolean(try need(t, "c")),
+        )
+    }
+    Locked(
+        version: version,
+        from: from,
+        dependencies: own dependencies,
+        features: own features,
+        can: can,
+        span: Here(at: t.span),
+    )
+}
+
+/// Where a package without `path` comes from.
+fc git_source(t: Table, version: Version): From ! toml.Fail {
+    fix url = try checked(try need(t, "git"), address.check_url)
+    fix commit = try checked(try need(t, "commit"), address.check_rev)
+    fix h = try need(t, "hash")
+    fix hash = try text_of(h)
+    if !is_hash(hash) {
+        fail wrong(h.span, "a hash is `sha256:` and 64 digits from `0` to `f`")
+    }
+    var keys = [
+        "version",
+        "dependencies",
+        "features",
+        "unsafe",
+        "extern",
+        "c",
+        "git",
+        "commit",
+        "hash",
+    ]
+    fix rev = find(t.entries, "rev")
+    fix at = if rev != none {
+        keys.push("rev")
+        try known(t.entries, keys)
+        if (try text_of(rev)) != commit { fail wrong(rev.span, "this is not the `commit`") }
+        GitRef.Rev(name: commit)
+    } else {
+        keys.push("tag")
+        try known(t.entries, keys)
+        fix tag = try need(t, "tag")
+        fix name = "v{version.to_str()}"
+        if (try text_of(tag)) != name {
+            fail wrong(tag.span, "the tag is `v` and the version")
+        }
+        GitRef.Tag(name: name)
+    }
+    From.Git(url: url, at: at, commit: commit, hash: hash)
+}
+
+const COMMIT: str = "0123456789abcdef0123456789abcdef01234567"
+
+fc example(): Lock {
+    fix v = fc(s: str): Version { parse_version(s) else panic(s) }
+    fix git = fc(at: GitRef): From {
+        From.Git(
+            url: "https://example.com/zex/markdown",
+            at: at,
+            commit: COMMIT,
+            hash: "sha256:{"ab".repeat(32)}",
+        )
+    }
+    var lock = Lock()
+    lock.packages.set(
+        Id(name: "markdown", major: 1),
+        Locked(
+            version: v("1.4.0"),
+            from: git(GitRef.Tag(name: "v1.4.0")),
+            dependencies: [Id(name: "markdown", major: 10), Id(name: "shared", major: 0)],
+            features: ["tables", "với \"dấu\""],
+            can: Can(c_code: true),
+        ),
+    )
+    lock.packages.set(
+        Id(name: "markdown", major: 10),
+        Locked(version: v("10.0.0"), from: git(GitRef.Rev(name: COMMIT))),
+    )
+    lock.packages.set(
+        Id(name: "shared", major: 0),
+        Locked(version: v("0.1.2"), from: From.Path(path: "../shared")),
+    )
+    lock
+}
+
+test "comes_back_the_same" {
+    var lock = example()
+    loop vendor in [false, true] {
+        lock.vendor = vendor
+        fix text = lock.write()
+        fix back = try read(text, FileId(n: 0))
+        assert(back == lock)
+        assert_eq(back.write(), text)
+    }
+}
+
+test "how_it_looks" {
+    fix text = example().write()
+    fix want = """
+        # Written by zex. Do not edit.
+        lock = 1
+
+        ["markdown 1"]
+        version = "1.4.0"
+        git = "https://example.com/zex/markdown"
+        tag = "v1.4.0"
+        commit = "0123456789abcdef0123456789abcdef01234567"
+        hash = "sha256:abababababababababababababababababababababababababababababababab"
+        dependencies = ["markdown 10", "shared 0"]
+        features = ["tables", "với \\"dấu\\""]
+        unsafe = false
+        extern = false
+        c = true
+
+        ["markdown 10"]
+
+        """
+    assert(text.starts_with(want), text)
+}
+
+test "nothing_that_is_not_written_is_read" {
+    fix good = example().write()
+    loop (from, to, why) in [
+        ("lock = 1", "", "starts with `lock = 1`"),
+        ("lock = 1", "lock = 2", "use a newer one"),
+        ("lock = 1", "lock = 0", "starts with `lock = 1`"),
+        ("lock = 1", "lock = 1\nx = 1", "no key `x`"),
+        ("lock = 1", "lock = 1\nvendor = 1", "`true` or `false`"),
+        ("\"markdown 10\"]\n", "\"markdown 010\"]\n", "a table is named"),
+        ("\"shared 0\"]\nv", "\"shared\"]\nv", "a table is named"),
+        ("\"shared 0\"]\nv", "\"../x 0\"]\nv", "a table is named"),
+        ("\"shared 0\"]\nv", "\"shared 0\".x]\nv", "a table is named"),
+        ("\"1.4.0\"", "\"2.4.0\"", "no version 1"),
+        ("\"1.4.0\"", "\"1.4\"", "no version 1"),
+        ("\"v1.4.0\"", "\"v1.4.1\"", "`v` and the version"),
+        ("\"v1.4.0\"", "\"-x\"", "`v` and the version"),
+        ("https:", "http:", "only `https://`"),
+        ("https:", "ext:", "only `https://`"),
+        ("commit = \"0123", "commit = \"0x23", "in full"),
+        ("commit = \"0123", "commit = \"--23", "in full"),
+        ("rev = \"01", "rev = \"11", "not the `commit`"),
+        ("sha256:ab", "sha256:../ab", "a hash is"),
+        ("sha256:ab", "sha512:ab", "a hash is"),
+        ("sha256:ab", "sha256:AB", "a hash is"),
+        ("\"../shared\"", "\"/etc\"", "starts at this"),
+        ("\"../shared\"", "\"../shared\"\ngit = \"x\"", "no key `git`"),
+        ("unsafe = false\n", "", "has no `unsafe`"),
+        ("unsafe = false", "unsafe = \"no\"", "`true` or `false`"),
+        ("c = true", "c = true\nd = 1", "no key `d`"),
+        ("\"shared 0\"]\nf", "\"shared 1\"]\nf", "has no table"),
+        ("[\"markdown 10\", ", "[\"markdown 1\", ", "has no table"),
+        ("[\"markdown 10\", ", "[7, ", "this is a text"),
+    ] {
+        fix (front, behind) = address.split_first(good, from) else panic(from)
+        fix bad = "{front}{to}{behind}"
+        fix said = said_of(bad)
+        assert(said.contains(why), "{from} -> {to}: {said}")
+    }
+}
+
+/// What is wrong with the text, or nothing.
+fc said_of(text: str): str {
+    fix _ = read(text, FileId(n: 0)) else { return err.msg }
+    ""
+}
+
+test "never_panics" {
+    fix good = example().write()
+    fix b = good.to_bytes()
+    loop i in 0..good.len() {
+        if b[i] & 0xC0 == 0x80 { continue }
+        said_of(good.slice(0, i))
+        loop c in ["\"", "]", "é", "\n", "="] {
+            said_of("{good.slice(0, i)}{c}{good.slice(i, good.len())}")
+        }
+    }
+}

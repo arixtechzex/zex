@@ -1,0 +1,172 @@
+// What cannot show in a program with the library as it is: a budget that is only just enough when the
+// library's bodies are left out, and a syntax error in one of them.
+
+import std.path
+import std.thread
+
+import base.switches
+import base.switches.{Switches}
+import compiler.ast.{FnBody, Item, ItemKind}
+import compiler.backend
+import compiler.build.{BuildCfg}
+import compiler.check
+import compiler.diag.{Diags}
+import compiler.loader
+import compiler.loader.{LoadMode}
+import compiler.owner
+import compiler.program.{Loaded, ModInfo, Program, Task}
+import compiler.reach
+import compiler.span.{Span}
+import kit.{write}
+import zex.front
+
+import app.job.{Verdict}
+
+const STACK: int = 512 << 20
+
+/// The cases by name.
+pub fc cases(dir: str): [(str, Verdict)] {
+    fix (a, b) = (path.join(dir, "budget.zex"), path.join(dir, "torn.zex"))
+    fix c = path.join(dir, "open.zex")
+    fix first = thread.spawn_sized(STACK, own fc() { budget(a) })
+    fix second = thread.spawn_sized(STACK, own fc() { torn(b, TORN, 1) })
+    fix third = thread.spawn_sized(STACK, own fc() { torn(c, OPEN, 2) })
+    [
+        ("budget", first.join() else Verdict.Wrong(why: err.message())),
+        ("torn", second.join() else Verdict.Wrong(why: err.message())),
+        ("open", third.join() else Verdict.Wrong(why: err.message())),
+    ]
+}
+
+fc load(file: str, later: bool): Loaded {
+    fix cfg = BuildCfg(later: later)
+    fix (l, diags) = loader.load_program(file, none, loader.from_disk(), LoadMode.Run, cfg) else {
+        panic("{file} does not load")
+    }
+    if diags.has_errors() { panic("{file} has errors") }
+    front.for_check(own l)
+}
+
+fc shown(d: Diags, l: Loaded): str {
+    d.list.map(fc(x) { x.render_at(l.sm.file(x.span.file)) }).join("\n")
+}
+
+/// Checks `l` with at most `most` steps.
+fc within(l: Loaded, most: int, pick: check.Pick?): (Program?, Diags) {
+    var out: (Program?, Diags)? = none
+    switches.during(Switches(most_steps: most), fc() {
+        out = if pick != none {
+            check.check_picked(l, Task.Run, pick)
+        } else {
+            check.check(l, Task.Run)
+        }
+    })
+    out else panic("it was checked")
+}
+
+/// The least number of steps, up to 256 too many, that the check gets by with.
+fc least(l: Loaded, pick: check.Pick?): int {
+    var (low, high) = (0, 8_000_000)
+    fix (_, said) = within(l, high, pick)
+    if said.has_errors() { panic("not enough, or a wrong program: {shown(said, l)}") }
+    loop high - low > 256 {
+        fix mid = (low + high) / 2
+        fix (_, diags) = within(l, mid, pick)
+        if diags.has_errors() { low = mid } else { high = mid }
+    }
+    high
+}
+
+fc nothing(mut _c: check.Checker) {}
+
+/// A program that has too much work with the whole library, and not without what it does not use. If
+/// a function was left out by mistake, the program is checked again with all of them, and the message
+/// is the one that a check of the whole library gives.
+fc budget(file: str): Verdict {
+    write(file, "fc main() \{ print([3, 1, 2].map(fc(x) \{ x + 1 })) }\n")
+    fix (all, some) = (load(file, false), load(file, true))
+    fix (much, few) = (least(all, none), least(some, reach.pick))
+    if few + 2000 > much { return Verdict.Wrong(why: "{few} steps with `reach`, {much} without") }
+    fix most = (few + much) / 2
+    fix (_, whole) = within(all, most, none)
+    fix want = shown(whole, all)
+    if whole.list.len() != 1 || !whole.said("E0439") {
+        return Verdict.Wrong(why: "not refused: {want}")
+    }
+    fix (_, used) = within(some, most, reach.pick)
+    if used.has_errors() { return Verdict.Wrong(why: "refused with `reach`") }
+    // Nothing of the library is checked, so the lowering has to start again.
+    fix (found, _) = within(some, most, nothing)
+    fix made = own found else { return Verdict.Wrong(why: "refused without the library") }
+    fix p = shared own made
+    fix (made_facts, _) = owner.check(p)
+    fix facts = shared own made_facts
+    var got = ""
+    switches.during(Switches(most_steps: most), fc() {
+        fix _ = backend.lowered(backend.Checked(program: p, facts: facts)) else {
+            got = match err {
+                Refused(ds) -> ds.map(fc(x) { x.render_at(all.sm.file(x.span.file)) }).join("\n")
+                TooMuch(_) -> "too much to lower"
+                Bugs(bugs) -> bugs.join("\n")
+            }
+            return
+        }
+    })
+    if got == want { Verdict.Right } else { Verdict.Wrong(why: "after the restart: {got}") }
+}
+
+/// The function `name` with its body at another place; `none` if `it` is something else.
+fc with_body(it: Item, name: str, at: Span): Item? {
+    match it.kind {
+        Fn(f) if f.name.name == name -> {
+            var g = f.copy()
+            g.body = FnBody.Later(at: at)
+            Item(
+                id: it.id,
+                annotations: it.annotations.clone(),
+                is_pub: it.is_pub,
+                kind: ItemKind.Fn(d: shared own g),
+                span: it.span,
+            )
+        }
+        _ -> none
+    }
+}
+
+const TORN: str = "\{ fix = 1 }"
+
+/// The braces match, but the parser doesn't find the end of this body: a second error.
+const OPEN: str = "\{ fix a = ( }"
+
+/// The `errors` syntax errors in a body of the library that was passed over are reported once,
+/// however often the body is asked for.
+fc torn(file: str, body: str, errors: int): Verdict {
+    fix text = "// {body}\nimport std.path\n\nfc main() \{\n    print(path.join(\"a\", \"b\"))\n    print(path.join(\"c\", \"d\"))\n}\n"
+    write(file, text)
+    var l = load(file, true)
+    fix mine = l.modules[l.roots[0]].ast.file
+    fix lo = "// ".len()
+    fix at = Span(file: mine, lo: lo, hi: lo + body.len())
+    var changed = 0
+    var mods: [ModInfo] = []
+    loop m in l.modules.each() {
+        var c = m.clone()
+        if c.lib_named("std.path") {
+            loop i in 0..c.ast.items.len() {
+                fix it = with_body(c.ast.items[i], "join", at) else { continue }
+                c.ast.items[i] = own it
+                changed += 1
+            }
+        }
+        mods.push(own c)
+    }
+    if changed != 1 { return Verdict.Wrong(why: "{changed} functions `join`") }
+    l.modules = shared own mods
+    fix (_, used) = check.check_picked(l, Task.Run, reach.pick)
+    fix (_, whole) = check.check(l, Task.Run)
+    fix (a, b) = (shown(used, l), shown(whole, l))
+    if used.list.len() != errors || a != b {
+        return Verdict.Wrong(why: "{a}\n--- and with everything\n{b}")
+    }
+    Verdict.Right
+}

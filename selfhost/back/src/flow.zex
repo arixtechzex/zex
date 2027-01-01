@@ -1,10 +1,10 @@
 // Reads and successors of statements and terminators, plus the initialization dataflow: for every
 // local and program point, whether it may hold a value (`INIT`) and whether it may not (`UNINIT`).
 // Shared by drop elaboration and the verifier.
-//
-// The Rust version shares pages between copied states. Here a state is a flat list of words with
-// two bits per tracked local. Both compute the same least solution, whatever the visiting order;
-// only the cost on very long functions differs.
+
+import core.atomic.{Atomic}
+
+import std.mem
 
 import app.ir.{BlockId, Func, LocalId, Operand, Place, Rvalue, Stmt, Terminator}
 import app.limits.{pay}
@@ -18,17 +18,19 @@ pub fc edges(t: Terminator): [(BlockId, bool)] {
         Call(c) -> two(c.target, c.unwind)
         Drop(d) -> two(d.target, d.unwind)
         Panic(p) -> two(none, p.unwind)
-        Goto(_) | Branch(..) | Switch(..) | Return | Resume | Unreachable -> t
-            .successors()
-            .map(fc(b) { (b, false) })
+        Goto(b) -> [(b, false)]
+        Branch(_, a, b) -> [(a, false), (b, false)]
+        Switch(..) -> t.successors().map(fc(b) { (b, false) })
+        Return | Resume | Unreachable -> []
     }
 }
 
 fc two(target: BlockId?, unwind: BlockId?): [(BlockId, bool)] {
-    var out: [(BlockId, bool)] = []
-    if target != none { out.push((target, false)) }
-    if unwind != none { out.push((unwind, true)) }
-    out
+    if target != none {
+        if unwind != none { return [(target, false), (unwind, true)] }
+        return [(target, false)]
+    }
+    if unwind != none { [(unwind, true)] } else { [] }
 }
 
 pub fc rvalue_operands(r: Rvalue): [Operand] {
@@ -38,6 +40,20 @@ pub fc rvalue_operands(r: Rvalue): [Operand] {
                 SharedNew(a, b) -> [a, b]
         Aggregate(_, os) -> os.map(fc(o) { o })
         Retain(_) | Ref(..) | Discriminant(_) | Len(_) | DynIs(..) | DynData(..) -> []
+    }
+}
+
+/// Calls `f` with each operand of `rvalue_operands`, in the same order, without copying them.
+pub fc each_operand(r: Rvalue, f: fc(Operand)) {
+    match r {
+        Use(o) | UnOp(_, o) | Cast(o, _) | MakeDyn(o, _) -> f(o)
+        BinOp(_, a, b) | CheckedBinOp(_, a, b) | MakeFn(a, b, _) | BoxNew(a, b) |
+                SharedNew(a, b) -> {
+            f(a)
+            f(b)
+        }
+        Aggregate(_, os) -> { loop o in os.each() { f(o) } }
+        Retain(_) | Ref(..) | Discriminant(_) | Len(_) | DynIs(..) | DynData(..) -> {}
     }
 }
 
@@ -56,6 +72,25 @@ pub fc term_operands(t: Terminator): [Operand] {
         Call(c) -> c.args.map(fc(o) { o })
         Panic(p) -> [p.msg]
         Goto(_) | Drop(_) | Return | Resume | Unreachable -> []
+    }
+}
+
+/// Calls `f` with each operand of `term_operands`, in the same order, without copying them.
+pub fc each_term_operand(t: Terminator, f: fc(Operand)) {
+    match t {
+        Branch(o, ..) | Switch(o, ..) -> f(o)
+        Call(c) -> { loop o in c.args.each() { f(o) } }
+        Panic(p) -> f(p.msg)
+        Goto(_) | Drop(_) | Return | Resume | Unreachable -> {}
+    }
+}
+
+/// The place that a terminator names other than in an operand: the one it fills or drops.
+pub fc term_place(t: Terminator): Place? {
+    match t {
+        Call(c) -> c.dest
+        Drop(d) -> d.place
+        Goto(_) | Branch(..) | Switch(..) | Return | Panic(_) | Resume | Unreachable -> none
     }
 }
 
@@ -138,54 +173,265 @@ pub type Slots {
     }
 }
 
-/// Two bits per tracked local, 32 locals to a word.
-pub type State = [u64]
-
-pub fc new_state(n: int): State {
-    var out: [u64] = []
-    loop _i in 0..(n + 31) / 32 { out.push(0) }
-    out
+/// Words of a state that several states may share. Two pages with one `id` are the same page.
+pub type Page: Copy {
+    pub id: u64
+    pub w: shared [u64]
 }
 
-pub fc get(st: State, i: int): int { ((st[i / 32] >> (i % 32 * 2).to_u64()) & 3).to_int() }
+/// The last number given to a page.
+static PAGES: Atomic<u64> = Atomic(0)
 
-pub fc set(mut st: State, i: int, v: int) {
-    fix at = (i % 32 * 2).to_u64()
-    fix mask: u64 = 3
-    st[i / 32] = (st[i / 32] & ~(mask << at)) | (v.to_u64() << at)
+/// A number that nothing else has; never 0.
+pub fc new_id(): u64 { PAGES.add(1) + 1 }
+
+pub fc new_page(own w: [u64]): Page { Page(id: new_id(), w: shared own w) }
+
+/// Number of words up to which a state has no pages.
+const FLAT: int = 8
+
+/// The state of all tracked locals, two bits each, 32 locals to a word.
+///
+/// The words are in pages, which copies of a state share until one of them changes a page. A long
+/// function has one state per block and as many locals as blocks, so with full copies time and
+/// memory would be quadratic in its length. There are about as many words in a page as there are
+/// pages, which makes a copy that changes only a few locals cost about the square root of the
+/// number of locals.
+///
+/// Most functions are short. A state of at most `FLAT` words has no pages: it's one list, and a
+/// copy is a copy of that.
+pub type State {
+    /// The words, if there are no pages.
+    flat: [u64] = []
+    pages: [Page]
+    len: int
+    /// Number of words in a page, 0 for a state without pages.
+    page: int
+    /// For each of our pages, the `id` of the page of another state that `join` last merged into
+    /// it, as long as ours has only grown since; 0 for none. Merging that page again would change
+    /// nothing. This helps blocks where many paths meet, like the clean-up after every panic of a
+    /// long function: they look at a page once each time it changes, not once per path.
+    took: [u64]
+    /// Pages no other state has.
+    mine: [bool]
+    /// The words of page `at` while it changes. `pages[at]` is out of date until `close`.
+    open: [u64] = []
+    at: int = -1
+
+    pub fc new(len: int): State {
+        fix words = (len + 31) / 32
+        if words <= FLAT {
+            var s = State(pages: [], len: len, page: 0, took: [], mine: [])
+            loop _i in 0..words { s.flat.push(0) }
+            return s
+        }
+        fix page = root(words).max(8)
+        fix n = (words + page - 1) / page
+        var s = State(pages: [], len: len, page: page, took: [], mine: [])
+        loop i in 0..n { s.push_page(page.min(words - i * page)) }
+        s
+    }
+
+    fc push_page(mut self, words: int) {
+        var w: [u64] = []
+        loop _i in 0..words { w.push(0) }
+        self.pages.push(new_page(own w))
+        self.took.push(0)
+        self.mine.push(true)
+    }
+
+    fc word(self, i: int): u64 {
+        if self.page == 0 { return self.flat[i] }
+        fix p = i / self.page
+        if p == self.at { self.open[i % self.page] } else { self.pages[p].w[i % self.page] }
+    }
+
+    fc set_word(mut self, i: int, v: u64) {
+        if self.page == 0 {
+            self.flat[i] = v
+            return
+        }
+        fix p = i / self.page
+        self.took[p] = 0
+        if p != self.at {
+            self.close()
+            if !self.mine[p] {
+                pay(1 + self.page / 16)
+                self.mine[p] = true
+            }
+            self.open = self.pages[p].w.map(fc(x) { x })
+            self.at = p
+        }
+        self.open[i % self.page] = v
+    }
+
+    /// Puts the page that changes back among the others. A state that is copied or joined into
+    /// another one has to be closed.
+    fc close(mut self) {
+        if self.at < 0 { return }
+        self.pages[self.at] = new_page(mem.replace(mut self.open, []))
+        self.at = -1
+    }
+
+    pub fc set(mut self, i: int, v: int) {
+        fix at = (i % 32 * 2).to_u64()
+        fix w = self.word(i / 32)
+        fix mask: u64 = 3
+        if (w >> at) & mask == v.to_u64() { return }
+        self.set_word(i / 32, (w & ~(mask << at)) | (v.to_u64() << at))
+    }
+
+    /// The bits of local `i`, 0 past the end.
+    pub fc get(self, i: int): int {
+        if i >= self.len { return 0 }
+        ((self.word(i / 32) >> (i % 32 * 2).to_u64()) & 3).to_int()
+    }
+
+    /// Extends the state to `len` locals, with the new ones set to `v`.
+    pub fc grow(mut self, len: int, v: int) {
+        if len <= self.len { return }
+        pay(1 + len / 1024)
+        self.close()
+        fix words = (len + 31) / 32
+        if self.page == 0 {
+            if words <= FLAT {
+                loop self.flat.len() < words { self.flat.push(0) }
+            } else {
+                // One page with everything so far.
+                self.page = FLAT
+                self.pages.push(new_page(mem.replace(mut self.flat, [])))
+                self.took.push(0)
+                self.mine.push(true)
+            }
+        }
+        if self.page != 0 { self.more_pages(words) }
+        fix old = self.len
+        self.len = len
+        loop i in old..len { self.set(i, v) }
+    }
+
+    /// Adds words until there are `words`.
+    fc more_pages(mut self, words: int) {
+        var have = 0
+        loop p in self.pages { have += p.w.len() }
+        loop have < words {
+            fix last = self.pages.len() - 1
+            if last >= 0 && self.pages[last].w.len() < self.page {
+                fix more = (self.page - self.pages[last].w.len()).min(words - have)
+                var w = self.pages[last].w.map(fc(x) { x })
+                loop _i in 0..more { w.push(0) }
+                self.pages[last] = new_page(own w)
+                self.took[last] = 0
+                self.mine[last] = true
+                have += more
+            } else {
+                fix more = self.page.min(words - have)
+                self.push_page(more)
+                have += more
+            }
+        }
+    }
+
+    /// Merges `o` into this state. Returns whether anything changed.
+    pub fc join(mut self, mut o: State): bool {
+        self.close()
+        o.close()
+        var new = false
+        if self.page != o.page {
+            // Created for different numbers of locals, so compare word by word.
+            fix n = ((self.len + 31) / 32).min((o.len + 31) / 32)
+            pay(1 + n / 16)
+            loop i in 0..n {
+                fix x = self.word(i)
+                fix y = o.word(i)
+                if y & ~x != 0 {
+                    self.set_word(i, x | y)
+                    new = true
+                }
+            }
+            return new
+        }
+        if self.page == 0 {
+            pay(2)
+            loop i in 0..self.flat.len().min(o.flat.len()) {
+                fix x = self.flat[i]
+                fix y = o.flat[i]
+                if y & ~x != 0 {
+                    self.flat[i] = x | y
+                    new = true
+                }
+            }
+            return new
+        }
+        pay(1 + self.pages.len() / 8)
+        loop i in 0..self.pages.len().min(o.pages.len()) {
+            fix x = self.pages[i]
+            fix y = o.pages[i]
+            if x.id == y.id || self.took[i] == y.id { continue }
+            pay(1 + self.page / 16)
+            fix n = x.w.len().min(y.w.len())
+            var grows = false
+            loop k in 0..n {
+                if y.w[k] & ~x.w[k] != 0 {
+                    grows = true
+                    break
+                }
+            }
+            if grows {
+                new = true
+                var w = x.w.map(fc(x) { x })
+                loop k in 0..n { w[k] = w[k] | y.w[k] }
+                self.pages[i] = new_page(own w)
+                self.mine[i] = true
+            }
+            self.took[i] = y.id
+        }
+        new
+    }
+
+    /// A copy, which shares the pages.
+    pub fc copy(mut self): State {
+        self.close()
+        loop i in 0..self.mine.len() { self.mine[i] = false }
+        self.clone()
+    }
+
+    /// The cost of a copy.
+    pub fc size(self): int {
+        if self.page == 0 { self.flat.len().min(1) } else { self.pages.len() }
+    }
+
+    /// The bits of locals `32 * w` to `32 * w + 31`, two for each. Zero past the end.
+    pub fc word_of(self, w: int): u64 {
+        if w * 32 >= self.len { 0 } else { self.word(w) }
+    }
+}
+
+/// The largest number whose square is at most `n`.
+fc root(n: int): int {
+    var r = 0
+    loop (r + 1) * (r + 1) <= n { r += 1 }
+    r
 }
 
 fc set_local(mut st: State, slots: Slots, l: LocalId, v: int) {
     fix i = slots.of(l)
-    if i >= 0 { set(mut st, i, v) }
-}
-
-/// Merges `o` into `st`. Returns whether anything changed.
-pub fc join(mut st: State, o: State): bool {
-    var new = false
-    loop i in 0..st.len() {
-        fix x = st[i] | o[i]
-        if x != st[i] {
-            st[i] = x
-            new = true
-        }
-    }
-    new
+    if i >= 0 { st.set(i, v) }
 }
 
 pub fc stmt_effect(s: Stmt, mut st: State, slots: Slots) {
     match s {
         Assign(p, r) -> {
-            loop o in rvalue_operands(r) {
+            each_operand(r, fc(o) {
                 fix l = moved(o)
                 if l != none { set_local(mut st, slots, l, UNINIT) }
-            }
+            })
             fix l = p.as_local()
             if l != none { set_local(mut st, slots, l, INIT) }
         }
         Forget(l) -> set_local(mut st, slots, l, UNINIT)
         Init(l) -> set_local(mut st, slots, l, INIT)
-        Line(..) -> {}
+        Line(..) | Tidy(_) -> {}
     }
 }
 
@@ -195,33 +441,35 @@ pub fc stmt_effect_on(s: Stmt, l: LocalId): int? {
         Assign(p, r) -> {
             fix to = p.as_local()
             if to != none && to == l { return INIT }
-            loop o in rvalue_operands(r) {
+            var hit = false
+            each_operand(r, fc(o) {
                 fix x = moved(o)
-                if x != none && x == l { return UNINIT }
-            }
-            none
+                if x != none && x == l { hit = true }
+            })
+            if hit { UNINIT } else { none }
         }
         Forget(x) -> if x == l { UNINIT } else { none }
         Init(x) -> if x == l { INIT } else { none }
-        Line(..) -> none
+        Line(..) | Tidy(_) -> none
     }
 }
 
 /// The effect of a terminator before control leaves the block.
 pub fc term_pre(t: Terminator, mut st: State, slots: Slots) {
-    loop o in term_operands(t) {
+    each_term_operand(t, fc(o) {
         fix l = moved(o)
         if l != none { set_local(mut st, slots, l, UNINIT) }
-    }
+    })
 }
 
 /// The same, for `l` only.
 pub fc term_pre_on(t: Terminator, l: LocalId): int? {
-    loop o in term_operands(t) {
+    var hit = false
+    each_term_operand(t, fc(o) {
         fix x = moved(o)
-        if x != none && x == l { return UNINIT }
-    }
-    none
+        if x != none && x == l { hit = true }
+    })
+    if hit { UNINIT } else { none }
 }
 
 /// The local an outgoing edge changes, and its state on that edge.
@@ -239,23 +487,37 @@ pub fc edge_effect(t: Terminator, unwind: bool): (LocalId, int)? {
     }
 }
 
-/// The entry state of every reachable block.
+/// The entry state of every block, `none` if it is unreachable.
 pub type Flow {
-    pub reached: [bool]
-    pub states: [State]
+    pub states: [State?]
+
+    pub fc reached(self, b: int): bool { b < self.states.len() && self.states[b] != none }
+
+    /// A copy of the state at the start of block `b`, to change.
+    pub fc start(mut self, b: int): State? {
+        match mut self.states[b] {
+            none -> none
+            s -> s.copy()
+        }
+    }
+
+    /// Local `i` of the state at the start of block `b`, 0 if the block is unreachable.
+    pub fc get(self, b: int, i: int): int {
+        match self.states[b] {
+            none -> 0
+            s -> s.get(i)
+        }
+    }
 }
 
 /// Local `l` is at `slots.of(l)` in a state. Parameters start out initialized.
 pub fc analyze(f: Func, slots: Slots): Flow {
     fix n = f.blocks.len()
-    var out = Flow(reached: [], states: [])
-    loop _i in 0..n {
-        out.reached.push(false)
-        out.states.push([])
-    }
+    var out = Flow(states: [])
+    loop _i in 0..n { out.states.push(none) }
     if n == 0 { return out }
-    var first = new_state(slots.count)
-    fix size = first.len()
+    var first = State.new(slots.count)
+    fix size = first.size()
     loop i in 0..f.locals.len() {
         set_local(
             mut first,
@@ -265,7 +527,6 @@ pub fc analyze(f: Func, slots: Slots): Flow {
         )
     }
     out.states[0] = own first
-    out.reached[0] = true
     fix order = order_of(f)
     var at = f.blocks.map(fc(_b) { 0 })
     loop (i, b) in order.enumerate() { at[b] = i }
@@ -280,28 +541,37 @@ pub fc analyze(f: Func, slots: Slots): Flow {
         }
         queued[i] = false
         fix b = order[i]
+        var st = out.start(b) else { continue }
         pay(1 + f.blocks[b].stmts.len() / 4 + size / 8)
-        var st = out.states[b].clone()
         loop s in f.blocks[b].stmts { stmt_effect(s, mut st, slots) }
         fix t = f.blocks[b].term
         term_pre(t, mut st, slots)
         var next = i + 1
-        loop (to, unwind) in edges(t) {
+        fix ways = edges(t)
+        var left = ways.len()
+        loop (to, unwind) in ways {
+            left -= 1
             pay(1 + size / 8)
-            var there = st.clone()
+            // The last edge needs no copy.
+            var there = if left > 0 {
+                st.copy()
+            } else {
+                mem.replace(mut st, State.new(0))
+            }
             fix e = edge_effect(t, unwind)
             if e != none { set_local(mut there, slots, e.0, e.1) }
-            var changed = true
-            if out.reached[to.n] {
-                changed = join(mut out.states[to.n], there)
-            } else {
-                out.reached[to.n] = true
-                out.states[to.n] = own there
+            fix changed = match mut out.states[to.n] {
+                none -> {
+                    pay(1)
+                    out.states[to.n] = own there
+                    true
+                }
+                cur -> cur.join(mut there)
             }
             if changed {
-                fix k = at[to.n]
-                queued[k] = true
-                if k < next { next = k }
+                fix w = at[to.n]
+                queued[w] = true
+                if w < next { next = w }
             }
         }
         i = next
@@ -310,16 +580,16 @@ pub fc analyze(f: Func, slots: Slots): Flow {
 }
 
 /// The state right before the terminator of block `b`, given its entry state from `analyze`.
-pub fc before_term(f: Func, b: int, entry: State, slots: Slots): State {
+pub fc before_term(f: Func, b: int, own entry: State, slots: Slots): State {
     pay(1 + f.blocks[b].stmts.len() / 4 + slots.count / 1024)
-    var st = entry.clone()
+    var st = own entry
     loop s in f.blocks[b].stmts { stmt_effect(s, mut st, slots) }
     term_pre(f.blocks[b].term, mut st, slots)
     st
 }
 
-/// The same for local `l` only; `at` is its position in `entry`.
-pub fc before_term_in(f: Func, b: int, entry: State, l: LocalId, at: int): int {
+/// The same for local `l` only, which is `entry` at the start of the block.
+pub fc before_term_in(f: Func, b: int, entry: int, l: LocalId): int {
     pay(1 + f.blocks[b].stmts.len() / 8)
     fix v = term_pre_on(f.blocks[b].term, l)
     if v != none { return v }
@@ -329,5 +599,74 @@ pub fc before_term_in(f: Func, b: int, entry: State, l: LocalId, at: int): int {
         if x != none { return x }
         i -= 1
     }
-    get(entry, at)
+    entry
+}
+
+/// `st` holds what `want` says, by local and by word.
+fc same_as(st: State, want: [int]) {
+    loop (i, v) in want.enumerate() { assert_eq(st.get(i), v) }
+    assert_eq(st.get(want.len()), 0)
+    loop w in 0..(want.len() + 31) / 32 {
+        fix hit = st.word_of(w)
+        loop k in 0..32 {
+            fix v = want.get(w * 32 + k) else 0
+            assert_eq(((hit >> (k * 2).to_u64()) & 3).to_int(), v)
+        }
+    }
+}
+
+test "a state and its copies do not see each other's changes" {
+    // No pages, up to the last such length, a last page that is not full, and pages of more than
+    // eight words.
+    loop n in [1, 32, 33, 200, 256, 257, 300, 2600, 9000] {
+        var a = State.new(n)
+        var want: [int] = []
+        loop i in 0..n {
+            a.set(i, i % 4)
+            want.push(i % 4)
+        }
+        same_as(a, want)
+        var b = a.copy()
+        fix before = want.map(fc(x) { x })
+        // Back and forth between the pages.
+        loop k in 0..n.min(40) {
+            fix i = if k % 2 == 0 { k } else { n - 1 - k }
+            b.set(i, 3 - before[i])
+            want[i] = 3 - before[i]
+        }
+        same_as(a, before)
+        same_as(b, want)
+        // The union, once: a second time there is nothing new, also after a copy.
+        var both: [int] = []
+        loop i in 0..n { both.push(before[i] | want[i]) }
+        assert_eq(a.join(mut b), both != before)
+        assert(!a.join(mut b))
+        same_as(a, both)
+        same_as(b, want)
+        var c = a.copy()
+        assert(!c.join(mut b))
+        // What a page took in counts no more once it has lost a bit.
+        c.set(0, 0)
+        assert_eq(c.join(mut b), want[0] != 0)
+        same_as(a, both)
+        c.grow(n + 700, 2)
+        var longer = both.map(fc(x) { x })
+        longer[0] = want[0]
+        loop _i in 0..700 { longer.push(2) }
+        same_as(c, longer)
+        // A few more, without the jump to many pages.
+        var e = a.copy()
+        e.grow(n + 20, 1)
+        var few = both.map(fc(x) { x })
+        loop _i in 0..20 { few.push(1) }
+        same_as(e, few)
+        // A longer state into a shorter one.
+        var f = State.new(n)
+        f.join(mut c)
+        loop i in 0..n { assert_eq(f.get(i), longer[i]) }
+        // Pages of another size.
+        var d = State.new(n + 700)
+        assert(d.join(mut c))
+        same_as(d, longer)
+    }
 }

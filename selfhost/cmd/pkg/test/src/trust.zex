@@ -1,0 +1,357 @@
+// What zex trusts: owners, modes, links, and every directory on the way.
+
+import compiler.paths
+import compiler.trust
+import compiler.trust.{Chmod, Distrust, Unsafe}
+import kit
+import sys
+
+import app.common.{exists, names, read, write}
+
+/// A new directory that only this user can write to, in the system's temporary directory.
+fc fresh(): Lend<str> {
+    fix d = trust.fresh_temp_named("zex-trust-") else panic(err.message())
+    defer sys.remove_all(d) else {}
+    yield d
+}
+
+fc mode(p: str, m: int) { sys.set_mode(p, m) else panic("{p}: {err.message()}") }
+
+fc mode_of(p: str): int {
+    fix m = sys.link_metadata(p) else panic("{p}: {err.message()}")
+    m.mode & 0o777
+}
+
+fc make(p: str) { trust.make_dirs(p, trust.DIR_MODE) else panic("{p}: {err.message()}") }
+
+fc symlink(target: str, at: str) { sys.symlink(target, at) else panic("{at}: {err.message()}") }
+
+/// The word for `p` in a command, or `none` if there is no command.
+fc word(p: str): str? {
+    fix s = trust.chmod(Chmod.Group, [p])
+    fix start = "`chmod g-w "
+    if s.starts_with(start) { s.slice(start.len(), s.len() - 1) } else { none }
+}
+
+// Whatever the name of a path is, in a command shown by a message it's one word
+// for the shell, and stands for exactly that path. If we can't show the path,
+// there's no command. Has a real shell read each one.
+test "a_path_in_a_command_is_one_word_and_nothing_runs" {
+    with d = fresh() {
+        loop p in ["/a/b_c-1.2+3", "target/debug"] { assert_eq(word(p) else "", p) }
+        assert_eq(word("/it's") else "", "'/it'\\''s'")
+        assert_eq(word("-rf") else "", "./-rf")
+        loop p in [
+            "/a/b_c-1.2+3",
+            "/a b",
+            "/it's",
+            "/''",
+            "/$(touch ran)",
+            "/`touch ran`",
+            "/';touch ran;'",
+            "/a;touch ran",
+            "/a&touch ran",
+            "/a|touch ran",
+            "/a>ran",
+            "/$HOME",
+            "/a\\",
+            "/a\"b",
+            "/*",
+            "~",
+            "#a",
+            "!a",
+            "/d\u{1ef1} \u{e1}n",
+        ] {
+            fix w = word(p) else panic(p)
+            var c = kit.program("/bin/sh", ["-c", "printf '[%s]' {w}"])
+            c.dir(d)
+            fix r = c.run()
+            assert(r.code == 0, w)
+            assert_eq(r.text(), "[{p}]")
+            assert(names(d).is_empty(), "{w}: something ran")
+        }
+        var odd = ["/a\nb", "/a\tb", "/\u{1b}[2J", "/\u{7f}", "/\u{202e}a"]
+        odd.push(sys.path_of(sys.of_list([47, 97, 0xff])))
+        loop p in odd {
+            fix shown = trust.name(p)
+            assert(word(p) == none, shown)
+            loop what in [Chmod.Group, Chmod.Others, Chmod.Sticky] {
+                fix said = trust.chmod(what, ["/ok", p])
+                assert(!said.contains("chmod"), said)
+                assert(said.contains("`{shown}`"), said)
+                assert(said.chars().all(fc(c) { c >= ' ' && c != '\u{7f}' }), said)
+            }
+        }
+        assert_eq(trust.chmod(Chmod.Group, ["/a b", "/c"]), "`chmod g-w '/a b' /c`")
+    }
+}
+
+// A relative path passed to another program starts with `./`.
+test "a_path_argument_is_never_an_option_or_a_file_of_arguments" {
+    loop (p, want) in [
+        ("@x.c", "./@x.c"),
+        ("-t/debug/a.o", "./-t/debug/a.o"),
+        ("target/a.o", "./target/a.o"),
+        (".hidden", "./.hidden"),
+        ("./@x", "./@x"),
+        ("../@x", "../@x"),
+        ("/abs/@x", "/abs/@x"),
+        (".", "."),
+    ] {
+        assert_eq(trust.path_arg(p), want)
+    }
+}
+
+/// Each level and why, in short.
+fc whys(all: [Unsafe]): [str] {
+    all.map(fc(u) {
+        fix why = match u.why {
+            Link -> "Link"
+            NotDir -> "NotDir"
+            NotFile -> "NotFile"
+            Owner(uid) -> "Owner({uid})"
+            Group -> "Group"
+            Others -> "Others"
+            Io(_) -> "Io"
+        }
+        "{u.at} {why}"
+    })
+}
+
+// The checks along the way to a directory. `owner_of` pretends that
+// some levels belong to another user, because a single account
+// can't create those.
+test "the_chain_is_safe_only_when_every_level_is" {
+    with made = fresh() {
+        fix me = trust.uid()
+        fix d = try sys.canonicalize(made)
+        fix of = fc(p: str): [Unsafe] { trust.chain_by(p, me, fc(_: str, u: int) { u }) }
+        // As if `at` belonged to `owner`.
+        fix as_if = fc(p: str, at: str, owner: int): [str] {
+            whys(trust.chain_by(p, me, fc(q: str, u: int) { if q == at { owner } else { u } }))
+        }
+        fix safe: [str] = []
+        assert_eq(whys(of(d)), safe)
+        assert_eq(whys(of("{d}/missing/t")), safe)
+        fix open = "{d}/open"
+        make(open)
+        // Too open further up: finds each one and goes on.
+        mode(open, 0o777)
+        assert_eq(whys(of("{open}/t")), ["{open} Others"])
+        mode(open, 0o775)
+        fix v = of("{open}/t")
+        assert(v.len() == 1 && v[0].group_only_mine())
+        // Sticky is enough for a level above, but the next entry must be ours.
+        mode(open, 0o1777)
+        assert_eq(whys(of("{open}/t")), safe)
+        fix t = "{open}/t"
+        make(t)
+        assert_eq(whys(of(t)), safe)
+        assert_eq(as_if(t, t, 4242), ["{t} Owner(4242)"])
+        // For the directory itself, sticky isn't enough, and it has to be the user's.
+        assert_eq(whys(of(open)), ["{open} Others"])
+        assert_eq(as_if(t, open, 0), safe)
+        assert_eq(as_if(open, open, 0), ["{open} Owner(0)"])
+        mode(open, 0o700)
+        // Links: goes through those of the user and root, but not through others.
+        fix a = "{d}/a"
+        make("{a}/b")
+        fix l = "{d}/l"
+        symlink(a, l)
+        symlink("a/b", "{d}/rel")
+        loop p in ["{l}/t", "{d}/rel/t", "{d}/rel/../b/t", "{l}/b/../t"] {
+            assert_eq(whys(of(p)), safe)
+        }
+        assert_eq(as_if("{l}/t", l, 4242), ["{l} Owner(4242)"])
+        assert_eq(as_if("{l}/t", l, 0), safe)
+        // If the directory itself is a link, its target is checked.
+        mode(a, 0o777)
+        assert_eq(whys(of(l)), ["{a} Others"])
+        mode(a, 0o700)
+        // A loop of links, and a file on the way.
+        symlink("{d}/loop", "{d}/loop")
+        assert_eq(whys(of("{d}/loop/t")), ["{d}/loop Io"])
+        write("{d}/f", "")
+        assert_eq(whys(of("{d}/f/t")), ["{d}/f NotDir"])
+        // Everything above `d` (the system's temporary directory) is safe.
+        assert_eq(whys(trust.chain(d)), safe)
+    }
+}
+
+// A link on the way is only followed if it belongs to
+// the user or root.
+test "only_a_link_of_the_user_or_of_root_is_followed" {
+    assert(trust.link_is_followed(true, 501, 501))
+    assert(trust.link_is_followed(true, 0, 501))
+    assert(!trust.link_is_followed(true, 502, 501))
+    assert(!trust.link_is_followed(true, 501, 0))
+    assert(trust.link_is_followed(false, 502, 501))
+    assert(trust.link_is_followed(true, 0, 0))
+}
+
+test "names_beside_are_known_again" {
+    loop n in ["a", ".zex-stamp", "x.o", "front.txt", ""] {
+        fix b = paths.file_name(trust.beside("d/{n}")) else ""
+        assert(trust.is_beside(b), b)
+        if n != "" { assert_eq(trust.beside_of(b) else "", n) }
+    }
+    loop n in [".a.tmp", "a.0123456789abcdef01234567.tmp", ".a.0123456789ABCDEF01234567.tmp"] {
+        assert(!trust.is_beside(n), n)
+    }
+}
+
+test "random_is_not_the_same_twice" {
+    assert(trust.random_hex(32) != trust.random_hex(32))
+    assert(trust.random_hex(32) != "00".repeat(32))
+    fix (a, b) = (trust.beside("/x/y.o"), trust.beside("/x/y.o"))
+    assert(a != b)
+    assert_eq(paths.parent(a) else "", "/x")
+    assert(a.starts_with("/x/.y.o."), a)
+}
+
+test "the_user_is_the_one_who_runs_this" {
+    fix r = kit.program("/usr/bin/id", ["-u"]).run()
+    assert_eq(r.text().trim(), "{trust.uid()}")
+}
+
+test "links_are_not_opened" {
+    with d = fresh() {
+        fix (f, l) = ("{d}/f", "{d}/l")
+        write(f, "x")
+        symlink(f, l)
+        fix opens = fc(p: str): bool {
+            fix _ = trust.open_nofollow(p, sys.READ) else { return false }
+            true
+        }
+        assert(opens(f) && !opens(l))
+        assert(trusted_text(l) == none)
+        assert_eq(trusted_text(f) else "", "x")
+        // `create_new` never opens an existing file or a link.
+        fix creates = fc(p: str): bool {
+            fix _ = trust.create_new(p, 0o600) else { return false }
+            true
+        }
+        assert(!creates(f) && !creates(l))
+        fix dangling = "{d}/dangling"
+        symlink("{d}/nowhere", dangling)
+        assert(!creates(dangling) && !exists("{d}/nowhere"))
+        // `put` replaces the link and doesn't touch its target.
+        try trust.put(l, "new".to_bytes())
+        assert_eq(read(f), "x")
+        assert_eq(read(l), "new")
+        assert(!(try sys.link_metadata(l)).is_link())
+        // No temporary file stays.
+        assert_eq(names(d), ["dangling", "f", "l"])
+    }
+}
+
+/// The text of a trusted file.
+fc trusted_text(p: str): str? {
+    fix b = trust.read_trusted(p) else { return none }
+    b.to_str() else { return none }
+}
+
+test "only_what_nobody_else_can_write_is_trusted" {
+    with d = fresh() {
+        assert(trust.trusted_dir(d) == none)
+        loop (m, want) in [(0o775, "group"), (0o757, "anybody"), (0o777, "anybody")] {
+            mode(d, m)
+            fix why = trust.trusted_dir(d) else panic("{m:o}")
+            assert(why.message().contains(want), "{m:o}: {why.message()}")
+        }
+        mode(d, 0o755)
+        assert(trust.trusted_dir(d) == none)
+        fix f = "{d}/f"
+        write(f, "x")
+        mode(f, 0o664)
+        assert(trusted_text(f) == none)
+        mode(f, 0o644)
+        assert_eq(trusted_text(f) else "", "x")
+        assert(match trust.trusted_dir(f) {
+            NotDir -> true
+            _ -> false
+        })
+        fix l = "{d}/l"
+        symlink(d, l)
+        assert(match trust.trusted_dir(l) {
+            Link -> true
+            _ -> false
+        })
+        // Another user, by passing a different owner check.
+        fix me = trust.uid()
+        fix m = try sys.link_metadata(d)
+        assert(trust.judge(m, true, fc(u) { u == me }) == none)
+        assert(match trust.judge(m, true, fc(u) { u == me + 1 }) {
+            Owner(u) -> u == me
+            _ -> false
+        })
+        fix read_as = fc(owner: int): str? {
+            fix file = sys.open(f, sys.READ) else panic(err.message())
+            fix b = trust.read_judged(own file, fc(u) { u == owner }) else { return none }
+            b.to_str() else { return none }
+        }
+        assert(read_as(me + 1) == none)
+        assert_eq(read_as(me) else "none", "x")
+    }
+}
+
+/// Which level `kept_dir` refuses for `build` in `home`, and why.
+fc refusal(home: str): (str, Distrust)? {
+    fix _ = trust.kept_dir(home, "build") else { return (err.at, err.why) }
+    none
+}
+
+test "kept_dirs_and_fresh_ones" {
+    with d = fresh() {
+        fix home = "{d}/kept"
+        fix b = try trust.kept_dir(home, "build")
+        assert_eq(mode_of(home), 0o700)
+        assert_eq(mode_of(b), 0o700)
+        mode(b, 0o770)
+        fix (at, why) = refusal(home) else panic("not refused")
+        assert_eq(at, b)
+        assert(why.is_security() && why.remedy(at, home).contains("chmod go-w"))
+        // What to do about a link depends on where it is.
+        fix to_home = Distrust.Link.remedy(home, home)
+        assert(to_home.contains("set `ZEX_HOME` to the directory itself"), to_home)
+        fix in_home = Distrust.Link.remedy(b, home)
+        assert(in_home.contains("remove the link `{b}`") && !in_home.contains("ZEX_HOME"), in_home)
+        fix above = Distrust.Others.remedy(d, home)
+        assert(above.contains("chmod +t") && above.contains("ZEX_HOME"), above)
+        assert_eq(trust.where_kept(b, home), "`{b}`")
+        assert(trust.where_kept(d, home).contains("above it"))
+        assert(refusal("rel") != none)
+        fix f = try trust.fresh_dir(home)
+        assert_eq(mode_of(f), 0o700)
+        assert((try trust.fresh_dir(home)) != f)
+    }
+}
+
+// The user's own home isn't used if it's in a directory that anybody can write to.
+// A directory with the sticky bit, like `/tmp`, is safe.
+test "every_directory_above_home_is_judged" {
+    with made = fresh() {
+        fix d = try sys.canonicalize(made)
+        fix open = "{d}/open"
+        fix home = "{open}/deep/kept"
+        assert(refusal(home) == none)
+        loop (m, ok) in [(0o777, false), (0o775, false), (0o1777, true), (0o755, true)] {
+            mode(open, m)
+            match refusal(home) {
+                none -> assert(ok, "{m:o}")
+                (at, why) -> assert(!ok && at == open && why.is_security(), "{m:o}: {at}")
+            }
+        }
+        // Through a link: checks the target directory, and also the
+        // directory the link is in.
+        fix link = "{d}/link"
+        symlink("{open}/deep", link)
+        assert(refusal("{link}/kept") == none)
+        mode(open, 0o777)
+        assert_eq((refusal("{link}/kept") else panic("not refused")).0, open)
+        mode(open, 0o755)
+        mode(d, 0o777)
+        assert_eq((refusal("{link}/kept") else panic("not refused")).0, d)
+        mode(d, 0o700)
+    }
+}

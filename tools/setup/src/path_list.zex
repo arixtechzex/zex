@@ -1,0 +1,264 @@
+//! What is in a `PATH` of Windows, as UTF-16 units. Nothing here touches the machine, and
+//! the entries that are not ours are never decoded: they may hold anything.
+
+import std.test
+
+pub const REG_SZ: u32 = 1
+pub const REG_EXPAND_SZ: u32 = 2
+
+/// The longest value that Windows takes for a variable.
+pub const MOST_UNITS: int = 32767
+
+const SEMICOLON: u16 = 0x3B
+const QUOTE: u16 = 0x22
+const BACKSLASH: u16 = 0x5C
+
+pub fc units_of(s: str): [u16] {
+    var out: [u16] = []
+    loop c in s.chars() {
+        fix n = c.to_int()
+        if n < 0x10000 {
+            out.push(n.to_u16())
+        } else {
+            out.push((0xD800 + ((n - 0x10000) >> 10)).to_u16())
+            out.push((0xDC00 + ((n - 0x10000) & 0x3FF)).to_u16())
+        }
+    }
+    out
+}
+
+/// The units of a registry value, without the zero at its end.
+pub fc decode(kind: u32, data: [u8]): [u16]! {
+    if kind != REG_SZ && kind != REG_EXPAND_SZ {
+        fail error("your PATH is not stored as text (registry type {kind})")
+    }
+    if data.len() % 2 != 0 {
+        fail error("your PATH is damaged: it ends in the middle of a character")
+    }
+    var out: [u16] = []
+    loop i in 0..data.len() / 2 { out.push(u16.from_le_bytes([data[i * 2], data[i * 2 + 1]])) }
+    if !out.is_empty() && out[out.len() - 1] == 0 { fix _ = out.pop() }
+    if out.contains(0) { fail error("your PATH is damaged: it has a zero character inside") }
+    out
+}
+
+/// The bytes to store, with a zero at the end.
+pub fc encode(units: [u16]): [u8] {
+    var out: [u8] = []
+    loop u in units { loop b in u.to_le_bytes() { out.push(b) } }
+    out.push(0)
+    out.push(0)
+    out
+}
+
+/// `list` with `folder` at its end, or `none` if it is there already. An empty entry at the
+/// end stays, so `without` gives back exactly what was there.
+pub fc with_folder(list: [u16], folder: [u16]): [u16]?! {
+    if without_folder(list, folder) != none { return none }
+    var out: [u16] = []
+    loop u in list { out.push(u) }
+    if !out.is_empty() { out.push(SEMICOLON) }
+    loop u in folder { out.push(u) }
+    try check_length(out.len())
+    fix changed: [u16]? = own out
+    changed
+}
+
+/// `list` without the entries that are `folder`, or `none` if there are none.
+pub fc without_folder(list: [u16], folder: [u16]): [u16]? {
+    var out: [u16] = []
+    var (kept, found) = (0, 0)
+    var from = 0
+    loop from <= list.len() {
+        fix end = entry_end(list, from)
+        if is_folder(list.slice(from, end), folder) {
+            found += 1
+        } else {
+            if kept > 0 { out.push(SEMICOLON) }
+            loop i in from..end { out.push(list[i]) }
+            kept += 1
+        }
+        from = end + 1
+    }
+    if found == 0 { none } else { out }
+}
+
+pub fc check_length(n: int) ! {
+    if n > MOST_UNITS {
+        fail error("your PATH would have {n} characters, and Windows takes at most {MOST_UNITS}")
+    }
+}
+
+/// Where the entry that starts at `from` ends. A `;` between two quotes is a part of the
+/// name; a quote without a second one has no meaning.
+fc entry_end(list: [u16], from: int): int {
+    var i = from
+    loop i < list.len() && list[i] != SEMICOLON {
+        if list[i] == QUOTE {
+            var close = i + 1
+            loop close < list.len() && list[close] != QUOTE { close += 1 }
+            if close < list.len() { i = close }
+        }
+        i += 1
+    }
+    i
+}
+
+/// Without regard to the case of ASCII letters, quotes around the entry, and one
+/// backslash at its end.
+fc is_folder(entry: [u16], folder: [u16]): bool {
+    var (a, b) = (0, entry.len())
+    if b >= 2 && entry[0] == QUOTE && entry[b - 1] == QUOTE {
+        a += 1
+        b -= 1
+    }
+    if b > a && entry[b - 1] == BACKSLASH { b -= 1 }
+    if b - a != folder.len() { return false }
+    loop i in 0..folder.len() { if lower(entry[a + i]) != lower(folder[i]) { return false } }
+    true
+}
+
+fc lower(u: u16): u16 { if u >= 0x41 && u <= 0x5A { u + 32 } else { u } }
+
+fc folder(): [u16] { units_of("C:\\Zex\\bin") }
+
+/// `list` with the folder, or "same".
+fc added(list: str): [u16]! {
+    (try with_folder(units_of(list), folder())) else units_of("same")
+}
+
+fc removed(list: str): [u16] { without_folder(units_of(list), folder()) else units_of("same") }
+
+fc many(n: int): [u16] {
+    var out: [u16] = []
+    loop _ in 0..n { out.push(0x61) }
+    out
+}
+
+test "text becomes UTF-16" {
+    assert_eq(units_of("aé€😀"), [0x61, 0xE9, 0x20AC, 0xD83D, 0xDE00])
+    assert_eq(units_of(""), [])
+}
+
+test "the folder goes to the end" {
+    assert_eq(try added(""), units_of("C:\\Zex\\bin"))
+    assert_eq(try added("C:\\a"), units_of("C:\\a;C:\\Zex\\bin"))
+    assert_eq(try added("C:\\a;%X%\\b"), units_of("C:\\a;%X%\\b;C:\\Zex\\bin"))
+    assert_eq(try added("C:\\a;"), units_of("C:\\a;;C:\\Zex\\bin"))
+    assert_eq(try added(";;"), units_of(";;;C:\\Zex\\bin"))
+    assert_eq(try added("C:\\a;;C:\\b"), units_of("C:\\a;;C:\\b;C:\\Zex\\bin"))
+}
+
+test "a folder that is there is not added again" {
+    loop p in [
+        "C:\\Zex\\bin",
+        "c:\\zex\\BIN",
+        "C:\\Zex\\bin\\",
+        "\"C:\\Zex\\bin\"",
+        "\"c:\\Zex\\bin\\\"",
+        "C:\\a;C:\\Zex\\bin;C:\\b",
+        "C:\\Zex\\bin;",
+        ";C:\\Zex\\bin",
+        "\"C:\\a;C:\\Zex\\bin",
+    ] { assert_eq(try added(p), units_of("same")) }
+}
+
+test "an entry that only looks like the folder is another one" {
+    loop p in [
+        "C:\\Zex\\bin2",
+        "C:\\Zex",
+        "D:\\Zex\\bin",
+        "C:\\Zex\\bin\\\\",
+        " C:\\Zex\\bin",
+        "C:/Zex/bin",
+        "\"C:\\Zex\\bin",
+        "\"\"C:\\Zex\\bin\"\"",
+        "\"C:\\a;C:\\Zex\\bin;C:\\b\"",
+        "\\",
+        "\"",
+        "\"\"",
+    ] {
+        assert_eq(try added(p), units_of("{p};C:\\Zex\\bin"))
+        assert_eq(removed(p), units_of("same"))
+    }
+}
+
+test "only the folder is removed" {
+    assert_eq(removed("C:\\Zex\\bin"), units_of(""))
+    assert_eq(removed("C:\\a;c:\\zex\\bin\\;C:\\b"), units_of("C:\\a;C:\\b"))
+    assert_eq(removed("C:\\Zex\\bin;C:\\a"), units_of("C:\\a"))
+    assert_eq(removed("C:\\Zex\\bin;;C:\\a;\"C:\\Zex\\bin\";"), units_of(";C:\\a;"))
+    assert_eq(removed(""), units_of("same"))
+    assert_eq(removed("C:\\a;"), units_of("same"))
+}
+
+test "adding and removing gives back every unit" {
+    fix texts = [
+        "",
+        ";",
+        ";;",
+        "a",
+        "a;",
+        ";a",
+        "a;;b",
+        "\"a;b\";c",
+        "\"a;b",
+        "a\"",
+        "%A%;b;;;",
+        " ; ",
+    ]
+    loop t in texts {
+        fix before = units_of(t)
+        fix with_it = (try with_folder(before, folder())) else { panic("not added to {t}") }
+        assert_eq((try with_folder(with_it, folder())) == none, true)
+        assert_eq(without_folder(with_it, folder()), before)
+    }
+}
+
+test "units that are no text are kept" {
+    // A lone surrogate of each half, and two in the wrong order.
+    fix before: [u16] = [0xD800, 0x3B, 0xDC00, 0x41, 0x3B, 0xDC01, 0xD801, 0xFFFF]
+    fix with_it = (try with_folder(before, folder())) else { panic("not added") }
+    assert_eq(with_it.slice(0, before.len()), before)
+    assert_eq(without_folder(with_it, folder()), before)
+}
+
+test "letters outside ASCII keep their case" {
+    fix e = units_of("C:\\É")
+    assert_eq(without_folder(units_of("C:\\é"), e) == none, true)
+    assert_eq(without_folder(units_of("c:\\É"), e) == none, false)
+}
+
+test "the longest value" {
+    fix fits = many(MOST_UNITS - 1 - folder().len())
+    fix got = (try with_folder(fits, folder())) else { panic("not added") }
+    assert_eq(got.len(), MOST_UNITS)
+    var over = fits.clone()
+    over.push(0x61)
+    fix e = test.expect_fail(with_folder(over, folder()))
+    assert(e.message().contains("32768"))
+}
+
+test "bytes of the registry" {
+    fix raw: [u8] = [0x61, 0, 0x00, 0xD8, 0, 0]
+    loop kind in [REG_SZ, REG_EXPAND_SZ] {
+        fix units = try decode(kind, raw)
+        assert_eq(units, [0x61, 0xD800])
+        assert_eq(encode(units), raw)
+    }
+    // Without the zero at the end, and with nothing at all.
+    assert_eq(try decode(REG_SZ, raw.slice(0, 4)), [0x61, 0xD800])
+    assert_eq(try decode(REG_SZ, []), [])
+}
+
+test "a value that is not understood is refused" {
+    fix raw: [u8] = [0x61, 0, 0, 0, 0x62, 0, 0, 0]
+    assert(test.expect_fail(decode(REG_SZ, raw)).message().contains("zero"))
+    fix zeros: [u8] = [0x61, 0, 0, 0, 0, 0]
+    assert(test.expect_fail(decode(REG_SZ, zeros)).message().contains("zero"))
+    assert(test.expect_fail(decode(REG_EXPAND_SZ, raw.slice(0, 5))).message().contains("middle"))
+    loop kind in [0, 3, 4, 7, 11] {
+        fix e = test.expect_fail(decode(kind.to_u32(), raw.slice(0, 2)))
+        assert(e.message().contains("type {kind}"))
+    }
+}

@@ -1,0 +1,433 @@
+// Starting another program in a process group of its choice, with exactly the variables it
+// is given, and reading what it writes within a time limit.
+//
+// `sys.start` and `sys.launch` have no process group, no way to wait for output with a
+// limit, and take the variables as valid text. This module only adds those.
+
+import core.ptr
+
+import std.c.{c_char, c_int, c_short}
+import std.env
+import std.io.{Reader}
+import std.mem
+
+import sys
+import sys.{IoError}
+
+extern "C" {
+    fc posix_spawnp(
+        pid: *c_int,
+        file: *c_char,
+        actions: *u8,
+        attr: *u8,
+        args: **c_char,
+        env: **c_char,
+    ): c_int
+    fc posix_spawnattr_init(attr: *u8): c_int
+    fc posix_spawnattr_destroy(attr: *u8): c_int
+    fc posix_spawnattr_setflags(attr: *u8, flags: c_short): c_int
+    fc posix_spawnattr_setpgroup(attr: *u8, group: c_int): c_int
+    fc posix_spawnattr_setsigmask(attr: *u8, set: *u8): c_int
+    fc posix_spawnattr_setsigdefault(attr: *u8, set: *u8): c_int
+    fc posix_spawn_file_actions_init(actions: *u8): c_int
+    fc posix_spawn_file_actions_destroy(actions: *u8): c_int
+    fc posix_spawn_file_actions_adddup2(actions: *u8, from: c_int, to: c_int): c_int
+    fc posix_spawn_file_actions_addopen(
+        actions: *u8,
+        file: c_int,
+        path: *c_char,
+        how: c_int,
+        mode: c_int,
+    ): c_int
+    fc posix_spawn_file_actions_addchdir_np(actions: *u8, dir: *c_char): c_int
+    fc poll(files: *Watched, n: usize, ms: c_int): c_int
+
+    fc zself_read(file: i32, to: *u8, n: usize): isize
+    fc zself_write(file: i32, from: *u8, n: usize): i32
+    fc zself_close(file: i32)
+    fc zx_os_kill(pid: c_int): c_int
+    fc zx_os_environ(): **c_char
+    fc zx_env_lock(on: bool)
+}
+
+@if(build.os == "linux")
+extern "C" fc pipe2(ends: *c_int, how: c_int): c_int
+@if(build.os != "linux")
+extern "C" fc pipe(ends: *c_int): c_int
+
+/// `struct pollfd`
+@repr(c)
+type Watched: Copy {
+    file: c_int
+    events: c_short
+    /// Filled in by `poll`.
+    now: c_short = 0
+}
+
+const POLLIN: int = 1
+const POLLOUT: int = 4
+
+/// Room for a `posix_spawnattr_t`, a `posix_spawn_file_actions_t` or a `sigset_t`, in units of
+/// 8 bytes. The largest is 336 bytes, on Linux.
+const ROOM: int = 64
+
+const SETPGROUP: int = 0x02
+const SETSIGDEF: int = 0x04
+const SETSIGMASK: int = 0x08
+
+/// `POSIX_SPAWN_CLOEXEC_DEFAULT`: the program gets only the files it is given. macOS has no
+/// other way that another thread can't interfere with.
+const ONLY_NAMED: int = 0x4000
+
+@if(build.os == "macos")
+fc only_named(): int { ONLY_NAMED }
+@if(build.os != "macos")
+fc only_named(): int { 0 }
+
+/// What to start, like `std::process::Command`. The streams are `/dev/null` unless they
+/// are pipes.
+pub type Command {
+    program: str
+    args: [str] = []
+    /// The names and values may have marks for bytes that aren't UTF-8.
+    env: {str: str} = {}
+    dir: str = ""
+    piped_in: bool = false
+    piped_out: bool = false
+    piped_err: bool = false
+    /// The process group to put it in; 0 makes it the leader of a new one.
+    group: int? = none
+
+    pub fc arg(mut self, a: str) { self.args.push(a) }
+    pub fc add(mut self, all: [str]) { loop a in all { self.args.push(a) } }
+    pub fc set(mut self, name: str, value: str) { self.env[name] = value }
+    /// The directory it runs in instead of ours.
+    pub fc in_dir(mut self, dir: str) { self.dir = dir }
+
+    /// Which streams are pipes to us.
+    pub fc pipes(mut self, input: bool, out: bool, err: bool) {
+        self.piped_in = input
+        self.piped_out = out
+        self.piped_err = err
+    }
+
+    pub fc in_group(mut self, group: int) { self.group = group }
+
+    pub fc start(self): Child ! IoError { try start(self) }
+}
+
+/// With no variables at all.
+pub fc command(program: str): Command { Command(program: program) }
+
+/// The variables of this process, including those that aren't valid UTF-8.
+pub fc variables(): {str: str} {
+    var out: {str: str} = {}
+    // SAFETY: the array ends with a null and holds C strings, and nobody changes it while
+    // the lock is held
+    unsafe {
+        zx_env_lock(true)
+        defer zx_env_lock(false)
+        fix all = zx_os_environ()
+        var i: isize = 0
+        loop !all.offset(i).read().is_null() {
+            fix p = all.offset(i).read().cast<u8>()
+            i += 1
+            var one: [u8] = []
+            var k: isize = 0
+            loop p.offset(k).read() != 0 {
+                one.push(p.offset(k).read())
+                k += 1
+            }
+            fix text = sys.path_of(sys.of_list(own one))
+            // A name has at least one byte, which may be `=`. In the bytes, because the
+            // first character may be longer than one.
+            fix b = text.to_bytes()
+            var at = 1
+            loop at < b.len() && b[at] != 61 { at += 1 }
+            if at >= b.len() { continue }
+            out[text.slice(0, at)] = text.slice(at + 1, text.len())
+        }
+    }
+    out
+}
+
+/// One end of a pipe. Closed when it goes.
+pub type End: Drop {
+    number: i32
+
+    /// Up to `most` bytes; none at the end.
+    pub fc read(self, most: int): bytes ! IoError {
+        var once = Once(file: self.number, most: most)
+        once.read_all() else { fail err as IoError else sys.other("the pipe cannot be read") }
+    }
+
+    pub fc write(self, b: bytes) ! IoError {
+        // SAFETY: there are that many bytes
+        fix r = unsafe { zself_write(self.number, b.ptr(), b.len().to_usize()) }
+        if r < 0 { fail sys.of_code(-r.to_int()) }
+    }
+
+    fc drop(mut self) {
+        // SAFETY: it is open, and nothing else closes it
+        unsafe { zself_close(self.number) }
+    }
+}
+
+/// The result of a single read.
+type Once: Reader {
+    file: i32
+    most: int
+    done: bool = false
+
+    pub fc read(mut self, mut into: SliceMut<u8>): int! {
+        if self.done { return 0 }
+        self.done = true
+        fix room = into.len().min(self.most)
+        // SAFETY: the slice has at least that many elements
+        fix n = unsafe { zself_read(self.file, into.ptr(), room.to_usize()).to_int() }
+        if n < 0 { fail sys.of_code(-n) }
+        n
+    }
+}
+
+/// A program that runs beside this one, like `std::process::Child`. It goes on when this is
+/// dropped.
+pub type Child {
+    pid: i32
+    /// How it ended, once somebody saw that.
+    pub end: sys.End? = none
+    pub input: End? = none
+    pub out: End? = none
+    pub err: End? = none
+
+    pub fc id(self): int { self.pid.to_int() }
+
+    /// Whether it succeeded, or `none` while it runs.
+    pub fc try_wait(mut self): bool? ! IoError {
+        if self.end == none { self.end = try sys.end_of_pid(self.pid, false) }
+        if self.end == none { return none }
+        fix ok: bool? = self.worked()
+        ok
+    }
+
+    pub fc wait(mut self): bool ! IoError {
+        // A program that reads its input would never end.
+        self.input = none
+        if self.end == none { self.end = try sys.end_of_pid(self.pid, true) }
+        self.worked()
+    }
+
+    fc worked(self): bool {
+        fix end = self.end else { return false }
+        end.code == 0 && end.signal == 0
+    }
+
+    /// Does nothing once somebody saw its end: the number may belong to another process.
+    pub fc kill(self) {
+        if self.end != none { return }
+        // SAFETY: nobody waited for it yet, so the number is still its own
+        unsafe { zx_os_kill(self.pid) }
+    }
+
+    /// Whether all of `b` went to its input.
+    pub fc feed(self, b: bytes): bool {
+        write_to(self.input, b) else { return false }
+        true
+    }
+
+    /// Up to `most` bytes of its output; none at the end.
+    pub fc read_out(self, most: int): bytes ! IoError { try read_from(self.out, most) }
+
+    /// The same for its errors.
+    pub fc read_err(self, most: int): bytes ! IoError { try read_from(self.err, most) }
+
+    /// Waits until one of its streams is ready, at most `ms` milliseconds or, if that is
+    /// negative, without a limit.
+    pub fc ready(self, ms: int): Ready {
+        // A file below zero is skipped.
+        var w: [Watched; 3] = [Watched(file: -1, events: 0); 3]
+        w[0] = Watched(file: self.input?.number else -1, events: POLLOUT.to_i16())
+        w[1] = Watched(file: self.out?.number else -1, events: POLLIN.to_i16())
+        w[2] = Watched(file: self.err?.number else -1, events: POLLIN.to_i16())
+        // SAFETY: there are three of them
+        fix n = unsafe { poll(ptr.of(mut w).cast<Watched>(), 3, ms.min(1 << 30).to_i32()) }
+        if n < 0 {
+            // A signal came. For anything else, don't ask again at once.
+            sys.sleep(1_000_000)
+            return Ready()
+        }
+        // An error or a closed end is for whoever reads or writes next.
+        Ready(input: w[0].now != 0, out: w[1].now != 0, err: w[2].now != 0)
+    }
+}
+
+fc read_from(e: End?, most: int): bytes ! IoError {
+    if e != none { return try e.read(most) }
+    "".to_bytes()
+}
+
+fc write_to(e: End?, b: bytes) ! IoError {
+    if e == none { fail sys.other("there is no pipe") }
+    try e.write(b)
+}
+
+pub type Ready: Copy {
+    pub input: bool = false
+    pub out: bool = false
+    pub err: bool = false
+}
+
+fc made(e: c_int) ! IoError { if e != 0 { fail sys.of_code(e.to_int()) } }
+
+/// The two ends of a new pipe, the one to read from first. Neither is one of the three
+/// streams, even if one of those is closed in this process: `dup2` would overwrite it.
+fc new_pipe(): (End, End) ! IoError {
+    var low: [End] = []
+    loop {
+        var ends: [c_int; 2] = [0; 2]
+        // SAFETY: there is room for two
+        fix r = unsafe { make_pipe(ptr.of(mut ends).cast<c_int>()) }
+        if r != 0 { fail sys.other("cannot make a pipe") }
+        fix (a, b) = (End(number: ends[0]), End(number: ends[1]))
+        if ends[0] > 2 && ends[1] > 2 { return (own a, own b) }
+        low.push(own a)
+        low.push(own b)
+    }
+}
+
+@if(build.os == "linux")
+unsafe fc make_pipe(to: *c_int): c_int {
+    // `O_CLOEXEC`
+    pipe2(to, 0o2000000)
+}
+
+@if(build.os != "linux")
+unsafe fc make_pipe(to: *c_int): c_int { pipe(to) }
+
+/// Texts for C: each of them, and an array of pointers to them that ends with a null.
+type Row {
+    held: [[u8]] = []
+    at: [*c_char] = []
+
+    fc add(mut self, text: str) ! IoError {
+        fix b = sys.raw(text)
+        var one: [u8] = []
+        loop i in 0..b.len() {
+            if b[i] == 0 { fail sys.other("nul byte found in provided data") }
+            one.push(b[i])
+        }
+        one.push(0)
+        // The block of a list stays where it is when the list moves.
+        self.at.push(one.ptr().cast<c_char>())
+        self.held.push(own one)
+    }
+
+    fc end(mut self) { self.at.push(ptr.null<c_char>()) }
+}
+
+fc start(c: Command): Child ! IoError {
+    var args = Row()
+    try args.add(c.program)
+    loop a in c.args { try args.add(a) }
+    args.end()
+    var env = Row()
+    loop (k, v) in c.env { try env.add("{k}={v}") }
+    env.end()
+    var other = Row()
+    try other.add("/dev/null")
+    try other.add(c.dir)
+    var child = Child(pid: 0)
+    // The ends for the program, closed here once it has them.
+    var theirs: [End] = []
+    var numbers: [int; 3] = [-1; 3]
+    loop i in 0..3 {
+        fix piped = if i == 0 { c.piped_in } else if i == 1 { c.piped_out } else { c.piped_err }
+        if !piped { continue }
+        fix (from, to) = try new_pipe()
+        if i == 0 {
+            numbers[i] = from.number.to_int()
+            theirs.push(own from)
+            child.input = own to
+        } else {
+            numbers[i] = to.number.to_int()
+            theirs.push(own to)
+            if i == 1 { child.out = own from } else { child.err = own from }
+        }
+    }
+    var actions: [u64; ROOM] = [0; ROOM]
+    var attr: [u64; ROOM] = [0; ROOM]
+    // An empty set is all zeros on both systems.
+    var no_signal: [u64; ROOM] = [0; ROOM]
+    // `SIGPIPE`, number 13, which this process ignores. The first signal is the lowest bit.
+    var usual: [u64; ROOM] = [0; ROOM]
+    usual[0] = 1 << 12
+    // SAFETY: each block has room for what C keeps in it, is initialized before it is used
+    // and destroyed once; the strings and the arrays of them outlive the call
+    unsafe {
+        fix f = ptr.of(mut actions).cast<u8>()
+        fix a = ptr.of(mut attr).cast<u8>()
+        try made(posix_spawn_file_actions_init(f))
+        defer posix_spawn_file_actions_destroy(f)
+        try made(posix_spawnattr_init(a))
+        defer posix_spawnattr_destroy(a)
+        loop i in 0..3 {
+            fix to = i.to_i32()
+            if numbers[i] >= 0 {
+                try made(posix_spawn_file_actions_adddup2(f, numbers[i].to_i32(), to))
+            } else {
+                // `O_RDONLY` or `O_WRONLY`
+                fix how: c_int = if i == 0 { 0 } else { 1 }
+                try made(posix_spawn_file_actions_addopen(f, to, other.at[0], how, 0))
+            }
+        }
+        if c.dir != "" { try made(posix_spawn_file_actions_addchdir_np(f, other.at[1])) }
+        var flags = only_named() | SETSIGDEF | SETSIGMASK
+        fix group = c.group
+        if group != none {
+            flags |= SETPGROUP
+            try made(posix_spawnattr_setpgroup(a, group.to_i32()))
+        }
+        try made(posix_spawnattr_setsigmask(a, ptr.of(mut no_signal).cast<u8>()))
+        try made(posix_spawnattr_setsigdefault(a, ptr.of(mut usual).cast<u8>()))
+        try made(posix_spawnattr_setflags(a, flags.to_i16()))
+        try made(posix_spawnp(ptr.of(mut child.pid), args.at[0], f, a, args.at.ptr(), env.at.ptr()))
+    }
+    child
+}
+
+test "a program gets only the variables it is given, and runs where it is told" {
+    var c = command("/bin/sh")
+    c.add(["-c", "echo \"$A|$HOME|$PWD\"; echo no >&2; read x; exit $x"])
+    c.set("A", "é b")
+    c.in_dir("/")
+    c.pipes(true, true, true)
+    var p = try c.start()
+    fix ready = p.ready(5000)
+    assert(ready.input || ready.out || ready.err)
+    fix i = mem.take(mut p.input) else panic("no pipe")
+    fix o = mem.take(mut p.out) else panic("no pipe")
+    fix e = mem.take(mut p.err) else panic("no pipe")
+    assert(try o.read(100) == "é b||/\n".to_bytes())
+    assert(try e.read(2) == "no".to_bytes())
+    try i.write("0\n".to_bytes())
+    assert(try p.wait())
+    assert((try p.try_wait()) != none)
+}
+
+test "variables with any name" {
+    // Longer than one byte, and one that looks like the mark for a byte.
+    fix odd = "\u{10ffff}\u{e9}"
+    loop name in ["\u{e9}", odd] { env.set(name, "a=b\u{e9}") }
+    fix all = variables()
+    assert_eq(all["\u{e9}"], "a=b\u{e9}")
+    assert_eq(all[sys.path_of(odd.to_bytes())], "a=b\u{e9}")
+}
+
+test "a program that is not there" {
+    fix c = command("zex-no-such-program")
+    fix _ = c.start() else {
+        assert(err.not_found())
+        return
+    }
+    assert(false)
+}

@@ -1,0 +1,1173 @@
+// The session with one editor: what it has open, what we've told it, and how to
+// handle each message. All of this runs in one thread that never checks anything.
+// It leaves that to two others (`work`), so it can always respond.
+
+import std.collections.{SortedMap}
+import std.io.{Sink, Writer}
+import std.mem
+import std.thread
+
+import base.lists
+import compiler.paths
+import fmt
+import guard.mem as counts
+import sys
+
+import app.ask
+import app.ask.{Path}
+import app.check
+import app.check.{Doc, Docs, Said, Target, real}
+import app.complete
+import app.env.{Env, PANICKED, kept_packages}
+import app.json.{Value, map}
+import app.rpc
+import app.rpc.{
+    CANCELLED,
+    CONTENT_MODIFIED,
+    Fault,
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    INVALID_REQUEST,
+    METHOD_NOT_FOUND,
+    Message,
+    NOT_INITIALIZED,
+    Queue,
+    REQUEST_FAILED,
+    answer,
+    note,
+}
+import app.text.{Text}
+import app.uri
+import app.work
+import app.work.{
+    NO_THREAD,
+    is_refused,
+    Asked,
+    Done,
+    Files,
+    Job,
+    Jobs,
+    Roots,
+    Seen,
+    is_true,
+    nothing,
+    panics,
+    pos,
+    uri_of,
+}
+
+/// What we know about a program. Its state is a number that changes whenever
+/// something it depends on changes.
+type Program {
+    state: int = 0
+    /// The state after the last change that wasn't just the text of an open file.
+    disk: int = 0
+    /// The state that `last` is for, if the whole program was checked for it.
+    whole: int? = none
+    /// The state for which we checked only the edited functions, or found that
+    /// this wasn't possible.
+    quick: int? = none
+    /// What to do as soon as a thread is available.
+    want_whole: bool = false
+    want_quick: bool = false
+    last: Seen? = none
+    /// The `disk` of the base in the second thread.
+    base: int? = none
+    /// Its last check produced no base.
+    baseless: bool = false
+    /// The first thread has the tables for `last`.
+    tables: bool = false
+    /// The state whose check took too long.
+    endless: int? = none
+
+    /// `last` isn't about the current files.
+    fc stale(self): bool { !is_at(self.whole, self.state) }
+
+    /// A check is going to happen.
+    fc waits(self): bool { self.stale() && !is_at(self.endless, self.state) }
+
+    fc touch(mut self, state: int, disk: bool) {
+        self.state = state
+        if disk { self.disk = state }
+    }
+
+    /// Whether its last check was about the file.
+    fc has(self, path: str): bool {
+        match self.last {
+            none -> false
+            l -> l.files.contains(Path(s: path))
+        }
+    }
+
+    /// Whether it was loaded completely, and the file isn't in it.
+    fc left_out(self, path: str): bool {
+        match self.last {
+            none -> false
+            l -> l.whole && !l.files.contains(Path(s: path))
+        }
+    }
+}
+
+fc is_at(state: int?, n: int): bool { state != none && state == n }
+
+/// A completion that's waiting for the second thread.
+type Typing {
+    id: Value
+    t: Target
+    path: str
+    asked: complete.Asked
+    call: bool
+    docs: shared Docs
+}
+
+/// One of the two checking threads.
+type Hand {
+    id: int
+    jobs: shared Jobs
+    /// What it's doing and since when.
+    doing: Doing? = none
+    since: int = 0
+    /// It should have finished long ago.
+    late: bool = false
+
+    fc checks(self, t: Target, state: int): bool {
+        match self.doing {
+            none -> false
+            d -> d.what == What.Check && d.t.compare(t) == 0 && d.state == state
+        }
+    }
+
+    /// The request it's working on, if somebody still needs the answer and `which` is true for its
+    /// id and file. From now on nobody does.
+    fc take(mut self, what: What, which: fc(Value, str): bool): Value? {
+        match mut self.doing {
+            none -> none
+            d -> {
+                fix is_it = match d.id {
+                    none -> false
+                    id -> d.what == what && which(id, d.path)
+                }
+                if is_it { mem.take(mut d.id) } else { none }
+            }
+        }
+    }
+}
+
+/// What a thread is doing. A request stays here until nobody needs the answer any more.
+type Doing {
+    what: What
+    t: Target
+    state: int = 0
+    id: Value? = none
+    path: str = ""
+}
+
+type What: Copy {
+    | Check
+    | Quick
+    | Names
+    | Typing
+}
+
+/// Maximum number of threads stuck in an endless check that we leave behind.
+const MAX_LOST: int = 2
+
+/// Requests answered from the tables of a check.
+const ABOUT_NAMES: [str; 6] = [
+    "textDocument/definition",
+    "textDocument/hover",
+    "textDocument/references",
+    "textDocument/inlayHint",
+    "textDocument/prepareRename",
+    "textDocument/rename",
+]
+
+type Phase: Copy {
+    | New
+    | Running
+    /// After `shutdown`.
+    | Over
+}
+
+/// The diagnostics of a file that the editor has.
+type Shown {
+    version: int? = none
+    list: [Value] = []
+}
+
+/// The thread for whole programs, and the quick one.
+const WHOLE: int = 0
+const QUICK: int = 1
+
+pub type Server<W: Writer> {
+    out: W
+    env: shared Env
+    queue: shared Queue<Done>
+    phase: Phase = Phase.New
+    docs: Docs
+    programs: SortedMap<Target, Program>
+    /// The last number used for a state.
+    state: int = 0
+    /// When to look at what was edited, by `sys.clock`.
+    soon: int? = none
+    /// When to check whole programs.
+    calm: int? = none
+    /// Requests that wait for the whole program to be checked.
+    waiting: [Asked] = []
+    typing: [Typing] = []
+    /// `WHOLE` and `QUICK`.
+    hands: [Hand]
+    /// Threads left behind because they never finish.
+    lost: [int] = []
+    next_hand: int = 2
+    /// We've told the editor that a check doesn't end.
+    told: bool = false
+    shown: SortedMap<Path, Shown>
+    roots: Roots
+    /// The editor can tell us when files on disk change.
+    can_watch: bool = false
+    /// The editor has stopped listening.
+    gone: bool = false
+    pub panics: int = 0
+
+    pub fc new(own out: W, env: shared Env, queue: shared Queue<Done>): Server<W> {
+        Server(
+            out: own out,
+            env: env,
+            queue: queue,
+            docs: SortedMap(),
+            programs: SortedMap(),
+            hands: [hand(0, queue, env), hand(1, queue, env)],
+            shown: SortedMap(),
+            roots: shared [],
+        )
+    }
+
+    /// Runs to the end and returns the exit code.
+    pub fc run(mut self): int {
+        fix slow = self.env.slow.to_ns()
+        loop !self.gone {
+            var until = first(self.soon, self.calm)
+            loop h in self.hands {
+                if h.doing != none && !h.late { until = first(until, h.since + slow) }
+            }
+            match own self.queue.pop(until) {
+                Time -> self.time()
+                End -> { break }
+                Message(m) -> { if !self.message(m) { break } }
+                Done(i, d) -> self.done(i, own d)
+            }
+            self.give_work()
+        }
+        loop h in self.hands { h.jobs.close() }
+        if self.panics > 0 { PANICKED } else if self.phase == Phase.Over { 0 } else { 1 }
+    }
+
+    /// `false` if it was the last one.
+    fc message(mut self, m: Message): bool {
+        match m {
+            Request(id, method, params) -> {
+                fix r = self.request(id, method, params) else {
+                    self.refuse_one(id, err)
+                    return true
+                }
+                if r != none { self.send(answer(id.clone(), own r)) }
+            }
+            Note(method, params) -> {
+                if method == "exit" { return false }
+                self.note(method, params)
+            }
+            Answer -> {}
+            Bad(id, fault) -> self.refuse_one(id, fault)
+        }
+        true
+    }
+
+    fc send(mut self, v: Value) { rpc.write_frame(mut self.out, v) else { self.gone = true } }
+
+    fc refuse_one(mut self, id: Value, why: Fault) { self.send(answer(id.clone(), failed(why))) }
+
+    /// Goes to wherever the editor keeps its servers' logs.
+    fc log(mut self, message: str) {
+        self.send(note("window/logMessage", map([("type", n(1)), ("message", s(message))])))
+    }
+
+    /// Last line of defense against bugs. The session goes on, and the exit
+    /// code tells about it.
+    pub fc guard(mut self, f: fc(mut Server<W>)): bool {
+        if !panics(fc() { f(mut self) }) { return true }
+        self.panics += 1
+        false
+    }
+
+    /// Without a result, the answer comes later.
+    fc request(mut self, id: Value, method: str, params: Value): Value? ! Fault {
+        match self.phase {
+            New -> {
+                if method != "initialize" {
+                    fail Fault(code: NOT_INITIALIZED, msg: "`initialize` comes first")
+                }
+                match params {
+                    Map(_) -> {}
+                    _ -> fail Fault(code: INVALID_PARAMS, msg: "`initialize` takes an object")
+                }
+                var r = Value.Null
+                if !self.guard(fc(mut me) { r = me.initialize(params) }) { fail bug() }
+                return at_once(own r)
+            }
+            Over -> fail Fault(code: INVALID_REQUEST, msg: "the server was shut down")
+            Running -> {
+                if method == "initialize" {
+                    fail Fault(code: INVALID_REQUEST, msg: "`initialize` comes only once")
+                }
+            }
+        }
+        fix cancel = self.queue.any(fc(m) {
+            match m {
+                Note(method, params) -> method == "$/cancelRequest" && is_same(params.get("id"), id)
+                _ -> false
+            }
+        })
+        if cancel { fail cancelled() }
+        if method == "shutdown" {
+            self.phase = Phase.Over
+            self.programs = SortedMap()
+            self.soon = none
+            self.calm = none
+            self.refuse(fc(_, _) { true }, cancelled())
+            self.refuse_typing(fc(_) { true }, cancelled())
+            return at_once(Value.Null)
+        }
+        if ABOUT_NAMES[..].each().any(fc(m) { m == method }) {
+            fix path = self.path_of(params) else { return at_once(Value.Null) }
+            if self.text_of(path) == none { return at_once(Value.Null) }
+            self.waiting.push(Asked(
+                id: id.clone(),
+                method: method,
+                params: params.clone(),
+                path: path,
+            ))
+            return none
+        }
+        var r: Value? = none
+        var why: Fault? = none
+        fix good = self.guard(fc(mut me) {
+            r = me.answered(id, method, params) else {
+                why = err
+                none
+            }
+        })
+        if !good { fail bug() }
+        match own why {
+            none -> r
+            e -> fail e
+        }
+    }
+
+    /// The requests that no check of a whole program is needed for.
+    fc answered(mut self, id: Value, method: str, params: Value): Value? ! Fault {
+        match method {
+            "textDocument/completion" -> try self.while_typing(id, params, false)
+            "textDocument/signatureHelp" -> try self.while_typing(id, params, true)
+            "textDocument/formatting" -> at_once(self.formatting(params))
+            "textDocument/documentSymbol" -> {
+                fix text = self.source(params) else { return at_once(Value.Null) }
+                at_once(ask.symbols(text.copy()))
+            }
+            _ -> fail Fault(code: METHOD_NOT_FOUND, msg: "there is no such request")
+        }
+    }
+
+    /// Completion, or the signature of the call around the position. Doesn't wait for
+    /// an upcoming check unless it's the first one.
+    fc while_typing(mut self, id: Value, params: Value, call: bool): Value? ! Fault {
+        fix place = pos(params.get("position")) else {
+            fail Fault(code: INVALID_PARAMS, msg: "a bad position")
+        }
+        fix path = self.path_of(params) else { return at_once(nothing(call)) }
+        fix text = self.text_of(path) else { return at_once(nothing(call)) }
+        fix at = text.offset(place)
+        fix asked = if call {
+            complete.at_call(text.as_str(), at)
+        } else {
+            complete.at_name(text.as_str(), at)
+        }
+        if asked == none { return at_once(nothing(call)) }
+        fix t = self.program_of(path) else { return at_once(nothing(call)) }
+        self.typing.push(Typing(
+            id: id.clone(),
+            t: t,
+            path: path,
+            asked: asked,
+            call: call,
+            docs: self.snapshot(),
+        ))
+        none
+    }
+
+    /// The open files as they are now.
+    fc snapshot(self): shared Docs { shared self.docs.clone() }
+
+    /// The program that the file was last seen in.
+    fc program_of(self, path: str): Target? {
+        fix t = Target.of(path) else { return none }
+        fix alone = Target.alone(path)
+        if !self.has(t, path) && self.has(alone, path) { alone } else { t }
+    }
+
+    fc has(self, t: Target, path: str): bool {
+        self.programs.contains(t) && self.programs[t].has(path)
+    }
+
+    /// The file that a message is about.
+    fc path_of(self, params: Value): str? {
+        fix u = params.at(["textDocument", "uri"])?.str() else { return none }
+        fix p = uri.to_path(u) else { return none }
+        real(p)
+    }
+
+    /// The text of an open file, if we know it.
+    fc text_of(self, path: str): (shared Text)? { self.docs.get(Path(s: path))?.text }
+
+    /// The text of the open Zex file that a message is about.
+    fc source(self, params: Value): (shared Text)? {
+        fix path = self.path_of(params) else { return none }
+        if (paths.extension(path) else "") != "zex" { return none }
+        self.text_of(path)
+    }
+
+    /// Answers pending requests about names with an error.
+    fc refuse(mut self, which: fc(Value, str): bool, why: Fault) {
+        var out: [Value] = []
+        lists.keep(mut self.waiting, fc(a) {
+            fix it = which(a.id, a.path)
+            if it { out.push(a.id.clone()) }
+            !it
+        })
+        fix id = self.hands[WHOLE].take(What.Names, which)
+        if id != none { out.push(own id) }
+        loop id in out { self.refuse_one(id, why) }
+    }
+
+    /// Same for requests during typing. They aren't affected by edits, since the editor
+    /// takes whatever still fits from the answer.
+    fc refuse_typing(mut self, which: fc(Value): bool, why: Fault) {
+        var out: [Value] = []
+        lists.keep(mut self.typing, fc(a) {
+            fix it = which(a.id)
+            if it { out.push(a.id.clone()) }
+            !it
+        })
+        fix id = self.hands[QUICK].take(What.Typing, fc(id, _) { which(id) })
+        if id != none { out.push(own id) }
+        loop id in out { self.refuse_one(id, why) }
+    }
+
+    /// The program containing the file, if it was checked in its current state.
+    fc fresh(self, path: str): Target? {
+        fix t = Target.of(path) else { return none }
+        if !self.ready(t) { return none }
+        if self.programs[t].last == none { return none }
+        if !self.programs[t].left_out(path) { return t }
+        fix alone = Target.alone(path)
+        if self.ready(alone) { alone } else { none }
+    }
+
+    fc ready(self, t: Target): bool { self.programs.contains(t) && !self.programs[t].stale() }
+
+    fc formatting(mut self, params: Value): Value {
+        fix text = self.source(params) else { return Value.Null }
+        fix new = fmt.format("", text.as_str()) else {
+            match err {
+                Syntax(..) -> {}
+                Internal(e) -> self.log("formatting: {e}; this is a bug in zex")
+            }
+            return Value.Null
+        }
+        ask.formatting(text.copy(), new)
+    }
+
+    fc initialize(mut self, params: Value): Value {
+        self.phase = Phase.Running
+        var uris: [Value] = []
+        loop f in params.get("workspaceFolders")?.list() else [] {
+            fix u = f.get("uri")
+            if u != none { uris.push(own u) }
+        }
+        if uris.is_empty() {
+            fix u = params.get("rootUri")
+            if u != none { uris.push(own u) }
+        }
+        var roots: [(str, str)] = []
+        loop u in uris {
+            fix p = uri.to_path(u.str() else "") else { continue }
+            roots.push((real(p), p))
+        }
+        self.roots = shared own roots
+        self.can_watch = is_true(params.at([
+            "capabilities",
+            "workspace",
+            "didChangeWatchedFiles",
+            "dynamicRegistration",
+        ]))
+        // 2: incremental.
+        fix sync = map([("openClose", yes()), ("change", n(2)), ("save", yes())])
+        fix can = map([
+            ("positionEncoding", s("utf-16")),
+            ("textDocumentSync", own sync),
+            ("documentFormattingProvider", yes()),
+            ("definitionProvider", yes()),
+            ("hoverProvider", yes()),
+            ("documentSymbolProvider", yes()),
+            ("referencesProvider", yes()),
+            ("inlayHintProvider", yes()),
+            ("completionProvider", map([("triggerCharacters", triggers(["."]))])),
+            ("signatureHelpProvider", map([("triggerCharacters", triggers(["(", ","]))])),
+            ("renameProvider", map([("prepareProvider", yes())])),
+        ])
+        fix info = map([("name", s("zex")), ("version", s(self.env.version))])
+        map([("capabilities", own can), ("serverInfo", own info)])
+    }
+
+    fc note(mut self, method: str, params: Value) {
+        if self.phase != Phase.Running { return }
+        var what = ""
+        if !self.guard(fc(mut me) { me.noted(method, params) else { what = err.message() } }) {
+            what = bug().msg
+        }
+        if what != "" { self.log("{method}: {what}") }
+    }
+
+    fc noted(mut self, method: str, params: Value) ! {
+        match method {
+            "$/cancelRequest" -> {
+                fix id = params.get("id")
+                self.refuse(fc(x, _) { is_same(id, x) }, cancelled())
+                self.refuse_typing(fc(x) { is_same(id, x) }, cancelled())
+            }
+            "initialized" -> self.watch()
+            "textDocument/didOpen" -> try self.did_open(params)
+            "textDocument/didChange" -> try self.did_change(params)
+            "textDocument/didClose" -> try self.did_close(params)
+            "textDocument/didSave" -> {
+                // Without a watcher, this is when the disk may have changed.
+                if !self.can_watch { self.all_stale() }
+                if self.any_waits() { self.calm = sys.clock() }
+            }
+            "workspace/didChangeWatchedFiles" -> self.files_changed(params)
+            _ -> {}
+        }
+    }
+
+    fc any_waits(self): bool {
+        loop (_, p) in self.programs { if p.waits() { return true } }
+        false
+    }
+
+    /// Asks to be told about changes on disk.
+    fc watch(mut self) {
+        if !self.can_watch { return }
+        var watchers: [Value] = []
+        loop k in ["**/*.zex", "**/zex.toml", "**/zex.lock"] {
+            watchers.push(map([("globPattern", s(k))]))
+        }
+        fix one = map([
+            ("id", s("files")),
+            ("method", s("workspace/didChangeWatchedFiles")),
+            ("registerOptions", map([("watchers", Value.List(xs: own watchers))])),
+        ])
+        fix params = map([("registrations", Value.List(xs: [own one]))])
+        self.send(with_member(note("client/registerCapability", own params), "id", s("watch")))
+    }
+
+    /// Opens a file, or closes it if there is no `doc`. Programs go stale if that gives them a
+    /// different text than the one they read.
+    fc edit(mut self, path: str, doc: Doc?) {
+        fix k = Path(s: path)
+        if doc != none { self.docs.set(k, doc) } else { self.docs.remove(k) }
+        fix now = check.now(path, self.snapshot())
+        fix version = if doc != none && doc.text != none { doc.version } else { none }
+        self.state += 1
+        loop t in self.targets() {
+            fix stale = self.programs[t].stale()
+            var l = mem.take(mut self.programs[t].last) else { continue }
+            fix read = l.asked.get(k)
+            fix other = read != none && read.hash != now.hash
+            if !other && !stale && l.files.contains(k) {
+                // The diagnostics hold for this version too.
+                l.files[k].version = version
+            }
+            self.programs[t].last = own l
+            if other { self.programs[t].touch(self.state, true) }
+        }
+        self.plan()
+        self.publish()
+        self.if_waiting_soon()
+    }
+
+    /// Looks at what waits for a check at once, unless there is a time for it.
+    fc if_waiting_soon(mut self) {
+        if self.soon == none && self.any_waits() { self.soon = sys.clock() }
+    }
+
+    fc targets(self): [Target] { self.programs.keys().to_list() }
+
+    fc did_open(mut self, params: Value) ! {
+        fix what = "the document has no `uri`, `version` or `text`"
+        fix u = params.at(["textDocument", "uri"])?.str() else { fail error(what) }
+        fix version = params.at(["textDocument", "version"])?.int() else { fail error(what) }
+        fix given = params.at(["textDocument", "text"])?.str() else { fail error(what) }
+        fix p = uri.to_path(u) else { return }
+        fix path = real(p)
+        if Target.of(path) == none { return }
+        fix text = handle(Text.new(given))
+        self.edit(path, Doc(uri: u, version: version, large: text == none, text: text))
+    }
+
+    fc did_change(mut self, params: Value) ! {
+        fix u = params.at(["textDocument", "uri"])?.str() else { fail error("no `uri`") }
+        fix p = uri.to_path(u) else { return }
+        fix path = real(p)
+        fix k = Path(s: path)
+        var doc = self.docs.get(k) else { return }
+        doc.version = params.at(["textDocument", "version"])?.int() else doc.version
+        // If there's no text we use the file on disk.
+        var disk = doc.text == none
+        var wrong = ""
+        // If this panics, the text is unknown until the editor sends all of it.
+        fix old = doc.text
+        doc.text = none
+        self.docs.set(k, doc)
+        fix new = changed(old, params.get("contentChanges")?.list()) else {
+            wrong = err.message()
+            none
+        }
+        // Without the text we can't tell when it gets smaller again.
+        fix large = wrong == TOO_LARGE || doc.large && wrong == NO_TEXT
+        fix before = doc.large
+        doc.large = large
+        doc.text = new
+        self.docs.set(k, doc)
+        if before && large { return }
+        disk = disk || new == none
+        self.state += 1
+        loop t in self.targets() {
+            // Before the first check, we don't know what it needs.
+            fix needs = match self.programs[t].last {
+                none -> t.may_need(path)
+                l -> l.asked.contains(k)
+            }
+            if needs { self.programs[t].touch(self.state, disk) }
+        }
+        // Their positions refer to the old text.
+        self.refuse(
+            fc(_, p) { p == path },
+            Fault(code: CONTENT_MODIFIED, msg: "the text is different now"),
+        )
+        self.edited()
+        // Being too large is reported as a diagnostic.
+        if !large && wrong != "" { fail error("{wrong}; close the file and open it again") }
+    }
+
+    fc did_close(mut self, params: Value) ! {
+        fix u = params.at(["textDocument", "uri"])?.str() else { fail error("no `uri`") }
+        fix p = uri.to_path(u) else { return }
+        fix path = real(p)
+        if !self.docs.contains(Path(s: path)) { return }
+        self.edit(path, none)
+        self.refuse(fc(_, p) { p == path }, cancelled())
+    }
+
+    fc files_changed(mut self, params: Value) {
+        loop c in params.get("changes")?.list() else [] {
+            fix u = c.get("uri")?.str() else { continue }
+            fix p = uri.to_path(u) else { continue }
+            // For an open file, it doesn't matter what's on disk.
+            if !self.docs.contains(Path(s: real(p))) {
+                self.all_stale()
+                return
+            }
+        }
+    }
+
+    fc all_stale(mut self) {
+        // There may be a new `zex.toml` too.
+        self.plan()
+        self.state += 1
+        loop t in self.targets() { self.programs[t].touch(self.state, true) }
+        self.edited()
+    }
+
+    /// Sets the times for the next checks.
+    fc edited(mut self) {
+        self.soon = none
+        self.calm = none
+        if !self.any_waits() { return }
+        fix now = sys.clock()
+        self.soon = now + self.env.quiet.to_ns()
+        self.calm = now + self.env.calm.to_ns()
+    }
+
+    /// Makes sure we have exactly the programs that the open files belong to.
+    fc plan(mut self) {
+        var need: SortedMap<Target, bool> = SortedMap()
+        loop k in self.docs.keys().to_list() {
+            fix t = Target.of(k.s) else { continue }
+            // No program of the package imports the file yet.
+            if !t.is_file && (paths.extension(k.s) else "") == "zex" && self.programs.contains(t) &&
+                    self.programs[t].left_out(k.s) {
+                need.set(Target.alone(k.s), true)
+            }
+            need.set(t, true)
+        }
+        var fewer = false
+        loop t in self.targets() {
+            if !need.contains(t) {
+                self.programs.remove(t)
+                fewer = true
+            }
+        }
+        fix all = need.keys().to_list()
+        if fewer { loop h in self.hands { h.jobs.send(Job.Keep(all: all.clone())) } }
+        loop t in all {
+            if self.programs.contains(t) { continue }
+            self.state += 1
+            self.programs.set(t, Program(state: self.state))
+        }
+    }
+
+    /// One of the deadlines has passed.
+    fc time(mut self) {
+        fix now = sys.clock()
+        fix (calm, soon) = (is_past(self.calm, now), is_past(self.soon, now))
+        if calm { self.calm = none }
+        if soon { self.soon = none }
+        loop t in self.targets() {
+            fix (waits, state) = (self.programs[t].waits(), self.programs[t].state)
+            if !waits || self.hands[WHOLE].checks(t, state) { continue }
+            fix quick = is_at(self.programs[t].base, self.programs[t].disk) &&
+                !is_at(self.programs[t].quick, state)
+            if soon && quick { self.programs[t].want_quick = true }
+            if calm || soon && !quick { self.programs[t].want_whole = true }
+        }
+        loop i in [WHOLE, QUICK] {
+            if self.hands[i].late || self.hands[i].since + self.env.slow.to_ns() > now { continue }
+            fix (t, checked) = match self.hands[i].doing {
+                none -> { continue }
+                d -> (d.t, if d.what == What.Check { d.state } else { none })
+            }
+            self.hands[i].late = true
+            if checked != none && self.programs.contains(t) { self.programs[t].endless = checked }
+            if self.told { continue }
+            self.told = true
+            fix which = "zex: the check of `{sys.shown(t.path)}` has taken"
+            fix secs = self.env.slow.to_ns() / 1_000_000_000
+            fix text = "{which} {secs} seconds and does not end; what is said about it can be old"
+            self.send(note("window/showMessage", map([("type", n(2)), ("message", s(text))])))
+        }
+        loop i in [WHOLE, QUICK] { if self.hands[i].late { self.refuse_doing(i) } }
+    }
+
+    /// Handles a message from one of the threads.
+    fc done(mut self, id: int, own d: Done) {
+        fix i = if self.hands[WHOLE].id == id {
+            WHOLE
+        } else if self.hands[QUICK].id == id {
+            QUICK
+        } else {
+            match d {
+                Over(_) -> lists.keep(mut self.lost, fc(x) { x != id })
+                _ -> {}
+            }
+            return
+        }
+        match own d {
+            Checked(seen) -> {
+                fix (t, state) = self.at_work(i, What.Check) else { return }
+                self.checked(t, state, own seen)
+            }
+            Base(t, b, disk) -> {
+                if !self.programs.contains(t) { return }
+                self.programs[t].base = disk
+                self.programs[t].baseless = false
+                self.hands[QUICK].jobs.send(Job.Base(t: t, b: own b))
+            }
+            Quick(files) -> {
+                fix (t, state) = self.at_work(i, What.Quick) else { return }
+                // There's been another edit, or the full check was faster.
+                if !self.is_stale_at(t, state) { return }
+                fix all = with_versions(own files, self.docs)
+                var l = mem.take(mut self.programs[t].last) else {
+                    self.programs[t].want_whole = true
+                    return
+                }
+                l.files = own all
+                self.programs[t].last = own l
+                self.publish()
+            }
+            Quick(none) -> {
+                fix (t, state) = self.at_work(i, What.Quick) else { return }
+                if self.is_stale_at(t, state) { self.programs[t].want_whole = true }
+            }
+            Answer(r) -> {
+                fix names = self.hands[i].take(What.Names, fc(_, _) { true })
+                fix id = own names else self.hands[i].take(What.Typing, fc(_, _) { true })
+                if id != none { self.send(answer(own id, own r)) }
+            }
+            Over(panicked) -> {
+                fix was = mem.take(mut self.hands[i].doing)
+                self.hands[i].late = false
+                if panicked { self.failed(own was) }
+            }
+        }
+    }
+
+    /// What the thread is doing, if it is that.
+    fc at_work(self, i: int, what: What): (Target, int)? {
+        match self.hands[i].doing {
+            none -> none
+            d -> if d.what == what { (d.t, d.state) } else { none }
+        }
+    }
+
+    fc is_stale_at(self, t: Target, state: int): bool {
+        self.programs.contains(t) && self.programs[t].state == state && self.programs[t].stale()
+    }
+
+    /// There was a bug in what a thread was doing.
+    fc failed(mut self, own was: Doing?) {
+        self.panics += 1
+        fix Doing(what: what, t: t, state: state, id: id, ..) = own was else { return }
+        match what {
+            Check -> {
+                self.log("checking: {bug().msg}")
+                self.checked(t, state, none)
+            }
+            Quick -> {
+                self.log("checking an edit: {bug().msg}")
+                if self.is_stale_at(t, state) { self.programs[t].want_whole = true }
+            }
+            Names | Typing -> { if id != none { self.refuse_one(id, bug()) } }
+        }
+    }
+
+    /// A whole program was checked. If there was an edit in the meantime,
+    /// nobody needs the result.
+    fc checked(mut self, t: Target, state: int, own seen: Seen?) {
+        if !self.programs.contains(t) || self.programs[t].state != state { return }
+        self.programs[t].whole = state
+        self.programs[t].tables = true
+        self.programs[t].baseless = true
+        self.programs[t].last = match own seen {
+            none -> none
+            l -> {
+                fix Seen(files: files, asked: asked, whole: whole) = own l
+                Seen(files: with_versions(own files, self.docs), asked: own asked, whole: whole)
+            }
+        }
+        self.plan()
+        self.publish()
+        // A file that's in no program gets a new one.
+        loop (_, p) in self.programs {
+            if p.last == none && p.waits() {
+                if self.soon == none { self.soon = sys.clock() }
+                break
+            }
+        }
+    }
+
+    /// Gives idle threads something to do.
+    fc give_work(mut self) {
+        if self.phase != Phase.Running { return }
+        // These need the whole program or its base.
+        fix names = self.waiting.each().any(fc(a) { self.fresh(a.path) == none })
+        fix typing = self.typing
+            .each()
+            .any(fc(a) {
+                self.programs.contains(a.t) && self.programs[a.t].base == none
+            })
+        fix coming = self.any_waits()
+        if (names || typing) && self.any_not_started() {
+            fix when = self.soon else sys.clock()
+            self.calm = first(self.calm, when)
+        } else if names && !coming {
+            var all: [str] = []
+            loop a in self.waiting { if self.fresh(a.path) == none { all.push(a.path) } }
+            self.refuse(
+                fc(_, p) { all.contains(p) },
+                Fault(code: REQUEST_FAILED, msg: "the file cannot be checked"),
+            )
+        }
+        loop i in [WHOLE, QUICK] {
+            if self.hands[i].late && !self.replace(i) { continue }
+            if self.hands[i].doing != none { continue }
+            fix next = if i == WHOLE { self.next_whole() } else { self.next_quick() }
+            fix (doing, job) = own next else { continue }
+            self.hands[i].doing = own doing
+            self.hands[i].since = sys.clock()
+            self.hands[i].jobs.send(own job)
+        }
+    }
+
+    /// Whether a program waits for a check that nobody has asked a thread for.
+    fc any_not_started(self): bool {
+        loop (t, p) in self.programs {
+            if p.waits() && !p.want_whole && !self.hands[WHOLE].checks(t, p.state) { return true }
+        }
+        false
+    }
+
+    /// Replaces a thread that never finishes, if there's something to
+    /// do for the new one.
+    fc replace(mut self, i: int): bool {
+        var wanted = if i == WHOLE { !self.waiting.is_empty() } else { !self.typing.is_empty() }
+        loop (_, p) in self.programs {
+            if i == WHOLE && p.want_whole || i == QUICK && p.want_quick { wanted = true }
+        }
+        if !wanted { return false }
+        if self.lost.len() >= MAX_LOST {
+            fix why = Fault(code: REQUEST_FAILED, msg: "a check does not end")
+            if i == WHOLE {
+                self.refuse(fc(_, _) { true }, why)
+            } else {
+                self.refuse_typing(fc(_) { true }, why)
+            }
+            return false
+        }
+        self.lost.push(self.hands[i].id)
+        // It ends if it finishes after all.
+        self.hands[i].jobs.close()
+        self.hands[i] = hand(self.next_hand, self.queue, self.env)
+        self.next_hand += 1
+        // The new one knows nothing.
+        loop t in self.targets() {
+            if i == WHOLE { self.programs[t].tables = false } else { self.programs[t].base = none }
+        }
+        true
+    }
+
+    /// Gives up on the request a thread is working on.
+    fc refuse_doing(mut self, i: int) {
+        fix names = self.hands[i].take(What.Names, fc(_, _) { true })
+        fix id = own names else self.hands[i].take(What.Typing, fc(_, _) { true })
+        if id == none { return }
+        self.refuse_one(id, Fault(code: REQUEST_FAILED, msg: "this takes too long"))
+    }
+
+    fc next_whole(mut self): (Doing, Job)? {
+        loop i in 0..self.waiting.len() {
+            fix t = self.fresh(self.waiting[i].path) else { continue }
+            if !self.programs[t].tables {
+                self.programs[t].want_whole = true
+                continue
+            }
+            fix asked = self.waiting.remove(i)
+            fix doing = Doing(what: What.Names, t: t, id: asked.id.clone(), path: asked.path)
+            fix job = Job.Names(t: t, asked: own asked, docs: self.snapshot(), roots: self.roots)
+            return (own doing, own job)
+        }
+        loop t in self.targets() {
+            if !self.programs[t].want_whole { continue }
+            self.programs[t].want_whole = false
+            fix (state, disk) = (self.programs[t].state, self.programs[t].disk)
+            fix job = Job.Check(t: t, docs: self.snapshot(), epoch: disk)
+            return (Doing(what: What.Check, t: t, state: state), own job)
+        }
+        none
+    }
+
+    fc next_quick(mut self): (Doing, Job)? {
+        var i = 0
+        loop i < self.typing.len() {
+            fix t = self.typing[i].t
+            fix known = self.programs.contains(t)
+            if known && self.programs[t].base != none {
+                fix Typing(
+                    id: id,
+                    path: path,
+                    asked: asked,
+                    call: call,
+                    docs: docs,
+                    ..
+                ) = self.typing.remove(i)
+                fix job = Job.Typing(t: t, path: path, asked: asked, call: call, docs: docs)
+                return (Doing(what: What.Typing, t: t, id: own id), own job)
+            }
+            fix checking = self.at_work(WHOLE, What.Check)
+            fix here = checking != none && checking.0.compare(t) == 0
+            if known {
+                fix (coming, lost) = with p = self.programs[t] {
+                    (p.waits() || p.want_whole, !p.baseless && !is_at(p.endless, p.state))
+                }
+                if here || coming {
+                    i += 1
+                    continue
+                }
+                // The thread that had the base is gone.
+                if lost {
+                    self.programs[t].want_whole = true
+                    i += 1
+                    continue
+                }
+            }
+            fix a = self.typing.remove(i)
+            self.send(answer(a.id.clone(), nothing(a.call)))
+        }
+        loop t in self.targets() {
+            if !self.programs[t].want_quick { continue }
+            fix (state, disk) = (self.programs[t].state, self.programs[t].disk)
+            self.programs[t].want_quick = false
+            self.programs[t].quick = state
+            fix job = Job.Quick(t: t, docs: self.snapshot(), epoch: disk)
+            return (Doing(what: What.Quick, t: t, state: state), own job)
+        }
+        none
+    }
+
+    /// Sends the editor all diagnostics that are new. For an open file, also if
+    /// they're for a newer text.
+    fc publish(mut self) {
+        var now: SortedMap<Path, Shown> = SortedMap()
+        loop (_, p) in self.programs {
+            match p.last {
+                none -> {}
+                l -> {
+                    // A file in a package is shown the way the package sees it.
+                    loop (path, x) in l.files {
+                        if now.contains(path) { continue }
+                        now.set(path, Shown(version: x.version, list: x.list.clone()))
+                    }
+                }
+            }
+        }
+        loop path in self.shown.keys() { if !now.contains(path) { now.set(path, Shown()) } }
+        fix docs = self.snapshot()
+        loop path in now.keys().to_list() {
+            fix (version, empty) = (now[path].version, now[path].list.is_empty())
+            fix had = self.shown.contains(path)
+            fix same = if had { self.shown[path].list == now[path].list } else { empty }
+            fix old = if had { self.shown[path].version } else { none }
+            fix newer = version != none && (old == none || old != version)
+            if !same || newer {
+                var p = map([
+                    ("uri", s(uri_of(path.s, docs, self.roots))),
+                    ("diagnostics", Value.List(xs: now[path].list.clone())),
+                ])
+                if version != none { p = with_member(own p, "version", n(version)) }
+                self.send(note("textDocument/publishDiagnostics", own p))
+            }
+            if empty && version == none {
+                self.shown.remove(path)
+            } else if !same || newer {
+                self.shown.set(path, Shown(version: version, list: now[path].list.clone()))
+            }
+        }
+    }
+}
+
+/// Marks the diagnostics as being about the texts that are open now.
+fc with_versions(own files: Files, docs: Docs): Files {
+    var all = own files
+    loop k in all.keys().to_list() {
+        fix d = docs.get(k)
+        all[k].version = if d != none && d.text != none { d.version } else { none }
+    }
+    all
+}
+
+fc hand(id: int, queue: shared Queue<Done>, env: shared Env): Hand {
+    fix jobs = shared Jobs.new()
+    fix bad = is_refused(fc() {
+        work.leave(thread.spawn_sized(work.STACK, own fc() {
+            counts.counted(fc() { panics(fc() { work.work(id, jobs, queue, env) }) })
+        }))
+    })
+    if bad { eprint(NO_THREAD) }
+    Hand(id: id, jobs: jobs)
+}
+
+fc s(text: str): Value { Value.Str(s: text) }
+
+fc n(x: int): Value { Value.Int(n: x) }
+
+fc yes(): Value { Value.Bool(b: true) }
+
+fc triggers(all: [str]): Value { Value.List(xs: all.map(fc(t) { s(t) })) }
+
+/// The object with one more member.
+fc with_member(own v: Value, key: str, own x: Value): Value {
+    match own v {
+        Map(m) -> {
+            var all = own m
+            all.set(key, own x)
+            Value.Map(m: own all)
+        }
+        v -> v
+    }
+}
+
+/// An answer that is there already.
+fc at_once(own v: Value): Value? { v }
+
+fc is_same(a: Value?, b: Value): bool { if a == none { false } else { a == b } }
+
+fc is_past(time: int?, now: int): bool { time != none && time <= now }
+
+/// The earlier of two times.
+fc first(a: int?, b: int?): int? {
+    if a == none { return b }
+    if b == none { return a }
+    a.min(b)
+}
+
+fc failed(why: Fault): Value ! Fault { fail why }
+
+fc cancelled(): Fault { Fault(code: CANCELLED, msg: "cancelled") }
+
+fc bug(): Fault { Fault(code: INTERNAL_ERROR, msg: "internal error; this is a bug in zex") }
+
+const TOO_LARGE: str = "the text is too large"
+const NO_TEXT: str = "the text before the change is not known"
+
+fc handle(own t: Text?): (shared Text)? {
+    fix text = own t else { return none }
+    shared own text
+}
+
+/// Applies `contentChanges`, each to the result of the previous one.
+fc changed(before: (shared Text)?, changes: [Value]?): (shared Text)?! {
+    var text: Text? = if before != none { before.copy() } else { none }
+    if changes == none { fail error("no `contentChanges`") }
+    loop c in changes {
+        fix new = c.get("text")?.str() else { fail error("a change has no `text`") }
+        fix range = c.get("range") else {
+            text = Text.new(new)
+            if text == none { fail error(TOO_LARGE) }
+            continue
+        }
+        match mut text {
+            none -> fail error(NO_TEXT)
+            t -> {
+                fix (a, b) = (pos(range.get("start")), pos(range.get("end")))
+                if a == none || b == none { fail error("a change has a bad `range`") }
+                if a > b { fail error("a `range` ends before its start") }
+                fix (lo, hi) = (t.offset(a), t.offset(b))
+                if !t.replace(lo, hi, new) { fail error(TOO_LARGE) }
+            }
+        }
+    }
+    if text == none { fail error(NO_TEXT) }
+    handle(own text)
+}
+
+test "a_panic_does_not_end_the_session_but_shows_in_the_exit_code" {
+    fix queue = shared Queue<Done>.new()
+    var s = Server.new(Sink(), shared Env(version: "1", packages: kept_packages()), queue)
+    assert(s.guard(fc(mut _) {}))
+    assert(!s.guard(fc(mut _) { panic("a bug") }))
+    fix one = Message.Request(id: Value.Int(n: 1), method: "shutdown", params: Value.Null)
+    queue.push(own one, 0)
+    queue.close()
+    assert_eq(s.run(), PANICKED)
+    work.all_ended()
+}

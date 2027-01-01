@@ -33,7 +33,7 @@ Corrected:
 ## E0103: invalid escape sequence
 
 ```text
-Only \n \r \t \\ \" \' \0 \{ and \u{HEX} are escapes.
+Only \n \r \t \\ \" \' \0 \{ \} and \u{HEX} are escapes.
 
 Example:
     fix s = "a\qb"
@@ -513,7 +513,7 @@ Corrected:
 ## E0304: module not found
 
 ```text
-An `import app.x` names a module that has no file `src/x.zex` (or `src/x/mod.zex`)
+An `import app.x` names a module that has no file `src/x.zex`
 in the package.
 
 Example:
@@ -1175,12 +1175,16 @@ generic function that needs itself for ever larger types, or one function with v
 many variables, branches and borrows. The compiler counts its steps and gives up after
 a fixed number of them, which grows with the size of the code (comments and blank
 space do not count). What it counts and where it stops are the same on
-every machine with the same system and processor. The sizes of types may lead to at
+every machine with the same system and processor. It counts the work that the tool at
+hand does: `zex build`, `zex check`, `zex test` and `zex run` without `--interp` leave
+out what the program does not need of the library, so a tool that checks all of it, such
+as the language server, can reach the limit slightly earlier. The sizes of types may lead to at
 most 16384 generic functions with their type arguments, and those of the library that
-every program has are among them: 114 on macOS and on Linux with x86-64, 111 on Linux
-with arm64, where `c_char` is `u8`. So a program just under that cap may be taken on
-one system and refused on another; a later version will count the part of the library
-by itself. The compiler also counts the memory it
+the program needs are among them. For a program that only prints a number these are 54,
+and 53 with `--release`, which keeps no list of the memory in use. A tool that checks all
+of the library counts 114, or 111 on Linux with arm64, where `c_char` is `u8`. So a
+program just under that cap may be taken by one of them and refused by another; a later
+version will count the part of the library by itself. The compiler also counts the memory it
 uses, and stops past `ZEX_MEM_MB` megabytes (2048 unless that is set). The shape of a
 type is taken or refused by `zex check` at once: a type is nested at most 128 levels
 deep, has at most 4096 parts as it is written and at most 200 as a type argument (a
@@ -1601,7 +1605,8 @@ built with it still probes its stack.
 
 No variable gives the linker flags. `-L`, `-l` and `ZEX_LDFLAGS`, which older versions
 read, are refused: name a C library in `[link] libs` of `zex.toml` or with `@link`, and
-its directory in `ZEX_LIB_DIRS` (see E1102). `CC` names one program, with no arguments.
+its directory in `ZEX_LIB_DIRS` (see E1102). `CC` names one program, with no arguments;
+a space is only for the absolute path of a file, such as `/opt/my tools/cc`.
 zex's own flags come after those of the user. Tell the project if you need another flag.
 
 Example:
@@ -1893,6 +1898,8 @@ Corrected:
 `with name = call { }` needs a call of a lending function; a `Lend<T>!` call is
 written `with x = try call() { }`; the form without a name is for `Lend<void>`
 (§18.1).
+`try` is refused there if the function lends a `T?` and cannot fail before that: look at
+the value in the block. What a function that lends a `T!` gives is used without `with`.
 
 Example:
     with n = 5 { print(n) }
@@ -2400,6 +2407,28 @@ Corrected:
     }
 ```
 
+## E0753: a C name that a function cannot be exported under
+
+```text
+The name in `@export` is one for the whole program, the C library included (§23). So it
+is not one that C keeps (`_` at the start), not `main`, not one of Zex's runtime (`zx_`
+at the start), and not one of a variable of the C library, such as `errno`, `stdout` or
+`optarg`: the library would read the code of the function as its variable. The list of the
+variables is the same on every system. A function of the C library may be replaced. Then
+the library calls yours too, so it must have the types and the behaviour that C gives it:
+the compiler does not check that.
+
+Example:
+    import std.c.{c_int}
+    @export("errno")
+    extern "C" fc last(): c_int { 0 }
+
+Corrected:
+    import std.c.{c_int}
+    @export("shop_last_error")
+    extern "C" fc last(): c_int { 0 }
+```
+
 ## E0850: a value that cannot go to another task
 
 ```text
@@ -2797,7 +2826,8 @@ A C library named in `[link] libs` of `zex.toml` or with `@link` was not found, 
 first in the directories of `ZEX_LIB_DIRS`, in their order, then where the C compiler has
 its libraries (on macOS `usr/lib` of the SDK). For the library `z` that is `libz.so` or
 `libz.a` on Linux (only `libz.a` for a program that is linked static), and on macOS
-`libz.tbd`, `libz.dylib` or `libz.a`, in that order. `ZEX_LIB_DIRS` is split as `PATH` is, and each directory
+`libz.tbd`, `libz.dylib` or `libz.a`, in that order. On Windows it is `libz.a`, then
+`libz.dll.a`: with that one the program needs the DLL when it runs. `ZEX_LIB_DIRS` is split as `PATH` is, and each directory
 is an absolute path: an empty or a relative one is this error.
 
 Example:
@@ -2860,6 +2890,21 @@ Example:
 Corrected:
     // SAFETY: p points to a local that is still alive
     fc f(p: *int): int { unsafe { p.read() } }
+```
+
+## W0005: nothing but a string in an interpolation
+
+```text
+A string holds an interpolation, and the interpolation is nothing but another string.
+That is allowed and rarely meant: in `"{" + "}"` the first `{` starts an interpolation,
+which holds the string ` + `. Write `\{` for a brace. A string with a format after it,
+as in `{"a":>8}`, is not reported.
+
+Example:
+    print("{" + "}")
+
+Corrected:
+    print("\{" + "}")
 ```
 
 ## E1103: two sources for one package
@@ -3368,6 +3413,20 @@ Example:
 
 Corrected:
     $ zex bindgen sqlite3.h --allow sqlite3_
+```
+
+## E1205: output of the C compiler is not understood
+
+```text
+`zex bindgen` learns from what the C compiler writes which files a header reads, and
+checks each of them. When it cannot tell which ones those are, it makes nothing: a file
+could go unchecked. `CC` names the C compiler; gcc and clang are known (§23).
+
+Example:
+    $ CC=my-cc zex bindgen sqlite3.h
+
+Corrected:
+    $ CC=clang zex bindgen sqlite3.h
 ```
 
 ## E1400: `zex bundle` has nothing to make

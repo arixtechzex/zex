@@ -3,7 +3,16 @@
 // in `borrow.rs`. Loans are numbered in the order they are created here.
 
 import app.asks.{carries, facts, is_raw, mut_paths, type_of, ways}
-import app.flow.{edges, order_of, rvalue_operands, rvalue_places, term_operands}
+import app.flow.{
+    each_operand,
+    each_term_operand,
+    edges,
+    order_of,
+    rvalue_operands,
+    rvalue_places,
+    term_operands,
+}
+import app.inline.{code_of}
 import app.ir.{
     Callee,
     FuncKind,
@@ -57,9 +66,9 @@ fc back_stmt(s: Flow, x: Stmt, mut live: Bits) {
             if idle(s, p, r, live) { return }
             back_def(s, p, mut live)
             loop q in rvalue_places(r) { uses(s, q, mut live) }
-            loop o in rvalue_operands(r) { uses_of(s, o, mut live) }
+            each_operand(r, fc(o) { uses_of(s, o, mut live) })
         }
-        Forget(_) | Init(_) | Line(..) -> {}
+        Forget(_) | Init(_) | Line(..) | Tidy(_) -> {}
     }
 }
 
@@ -95,10 +104,10 @@ fc back_def(s: Flow, p: Place, mut live: Bits) {
 
 /// What is live after the terminator of block `b`.
 fc after_term(s: Flow, b: int): Bits {
-    var live = Bits()
+    var live = Bits.new(s.d.tracked.len())
     fix t = s.form.f.blocks[b].term
     loop (to, unwind) in edges(t) {
-        pay(1 + s.d.live_in[to.n].w.len() / 16)
+        pay(1 + s.d.live_in[to.n].size() / 16)
         match t {
             Call(c) if !unwind -> {
                 var there = s.d.live_in[to.n].clone()
@@ -121,7 +130,7 @@ fc after_term(s: Flow, b: int): Bits {
 
 fc back_term(s: Flow, b: int, mut live: Bits) {
     fix t = s.form.f.blocks[b].term
-    loop o in term_operands(t) { uses_of(s, o, mut live) }
+    each_term_operand(t, fc(o) { uses_of(s, o, mut live) })
     match t {
         Return -> { if s.d.num[0] >= 0 { live.add(s.d.num[0]) } }
         Drop(d) -> {
@@ -141,7 +150,8 @@ pub fc find_live(mut s: Flow) {
     fix form = s.form
     fix f = form.f
     pay(f.blocks.len())
-    s.d.live_in = f.blocks.map(fc(_b) { Bits() })
+    fix n = s.d.tracked.len()
+    s.d.live_in = f.blocks.map(fc(_b) { Bits.new(n) })
     var order = order_of(f)
     order.reverse()
     loop {
@@ -171,7 +181,7 @@ pub fc lives(s: Flow, b: int): [Bits] {
     var i = n
     loop i > 0 {
         i -= 1
-        pay(live.w.len() / 16)
+        pay(live.size() / 16)
         out.push(live.clone())
         back_stmt(s, s.form.f.blocks[b].stmts[i], mut live)
     }
@@ -260,7 +270,7 @@ fc stmt_step(mut s: Flow, x: Stmt, at: At, after: Bits): Step {
             st.ends = l
             return st
         }
-        Init(_) | Line(..) -> return st
+        Init(_) | Line(..) | Tidy(_) -> return st
     }
     if idle(s, p, r, after) { return st }
     fix l = p.as_local()
@@ -280,10 +290,10 @@ fc stmt_step(mut s: Flow, x: Stmt, at: At, after: Bits): Step {
             st.ops.push(own op)
         }
         BinOp(..) | CheckedBinOp(..) | UnOp(..) -> {
-            loop o in rvalue_operands(r) {
+            each_operand(r, fc(o) {
                 fix q = place_of(o)
                 if q != none { st.ops.push(s.op(q, Acc.Look, false)) }
-            }
+            })
         }
         _ -> value_step(mut s, mut st, p, r, at, after)
     }
@@ -305,7 +315,12 @@ fc ref_op(mut s: Flow, l: LocalId?, q: Place, m: bool, at: At): Op {
         fix quiet = l != none && s.form.quiet.contains(l)
         s.op(q, if m && !quiet { Acc.LendMut } else { Acc.Lend }, true)
     }
-    if op.raw { op.flows = false }
+    // A named function's environment contains nothing whose lifetime could end.
+    fix nothing = match s.cx.m.ty(op.ty) {
+        Tuple(ts) -> ts.is_empty()
+        _ -> false
+    }
+    if op.raw || nothing { op.flows = false }
     if !op.flows { return op }
     fix id = s.loan(q, if op.acc == Acc.LendMut { Kind.Mut } else { Kind.Read }, at)
     // Both ways to get at an array: to read its elements and to modify them.
@@ -331,9 +346,13 @@ fc value_step(mut s: Flow, mut st: Step, p: Place, r: Rvalue, at: At, after: Bit
     match r {
         Cast(..) -> { cast = true }
         Aggregate(Coll, _) -> { coll = true }
-        MakeFn(_, o, owned) -> {
+        MakeFn(code, o, owned) -> {
             st.makes_fn = true
-            if owned { keeps = o }
+            // The closure of a task in a group is treated like one that borrows, because it goes to
+            // the group, which keeps it (spec §30.1).
+            fix g = code_of(code)
+            fix grouped = g >= 0 && s.cx.m.funcs[g].grouped
+            if owned && !grouped { keeps = o }
         }
         MakeDyn(o, _) -> {
             st.makes_fn = true
@@ -397,6 +416,13 @@ fc term_step(mut s: Flow, t: Terminator, at: At, after: Bits): Step {
         Call(c) -> {
             st.call = true
             st.open = open_call(s, c.callee)
+            match c.callee {
+                Func(g) -> {
+                    st.grouped = s.cx.m.funcs[g.n].grouped
+                    st.sends = s.cx.m.sends.contains(g)
+                }
+                _ -> {}
+            }
             take(mut s, mut st, term_operands(t), at, after)
             no_raw(s, mut st)
             var up = false

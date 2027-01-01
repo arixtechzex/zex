@@ -1,0 +1,101 @@
+// The words that the C compiler is given, as a wrapper logged them.
+
+import kit.{after, make_dirs, read_text, script, sorted_entries}
+
+import app.aid.{cc, gone, is_macos, text_of}
+
+/// A wrapper that logs the arguments of each run, then runs the real C compiler. Runs can overlap,
+/// so each writes its own file in `argv-<name>` under `d`. Returns the wrapper and the log
+/// directory.
+pub fc logging_cc(d: str, name: str): (str, str) {
+    fix (sh, log) = ("{d}/cc-{name}.sh", "{d}/argv-{name}")
+    gone(log)
+    make_dirs(log)
+    fix text = "#!/bin/sh\nf=$(mktemp '{log}/run.XXXXXX')\nprintf '%s\\n' \"$@\" > \"$f\"\nexec '{cc()}' \"$@\"\n"
+    // Don't rewrite an identical file: zex would see a different compiler and build again.
+    if (read_text(sh) else "") != text { script(sh, text) }
+    (sh, log)
+}
+
+/// The arguments logged for each run, one file per run in `log`. Two groups of words that zex adds
+/// itself are dropped if they appear exactly as expected: the header list (`-MD -MT o -MF <path>`),
+/// and on macOS the name a program is signed with (`-Xlinker -final_output -Xlinker <name>`).
+pub fc logged_runs(log: str): [[str]] {
+    sorted_entries(log).map(fc(p) {
+        fix run = text_of(p).lines().to_list()
+        fix first = without(run, 5, fc(w) {
+            w.slice(0, 4) == ["-MD", "-MT", "o", "-MF"] && begins(w[4], ["/", "."])
+        })
+        if !is_macos() { return first }
+        without(first, 4, fc(w) {
+            w.slice(0, 3) == ["-Xlinker", "-final_output", "-Xlinker"] && !begins(w[3], ["-", "@"])
+        })
+    })
+}
+
+/// `run` without the first `n` words in a row that are `these`.
+fc without(run: [str], n: int, these: fc([str]): bool): [str] {
+    loop i in 0..run.len() - n + 1 {
+        if !these(run.slice(i, i + n)) { continue }
+        var rest = run.slice(0, i)
+        loop w in run.slice(i + n, run.len()) { rest.push(w) }
+        return rest
+    }
+    run.clone()
+}
+
+fc begins(s: str, any: [str]): bool { any.each().any(fc(a) { s.starts_with(a) }) }
+
+/// Fails if an argument in `runs` is a file of flags (`@…`), a library by name other than zex's own
+/// `-lm`, a library directory (`-L`), a linker option (`-Wl,`), or a path that is neither absolute
+/// nor starts with `./`.
+pub fc plain_args(runs: [[str]]) ! {
+    loop run in runs {
+        var before = ""
+        loop a in run {
+            fix value = before == "-arch" || before == "-mllvm"
+            fix flag = a.starts_with("-") && !a.contains("/")
+            fix of_zex = !a.starts_with("-l") || a == "-lm"
+            fix linker = begins(a, ["-L", "-Wl", "-Xlinker"])
+            if linker || !of_zex || !(value || flag || begins(a, ["/", "./"])) {
+                fail error("the C compiler got `{a}`: {run}")
+            }
+            before = a
+        }
+    }
+}
+
+/// The first run that is a compile of the program's own C.
+pub fc of_program(runs: [[str]]): [str]? {
+    loop r in runs { if r.each().any(fc(a) { a.ends_with("/program.c") }) { return r.clone() } }
+    none
+}
+
+/// The runs that link a program.
+pub fc links(runs: [[str]]): [[str]] {
+    runs.filter(fc(r) { !r.contains("-c") && r.each().any(fc(a) { a.contains(".tmp") }) })
+}
+
+/// The flags zex adds after the user's own whenever it compiles its C. The stack probe flag comes
+/// last.
+pub fc safety_flags(): [str] {
+    ["-std=c11", "-fexceptions", "-fno-strict-aliasing", "-ffp-contract=off", probe_flag()]
+}
+
+pub fc probe_flag(): str { if is_macos() { "-fstack-check" } else { "-fstack-clash-protection" } }
+
+/// The one that turns probes off.
+pub fc no_probe_flag(): str { "-fno-{after(probe_flag(), "-f") else ""}" }
+
+test "words in a run" {
+    fix run = ["-c", "-MD", "-MT", "o", "-MF", "/x/h", "a.c"]
+    fix five = fc(w: [str]): bool { w[0] == "-MD" && w[4].starts_with("/") }
+    assert_eq(without(run, 5, five), ["-c", "a.c"])
+    assert_eq(without(["-c"], 5, five), ["-c"])
+    try plain_args([["-c", "/x/a.c", "-o", "./b", "-lm", "-mllvm", "x", "-O2"]])
+    loop bad in ["@x", "-lz", "-L/x", "-Wl,-w", "-Xlinker", "a.c", "../a.c", "-I/x"] {
+        var red = false
+        plain_args([["-c", bad]]) else { red = true }
+        assert(red, bad)
+    }
+}

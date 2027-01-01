@@ -39,6 +39,7 @@ const PIECE: int = 64 * 1024
 const HELD: int = 16
 /// `ECHILD`.
 const NO_CHILD: int = 10
+const EQUALS: u8 = 61
 
 /// What a stream of the new program is connected to.
 pub type Stdio: Copy {
@@ -106,7 +107,8 @@ pub type Command {
         var held: [CString] = []
         loop w in self.words { held.push(try c_text(w, what)) }
         fix n = held.len()
-        if !self.vars.is_empty() { try self.environ(mut held, what) }
+        var inherited: [[u8]] = []
+        if !self.vars.is_empty() { try self.environ(mut inherited, mut held, what) }
         fix dir = try c_text(self.at, what)
         var how: [c_int; 3] = [0; 3]
         loop i in 0..3 {
@@ -120,6 +122,8 @@ pub type Command {
         // Both arrays end with a null.
         var args: [*c_char] = []
         var env: [*c_char] = []
+        // `v` is lent, so what `env` points to lives as long as `inherited`.
+        loop v in inherited { env.push(v.ptr().cast<c_char>()) }
         loop i in 0..held.len() { if i < n { args.push(held[i].ptr()) } else { env.push(held[i].ptr()) } }
         args.push(ptr.null<c_char>())
         env.push(ptr.null<c_char>())
@@ -142,22 +146,33 @@ pub type Command {
         )
     }
 
-    /// Adds the environment of the new program, as `name=value`.
-    fc environ(self, mut held: [CString], what: str) ! {
+    /// The environment of the new program, as `name=value`: what it inherits, with
+    /// the zero byte at the end, and what this program sets. An inherited variable
+    /// is passed on byte for byte, as it is when nothing is set: the system doesn't
+    /// promise UTF-8.
+    fc environ(self, mut inherited: [[u8]], mut held: [CString], what: str) ! {
         loop (k, _) in self.vars {
             if k == "" || k.contains("=") { fail error("{what}: a variable cannot have the name {k}") }
         }
-        // SAFETY: the array ends with a null, and nobody changes it meanwhile
+        // SAFETY: the array ends with a null and holds C strings, and nobody
+        // changes it meanwhile; the bytes are copied
         unsafe {
             zx_env_lock(true)
             defer zx_env_lock(false)
             fix all = zx_os_environ()
             var i: isize = 0
             loop !all.offset(i).read().is_null() {
-                fix s = str.from_cstr(all.offset(i).read()) else ""
+                fix p = all.offset(i).read().cast<u8>()
                 i += 1
-                fix at = s.find("=") else { continue }
-                if !self.sets(s.slice(0, at)) { held.push(s.to_cstr()) }
+                var v: [u8] = []
+                var n: isize = 0
+                loop {
+                    fix b = p.offset(n).read()
+                    v.push(b)
+                    n += 1
+                    if b == 0 { break }
+                }
+                if !self.sets(v) { inherited.push(own v) }
             }
         }
         loop i in 0..self.vars.len() {
@@ -167,12 +182,25 @@ pub type Command {
         }
     }
 
-    fc sets(self, name: str): bool { self.sets_after(name, 0) }
+    /// Whether this program sets the variable of the entry `v`.
+    fc sets(self, v: [u8]): bool {
+        loop (k, _) in self.vars { if is_named(v, k) { return true } }
+        false
+    }
 
     fc sets_after(self, name: str, from: int): bool {
         loop i in from..self.vars.len() { if self.vars[i].0 == name { return true } }
         false
     }
+}
+
+/// Whether the name in `name=value` is `k`, in which there is no `=`.
+fc is_named(v: [u8], k: str): bool {
+    fix name = k.to_bytes()
+    fix n = name.len()
+    if v.len() <= n || v[n] != EQUALS { return false }
+    loop i in 0..n { if v[i] != name[i] { return false } }
+    true
 }
 
 fc c_text(s: str, what: str): CString! {

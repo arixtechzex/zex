@@ -1,0 +1,828 @@
+// What can be written at a position, and which arguments a call takes. We put a
+// made-up name there and check the text, so it works while someone is typing. The
+// bodies of other functions are left out to make it fast.
+
+import std.text.{StrBuilder}
+
+import compiler.ast.{NodeId}
+import compiler.build.{Tier}
+import compiler.chars
+import compiler.check.{BUILTIN_FNS, BUILTIN_TYPE_NAMES, STD_ITEMS}
+import compiler.diag
+import compiler.embed.{LIB}
+import compiler.lexer
+import compiler.loader.{HIDDEN, STD_MODULES}
+import compiler.parser
+import compiler.paths
+import compiler.program.{FieldInfo, Imports, Program, VariantInfo}
+import compiler.span.{FileId}
+import compiler.token.{Kw, Tok, Token}
+import compiler.types.{DefId, Lang, TyId}
+import sys
+
+import app.json.{Value, map}
+import app.made
+import app.names.{Here, Names, Sym}
+import app.show
+import app.text
+
+/// A text containing the made-up name.
+pub type Asked: Copy {
+    pub text: str
+    pub name: str
+    pub at: int
+    /// For a call: the number of arguments before the cursor, and the name given to
+    /// the one at the cursor.
+    pub before: int = 0
+    pub arg: str? = none
+}
+
+fc new_name(text: str): str {
+    var name = "zex_here"
+    loop text.contains(name) { name = name + "_" }
+    name
+}
+
+/// The missing closing brackets, in case a block ends where a different token says
+/// so. `at` is before the cursor.
+fc closers(toks: [Token], at: int): str {
+    // What closes each, and where it is.
+    var open: [(char, int)] = []
+    var missing = StrBuilder()
+    loop t in toks {
+        fix close = match t.tok {
+            LParen -> {
+                open.push((')', t.span.lo))
+                continue
+            }
+            LBracket -> {
+                open.push((']', t.span.lo))
+                continue
+            }
+            LBrace -> {
+                open.push(('}', t.span.lo))
+                continue
+            }
+            RParen -> ')'
+            RBracket -> ']'
+            RBrace -> '}'
+            _ -> continue
+        }
+        // An extra bracket closes nothing.
+        if !open.each().any(fc(o) { o.0 == close }) { continue }
+        loop {
+            fix (c, lo) = open.pop() else { break }
+            if c == close { break }
+            if lo < at && t.span.lo >= at && c != '}' { missing.add_char(c) }
+        }
+    }
+    loop {
+        fix (c, lo) = open.pop() else { break }
+        if lo < at && c != '}' { missing.add_char(c) }
+    }
+    missing.to_str()
+}
+
+/// The number of errors in a text.
+fc wrong(t: str): int {
+    var d = diag.no_diags()
+    var next_id = 0
+    parser.parse_module(t, FileId(n: 0), mut next_id, mut d)
+    d.list.each().filter(fc(d) { d.is_error() }).count()
+}
+
+fc tokens(t: str): [Token] {
+    var d = diag.no_diags()
+    lexer.lex(t, FileId(n: 0), mut d)
+}
+
+/// `text` with `lo..hi` replaced by `new`, followed by something else if that
+/// reduces the number of errors.
+fc patch(of: str, lo: int, hi: int, new: str): str? {
+    if !text.is_range(of, 0, lo) || !text.is_range(of, hi, of.len()) { return none }
+    fix (a, b) = (of.slice(0, lo), of.slice(hi, of.len()))
+    fix close = closers(tokens("{a}{new}{b}"), lo + new.len())
+    // A condition or function header is followed by a block, and the type of a
+    // variable by its value.
+    var all = ["", " \{}", " = 0"].map(fc(s) { "{a}{new}{close}{s}{b}" })
+    var bad = all.map(fc(t) { wrong(t) })
+    // An arm of a `select` is one of a few calls and `->`.
+    if of.contains("select") && bad.each().all(fc(n) { n > 0 }) {
+        var k = 0
+        loop k < b.len() && b.to_bytes()[k] == 41 { k += 1 }
+        fix (shut, rest) = (b.slice(0, k), b.slice(k, b.len()))
+        fix more = [
+            "{a}{new}{close}{shut} -> 0{rest}",
+            "{a}{new}{close}.recv(){b}",
+            "{a}{new}{close}.recv() -> 0{b}",
+        ]
+        loop t in more {
+            all.push(t)
+            bad.push(wrong(t))
+        }
+    }
+    var best = 0
+    loop i in 1..bad.len() { if bad[i] < bad[best] { best = i } }
+    all[best]
+}
+
+/// For completion. `none` where there can't be a name.
+pub fc at_name(of: str, at: int): Asked? {
+    if !text.is_range(of, 0, at) { return none }
+    fix b = of.to_bytes()
+    var (lo, hi) = (at, at)
+    loop lo > 0 {
+        fix k = chars.before(b, lo)
+        if !is_part(chars.char_at(b, k)) { break }
+        lo = k
+    }
+    loop hi < b.len() {
+        fix c = chars.char_at(b, hi)
+        if !is_part(c) { break }
+        hi += chars.width(c)
+    }
+    // A number.
+    if lo < hi && b[lo] >= 48 && b[lo] <= 57 { return none }
+    fix name = new_name(of)
+    fix new = patch(of, lo, hi, name) else { return none }
+    Asked(text: new, name: name, at: lo)
+}
+
+fc is_part(c: char): bool { text.is_alnum(c) || c == '_' }
+
+/// For the signature. The cursor is among the arguments of a call, and the
+/// name replaces them.
+pub fc at_call(of: str, at: int): Asked? {
+    fix toks = tokens(of)
+    var end = 0
+    loop end < toks.len() && toks[end].span.lo < at { end += 1 }
+    if end == 0 { return none }
+    // There can't be a call around a position in a string literal.
+    match toks[end - 1].tok {
+        Str(_) if at < toks[end - 1].span.hi -> return none
+        _ -> {}
+    }
+    var (depth, commas, arg_at, inner) = (0, 0, end, 0)
+    var i = end
+    loop {
+        if i == 0 { return none }
+        i -= 1
+        match toks[i].tok {
+            RParen | RBracket | RBrace -> { depth += 1 }
+            LParen | LBracket | LBrace if depth > 0 -> { depth -= 1 }
+            LParen if is_call(toks, i) -> break
+            // A tuple or list. The call is further out.
+            LParen | LBracket -> {
+                commas = 0
+                arg_at = i
+                inner += 1
+            }
+            LBrace -> return none
+            Comma if depth == 0 -> {
+                if commas == 0 { arg_at = i + 1 }
+                commas += 1
+            }
+            _ -> {}
+        }
+    }
+    fix open = i
+    if commas == 0 { arg_at = open + 1 }
+    var arg: str? = none
+    if arg_at + 1 < toks.len() && toks[arg_at + 1].tok == Tok.Colon &&
+            toks[arg_at + 1].span.lo <= at {
+        arg = match toks[arg_at].tok {
+            Ident(n) -> n
+            _ -> none
+        }
+    }
+    // Up to the end of the call, or the end of the line if the call isn't closed.
+    if !text.is_range(of, at, of.len()) { return none }
+    fix rest = of.slice(at, of.len())
+    var hi = at + (rest.find("\n") else rest.len())
+    depth = 0
+    loop k in end..toks.len() {
+        match toks[k].tok {
+            LParen | LBracket | LBrace -> { depth += 1 }
+            RParen | RBracket if depth == 0 && inner > 0 -> { inner -= 1 }
+            RParen if depth == 0 -> {
+                hi = toks[k].span.lo
+                break
+            }
+            RParen | RBracket | RBrace -> {
+                if depth == 0 { break }
+                depth -= 1
+            }
+            _ -> {}
+        }
+    }
+    fix lo = toks[open].span.hi
+    fix name = new_name(of)
+    fix new = patch(of, lo, hi.max(lo), name) else { return none }
+    Asked(text: new, name: name, at: lo, before: commas, arg: arg)
+}
+
+/// Whether the `(` starts the arguments of a call.
+fc is_call(toks: [Token], i: int): bool {
+    if i == 0 || toks[i - 1].span.hi != toks[i].span.lo { return false }
+    fix before = if i >= 2 { toks[i - 2].tok } else { Tok.Eof }
+    fix is_name = match toks[i - 1].tok {
+        // After `.` a keyword is a name: `thread.spawn(`.
+        Kw(_) -> before == Tok.Dot
+        Ident(_) | Gt | RParen | RBracket -> true
+        _ -> false
+    }
+    // `fc f(` is a declaration, and nobody writes `print (x)`.
+    is_name && before != Tok.Kw(k: Kw.Fc)
+}
+
+// Values from `CompletionItemKind`.
+const METHOD: int = 2
+const FUNCTION: int = 3
+const FIELD: int = 5
+const VARIABLE: int = 6
+const INTERFACE: int = 8
+const MODULE: int = 9
+const PROPERTY: int = 10
+const ENUM: int = 13
+const VARIANT: int = 20
+const CONSTANT: int = 21
+const STRUCT: int = 22
+const TYPE_PARAM: int = 25
+
+const THREAD: str = "std.thread"
+
+/// Functions in `THREAD` that the compiler substitutes for `thread.spawn`.
+/// Nobody writes these.
+const FOR_SPAWN: [str; 5] = [
+    "spawn_fallible",
+    "spawn_sized_fallible",
+    "spawn_in",
+    "spawn_in_fallible",
+    "loose",
+]
+
+/// The most characters of a line that is shown.
+const MAX_LINE: int = 300
+/// The most files and directories to look at for the modules of a package.
+const MAX_FILES: int = 10_000
+
+/// Puts it on one line and limits the length.
+fc line(code: str): str {
+    var parts: [str] = []
+    loop l in code.lines() {
+        fix part = l.slice(0, l.find("//") else l.len()).trim()
+        if part != "" { parts.push(part) }
+    }
+    fix all = parts.join(" ")
+    fix end = show.nth_char(all, MAX_LINE) else { return all }
+    "{all.slice(0, end)}..."
+}
+
+/// An item, with its `sortText`.
+type Entry {
+    key: str
+    value: Value
+}
+
+view type Items {
+    n: Names
+    /// Where the request comes from. Things that aren't `pub` are only visible in their own
+    /// module.
+    module: int
+    own seen: Set<str>
+    own out: [Entry] = []
+
+    /// `order`: what's closer comes first.
+    fc put(mut self, order: int, name: str, kind: int, detail: str) {
+        if self.seen.contains(name) { return }
+        self.seen.add(name)
+        fix key = "{order}{name}"
+        fix v = map([
+            ("label", Value.Str(s: name)),
+            ("kind", Value.Int(n: kind)),
+            ("detail", Value.Str(s: detail)),
+            ("sortText", Value.Str(s: key)),
+        ])
+        self.out.push(Entry(key: key, value: own v))
+    }
+
+    fc sym(mut self, order: int, name: str, s: Sym) {
+        fix kind = match s {
+            Def(d) -> self.kind_of(d)
+            Module(_) -> MODULE
+            Builtin(b) if b.starts_with("std.") -> MODULE
+            Builtin(b) if BUILTIN_TYPE_NAMES.contains(b) -> STRUCT
+            Builtin(b) if b == "math.pi" || b == "math.e" -> CONSTANT
+            Builtin(_) -> FUNCTION
+            _ -> VARIABLE
+        }
+        fix shown = show.sym(self.n, s, name, none)
+        fix code = if shown != none { shown.code } else { "" }
+        // Only the header of a type.
+        fix end = if kind == STRUCT || kind == ENUM || kind == INTERFACE {
+            code.find(" \{\n") else code.len()
+        } else {
+            code.len()
+        }
+        self.put(order, name, kind, line(code.slice(0, end)))
+    }
+
+    fc kind_of(self, d: DefId): int {
+        fix x = self.n.def(d)
+        if x != none {
+            match x.kind {
+                Fn(_) -> return FUNCTION
+                Method(..) | IfaceMethod(..) -> return METHOD
+                Interface(_) -> return INTERFACE
+                Variant(..) -> return VARIANT
+                Const(_) | Static(_) -> return CONSTANT
+                Type(_) -> {}
+            }
+        }
+        fix i = self.n.p.type_info.get(d) else { return STRUCT }
+        match i.shape {
+            Choice(_) -> ENUM
+            _ -> STRUCT
+        }
+    }
+
+    /// Whether it's visible to code in this module.
+    fc sees(self, d: DefId): bool {
+        fix x = self.n.def(d) else { return false }
+        x.is_pub || x.module == self.module
+    }
+
+    /// Everything a module makes available to others.
+    fc of_module(mut self, s: Sym) {
+        fix mods = self.n.p.modules
+        fix std = match s {
+            Module(m) -> {
+                if m >= mods.len() { return }
+                fix threads = mods[m].lib_named(THREAD)
+                loop (name, d) in self.n.top[m].clone() {
+                    if self.sees(d) && !(threads && FOR_SPAWN.contains(name)) {
+                        self.sym(1, name, Sym.Def(d: d))
+                    }
+                }
+                self.imports(m, 1, true)
+                if mods[m].is_lib { mods[m].name } else { "" }
+            }
+            Builtin(b) -> b
+            _ -> ""
+        }
+        if !std.starts_with("std.") { return }
+        fix prefix = "{std.slice(4, std.len())}."
+        loop i in STD_ITEMS {
+            if i.starts_with(prefix) {
+                self.sym(1, i.slice(prefix.len(), i.len()), Sym.Builtin(name: i))
+            }
+        }
+    }
+
+    fc imports(mut self, m: int, order: int, only_pub: bool) {
+        fix mods = self.n.p.modules
+        loop (is_pub, i, _) in self.n.imports_of(m) {
+            if only_pub && !is_pub { continue }
+            match mods[m].ast.items[i].kind {
+                Import(imp) -> {
+                    match imp.kind {
+                        Plain -> {
+                            if !imp.path.is_empty() {
+                                self.imported(m, order, imp.path[imp.path.len() - 1].name)
+                            }
+                        }
+                        Alias(a) -> self.imported(m, order, a.name)
+                        Names(ns) -> { loop n in ns { self.imported(m, order, n.name) } }
+                    }
+                }
+                _ -> {}
+            }
+        }
+    }
+
+    fc imported(mut self, m: int, order: int, name: str) {
+        fix s = self.n.global(m, name)
+        if s != none { self.sym(order, name, s) }
+    }
+
+    fc fits(self, d: DefId, types: bool): bool {
+        fix x = self.n.def(d) else { return !types }
+        match x.kind {
+            Type(_) -> true
+            Interface(_) -> types
+            _ -> !types
+        }
+    }
+
+    /// All names usable anywhere in the module. `types`: only those usable as a type.
+    fc globals(mut self, types: bool) {
+        fix mods = self.n.p.modules
+        if self.module < mods.len() {
+            loop (name, d) in self.n.top[self.module].clone() {
+                if self.fits(d, types) { self.sym(1, name, Sym.Def(d: d)) }
+            }
+        }
+        self.imports(self.module, 1, false)
+        var names: [str] = []
+        if !mods.is_empty() { loop (name, _) in self.n.top[0] { names.push(name) } }
+        loop (_, i, _) in self.n.imports_of(0) {
+            match mods[0].ast.items[i].kind {
+                Import(imp) -> {
+                    match imp.kind {
+                        Names(ns) -> { loop n in ns { names.push(n.name) } }
+                        _ -> {}
+                    }
+                }
+                _ -> {}
+            }
+        }
+        loop name in names {
+            match self.n.global(0, name) {
+                Def(d) -> {
+                    fix x = self.n.def(d)
+                    if x != none && x.is_pub && self.fits(d, types) {
+                        self.sym(2, name, Sym.Def(d: d))
+                    }
+                }
+                _ -> {}
+            }
+        }
+        // These need no import. Using one of them makes it a program with tasks.
+        if self.module < mods.len() && mods[self.module].tier == Tier.Std {
+            loop name in if types {
+                ["Task", "Channel", "Sender", "Receiver"]
+            } else {
+                ["Channel"]
+            } {
+                fix s = self.n.global(self.module, name)
+                if s != none {
+                    self.sym(2, name, s)
+                } else {
+                    self.put(2, name, STRUCT, "type {name}")
+                }
+            }
+        }
+        if types {
+            loop b in BUILTIN_TYPE_NAMES { self.sym(2, b, Sym.Builtin(name: b)) }
+            self.sym(2, "Cell", Sym.Builtin(name: "Cell"))
+        } else {
+            loop b in BUILTIN_FNS { self.sym(2, b, Sym.Builtin(name: b)) }
+            loop b in ["List", "Map", "Set", "Cell", "Size"] {
+                self.sym(2, b, Sym.Builtin(name: b))
+            }
+        }
+    }
+
+    fc fields(mut self, fs: shared [FieldInfo], of: DefId) {
+        fix x = self.n.def(of)
+        fix ours = x != none && x.module == self.module
+        loop f in fs.each() {
+            if f.is_pub || ours {
+                self.put(0, f.name, FIELD, "{f.name}: {show.ty(self.n.p, f.ty)}")
+            }
+        }
+    }
+
+    /// After the `.` of a value.
+    fc members(mut self, t: TyId, owner: DefId?) {
+        fix p = self.n.p
+        fix inner = self.n.looked_into(t)
+        loop i in self.n.interfaces(inner, owner) {
+            fix info = p.iface_info.get(i) else { continue }
+            loop (name, d) in info.methods.each() { self.sym(1, name, Sym.Def(d: d)) }
+        }
+        if inner.n < p.types.len() {
+            fix decl = p.types.decl_of(inner)
+            if decl != none {
+                self.fields(self.n.fields_of(decl.0), decl.0)
+                self.methods(decl.0, true)
+            }
+        }
+        loop of in [t, inner] {
+            loop sig in made.methods(self.n.ty(of)) {
+                // A `shared` value is used like its contents.
+                if of == inner || made.name_of(sig) == "weak" {
+                    self.put(2, made.name_of(sig), METHOD, show.for_type(p, of, sig))
+                }
+            }
+        }
+    }
+
+    fc methods(mut self, d: DefId, of_value: bool) {
+        fix i = self.n.p.type_info.get(d) else { return }
+        loop name in i.methods.keys() {
+            fix m = i.methods.get(name) else { continue }
+            fix sig = self.n.p.fn_sigs.get(m)
+            fix has_self = sig != none && sig.self_mode != none
+            if has_self == of_value && self.sees(m) { self.sym(1, name, Sym.Def(d: m)) }
+        }
+    }
+
+    /// After the `.` of a type.
+    fc of_type(mut self, d: DefId) {
+        fix i = self.n.p.type_info.get(d) else { return }
+        match i.shape {
+            Choice(vs) -> {
+                self.variants(vs)
+                if vs.each().all(fc(v) { v.fields == none }) {
+                    self.put(1, "from_int", FUNCTION, "fc from_int(n: int)")
+                }
+            }
+            _ -> {}
+        }
+        self.methods(d, false)
+        if i.has_where { self.put(1, "check", FUNCTION, "fc check(...)") }
+        fix size = self.n.p.types.lang_type(Lang.Size)
+        if size != none && size == d { self.put(1, "zero", FUNCTION, "fc zero(): Size") }
+    }
+
+    fc variants(mut self, vs: shared [VariantInfo]) {
+        loop v in vs.each() { self.sym(0, v.name, Sym.Def(d: v.def)) }
+    }
+
+    fc arguments(mut self, h: Here) {
+        fix call = h.call
+        if call == none || !h.is_arg { return }
+        fix p = self.n.p
+        var all: [(str, TyId)] = []
+        match call.callee {
+            Fn(d) -> {
+                fix s = p.fn_sigs.get(d)
+                if s != none { loop x in s.params.each() { all.push((x.name, x.ty)) } }
+            }
+            Make(d) -> { loop f in self.n.fields_of(d).each() { all.push((f.name, f.ty)) } }
+            _ -> {}
+        }
+        loop i in call.before..all.len() {
+            fix (name, t) = all[i]
+            self.put(0, "{name}: ", PROPERTY, "{name}: {show.ty(p, t)}")
+        }
+    }
+}
+
+/// Everything that can go where the made-up name is.
+pub fc items(p: shared Program, imports: Imports, m: int, made: str, path: str): Value {
+    fix n = Names.new(p, imports)
+    fix h = n.here(m, made) else { return Value.List(xs: []) }
+    var seen: Set<str> = Set()
+    seen.add(made)
+    var l = Items(n: n, module: m, seen: own seen)
+    match h.place {
+        Value -> {
+            l.arguments(h)
+            loop (name, id) in newest_first(h.locals) { l.sym(0, name, Sym.Local(id: id)) }
+            loop (name, id) in newest_first(h.generics) {
+                if p.lend.value_params.contains(id) { l.sym(0, name, Sym.Local(id: id)) }
+            }
+            l.globals(false)
+        }
+        Type -> {
+            loop (name, id) in newest_first(h.generics) {
+                fix s = show.sym(n, Sym.Local(id: id), name, none)
+                l.put(0, name, TYPE_PARAM, if s != none { s.code } else { "" })
+            }
+            if h.owner != none { l.put(0, "Self", STRUCT, "the type around it") }
+            l.globals(true)
+        }
+        Member(base, safe) -> {
+            fix t = p.expr_ty.get(base)
+            if t != none {
+                fix inner = match n.ty(t) {
+                    Opt(a) if safe -> a
+                    _ -> t
+                }
+                l.members(inner, h.owner)
+            }
+        }
+        In(Def(d)) -> l.of_type(d)
+        In(s) -> l.of_module(s)
+        Names(none) | Pattern(none) -> {}
+        Names(s) -> l.of_module(s)
+        Pattern(t) -> {
+            fix inner = n.looked_into(t)
+            if inner.n < p.types.len() {
+                fix decl = p.types.decl_of(inner)
+                fix i = if decl != none { p.type_info.get(decl.0) } else { none }
+                if i != none {
+                    match i.shape {
+                        Choice(vs) -> l.variants(vs)
+                        _ -> {}
+                    }
+                }
+            }
+        }
+        Import(before) -> {
+            loop m in modules(path) {
+                fix parts = m.split(".").to_list()
+                if parts.len() > before.len() && parts.slice(0, before.len()) == before {
+                    l.put(1, parts[before.len()], MODULE, "module")
+                }
+            }
+        }
+    }
+    var all = match own l { Items(out: out, ..) -> out }
+    all.sort_by(fc(a, b) { a.key.compare(b.key) })
+    var out: [Value] = []
+    loop e in own all { match own e { Entry(value: v, ..) -> out.push(own v) } }
+    Value.List(xs: own out)
+}
+
+fc newest_first(known: [(str, NodeId)]): [(str, NodeId)] {
+    var all = known.clone()
+    all.reverse()
+    all
+}
+
+/// The modules a file can import: those of the library and those of
+/// its own package.
+fc modules(path: str): [str] {
+    var all: [str] = []
+    loop l in LIB { if l.0.starts_with("std.") && !HIDDEN.contains(l.0) { all.push(l.0) } }
+    loop m in STD_MODULES { all.push("std.{m}") }
+    fix dir = paths.ancestors(path).each().find(fc(d) { sys.is_file(paths.join(d, "zex.toml")) })
+    if dir == none { return all }
+    fix src = paths.join(dir, "src")
+    if !paths.starts_with(path, src) { return all }
+    var dirs = [(src, "app")]
+    var seen = 0
+    loop {
+        fix (d, name) = dirs.pop() else { break }
+        loop e in sys.list(d) else [] {
+            seen += 1
+            if seen > MAX_FILES { return all }
+            fix at = paths.join(d, e)
+            fix m = sys.link_metadata(at) else { continue }
+            fix file = sys.shown(e)
+            // A link could lead back here.
+            if m.kind == sys.Kind.Dir {
+                dirs.push((at, "{name}.{file}"))
+            } else if m.kind == sys.Kind.File && file.ends_with(".zex") {
+                fix stem = file.slice(0, file.len() - 4)
+                fix root = name == "app" && (stem == "main" || stem == "lib")
+                if !paths.same(at, path) && !root { all.push("{name}.{stem}") }
+            }
+        }
+    }
+    all
+}
+
+/// The parameters in a signature, without `self`.
+fc params(sig: str): [str] {
+    var depth = 0
+    var out: [str] = []
+    var one = StrBuilder()
+    var inside = false
+    var before = ' '
+    loop c in sig.chars() {
+        if c == '(' && depth == 0 && !inside {
+            inside = true
+            continue
+        }
+        if c == ')' && depth == 0 && inside { break }
+        if c == ',' && depth == 0 && inside {
+            out.push(one.to_str())
+            one = StrBuilder()
+            continue
+        }
+        match c {
+            '(' | '[' | '\{' | '<' -> { depth += 1 }
+            ')' | ']' | '}' -> { depth -= 1 }
+            '>' if before != '-' -> { depth -= 1 }
+            _ -> {}
+        }
+        before = c
+        if inside { one.add_char(c) }
+    }
+    out.push(one.to_str())
+    out.map(fc(p) { p.trim() }).filter(fc(p) { p != "" && last_word(p) != "self" })
+}
+
+/// What follows the last space.
+fc last_word(s: str): str {
+    fix b = s.to_bytes()
+    var i = b.len()
+    loop i > 0 && b[i - 1] != 32 { i -= 1 }
+    s.slice(i, s.len())
+}
+
+/// The signature of the call containing the made-up name.
+pub fc signature(p: shared Program, imports: Imports, m: int, a: Asked): Value {
+    fix n = Names.new(p, imports)
+    fix h = n.here(m, a.name) else { return Value.Null }
+    fix call = h.call else { return Value.Null }
+    fix (label, doc) = match call.callee {
+        Fn(d) -> {
+            fix s = show.def(n, d) else { return Value.Null }
+            (line(s.code), s.doc)
+        }
+        Make(d) -> {
+            fix fs = n.fields_of(d).map(fc(f) { "{f.name}: {show.ty(p, f.ty)}" })
+            fix x = n.def(d) else { return Value.Null }
+            ("{x.name}({fs.join(", ")})", "")
+        }
+        Builtin(b) -> {
+            fix s = show.builtin(n, b) else { return Value.Null }
+            if !s.code.contains("(") { return Value.Null }
+            (line(s.code), s.doc)
+        }
+        Made(t, name) -> {
+            fix s = show.made_method(n, t, name) else { return Value.Null }
+            (line(s.code), "")
+        }
+        Value(t) -> {
+            match n.ty(t) {
+                Fn(..) | CFn(..) -> (show.ty(p, t), "")
+                _ -> return Value.Null
+            }
+        }
+        Unknown -> return Value.Null
+    }
+    fix all = params(label)
+    var active = a.before
+    fix arg = a.arg
+    if arg != none {
+        active = all.len()
+        loop (i, x) in all.enumerate() {
+            if last_word(x.slice(0, x.find(":") else x.len())) == arg {
+                active = i
+                break
+            }
+        }
+    }
+    var list: [Value] = []
+    loop x in all { list.push(map([("label", Value.Str(s: x))])) }
+    var members: [(str, Value)] = [
+        ("label", Value.Str(s: label)),
+        ("parameters", Value.List(xs: own list)),
+    ]
+    if doc != "" {
+        fix d = map([("kind", Value.Str(s: "markdown")), ("value", Value.Str(s: doc))])
+        members.push(("documentation", own d))
+    }
+    map([
+        ("signatures", Value.List(xs: [map(own members)])),
+        ("activeSignature", Value.Int(n: 0)),
+        ("activeParameter", Value.Int(n: active)),
+    ])
+}
+
+/// `|` is the cursor, and `_` is the made-up name in the result.
+fc named(s: str): str {
+    fix at = s.find("|") else 0
+    fix a = at_name(s.replace("|", ""), at) else { return "none" }
+    a.text.replace(a.name, "_")
+}
+
+test "the_made_up_name_makes_a_text_that_parses" {
+    assert_eq(named("fc f() \{\n    x.|\n}"), "fc f() \{\n    x._\n}")
+    assert_eq(named("fc f() \{\n    x.le|n()\n}"), "fc f() \{\n    x._()\n}")
+    assert_eq(named("fc f() \{\n    g(a, [|\n}"), "fc f() \{\n    g(a, [_])\n}")
+    assert_eq(named("fc f() \{\n    g(a.|\n    h(b)\n}"), "fc f() \{\n    g(a._)\n    h(b)\n}")
+    assert_eq(named("fc f() \{\n    if a.|\n}"), "fc f() \{\n    if a._ \{}\n}")
+    assert_eq(named("fc f(a: |"), "fc f(a: _) \{}")
+    assert_eq(named("fc f() \{\n    fix a: |\n}"), "fc f() \{\n    fix a: _ = 0\n}")
+    assert_eq(named("fc f() \{ 1|2 }"), "none")
+    // In an arm of a `select`, both before and after the `->` is written.
+    fix arm = fc(s: str) { "fc f() \{\n    select \{\n        {s}\n    }\n}" }
+    loop (given, want) in [
+        ("v = c.|", "v = c._.recv() -> 0"),
+        ("v = c.re| -> v", "v = c._.recv() -> v"),
+        ("c.recv() -> x.|", "c.recv() -> x._"),
+        ("c.send(|)", "c.send(_) -> 0"),
+        ("c.recv() -> 1, after |", "c.recv() -> 1, after _ -> 0"),
+    ] {
+        assert_eq(named(arm(given)), arm(want))
+    }
+}
+
+test "the_call_around_a_place" {
+    fix call = fc(s: str): Asked? { at_call(s.replace("|", ""), s.find("|") else 0) }
+    fix is = fc(s: str, t: str, n: int, arg: str?) {
+        fix a = call(s) else panic("{s}: none")
+        assert_eq((a.text.replace(a.name, "_"), a.before, a.arg), (t, n, arg))
+    }
+    is("fc f() \{ g(|) }", "fc f() \{ g(_) }", 0, none)
+    is("fc f() \{ g(1, h(2, 3), |4) }", "fc f() \{ g(_) }", 2, none)
+    is("fc f() \{ g(1, (2, |3)) }", "fc f() \{ g(_) }", 1, none)
+    is("fc f() \{ g(1, |\n}", "fc f() \{ g(_)\n}", 1, none)
+    is("fc f() \{ g(1, b: |2) }", "fc f() \{ g(_) }", 1, "b")
+    is("fc f() \{ g(b: |2) }", "fc f() \{ g(_) }", 0, "b")
+    is("fc f() \{ a.spawn(|) }", "fc f() \{ a.spawn(_) }", 0, none)
+    is("fc f() \{ spawn g(1, |) }", "fc f() \{ spawn g(_) }", 1, none)
+    loop s in [
+        "fc f(|) \{}",
+        "fc f() \{ g(fc(x) \{ |x }) }",
+        "fc f() \{ g(\"a|\") }",
+        "fc f() \{ spawn(|) }",
+        "|",
+    ] {
+        assert(call(s) == none, s)
+    }
+}
+
+test "parameters_of_a_signature" {
+    fix p = params("fc fold<A>(mut self, own init: A, f: fc(A, (T, U)): A): A")
+    assert_eq(p, ["own init: A", "f: fc(A, (T, U)): A"])
+    assert_eq(params("fc f()"), [])
+    assert_eq(params("fc(int, str): bool"), ["int", "str"])
+}

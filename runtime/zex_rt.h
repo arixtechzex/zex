@@ -186,6 +186,28 @@ ZX_NORETURN void zx_panic_at(const char *msg, const char *loc);
  * compiler. The runtime's files name `errno` only inside these two. */
 int zx_errno(void);
 void zx_set_errno(int e);
+
+/* The decimal number that `s` begins with, after spaces and a sign: 0 if there is none, and the
+ * nearest `int64_t` if it is too large. Like `strtoll`, which must not be used, nor `atoi`: the
+ * headers of glibc 2.38 give them names that older systems don't have. */
+static inline ZX_UNUSED int64_t zx_decimal(const char *s) {
+    while (*s == ' ' || (*s >= '\t' && *s <= '\r')) {
+        s++;
+    }
+    bool minus = *s == '-';
+    s += minus || *s == '+';
+    uint64_t most = (uint64_t)INT64_MAX + minus;
+    uint64_t n = 0;
+    for (; *s >= '0' && *s <= '9'; s++) {
+        uint64_t digit = (uint64_t)(*s - '0');
+        n = n > (most - digit) / 10 ? most : n * 10 + digit;
+        if (n == most) {
+            break; /* no further digit changes that */
+        }
+    }
+    return (int64_t)(minus ? 0 - n : n);
+}
+
 void *zx_alloc(size_t size);
 /* For `lib/alloc/block.zex`, which says what it does. */
 void zx_still_used(int64_t blocks, int8_t *at);
@@ -376,6 +398,22 @@ ZX_INLINE bool zx_str_eq(zx_str a, zx_str b) {
 size_t zx_float_text(uint8_t *out, double v, bool is32, bool exp);
 size_t zx_float_fixed(uint8_t *out, size_t room, double v, int64_t digits, bool exp);
 double zx_parse_float(const uint8_t *p, size_t n);
+/* `%` of two `f64`, and of two `f32`: their remainder is an `f32` too. Not `fmod`, which needs
+ * glibc 2.38 in a program that was built with the headers of 2.38. */
+double zx_fmod(double x, double y);
+
+/* `min` and `max` of floats: -0.0 is below 0.0, and with one NaN the other number is the result.
+ * C leaves the sign of a zero open for `fmin` and `fmax`. */
+#define ZX_FLOAT_ENDS(S, T)                                                    \
+    ZX_INLINE T zx_min_##S(T a, T b) {                                         \
+        return a < b || b != b ? a : b < a || a != a ? b : signbit(a) ? a : b; \
+    }                                                                          \
+    ZX_INLINE T zx_max_##S(T a, T b) {                                         \
+        return a > b || b != b ? a : b > a || a != a ? b : signbit(a) ? b : a; \
+    }
+ZX_FLOAT_ENDS(f32, float)
+ZX_FLOAT_ENDS(f64, double)
+#undef ZX_FLOAT_ENDS
 float zx_parse_float32(const uint8_t *p, size_t n);
 
 /* ---------------------------------------------------------------- std */
@@ -540,8 +578,9 @@ int8_t *zx_arg(int32_t i);
     ZX_INLINE T zx_abs_##S(T a) {                                              \
         return (T)(SIGNED && a <= 0 ? (T)(0 - a) : a);                         \
     }                                                                          \
-    ZX_INLINE T zx_pow_##S(T a, T n, const char *loc) {                             \
-        return (T)zx_pow_impl(zx_wide_##S(a), zx_wide_##S(n), MIN,             \
+    /* The exponent is an `int`, whatever the type of the number. */           \
+    ZX_INLINE T zx_pow_##S(T a, int64_t n, const char *loc) {                  \
+        return (T)zx_pow_impl(zx_wide_##S(a), zx_wide_i64(n), MIN,             \
                               SIGNED ? ~(uint64_t)MIN & ZX_MASK(T)             \
                                      : ZX_MASK(T),                             \
                               loc);                                            \

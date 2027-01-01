@@ -1,0 +1,615 @@
+// What `zex test` reports when a test, a thread that a test left behind, or C ends the program.
+
+import std.text.{StrBuilder}
+
+import kit.{normalize, ok, program, read_text, stderr_has, tree, write, zex}
+import kit.{Cmd, Ran}
+
+import app.common.{code_is, gave}
+
+/// `zex` in the folder `d`, which it also builds in.
+fc zex_in(d: str, args: [str]): Cmd {
+    var c = zex(args)
+    c.dir(d)
+    c.env("ZEX_TARGET_DIR", "target")
+    c
+}
+
+fc count(text: str, what: str): int { text.split(what).to_list().len() - 1 }
+
+const STOPS: str = r"""
+
+type Loud: Drop {
+    n: int
+
+    fc drop(mut self) { panic("in drop {self.n}") }
+}
+extern "C" { fc exit(code: i32): never }
+fc deep(n: int): int { if n == 0 { 0 } else { deep(n + 1) + 1 } }
+
+test "one" { print("1") }
+test "deep" { print(deep(1)) }
+test "two panics" {
+    fix _a = Loud(n: 1)
+    fix _b = Loud(n: 2)
+}
+test "ends" { unsafe { exit(3) } }
+test "last" { print("2") }
+"""
+
+const STOPS_TOLD: str = r"""
+1
+ok    stops :: one (3ms)
+FAIL  stops :: deep
+      stack overflow
+      at stops.zex:11:6
+FAIL  stops :: two panics
+      in drop 2
+      at stops.zex:5:25
+FAIL  stops :: ends
+      the test ended the program (exit status: 3)
+      at stops.zex:16:6
+2
+ok    stops :: last (3ms)
+2 passed, 3 failed, 0 skipped
+"""
+
+/// A test that ends the program counts as failed, and the remaining tests still run. The interpreter
+/// rejects what it can't execute.
+test "tests that stop" {
+    with d = tree([("stops.zex", "{STOPS}\n")]) {
+        fix r = zex_in(d, ["test", "stops.zex"]).run()
+        gave(r, 1, normalize(r.out_str()), "{STOPS_TOLD}\n")
+        stderr_has(r, "panic while unwinding: in drop 1")
+        fix i = zex_in(d, ["test", "--interp", "stops.zex"]).run()
+        assert_eq((i.code, i.out_str()), (2, ""))
+        assert(count(i.err_str(), "error[E0909]") == 2, i.err_str())
+    }
+}
+
+const ONE: str = r"""
+test "one" { print("ran") }
+"""
+
+/// The number that `zex test` gives a test program is an index, so nothing else may reach it.
+test "what is not the index of a test is refused" {
+    with d = tree([("one.zex", "{ONE}\n")]) {
+        assert_eq(zex_in(d, ["test", "one.zex"]).run().code, 0)
+        loop bad in ["", "-1", "+1", " 1", "1x", "1234567890"] {
+            var c = program("{d}/target/debug/one.test", ["{d}/result", bad])
+            c.dir(d)
+            fix r = c.run()
+            code_is(r, 2)
+            assert_eq((r.out_str(), r.err_str()), ("", "`{bad}` is not the index of a test\n"))
+        }
+    }
+}
+
+const TASKS: int = 8
+const ROUNDS: int = 5
+
+const MEET: str = r"""
+import std.mem
+import std.rt
+import std.sync.{Atomic}
+
+fc main() {}
+
+fc meet(here: shared Atomic<int>) {
+    here.add(1)
+    loop here.load() < 8 { rt.yield_now() }
+}
+"""
+
+/// The rest of the function `keeps_<k>`. Line 5 of it makes what keeps the region.
+const KEEPS: str = r"""
+(here: shared Atomic<int>): int {
+    var xs: [str] = []
+    {
+        fix a = mem.Arena(mem.heap())
+        with allocator(a) { xs.push("y{here.load()}") }
+        meet(here)
+    }
+    xs.len()
+}
+"""
+
+/// Tasks whose regions stay alive report at the same moment: every report must be whole and none may be
+/// lost. Their order isn't fixed, so we count lines.
+test "reports of many tasks" {
+    var src = StrBuilder()
+    src.add("{MEET}\n")
+    var line = count(MEET, "\n") + 1
+    var places: [int] = []
+    loop k in 0..TASKS {
+        places.push(line + 5)
+        src.add("fc keeps_{k}{KEEPS}\n")
+        line += count(KEEPS, "\n") + 1
+    }
+    loop i in 0..ROUNDS {
+        src.add("test \"together {i}\" \{\n    fix here = shared Atomic(0)\n")
+        src.add("    var ts: [Task<int>] = []\n")
+        loop k in 0..TASKS {
+            src.add("    fix h{k} = here.clone()\n    ts.push(spawn \{ keeps_{k}(h{k}) })\n")
+        }
+        src.add("    var n = 0\n    loop t in own ts \{ n += t.wait() else 0 }\n    assert_eq(n, 8)\n}\n")
+    }
+    with d = tree([("reports.zex", src.to_str())]) {
+        fix r = zex_in(d, ["test", "reports.zex"]).run()
+        fix text = r.out_str()
+        code_is(r, 1)
+        assert(text.ends_with("0 passed, 5 failed, 0 skipped\n"), text)
+        fix lines = text.lines().map(fc(l) { l.trim() }).to_list()
+        fix head = "values outlive the region they are in, so it stays in memory: 2 blocks"
+        loop at in places {
+            fix place = "made at reports.zex:{at}"
+            var whole = 0
+            loop i in 2..lines.len() {
+                if lines[i - 2] == head && lines[i - 1].ends_with(place) &&
+                        lines[i].starts_with("= help: ") {
+                    whole += 1
+                }
+            }
+            assert(whole == ROUNDS, "{place}: {whole}\n{text}")
+        }
+    }
+}
+
+/// C helper: a detached thread that calls `f` after `ns` nanoseconds.
+const LEFT_C: str = r"""
+#define _POSIX_C_SOURCE 200809L
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#include <sys/stat.h>
+
+typedef struct later {
+    void (*f)(void);
+    int64_t ns;
+} later;
+
+static int64_t now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+static void *run(void *p) {
+    later l = *(later *)p;
+    for (int64_t at = now() + l.ns; now() < at;) {
+    }
+    l.f();
+    return 0;
+}
+
+/* The same, and it has the lock of stdout from before `left_holding` returns until `f` did. */
+static int has;
+
+static void *hold(void *p) {
+    flockfile(stdout);
+    __atomic_store_n(&has, 1, __ATOMIC_SEQ_CST);
+    run(p);
+    funlockfile(stdout);
+    return 0;
+}
+
+void left_holding(void (*f)(void), int64_t ns);
+void left_holding(void (*f)(void), int64_t ns) {
+    static later l;
+    pthread_t t;
+    l = (later){f, ns};
+    if (pthread_create(&t, 0, hold, &l) == 0) {
+        pthread_detach(t);
+        while (!__atomic_load_n(&has, __ATOMIC_SEQ_CST)) {
+        }
+    }
+}
+
+static int left;
+
+void left_call(void (*f)(void), int64_t ns);
+void left_call(void (*f)(void), int64_t ns) {
+    static later all[1000];
+    static int n;
+    pthread_t t;
+    later *l = &all[n++];
+    *l = (later){f, ns};
+    if (pthread_create(&t, 0, run, l) == 0) {
+        pthread_detach(t);
+        left += 1;
+    }
+}
+
+/* With LEFT_WAITS set: waits for the end of the program, when a thread of `left_call` is there
+ * to end it. Without one, the program before this one was ended by such a thread. */
+void left_wait(void);
+void left_wait(void) {
+    while (left > 0 && getenv("LEFT_WAITS") != NULL) {
+        nanosleep(&(struct timespec){.tv_nsec = 1000000}, 0);
+    }
+}
+
+/* The size of the log of `zex test`: the only file that is open for writing at its end. */
+static off_t log_size(void) {
+    struct stat s;
+    for (int fd = 3; fd < 64; fd += 1) {
+        int how = fcntl(fd, F_GETFL);
+        if (how != -1 && (how & O_APPEND) && fstat(fd, &s) == 0 && S_ISREG(s.st_mode)) {
+            return s.st_size;
+        }
+    }
+    abort();
+}
+
+void left_here(void (*f)(void));
+void left_here(void (*f)(void)) { f(); }
+
+/* This thread has the lock of stdout from now on. Another one calls `f`, which ends the
+ * program; comes back when the log tells of that, or after a second. */
+void left_first(void (*f)(void));
+void left_first(void (*f)(void)) {
+    flockfile(stdout);
+    off_t size = log_size();
+    left_call(f, 0);
+    for (int64_t until = now() + 1000000000; log_size() == size && now() < until;) {
+        nanosleep(&(struct timespec){.tv_nsec = 1000000}, 0);
+    }
+}
+"""
+
+/// The files of a package that contains `LEFT_C`.
+fc left_package(name: str, main: str): [(str, str)] {
+    [
+        (
+            "zex.toml",
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[link]\nc_sources = [\"c/left.c\"]\n"
+        ),
+        ("c/left.c", "{LEFT_C}\n"),
+        ("src/main.zex", main),
+    ]
+}
+
+/// Runs `zex test` in `d`. The tests leave threads behind that end the program, the last one through
+/// `left_wait`. The program doesn't wait for such threads, so on a busy machine it can finish with 0 before
+/// any of them has run. In the first `round` the last test therefore waits, and `zex test` must exit with 1.
+/// In later rounds the program may end at any moment, and `zex test` must exit with 1 exactly when a test
+/// failed or it reports that the program ended.
+fc left_round(d: str, round: int): Ran {
+    var c = zex_in(d, ["test"])
+    c.env_remove("LEFT_WAITS")
+    if round == 0 { c.env("LEFT_WAITS", "1") }
+    fix r = c.run()
+    fix all_well = r.out_str().ends_with(" passed, 0 failed, 0 skipped\n")
+    fix ended = !all_well || r.err_str().contains("error: the program ended after `")
+    assert(round > 0 || ended, r.text())
+    code_is(r, if ended { 1 } else { 0 })
+    r
+}
+
+/// The name of the test that a line of results is about, or an empty text.
+fc name_in(line: str): str {
+    fix start = " main :: "
+    fix at = line.find(start) else { return "" }
+    fix rest = line.slice(at + start.len(), line.len())
+    rest.slice(0, rest.find(" ") else rest.len())
+}
+
+const TESTS: int = 120
+
+const THREADS: str = r"""
+import std.proc
+import std.thread
+import std.time
+
+extern "C" {
+    fc left_call(f: extern fc(), ns: i64)
+    fc left_wait()
+}
+
+extern "C" fc fails() { panic("left") }
+extern "C" fc fails_in_time() { time.timeout(1h, fc() ! { panic("left") }) else {} }
+extern "C" fc ends() { proc.exit(5) }
+extern "C" fc overflows() {
+    fix t = thread.spawn(own fc(): int { deep(1) })
+    print(t.join() else 0)
+}
+
+fc deep(n: int): int { if n == 0 { 0 } else { deep(n + 1) + 1 } }
+
+fc main() {}
+"""
+
+/// Each test leaves a thread that ends the program slightly later: by a panic, a stack overflow or
+/// `proc.exit`. That can hit the same test, a later one, the gap between two, or the main thread while it
+/// writes a result. Every test must still get exactly one result, and no message may be cut off. The delays
+/// spread over all these moments; timing varies, so we run it often.
+test "threads that tests left" {
+    var src = StrBuilder()
+    src.add("{THREADS}\n")
+    var all: [str] = []
+    loop i in 0..TESTS {
+        fix what = ["fails", "overflows", "ends", "fails_in_time"][i % 4]
+        src.add("test \"t{i}\" \{ unsafe \{ left_call({what}, {i / 4 * 1600}) } }\n")
+        all.push("t{i}")
+    }
+    src.add("test \"last\" \{ unsafe \{ left_wait() } }\n")
+    all.push("last")
+    with d = tree(left_package("left", src.to_str())) {
+        loop round in 0..5 {
+            fix r = left_round(d, round)
+            assert(!r.err_str().contains("Sanitizer"), r.err_str())
+            fix lines = r.out_str().lines().to_list()
+            var (passed, failed) = (0, 0)
+            loop name in all {
+                fix mine = lines.filter(fc(l) { name_in(l) == name })
+                if mine.len() != 1 { panic("{name}: {mine}\n{r.text()}") }
+                if mine[0].starts_with("ok ") { passed += 1 } else { failed += 1 }
+            }
+            fix sum = "{passed} passed, {failed} failed, 0 skipped"
+            assert(lines[lines.len() - 1] == sum, "expected {sum}\n{r.text()}")
+            loop i in 1..lines.len() {
+                if !lines[i - 1].starts_with("FAIL ") { continue }
+                fix why = lines[i].trim()
+                fix known = [
+                    "left",
+                    "stack overflow",
+                    "the test ended the program (exit status: 5)",
+                ]
+                // The other one is from a thread of an earlier test that is still running.
+                assert(
+                    known.contains(why) ||
+                        why.starts_with("memory is still in use at the end of the test: "),
+                    "{why}\n{r.text()}",
+                )
+            }
+        }
+    }
+}
+
+const C_ENDS: str = r"""
+extern "C" {
+    fc left_call(f: extern fc(), ns: i64)
+    fc left_wait()
+    fc _exit(code: i32): never
+}
+extern "C" fc ends() { unsafe { _exit(7) } }
+
+fc main() {}
+"""
+
+/// The same with C's `_exit`, which the runtime can't intercept. No test may have two results, and the
+/// totals must add up. A counted result may lack its line, which is a known limit.
+test "c ends the program of tests" {
+    var src = StrBuilder()
+    src.add("{C_ENDS}\n")
+    loop i in 0..TESTS { src.add("test \"t{i}\" \{ unsafe \{ left_call(ends, {i * 400}) } }\n") }
+    src.add("test \"last\" \{ unsafe \{ left_wait() } }\n")
+    with d = tree(left_package("cends", src.to_str())) {
+        loop round in 0..5 {
+            fix r = left_round(d, round)
+            var seen: Set<str> = Set()
+            loop l in r.out_str().lines() {
+                fix name = name_in(l)
+                if name == "" { continue }
+                assert(!seen.contains(name), "{name} twice\n{r.text()}")
+                seen.add(name)
+            }
+            fix last = r.out_str().lines().to_list().last() else ""
+            var numbers: [int] = []
+            loop w in last.split(" ") { numbers.push(int.parse(w) else { continue }) }
+            assert(numbers.len() == 3, r.text())
+            assert(numbers[0] + numbers[1] + numbers[2] == TESTS + 1, r.text())
+        }
+    }
+}
+
+const HOLDS: str = r"""
+import std.proc
+
+extern "C" {
+    fc left_holding(f: extern fc(), ns: i64)
+    fc _exit(code: i32): never
+}
+extern "C" fc fails() { panic("left") }
+extern "C" fc quits() { proc.exit(5) }
+extern "C" fc ends() { unsafe { _exit(7) } }
+
+fc main() {}
+test "panics" { unsafe { left_holding(fails, 200000000) } }
+test "quits" { unsafe { left_holding(quits, 200000000) } }
+test "ends" { unsafe { left_holding(ends, 200000000) } }
+test "last" { print("2") }
+"""
+
+/// C holds the stdout lock while it calls into the program, which then ends: by a panic, by `proc.exit`, or
+/// by C's `_exit`. The main thread is waiting for that lock to print its result, so nothing may wait forever
+/// for the main thread. The results are counted, but their lines are missing because they were about to be
+/// printed: a known limit.
+test "the program ends while c has stdout" {
+    with d = tree(left_package("holds", "{HOLDS}\n")) {
+        fix r = zex_in(d, ["test"]).run()
+        fix want = "2\nok    main :: last (3ms)\n4 passed, 0 failed, 0 skipped\n"
+        gave(r, 1, normalize(r.out_str()), want)
+        stderr_has(r, "panic: left\n  at src/main.zex:7:25\n")
+        loop (name, code) in [("panics", 101), ("quits", 5), ("ends", 7)] {
+            stderr_has(
+                r,
+                "the program ended after `main :: {name}`, while no test ran (exit status: {code})",
+            )
+        }
+    }
+}
+
+const FIRST: str = r"""
+import std.proc
+import std.thread
+
+extern "C" {
+    fc left_first(f: extern fc())
+    fc left_here(f: extern fc())
+}
+extern "C" fc quits() { proc.exit(300) }
+extern "C" fc quits_well() { proc.exit(0) }
+extern "C" fc fails() { panic("left") }
+
+fc deep(n: int): int { if n == 0 { 0 } else { deep(n + 1) + 1 } }
+
+fc main() {}
+test "overflows" {
+    fix t = thread.spawn(own fc() {
+        unsafe { left_first(quits) }
+        print(deep(1))
+    })
+    t.join() else {}
+}
+test "quits" {
+    fix t = thread.spawn(own fc() {
+        unsafe { left_first(quits_well) }
+        proc.exit(7)
+    })
+    t.join() else {}
+}
+test "panics in C" {
+    fix t = thread.spawn(own fc() {
+        unsafe {
+            left_first(quits)
+            left_here(fails)
+        }
+    })
+    t.join() else {}
+}
+"""
+
+const FIRST_TOLD: str = r"""
+FAIL  main :: overflows
+      the test ended the program (exit status: 44)
+      at src/main.zex:15:6
+FAIL  main :: quits
+      the test ended the program (exit status: 0)
+      at src/main.zex:22:6
+FAIL  main :: panics in C
+      the test ended the program (exit status: 44)
+      at src/main.zex:29:6
+0 passed, 3 failed, 0 skipped
+"""
+
+/// Two threads end the program, and the first can't reach its `_exit` because the second holds the stdout
+/// lock. The reported reason must still be the first one's, with nothing from the second after it.
+/// `left_first` makes the second arrive after the first, but waits for less time than the first spends
+/// waiting for stdout.
+test "the first who ends a test is told" {
+    with d = tree(left_package("first", "{FIRST}\n")) {
+        fix r = zex_in(d, ["test"]).run()
+        gave(r, 1, r.out_str(), "{FIRST_TOLD}\n")
+    }
+}
+
+const WAITS: str = r"""
+extern "C" { fc left_holding(f: extern fc(), ns: i64) }
+extern "C" fc nothing() {}
+
+type Bad: Drop {
+    n: int
+
+    fc drop(mut self) { panic("second") }
+}
+
+fc main() {
+    fix _b = Bad(n: 1)
+    print("printed before")
+    unsafe { left_holding(nothing, 7000000000) }
+    panic("first")
+}
+"""
+
+/// Outside `zex test`, a panic that ends the program waits for stdout as long as it takes: another thread may
+/// hold the lock because the reader is slow, and printed output must not be lost. Here C holds it for 7 s,
+/// longer than the limit that applies under `zex test`.
+test "a panic waits for stdout" {
+    with d = tree(left_package("waits", "{WAITS}\n")) {
+        ok(zex_in(d, ["build"]))
+        var c = program("{d}/target/debug/waits", [])
+        c.limits(40, 2048)
+        fix r = c.run()
+        gave(r, 101, r.out_str(), "printed before\n")
+        stderr_has(r, "panic while unwinding: second\n")
+    }
+}
+
+/// The program ends with an error after its last test, through C's `_exit` or `proc.exit`. `zex test` must
+/// fail too, and say so.
+test "the program ends after the last test" {
+    with d = tree([]) {
+        loop (end, code) in [("unsafe \{ _exit(7) }", 7), ("proc.exit(8)", 8)] {
+            write("{d}/after.zex", """
+                import std.proc
+
+                extern "C" \{
+                    fc atexit(f: extern fc()): i32
+                    fc _exit(code: i32): never
+                }
+                extern "C" fc bye() \{ {end} }
+
+                test "one" \{ assert_eq(unsafe \{ atexit(bye) }, 0) }
+
+                """)
+            fix r = zex_in(d, ["test", "after.zex"]).run()
+            fix want = "ok    after :: one (3ms)\n1 passed, 0 failed, 0 skipped\n"
+            gave(r, 1, normalize(r.out_str()), want)
+            stderr_has(
+                r,
+                "error: the program ended after `after :: one`, while no test ran (exit status: {code})",
+            )
+        }
+    }
+}
+
+const INSIDE: str = r"""
+
+import std.env
+import std.mem
+import std.mem.{Allocator}
+import std.proc
+
+type Ends: unsafe Allocator {
+    heap: mem.Heap
+    left: Cell<int>
+
+    fc alloc(self, size: usize, align: usize): *u8 {
+        if self.left.get() == 0 { proc.exit(3) }
+        self.left.set(self.left.get() - 1)
+        self.heap.alloc(size, align)
+    }
+    unsafe fc resize(self, ptr: *u8, old: usize, new: usize, align: usize): bool { false }
+    unsafe fc free(self, ptr: *u8, size: usize, align: usize) { self.heap.free(ptr, size, align) }
+}
+
+fc main() {
+    fix t = spawn { 1 }
+    print(t.wait() else 0)
+    fix a = Ends(heap: mem.heap(), left: Cell(1))
+    with allocator(a) { print(env.get("PATH") != none) }
+}
+"""
+
+/// Ending a program must not wait for a lock that user code can run under. Here an allocator ends it while
+/// `env.get` holds the environment lock. Scheduler counters are turned on because they are written at exit
+/// and read their settings from the environment.
+test "a program ends inside of env get" {
+    with d = tree([("inside.zex", "{INSIDE}\n")]) {
+        ok(zex_in(d, ["build", "inside.zex"]))
+        fix counts = "{d}/counts.txt"
+        var c = program("{d}/target/debug/inside", [])
+        c.env("ZEX_RT_CHAOS", "7")
+        c.env("ZEX_WORKERS", "2")
+        c.env("ZEX_RT_COUNTS", counts)
+        c.limits(20, 2048)
+        fix r = c.run()
+        gave(r, 3, r.out_str(), "1\n")
+        fix line = read_text(counts) else panic("no counts")
+        assert(line.split(" ").to_list().slice(10, 12) == ["2", "7"], line)
+    }
+}

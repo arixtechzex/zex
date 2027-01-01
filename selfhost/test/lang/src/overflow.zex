@@ -1,0 +1,84 @@
+// Which additions, subtractions and multiplications keep their overflow check.
+
+import kit.{ok, read_text, root, tree}
+
+import app.aid.{c_text, none_of, part, split_once, zex_in}
+
+/// Where the checks in the C are, each as (file, line).
+fc checks(c: str): [(str, int)] {
+    var out: [(str, int)] = []
+    loop at in c.split("zx_panic_overflow(\"").skip(1) {
+        fix (place, _) = split_once(at, "\"") else { continue }
+        fix (file, rest) = split_once(place, ":") else panic("no line in `{place}`")
+        fix line = rest.slice(0, rest.find(":") else rest.len())
+        out.push((file, int.parse(line) else panic("no line in `{place}`")))
+    }
+    out
+}
+
+/// Whether the function around this line is marked `@no_overflow`.
+fc is_marked(text: str, line: int): bool {
+    fix lines = text.lines().to_list()
+    var f = line - 1
+    loop !(lines[f].trim().starts_with("fc ") || lines[f].contains(" fc ")) { f -= 1 }
+    loop f > 0 && lines[f - 1].trim().starts_with("@") {
+        f -= 1
+        if lines[f].trim() == "@no_overflow" { return true }
+    }
+    false
+}
+
+/// A debug build has the checks everywhere. A release build omits them in `lib/` functions marked
+/// `@no_overflow`. Arithmetic written in the program itself keeps its check, even where the library
+/// calls that code, unless the compiler has proven that it can't overflow. Such a proof only
+/// removes the check; it is never passed on to the C compiler as an assumption.
+test "overflow tests" {
+    with d = tree([("sums.zex", part("overflow.zexs", "sums"))]) {
+        loop release in [false, true] {
+            var b = zex_in(d, if release { ["build", "--release"] } else { ["build"] })
+            b.arg("{d}/sums.zex")
+            fix c = c_text(ok(b).trim(), ["c", "h"])
+            // Our own range proofs must not be handed to the C compiler as assumptions.
+            fix told = c.lines().filter(fc(l) { l.contains("__builtin_unreachable") }).count()
+            assert(told == 1, "{told}, more than in `zx_count` of the runtime")
+            var own_lines: [int] = []
+            var marked = 0
+            loop (file, line) in checks(c) {
+                if !file.starts_with("<") {
+                    if !own_lines.contains(line) { own_lines.push(line) }
+                    continue
+                }
+                fix module = file.replace("<", "").replace(">", "").replace(".", "/")
+                fix text = read_text("{root()}/lib/{module}.zex") else { continue }
+                if is_marked(text, line) {
+                    assert(!release, "{file}:{line} has a test")
+                    marked += 1
+                }
+            }
+            own_lines.sort()
+            // `i * 5` is at most 40.
+            assert_eq(own_lines, if release { [8, 12] } else { [5, 8, 12] })
+            assert(release || marked > 20, "{marked}")
+        }
+    }
+}
+
+/// Which overflow checks a release build removes because they can never fire, and which
+/// similar-looking ones it must keep. Each line with arithmetic states how many of its checks
+/// remain.
+test "overflow proofs" {
+    fix text = part("overflow.zexs", "proofs")
+    with d = tree([("proofs.zex", text)]) {
+        fix c = c_text(ok(zex_in(d, ["build", "--release", "{d}/proofs.zex"])).trim(), ["c"])
+        fix calls = c.lines().filter(fc(l) { l.contains("zx_panic_overflow(\"") }).to_list()
+        var wrong: [str] = []
+        loop (i, l) in text.lines().enumerate() {
+            fix words = l.split("// ").to_list()
+            fix want = if words.len() == 1 { 0 } else { try int.parse(words[words.len() - 1]) }
+            fix at = "proofs.zex:{i + 1}:"
+            fix left = calls.each().filter(fc(l) { l.contains(at) }).count()
+            if left != want { wrong.push("{left} tests are left in line {i + 1}: {l}") }
+        }
+        none_of(wrong)
+    }
+}

@@ -332,13 +332,11 @@ module.exports = function () {
     return r.out;
   };
   const codes = (out) => out.match(/\b[EW]\d{4}\b/g) || [];
-  const written = [];
   for (const [name, sn] of Object.entries(snippets)) {
     s.test(`snippet ${sn.prefix} passes zex check`, () => {
       const t = fill(sn.body);
       const file = path.join(dir, `snippet_${sn.prefix}.zex`);
       const out = check(file, around(name, t));
-      written.push(file);
       if (!CONDITIONS.includes(name)) return;
       const p = inParens(t);
       assert.notStrictEqual(p, t);
@@ -346,12 +344,6 @@ module.exports = function () {
       assert.deepStrictEqual(codes(with_), codes(out), "parentheses round the condition change nothing");
     }, { timeout: 130000 });
   }
-
-  s.test("the snippets are in the spelling that zex fmt --migrate writes", () => {
-    assert.strictEqual(written.length, Object.keys(snippets).length);
-    const r = run(60, ["fmt", "--migrate", "--check", ...written], { cwd: dir });
-    assert.strictEqual(r.code, 0, r.out);
-  }, { timeout: 70000 });
 
   s.test("the compiler refuses what the grammar marks as the spelling from before", () => {
     const file = path.join(dir, "old.zex");

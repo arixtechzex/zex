@@ -1,0 +1,141 @@
+// Which functions of the runtime the model was compared with: tests/model/functions.txt holds a sum of
+// the text of each.
+
+import std.path
+
+import kit.{read_text, root}
+
+/// The source of the C function `name`, from the line where its head starts to the `}` in the first
+/// column, without comments and with whitespace collapsed. If there are several, one per system, all
+/// of them.
+pub fc function(file: str, name: str): str? {
+    fix lines = file.lines().to_list()
+    var all: [str] = []
+    loop i in 0..lines.len() {
+        fix l = lines[i]
+        if !starts_a_name(l) || !(l.contains(" {name}(") || l.contains("*{name}(")) { continue }
+        fix end = try line_where(lines, i, fc(l) { l.ends_with(";") || l.ends_with("\{") })
+        // Only declared here.
+        if lines[end].ends_with(";") { continue }
+        fix last = try line_where(lines, end, fc(l) { l == "}" })
+        all.push(collapsed(try without_comments(lines.slice(i, last + 1).join("\n"))))
+    }
+    if all.is_empty() { return none }
+    all.join("\n")
+}
+
+fc starts_a_name(l: str): bool {
+    fix c = l.to_bytes().get(0) else { return false }
+    c >= 0x41 && c <= 0x5a || c >= 0x61 && c <= 0x7a || c == 0x5f
+}
+
+/// The first line from `from` on for which `f` holds.
+fc line_where(lines: [str], from: int, f: fc(str): bool): int? {
+    loop i in from..lines.len() { if f(lines[i]) { return i } }
+    none
+}
+
+fc without_comments(text: str): str? {
+    var out = text
+    loop {
+        fix at = out.find("/*") else { return out }
+        fix rest = out.slice(at, out.len())
+        fix to = try rest.find("*/")
+        out = "{out.slice(0, at)} {rest.slice(to + 2, rest.len())}"
+    }
+}
+
+/// Every run of whitespace as one space, and none at the ends.
+fc collapsed(text: str): str {
+    var words: [str] = []
+    loop w in text.replace("\n", " ").replace("\t", " ").split(" ") { if w != "" { words.push(w) } }
+    words.join(" ")
+}
+
+/// The source of `Type.function` in a library file, from its `fc` line to the `}` in the same column,
+/// without comments and with whitespace collapsed.
+pub fc method(file: str, name: str): str? {
+    fix dot = try name.find(".")
+    fix (ty, own_name) = (name.slice(0, dot), name.slice(dot + 1, name.len()))
+    fix lines = file.lines().to_list()
+    fix from = try line_where(lines, 0, fc(l) { is_type(l, ty) })
+    fix to = try line_where(lines, from, fc(l) { l == "}" })
+    fix head = "fc {own_name}("
+    fix at = try line_where(lines, from, fc(l) { without_pub(l.trim()).starts_with(head) })
+    if at >= to { return none }
+    var last = at
+    if !lines[at].ends_with("}") {
+        last = try line_where(lines, at, fc(l) { l == "    }" })
+        if last >= to { return none }
+    }
+    var text: [str] = []
+    loop i in at..last + 1 {
+        fix l = lines[i]
+        text.push(l.slice(0, l.find("//") else l.len()))
+    }
+    collapsed(text.join(" "))
+}
+
+fc is_type(l: str, ty: str): bool {
+    fix t = without_pub(l)
+    fix head = "type {ty}"
+    t.starts_with("{head}<") || t.starts_with("{head}:") || t.starts_with("{head} ")
+}
+
+fc without_pub(l: str): str { if l.starts_with("pub ") { l.slice(4, l.len()) } else { l } }
+
+/// FNV-1a, which is enough to notice a change. It isn't meant to resist tampering.
+pub fc sum(text: str): u64 {
+    var h: u64 = 0xcbf2_9ce4_8422_2325
+    fix b = text.to_bytes()
+    loop i in 0..b.len() { h = (h ^ b[i].to_u64()).wrapping_mul(0x0100_0000_01b3) }
+    h
+}
+
+/// How many functions are in the table, and what is wrong with them.
+pub fc compared(): (int, [str]) {
+    fix top = root()
+    fix table = read(path.join(top, "tests/model/functions.txt"))
+    var bad: [str] = []
+    var count = 0
+    loop l in table.lines() {
+        if l == "" || l.starts_with("#") { continue }
+        fix words = collapsed(l).split(" ").to_list()
+        fix (file, name, was) = (words[0], words[1], words[2])
+        fix zex = file.ends_with(".zex")
+        fix dir = if zex { "lib/std" } else { "runtime" }
+        fix all = read(path.join(path.join(top, dir), file))
+        fix text = (if zex { method(all, name) } else { function(all, name) }) else {
+            bad.push("{file}: there is no function `{name}`")
+            continue
+        }
+        count += 1
+        fix now = "{sum(text):016x}"
+        if now != was { bad.push("{file} {name} {now}: was {was}") }
+    }
+    (count, own bad)
+}
+
+fc read(p: str): str { read_text(p) else panic("{p}: can't be read") }
+
+/// The model says nothing about code it wasn't compared with. If you change one of these functions,
+/// first check its steps against the model, and only then record the new number.
+test "the_model_is_of_this_runtime" {
+    fix (count, bad) = compared()
+    assert(
+        bad.is_empty(),
+        "the model was not compared with these functions as they are now. Read their steps in it (tests/model/README.md), change it where the code does something else, search all scenarios and faults, and then write the new numbers into tests/model/functions.txt:\n{bad.join("\n")}",
+    )
+    assert(count >= 70, "only {count} functions")
+}
+
+test "a function and a method" {
+    fix c = "int f(int a);\nstatic int\nother(void);\nint f(int a)\n\{\n    /* no\n */ return  a;\n}\nint g(void) \{\n}\n"
+    assert_eq(function(c, "f") else "none", "int f(int a) \{ return a; }")
+    assert_eq(function(c, "h") else "none", "none")
+    fix z = "type A<T> \{\n    pub fc f(self): int \{ // it\n        1\n    }\n    fc g(self) \{}\n}\nfc h() \{}\n"
+    assert_eq(method(z, "A.f") else "none", "pub fc f(self): int \{ 1 }")
+    assert_eq(method(z, "A.g") else "none", "fc g(self) \{}")
+    assert_eq(method(z, "A.h") else "none", "none")
+    assert_eq("{sum("a"):016x}", "af63dc4c8601ec8c")
+}

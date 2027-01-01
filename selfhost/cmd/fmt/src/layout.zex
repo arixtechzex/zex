@@ -1,0 +1,366 @@
+// Decides where lines break. The printer turns a file into a sequence of `Op`s: pieces
+// of text, possible line breaks, and groups of those. Then every group is laid out flat
+// or broken, from the outside in, with a single look at its width. That makes it linear
+// in the number of ops.
+
+import std.text.{StrBuilder}
+
+/// Size limit in bytes for both the input and the output. Positions in a text are
+/// 32 bits, and the trees we compare need about a hundred times as much memory as the
+/// text. A small text can produce a huge result, because each of its lines may be nested
+/// thousands of blocks deep.
+pub const MAX_BYTES: int = 4 << 20
+
+/// No line of code gets longer than this if there's a place to break it.
+pub const WIDTH: int = 100
+const INDENT: int = 4
+
+pub type Op: Copy {
+    /// A piece of the source.
+    | Text(lo: int, hi: int)
+    /// A piece of the source that contains a line break.
+    | Lines(lo: int, hi: int)
+    | Lit(s: str)
+    | Space
+    /// A line break if the group is broken; otherwise a space or nothing.
+    | Line(space: bool)
+    /// In a broken group: a line break if everything up to the next possible break
+    /// wouldn't fit, otherwise a space. Holds the index of that next break.
+    | Fill(next: int)
+    /// A line break, plus an empty line if `true`.
+    | Hard(blank: bool)
+    /// A comma if the group is broken.
+    | Comma
+    /// Indents one more step if the group is broken.
+    | Indent
+    | Dedent
+    /// Before the `else` of `a else b`. In a broken group it's a line break, with this
+    /// many extra steps of indentation up to `EndElse`. But after a closing bracket at
+    /// the start of its line it stays there. Holds the next possible break, like `Fill`.
+    | Else(next: int, steps: int)
+    | EndElse
+    | Open(group: int)
+    | Close(group: int)
+    /// A comment with nothing after it, so its width doesn't count. `alone` if it's on a
+    /// line of its own.
+    | Comment(lo: int, hi: int, alone: bool)
+    /// Adds an empty line if there's a line break here.
+    | Blank
+}
+
+pub type Kind {
+    /// Between brackets: broken if one of the parts takes several lines.
+    | List
+    /// Operators and chains: a part that takes several lines doesn't break it.
+    | Soft
+    /// `{ ... }`: on one line only if all of it is.
+    | Block
+}
+
+pub type Group {
+    pub kind: Kind
+    /// Always broken, because of a comment inside or because the source has it that way.
+    pub broken: bool
+    /// Start of the last part of a list and end of that part's first line, if the part
+    /// may take several lines without breaking the list: `f(x, fc(y) {`.
+    pub hug: (int, int)?
+    /// A list with a single word. Only broken if the word then fits.
+    pub one_word: bool
+    pub open: int
+    pub close: int
+}
+
+/// What we know about the ops before laying out any of them.
+type Widths {
+    /// Total width of all ops before this one, as if on one endless line.
+    before: [int]
+    /// The next op, starting with this one, where a line always breaks. A block with a
+    /// single statement doesn't count, even if the source has it on several lines. The
+    /// layout around it can't depend on that, or formatting the output again would give a
+    /// different result.
+    hard: [int]
+    /// The same for places where a line may break.
+    stop: [int]
+    /// Number of line breaks before this op, including those of single-statement blocks
+    /// that take several lines in the source.
+    ends: [int]
+
+    fc of(src: str, mut ops: [Op], groups: [Group]): Widths {
+        fix n = ops.len()
+        var before: [int] = []
+        var ends: [int] = []
+        // Like `ends`, but without those blocks.
+        var sure: [int] = []
+        var (w, e, s) = (0, 0, 0)
+        loop i in 0..n {
+            before.push(w)
+            ends.push(e)
+            sure.push(s)
+            match ops[i] {
+                Text(lo, hi) -> { w += columns(slice(src, lo, hi)) }
+                Lines(lo, hi) -> {
+                    w += columns(first_line(slice(src, lo, hi)))
+                    s += 1
+                    e += 1
+                }
+                Lit(t) -> { w += columns(t) }
+                Space | Line(true) | Fill(_) | Else(..) -> { w += 1 }
+                Hard(_) | Comment(..) -> {
+                    s += 1
+                    e += 1
+                }
+                Open(g) -> if groups[g].broken { e += 1 }
+                Line(false) | Comma | Indent | Dedent | Close(_) -> {}
+                Blank | EndElse -> {}
+            }
+        }
+        before.push(w)
+        ends.push(e)
+        sure.push(s)
+        fix must = fc(g: Group): bool {
+            var to = g.close
+            if g.kind == Kind.Soft { to = g.open }
+            fix hug = g.hug
+            if g.kind == Kind.List && hug != none { to = hug.0 }
+            g.kind != Kind.Block && g.broken || sure[to] > sure[g.open]
+        }
+        var hard: [int] = []
+        var stop: [int] = []
+        loop _ in 0..n + 1 {
+            hard.push(n)
+            stop.push(n)
+        }
+        // The open groups: whether each has to be broken, and its next possible break.
+        var open: [(bool, int)] = [(true, n)]
+        loop i in (0..n).rev() {
+            fix (must_break, next) = open.last() else (true, n)
+            fix (ends_here, may_end) = match ops[i] {
+                Close(g) -> {
+                    open.push((must(groups[g]), i))
+                    (false, false)
+                }
+                Open(_) -> {
+                    open.pop()
+                    (false, false)
+                }
+                Line(_) -> {
+                    set_next(mut open, i)
+                    (must_break, true)
+                }
+                Fill(_) -> {
+                    ops[i] = Op.Fill(next: next)
+                    set_next(mut open, i)
+                    (false, true)
+                }
+                Else(_, steps) -> {
+                    ops[i] = Op.Else(next: next, steps: steps)
+                    set_next(mut open, i)
+                    (false, true)
+                }
+                Hard(_) | Comment(..) | Lines(..) -> (true, true)
+                Text(..) | Lit(_) | Space | Comma -> (false, false)
+                Indent | Dedent | Blank | EndElse -> (false, false)
+            }
+            hard[i] = if ends_here { i } else { hard[i + 1] }
+            stop[i] = if may_end { i } else { stop[i + 1] }
+        }
+        Widths(before: own before, hard: own hard, stop: own stop, ends: own ends)
+    }
+
+    /// Width up to the end of the line that ends at op `i`.
+    fc end_at(self, ops: [Op], i: int): int {
+        if i == ops.len() { return self.before[i] }
+        match ops[i] {
+            Lines(..) -> self.before[i + 1]
+            _ -> self.before[i]
+        }
+    }
+
+    /// Width starting at op `i` of what can't be separated if nothing is broken before op
+    /// `to`, where a group closes or a line may break.
+    fc flat(self, ops: [Op], i: int, to: int): int {
+        fix hard = self.hard[i]
+        fix end = if hard < to {
+            hard
+        } else if to < ops.len() && closes(ops[to]) {
+            self.stop[to]
+        } else {
+            to
+        }
+        self.end_at(ops, end) - self.before[i]
+    }
+
+    /// Whether to break a group that starts in column `col` of a line indented by
+    /// `indent`.
+    fc breaks(self, ops: [Op], g: Group, col: int, indent: int): bool {
+        fix wide = fc(): bool { col + self.flat(ops, g.open, g.close) > WIDTH }
+        if g.one_word && !g.broken {
+            // The brackets drop out, a comma is added.
+            fix all = self.before[g.close] - self.before[g.open]
+            return wide() && indent + INDENT + all - 1 <= WIDTH
+        }
+        fix ends = fc(to: int): bool { self.ends[to] > self.ends[g.open + 1] }
+        if g.kind == Kind.Soft { return g.broken || wide() }
+        fix hug = g.hug
+        if g.kind == Kind.Block || hug == none { return g.broken || ends(g.close) || wide() }
+        fix (start, first) = hug
+        fix head = self.end_at(ops, first) - self.before[g.open]
+        g.broken || ends(start) || col + head > WIDTH
+    }
+}
+
+fc closes(op: Op): bool {
+    match op {
+        Close(_) -> true
+        _ -> false
+    }
+}
+
+fc set_next(mut open: [(bool, int)], at: int) {
+    fix (must_break, _) = open.pop() else return
+    open.push((must_break, at))
+}
+
+/// This part of the source; empty if there's no such part.
+pub fc slice(src: str, lo: int, hi: int): str {
+    if lo > hi || hi > src.len() { return "" }
+    fix b = src.to_bytes()
+    if !starts_char(b, lo) || !starts_char(b, hi) { return "" }
+    src.slice(lo, hi)
+}
+
+fc starts_char(b: bytes, i: int): bool { i == b.len() || b[i] & 0xC0 != 0x80 }
+
+fc first_line(s: str): str {
+    fix i = s.find("\n") else return s
+    s.slice(0, i)
+}
+
+fc columns(s: str): int { s.char_count() }
+
+/// The output so far, and what goes between it and the next text.
+type Out {
+    text: StrBuilder
+    /// Whether the last line starts with a closing bracket, and whether it has nothing
+    /// else.
+    closer: bool = false
+    closers: bool = true
+    col: int = 0
+    indent: int = 0
+    /// Line breaks before the next text.
+    lines: int = 1
+    /// The line only breaks because of a comment, in the middle of something.
+    inside: bool = false
+    space: bool = false
+
+    /// Column of the next text.
+    fc at(self): int {
+        if self.lines > 0 { return self.start() }
+        if self.space { self.col + 1 } else { self.col }
+    }
+
+    fc start(self): int { if self.inside { self.indent + INDENT } else { self.indent } }
+
+    fc end_line(mut self, blank: bool, inside: bool) {
+        self.inside = inside && (self.lines == 0 || self.inside)
+        self.lines = self.lines.max(if blank { 2 } else { 1 })
+    }
+
+    fc put(mut self, s: str) {
+        if s.is_empty() { return }
+        if self.lines > 0 {
+            fix start = self.start()
+            if self.text.len() > 0 {
+                loop _ in 0..self.lines { self.text.add("\n") }
+            }
+            loop _ in 0..start { self.text.add(" ") }
+            self.col = start
+            self.closer = is_closer(s.to_bytes()[0])
+            self.closers = true
+        } else if self.space {
+            self.text.add(" ")
+            self.col += 1
+            self.closers = false
+        }
+        self.lines = 0
+        self.inside = false
+        self.space = false
+        self.text.add(s)
+        self.closers = self.closers && all_closers(s)
+        fix last = last_line(s)
+        self.col = if last.len() < s.len() { columns(last) } else { self.col + columns(s) }
+    }
+}
+
+fc is_closer(b: u8): bool { b == 125 || b == 41 || b == 93 }
+
+fc all_closers(s: str): bool {
+    fix b = s.to_bytes()
+    loop i in 0..b.len() { if !is_closer(b[i]) { return false } }
+    true
+}
+
+/// What comes after the last line break.
+fc last_line(s: str): str {
+    fix b = s.to_bytes()
+    var i = b.len()
+    loop i > 0 && b[i - 1] != 10 { i -= 1 }
+    s.slice(i, s.len())
+}
+
+pub fc lay_out(src: str, own printed: [Op], groups: [Group]): str {
+    var ops = own printed
+    fix widths = Widths.of(src, mut ops, groups)
+    var out = Out(text: StrBuilder.with_capacity(src.len() + src.len() / 8))
+    // Indentation of each open `else`.
+    var elses: [int] = []
+    // Whether each open group is broken.
+    var open = [true]
+    loop i in 0..ops.len() {
+        if out.text.len() > MAX_BYTES {
+            // `format` will reject it.
+            break
+        }
+        fix broken = open.last() else true
+        match ops[i] {
+            Text(lo, hi) | Lines(lo, hi) -> out.put(slice(src, lo, hi))
+            Lit(s) -> out.put(s)
+            Space -> { out.space = true }
+            Line(_) if broken -> out.end_line(false, false)
+            Line(space) -> { out.space = out.space || space }
+            Fill(next) -> {
+                fix w = widths.flat(ops, i, next)
+                if out.lines > 0 || broken && out.at() + w > WIDTH {
+                    out.end_line(false, false)
+                } else {
+                    out.space = true
+                }
+            }
+            Else(next, steps) -> {
+                fix stays = out.lines == 0 && out.closer &&
+                    (out.closers || out.at() + 1 + widths.flat(ops, i + 1, next) <= WIDTH)
+                fix by = if broken && !stays { steps * INDENT } else { 0 }
+                if by == 0 { out.space = true } else { out.end_line(false, false) }
+                out.indent += by
+                elses.push(by)
+            }
+            EndElse -> { out.indent -= elses.pop() else 0 }
+            Hard(blank) -> out.end_line(blank, false)
+            Comma -> if broken { out.put(",") }
+            Indent -> if broken { out.indent += INDENT }
+            Dedent -> if broken { out.indent = (out.indent - INDENT).max(0) }
+            Open(g) -> open.push(widths.breaks(ops, groups[g], out.at(), out.indent))
+            Close(_) -> open.pop()
+            Comment(lo, hi, alone) -> {
+                if alone { out.end_line(false, true) } else { out.space = true }
+                // What's below a comment lines up with the comment.
+                fix inside = !alone || out.inside
+                out.put(slice(src, lo, hi))
+                out.end_line(false, inside)
+            }
+            Blank -> if out.lines > 0 { out.lines = 2 }
+        }
+    }
+    if out.text.len() > 0 { out.text.add("\n") }
+    out.text.to_str()
+}

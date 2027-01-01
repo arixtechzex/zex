@@ -1,0 +1,83 @@
+// Resolves the packages a command builds with (spec §38.3).
+
+import base.lists
+import compiler.loader.{LoadMode, Package}
+import compiler.paths
+import compiler.said
+import compiler.said.{Ended}
+import pkg
+import pkg.{Options, Problem, Resolved}
+import sys
+
+import app.cmd_pkg
+import app.order.{sort_diags}
+
+/// Strips `--locked`, `--offline` and `--max-size` from a build command's arguments,
+/// leaving anything after `--` alone. Returns a message if one is malformed.
+pub fc take_flags(mut args: [str], mut o: Options): str? {
+    fix end = lists.position(args, fc(a) { a == "--" }) else args.len()
+    fix after = lists.split_off(mut args, end)
+    fix i = lists.position(args, fc(a) { a == "--max-size" })
+    if i != none {
+        fix wrong = "`--max-size` takes a size such as `500mb`"
+        fix n = args.get(i + 1) else { return wrong }
+        o.max_bytes = cmd_pkg.size(n) else { return wrong }
+        args.remove(i)
+        args.remove(i)
+    }
+    if args.contains("--locked") { o.locked = true }
+    if args.contains("--offline") { o.offline = true }
+    lists.keep(mut args, fc(a) { a != "--locked" && a != "--offline" })
+    lists.append(mut args, own after)
+    none
+}
+
+/// Resolves the dependencies `p` needs in order to build `target`, a path inside
+/// it. On an error the diagnostics have already been printed. An existing `zex.lock`
+/// is read even if there are no dependencies, so a broken one gets reported.
+pub fc needs(target: str, p: Package, mode: LoadMode, o: Options): Resolved? ! Ended {
+    fix nothing = p.manifest.dependencies.is_empty() && !o.locked
+    if nothing && !is_there(paths.join(p.dir, "zex.lock")) { return none }
+    fix dev = mode == LoadMode.Test || is_test(target, p.dir)
+    fix r = pkg.resolve(p.dir, p.manifest, dev, o) else {
+        show(own err)
+        fail Ended(code: 2)
+    }
+    loop n in r.notes { said.put_err("note: {n}\n") }
+    if nothing { return none }
+    fix found: Resolved? = own r
+    found
+}
+
+fc is_test(target: str, dir: str): bool {
+    // `target` is an argument, not a path from the system.
+    fix full = sys.canonicalize(sys.path_of(target.to_bytes())) else { return false }
+    paths.starts_with(full, paths.join(dir, "tests"))
+}
+
+fc is_there(p: str): bool {
+    fix _ = sys.link_metadata(p) else { return false }
+    true
+}
+
+fc show(own p: Problem) {
+    match own p {
+        Problem.At(sm: sm, diags: found) -> {
+            var diags = own found
+            sort_diags(mut diags)
+            said.show(fc(f) { sm.file(f) }, diags)
+            said.count(diags)
+        }
+        Problem.Plain(code: code, msg: msg, help: none) -> said.fault(code, msg, none)
+        Problem.Plain(code: code, msg: msg, help: help) -> said.fault(code, msg, help)
+    }
+}
+
+/// `zex check --strict`: lists the packages that contain `unsafe`.
+pub fc list_unsafe(mut r: Resolved) {
+    r.scan()
+    loop (i, n) in r.graph.packages.enumerate() {
+        if i == 0 || !r.can[i].unsafe_code { continue }
+        said.put_err("{n.manifest.name} {n.manifest.version.to_str()} has `unsafe`\n")
+    }
+}

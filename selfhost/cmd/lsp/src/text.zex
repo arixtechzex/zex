@@ -1,0 +1,262 @@
+// The text of a file with its lines, and positions as counted by the protocol: a
+// line and UTF-16 units within it. Lines end with `\n`, `\r\n` or `\r`.
+
+import base.say
+import compiler.chars
+
+/// The largest text we accept. A check takes a few hundred times as much memory, so
+/// this keeps someone else's file from using all of it.
+pub const MAX_TEXT: int = 4 << 20
+
+pub type Pos: Copy, Ord {
+    pub line: int
+    pub col: int
+
+    pub fc compare(self, o: Pos): int {
+        if self.line == o.line { self.col.compare(o.col) } else { self.line.compare(o.line) }
+    }
+}
+
+pub type Text {
+    text: str = ""
+    /// Where each line starts, except for the first.
+    starts: [int] = []
+
+    /// `none` if it's too large.
+    pub fc new(text: str): Text? {
+        var t = Text()
+        if t.replace(0, 0, text) { t } else { none }
+    }
+
+    pub fc empty(): Text { Text() }
+
+    pub fc as_str(self): str { self.text }
+
+    /// A copy of the contents, even if this is behind a `shared`.
+    pub fc copy(self): Text { self.clone() }
+
+    /// Whether a line starts at `i`, which isn't 0.
+    fc starts_line(self, i: int): bool {
+        fix b = self.text.to_bytes()
+        match b[i - 1] {
+            10 -> true
+            13 -> i == b.len() || b[i] != 10
+            _ -> false
+        }
+    }
+
+    /// The bytes of a line, without the line end.
+    fc line(self, line: int): (int, int)? {
+        if line > self.starts.len() { return none }
+        fix lo = if line == 0 { 0 } else { self.starts[line - 1] }
+        var hi = if line < self.starts.len() { self.starts[line] } else { self.text.len() }
+        fix b = self.text.to_bytes()
+        loop hi > lo && (b[hi - 1] == 10 || b[hi - 1] == 13) { hi -= 1 }
+        (lo, hi)
+    }
+
+    /// The byte offset of a position. If it's beyond the end of the line, gives the
+    /// line end; if it's after the last line, the end of the text; if it's inside a
+    /// character, the start of that.
+    pub fc offset(self, p: Pos): int {
+        fix (lo, hi) = self.line(p.line) else { return self.text.len() }
+        fix b = self.text.to_bytes()
+        var units = 0
+        var i = lo
+        loop i < hi {
+            fix n = bytes_of(b[i])
+            units += units_of(n)
+            if units > p.col { return i }
+            i += n
+        }
+        hi
+    }
+
+    /// The position of a byte offset. Inside a character this is the start of the
+    /// character, and inside a line end it's the end of the line.
+    pub fc pos(self, byte: int): Pos {
+        var r = Ruler.new(self)
+        r.pos(byte)
+    }
+
+    /// Replaces the bytes from `lo` to `hi` with `new`. An editor can send thousands of
+    /// edits at once, so we look at no more than the new lines here. Returns `false`
+    /// without changing anything if the text would get too large or the range is invalid.
+    pub fc replace(mut self, lo: int, hi: int, new: str): bool {
+        if !is_range(self.text, lo, hi) || self.text.len() - (hi - lo) + new.len() > MAX_TEXT {
+            return false
+        }
+        self.text = self.text.slice(0, lo) + new + self.text.slice(hi, self.text.len())
+        // Line starts before and after the range stay as they are. Only the one at `lo`
+        // can change, because of a `\r` before it.
+        fix first = count_below(self.starts, lo)
+        fix last = count_below(self.starts, hi + 1)
+        fix end = lo + new.len()
+        var starts = self.starts.slice(0, first)
+        loop i in lo.max(1)..=end { if self.starts_line(i) { starts.push(i) } }
+        loop i in last..self.starts.len() { starts.push(self.starts[i] - hi + end) }
+        self.starts = own starts
+        true
+    }
+}
+
+/// How many of the sorted numbers are below `x`.
+fc count_below(xs: [int], x: int): int {
+    var (lo, hi) = (0, xs.len())
+    loop lo < hi {
+        fix mid = (lo + hi) / 2
+        if xs[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// How many bytes the character has that begins with this one.
+fc bytes_of(b: u8): int {
+    if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+}
+
+/// How many units of UTF-16 a character of `n` bytes has.
+fc units_of(n: int): int { if n == 4 { 2 } else { 1 } }
+
+/// Whether a character starts at byte `i`, or the text ends there.
+pub fc is_edge(s: str, i: int): bool {
+    i == 0 || i == s.len() || (i > 0 && i < s.len() && s.to_bytes()[i] & 0xC0 != 0x80)
+}
+
+/// Whether the bytes from `lo` to `hi` are a part of the text.
+pub fc is_range(s: str, lo: int, hi: int): bool { lo <= hi && is_edge(s, lo) && is_edge(s, hi) }
+
+/// A letter or digit.
+pub fc is_alnum(c: char): bool { c.is_alpha() || chars.is_numeric(c) }
+
+/// `s` without trailing whitespace.
+pub fc trim_end(s: str): str {
+    fix b = s.to_bytes()
+    var end = b.len()
+    loop end > 0 {
+        fix k = chars.before(b, end)
+        fix c = chars.char_at(b, k)
+        if !c.is_whitespace() { break }
+        end = k
+    }
+    s.slice(0, end)
+}
+
+/// Converts many byte offsets to positions. If they're in order, it doesn't go
+/// through a long line from the start each time.
+pub view type Ruler {
+    text: Text
+    byte: int = 0
+    last: Pos = Pos(line: 0, col: 0)
+
+    pub fc new(text: Text): Ruler { Ruler(text: text) }
+
+    /// Same as `Text.pos`.
+    pub fc pos(mut self, at: int): Pos {
+        var byte = at.min(self.text.text.len())
+        fix b = self.text.text.to_bytes()
+        loop !is_edge(self.text.text, byte) { byte -= 1 }
+        fix n = count_below(self.text.starts, byte + 1)
+        fix (start, end) = self.text.line(n) else (0, 0)
+        byte = byte.min(end)
+        var (i, col) = if self.last.line == n && self.byte <= byte {
+            (self.byte, self.last.col)
+        } else {
+            (start, 0)
+        }
+        loop i < byte {
+            fix k = bytes_of(b[i])
+            col += units_of(k)
+            i += k
+        }
+        self.byte = byte
+        self.last = Pos(line: n, col: col)
+        self.last
+    }
+}
+
+fc pos(line: int, col: int): Pos { Pos(line: line, col: col) }
+
+fc made(s: str): Text { Text.new(s) else panic("too large") }
+
+const MOST: int = 0xFFFF_FFFF
+
+test "positions_count_units_of_utf16" {
+    fix t = made("fix ô = \"😀é\"\r\nx\rđ\n")
+    loop (p, rest) in [
+        (pos(0, 0), "fix"),
+        (pos(0, 5), " ="),
+        (pos(0, 9), "😀"),
+        (pos(0, 11), "é"),
+        (pos(0, 13), "\r\nx"),
+        (pos(1, 0), "x\r"),
+        (pos(1, 1), "\rđ"),
+        (pos(2, 0), "đ"),
+        (pos(2, 1), "\n"),
+        (pos(3, 0), ""),
+    ] {
+        fix i = t.offset(p)
+        assert(t.as_str().slice(i, t.as_str().len()).starts_with(rest), "{p} is {i}")
+        assert_eq(t.pos(i), p)
+    }
+}
+
+test "positions_in_any_order_are_the_same" {
+    fix t = made("a😀b\r\n\nđ\ré😀\n")
+    fix n = t.text.len() + 2
+    loop i in 0..n * n {
+        fix (a, b) = (i / n, i % n)
+        var p = Ruler.new(t)
+        assert_eq((p.pos(a), p.pos(b)), (t.pos(a), t.pos(b)))
+    }
+}
+
+test "positions_outside_of_the_text_are_moved_into_it" {
+    fix t = made("a😀\r\nb")
+    assert_eq(t.offset(pos(0, 2)), 1)
+    assert_eq(t.offset(pos(0, 3)), 5)
+    assert_eq(t.offset(pos(0, 99)), 5)
+    assert_eq(t.offset(pos(1, MOST)), 8)
+    assert_eq(t.offset(pos(MOST, 0)), 8)
+    assert_eq(t.pos(3), pos(0, 1))
+    assert_eq(t.pos(6), pos(0, 3))
+    assert_eq(t.pos(99), pos(1, 1))
+}
+
+/// Pseudorandom numbers, always the same sequence.
+type Rng {
+    n: u64
+
+    fc below(mut self, n: int): int {
+        self.n ^= self.n.wrapping_mul(1 << 13)
+        self.n ^= self.n >> 7
+        self.n ^= self.n.wrapping_mul(1 << 17)
+        (self.n % n.to_u64()).to_int()
+    }
+}
+
+test "the_lines_after_edits_are_those_of_the_text" {
+    var r = Rng(n: 7)
+    fix parts = ["\r", "\n", "\r\n", "a", "đ", "😀", ""]
+    loop _ in 0..300 {
+        var t = Text()
+        loop _ in 0..40 {
+            fix a = t.offset(pos(r.below(6), r.below(6)))
+            fix b = t.offset(pos(r.below(6), r.below(6)))
+            var new = ""
+            loop _ in 0..r.below(5) { new += parts[r.below(7)] }
+            assert(t.replace(a.min(b), a.max(b), new))
+            var want: [int] = []
+            loop i in 1..=t.text.len() { if t.starts_line(i) { want.push(i) } }
+            assert(t.starts == want, say.quoted(t.text))
+        }
+    }
+}
+
+test "a_text_has_a_limit" {
+    assert(Text.new("x".repeat(MAX_TEXT + 1)) == none)
+    var t = made("x".repeat(MAX_TEXT))
+    assert(!t.replace(0, 0, "y"))
+    assert(t.replace(0, 1, "y"))
+    assert(!t.replace(0, MAX_TEXT + 1, ""))
+}

@@ -6,11 +6,18 @@
 #endif
 
 #define ZX_RUNTIME
+#if defined(_WIN32)
+#include "zex_win.h"
+#endif
 #include "zex_ctx.h"
 #include "zex_rt.h"
 
 #include <ctype.h>
 #include <errno.h>
+#if defined(_WIN32)
+#include <setjmp.h>
+#include <unwind.h>
+#else
 #include <fcntl.h>
 #include <ftw.h>
 #include <poll.h>
@@ -30,6 +37,7 @@
 #endif
 #include <unistd.h>
 #include <unwind.h>
+#endif
 
 /* ------------------------------------------------------------- output */
 
@@ -39,11 +47,25 @@
  * program, silently, with the exit code the signal would give. So
  * `program | head -1` stops, as it does with the system's programs, even if the
  * program writes with functions that don't report errors. */
+#if defined(_WIN32)
+/* There is no such signal on Windows: the same code as elsewhere. */
+#define PIPE_GONE 141
+#else
 #define PIPE_GONE (128 + SIGPIPE)
+#endif
+
+/* Whether the error on a stream that was just reported means that. */
+static bool pipe_gone(void) {
+#if defined(_WIN32)
+    return zx_w_pipe_gone();
+#else
+    return zx_errno() == EPIPE;
+#endif
+}
 
 /* After an error on stdout or stderr. */
 static void see_pipe(void) {
-    if (zx_errno() == EPIPE) {
+    if (pipe_gone()) {
         _exit(PIPE_GONE);
     }
 }
@@ -51,6 +73,47 @@ static void see_pipe(void) {
 static bool out_bytes(FILE *f, zx_str s) {
     return s.len <= 0 || fwrite(s.ptr, 1, (size_t)s.len, f) == (size_t)s.len;
 }
+
+#if defined(_WIN32)
+/* The C library there has no streams that write line by line: stdout to a console would write
+ * every piece by itself, or keep whole lines. So we do it ourselves (`begin_streams`). */
+static bool out_lines;
+static UINT was_page;
+
+static bool line_out(FILE *f) { return !out_lines || f != stdout || fflush(f) == 0; }
+
+/* Nothing here changes line ends, and a console takes and shows UTF-8. */
+static void begin_streams(void) {
+    zx_w_file f;
+    bool shows = false;
+    for (int fd = 0; fd < 3; fd += 1) {
+        _setmode(fd, _O_BINARY);
+        bool console = zx_w_get(fd, &f) && f.kind == ZX_W_CONSOLE;
+        shows = shows || (console && fd > 0);
+        out_lines = out_lines || (console && fd == 1);
+    }
+    if (out_lines) {
+        setvbuf(stdout, NULL, _IOFBF, 1 << 13);
+    }
+    if (shows && GetConsoleOutputCP() != CP_UTF8) {
+        was_page = GetConsoleOutputCP();
+        SetConsoleOutputCP(CP_UTF8);
+    }
+}
+
+/* The console belongs to others too, who may still count on what it was set to. */
+static void end_streams(void) {
+    if (was_page != 0) {
+        SetConsoleOutputCP(was_page);
+    }
+}
+#else
+static bool line_out(FILE *f) {
+    (void)f;
+    return true;
+}
+static void end_streams(void) {}
+#endif
 
 void zx_out_flush(void) {
     if (ZX_UNLIKELY(fflush(stdout) != 0)) {
@@ -73,7 +136,8 @@ void zx_out_idle(void) {
 void zx_print(zx_str s) {
     /* A line printed by one thread stays in one piece. */
     flockfile(stdout);
-    if (ZX_UNLIKELY(!out_bytes(stdout, s) || putc_unlocked('\n', stdout) == EOF)) {
+    if (ZX_UNLIKELY(!out_bytes(stdout, s) || putc_unlocked('\n', stdout) == EOF ||
+                    !line_out(stdout))) {
         see_pipe();
     }
     funlockfile(stdout);
@@ -81,7 +145,7 @@ void zx_print(zx_str s) {
 
 /* What was printed earlier comes out before the line on stderr. */
 void zx_eprint(zx_str s) {
-    bool gone = fflush(stdout) != 0 && zx_errno() == EPIPE;
+    bool gone = fflush(stdout) != 0 && pipe_gone();
     flockfile(stderr);
     if (!out_bytes(stderr, s) || putc('\n', stderr) == EOF || fflush(stderr) != 0) {
         see_pipe();
@@ -102,6 +166,10 @@ typedef struct zx_boundary {
     /* Where the stack of `zx_catch_in` is. The address of the boundary wouldn't do:
      * ASan may keep variables elsewhere. */
     uintptr_t frame;
+#if defined(_WIN32)
+    /* A panic came here. */
+    volatile bool hit;
+#endif
     struct zx_boundary *outer;
     struct _Unwind_Exception unwind;
 } boundary;
@@ -173,7 +241,13 @@ __attribute__((noinline)) static bool catch_in(void (*f)(void *), void *arg, boo
     zx_scope *volatile scope = r->scope, *volatile floor = r->floor;
     volatile bool shut = r->shut, panicking = r->panicking, apart = r->apart;
     volatile bool ok = false;
+#if defined(_WIN32)
+    /* It comes back with whatever is in `rax`. Never left with `longjmp`: no frame is needed. */
+    b.hit = false;
+    if (_setjmp(b.jump, NULL) == 0 && !b.hit) {
+#else
     if (_setjmp(b.jump) == 0) {
+#endif
         r->boundary = &b;
         r->apart = false;
         r->panicking = panicking && !fresh;
@@ -214,6 +288,75 @@ static _Thread_local struct _Unwind_Exception of_no_boundary;
 
 ZX_NORETURN static void die(const char *why);
 
+#if defined(_WIN32)
+/* libgcc's own code for an exception in the phase that runs the cleanups. `_Unwind_ForcedUnwind`
+ * doesn't get past the first frame with one there (gcc 15), so we tell Windows ourselves where to
+ * go. After each cleanup `_Unwind_Resume` goes on from the words in `e`. */
+#define GCC_THROW 0x20474343u
+
+/* The first frame of this stack, or of this thread. */
+static uintptr_t first_frame(void) {
+    CONTEXT at;
+    RtlCaptureContext(&at);
+    uintptr_t top = (uintptr_t)__readgsqword(8), frame = 0;
+    while (at.Rip != 0 && at.Rsp < top) {
+        DWORD64 base, here;
+        void *data;
+        RUNTIME_FUNCTION *f = RtlLookupFunctionEntry(at.Rip, &base, NULL);
+        if (f == NULL) {
+            break;
+        }
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, at.Rip, f, &at, &data, &here, NULL);
+        frame = here;
+    }
+    return frame;
+}
+
+__attribute__((used)) ZX_NORETURN static void no_boundary(void) {
+    if (zx_run_here()->boundary == NULL) {
+        die("panic");
+    }
+    zx_left_to_c(&(bool){true});
+    die("panic");
+}
+
+/* In place of the first frame, whose stack pointer isn't aligned for a function that starts. */
+__attribute__((naked)) static void at_first_frame(void) {
+    __asm__("andq $-16, %rsp\n\tsubq $32, %rsp\n\tcall no_boundary\n\tud2");
+}
+
+/* Runs the cleanups up to the boundary and continues there. Without one on this stack, all of
+ * them; `zx_left_to_c` comes first then, unless C created the thread and calls nobody's code. */
+static void unwind_to(struct _Unwind_Exception *e, boundary *b) {
+    uintptr_t frame, to;
+    if (b != NULL) {
+        const _JUMP_BUFFER *j = (const _JUMP_BUFFER *)(const void *)&b->jump;
+        CONTEXT at = {.Rip = j->Rip, .Rsp = j->Rsp, .Rbp = j->Rbp, .Rbx = j->Rbx,
+                      .Rsi = j->Rsi, .Rdi = j->Rdi, .R12 = j->R12, .R13 = j->R13,
+                      .R14 = j->R14, .R15 = j->R15};
+        DWORD64 base, here;
+        void *data;
+        RUNTIME_FUNCTION *f = RtlLookupFunctionEntry(j->Rip, &base, NULL);
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, j->Rip, f, &at, &data, &here, NULL);
+        frame = here;
+        to = j->Rip;
+        b->hit = true;
+    } else {
+        frame = first_frame();
+        to = (uintptr_t)at_first_frame;
+    }
+    e->private_[1] = frame;
+    e->private_[2] = to;
+    EXCEPTION_RECORD r = {.ExceptionCode = GCC_THROW,
+                          .ExceptionFlags = EXCEPTION_NONCONTINUABLE,
+                          .NumberParameters = 4,
+                          .ExceptionInformation = {(ULONG_PTR)e, frame, to, 0}};
+    UNWIND_HISTORY_TABLE seen = {0};
+    CONTEXT c;
+    RtlCaptureContext(&c);
+    RtlUnwindEx((void *)frame, (void *)to, &r, e, &c, &seen);
+}
+#else
 static _Unwind_Reason_Code unwind_stop(int version, _Unwind_Action actions,
                                        _Unwind_Exception_Class class,
                                        struct _Unwind_Exception *e,
@@ -243,6 +386,7 @@ static _Unwind_Reason_Code unwind_stop(int version, _Unwind_Action actions,
     }
     return _URC_NO_REASON;
 }
+#endif
 
 /* The running test, and what went wrong in it: a panic isn't shown when it happens but
  * with the test's result. `test_lock` guards all of these. The main thread holds it
@@ -303,6 +447,26 @@ static void test_says(const char *s) {
     write_all(test_file, s, strlen(s));
 }
 
+#if defined(_WIN32)
+struct iovec {
+    void *iov_base;
+    size_t iov_len;
+};
+
+/* In one piece if it is short: others write there too. */
+static ssize_t writev(int fd, const struct iovec *v, int n) {
+    char all[2048];
+    size_t len = 0;
+    for (int i = 0; i < n; i += 1) {
+        size_t k = v[i].iov_len;
+        k = k < sizeof all - len ? k : sizeof all - len;
+        memcpy(all + len, v[i].iov_base, k);
+        len += k;
+    }
+    return len == 0 ? 0 : write(fd, all, len);
+}
+#endif
+
 /* All in one `write`, if the system does so: a stop in between leaves half of it. */
 static void write_parts(int fd, struct iovec *v, int n) {
     ssize_t k = writev(fd, v, n);
@@ -320,9 +484,13 @@ static struct iovec part(const char *s, size_t n) {
 }
 
 static int64_t steady_ms(void) {
+#if defined(_WIN32)
+    return zx_w_steady() / 1000000;
+#else
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+#endif
 }
 
 /* On the way out of a test program nobody waits for a lock without a limit: its holder may be
@@ -393,12 +561,14 @@ int32_t zx_out_end(int32_t code) {
     if (test_program) {
         flush_file(stdout);
         flush_file(stderr);
+        end_streams();
         return code;
     }
-    if (fflush(stdout) != 0 && zx_errno() == EPIPE && code == 0) {
+    if (fflush(stdout) != 0 && pipe_gone() && code == 0) {
         code = PIPE_GONE;
     }
     fflush(stderr);
+    end_streams();
     return code;
 }
 
@@ -419,7 +589,11 @@ static void test_goes_on(void) {
     if (test_ends != NULL) {
         pthread_mutex_unlock(&test_lock);
         for (;;) {
+#if defined(_WIN32)
+            Sleep(INFINITE);
+#else
             pause();
+#endif
         }
     }
     __atomic_store_n(&ends_late, false, __ATOMIC_RELAXED);
@@ -507,6 +681,7 @@ ZX_NORETURN static void die(const char *why) {
     zx_call_at_exit();
     flush_file(stdout);
     flush_file(stderr);
+    end_streams();
     _exit(101);
 }
 
@@ -596,7 +771,11 @@ ZX_NORETURN static void unwind(void) {
     r->floor = r->scope;
     r->shut = true;
     memset(e, 0, sizeof *e);
+#if defined(_WIN32)
+    unwind_to(e, r->apart ? NULL : r->boundary);
+#else
     _Unwind_ForcedUnwind(e, unwind_stop, NULL);
+#endif
     static const char why[] = "the stack cannot be unwound";
     say("internal error: ", why, sizeof why - 1, NULL);
     die("panic");
@@ -718,6 +897,7 @@ uint8_t *zx_view_moved(void *data, uint8_t *to) {
  * beyond the stack faults in the guard. */
 #define PROBE_REACH ((uintptr_t)68 << 10)
 
+#if !defined(_WIN32)
 /* Where the stack pointer was at the fault. */
 static uintptr_t fault_sp(void *cx) {
     ucontext_t *u = cx;
@@ -734,6 +914,7 @@ static uintptr_t fault_sp(void *cx) {
     return UINTPTR_MAX;
 #endif
 }
+#endif
 
 #if defined(__APPLE__)
 /* The system's `___chkstk_darwin` touches the pages of a frame before the stack
@@ -786,6 +967,59 @@ static bool stack_ran_out(uintptr_t at, uintptr_t sp, uintptr_t pc) {
 #endif
 }
 
+#if defined(_WIN32)
+/* The stack ran into its guard: there is no room to clean up. Windows leaves this much for
+ * whoever hears of it (`zx_watch_thread`). */
+#define FOR_FAULT (64u << 10)
+
+/* Before all other handlers. Most of what comes by is an exception that somebody handles. */
+static LONG CALLBACK on_fault(EXCEPTION_POINTERS *p) {
+    const EXCEPTION_RECORD *e = p->ExceptionRecord;
+    bool out = e->ExceptionCode == EXCEPTION_STACK_OVERFLOW;
+    if (e->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && e->NumberParameters >= 2) {
+        out = stack_ran_out(e->ExceptionInformation[1], p->ContextRecord->Rsp, 0);
+    }
+    if (!out) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    /* None on a C thread that never came here. */
+    static const zx_run none;
+    const zx_run *r = zx_here != NULL ? (const zx_run *)zx_here : &none;
+    bool told = test_stops("stack overflow", r, false);
+    if (ftrylockfile(stdout) == 0) {
+        fflush(stdout);
+    }
+    char b[96] = "panic: stack overflow\n";
+    if (r->task != NULL) {
+        snprintf(b, sizeof b, "panic: stack overflow in task %lld; raise [runtime] stack\n",
+                 (long long)r->id);
+    }
+    if (!told) {
+        write_all(2, b, strlen(b));
+    }
+    end_streams();
+    _exit(101);
+}
+
+/* Nobody handles the exception, and the program ends with its code. */
+static LONG CALLBACK on_end(EXCEPTION_POINTERS *p) {
+    (void)p;
+    if (test_program && take_test(false)) {
+        static const zx_run none;
+        test_ends_by(zx_here != NULL ? (const zx_run *)zx_here : &none);
+    }
+    end_streams();
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+void *zx_watch_thread(void) {
+    static char yes;
+    ULONG room = FOR_FAULT;
+    return SetThreadStackGuarantee(&room) ? &yes : NULL;
+}
+
+void zx_unwatch_thread(void *alt) { (void)alt; }
+#else
 /* The stack ran into its guard: there is no room to clean up. */
 static void on_fault(int sig, siginfo_t *info, void *cx) {
 #if defined(__APPLE__)
@@ -841,6 +1075,7 @@ void zx_unwatch_thread(void *alt) {
         munmap(alt, 1u << 16);
     }
 }
+#endif
 
 void zx_fatal(const char *why) {
     bool told = test_stops(why, zx_run_here(), true);
@@ -853,6 +1088,15 @@ void zx_fatal(const char *why) {
 
 static void watch_stack(void) {
     zx_run *r = zx_run_here();
+#if defined(_WIN32)
+    /* The block of the thread says where its stack is: the top, and where its memory begins. */
+    r->stack_top = (uintptr_t)__readgsqword(0x08);
+    r->stack_low = (uintptr_t)__readgsqword(0x1478);
+    zx_watch_thread();
+    AddVectoredExceptionHandler(1, on_fault);
+    SetUnhandledExceptionFilter(on_end);
+}
+#else
 #if defined(__APPLE__)
     /* The system says where the main stack is. */
     pthread_t self = pthread_self();
@@ -883,6 +1127,7 @@ static void watch_stack(void) {
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
 }
+#endif
 
 /* ------------------------------------------------------------- memory */
 
@@ -944,7 +1189,11 @@ void zx_report(int8_t *what, int64_t blocks, bool fails) {
     told = stderr;
     if (fails && takes_notes) {
         if (notes == NULL) {
+#if defined(_WIN32)
+            notes = zx_w_notes();
+#else
             notes = open_memstream(&notes_text, &notes_len);
+#endif
         } else {
             fputc('\n', notes);
         }
@@ -1623,11 +1872,61 @@ size_t zx_float_fixed(uint8_t *out, size_t room, double v, int64_t digits, bool 
         return n;
     }
     char tail[8];
-    size_t k = (size_t)snprintf(tail, sizeof tail, "%d", atoi(e + 1));
+    /* `snprintf` wrote it: a sign and two or three digits, or less if it was cut off. */
+    size_t k = (size_t)snprintf(tail, sizeof tail, "%d", (int)zx_decimal(e + 1));
     size_t left = room - (size_t)(e + 1 - b);
     k = k < left ? k : left;
     memcpy(e + 1, tail, k);
     return (size_t)(e + 1 - b) + k;
+}
+
+/* Both numbers are whole multiples of a power of two, so this is a remainder of integers, and
+ * exact. It works on the bits and needs no order of rounding. */
+double zx_fmod(double x, double y) {
+    const uint64_t top = (uint64_t)1 << 63, one = (uint64_t)1 << 52, inf = (uint64_t)0x7FF << 52;
+    uint64_t a, b;
+    memcpy(&a, &x, sizeof a);
+    memcpy(&b, &y, sizeof b);
+    uint64_t sign = a & top;
+    a &= ~top;
+    b &= ~top;
+    if (b == 0 || a >= inf || b > inf) {
+        return x * y / (x * y); /* not a number */
+    }
+    if (a < b) { /* the bits are in the order of the values */
+        return x;
+    }
+    /* A value is `m * 2^(e - 1075)`. The smallest numbers have no leading one, and the exponent 1. */
+    int ea = (int)(a >> 52), eb = (int)(b >> 52);
+    uint64_t ma = ea > 0 ? (a & (one - 1)) | one : a;
+    uint64_t mb = eb > 0 ? (b & (one - 1)) | one : b;
+    ea += ea == 0;
+    eb += eb == 0;
+    /* Fewer bits of `y` leave room for longer steps: a small whole number takes one division. */
+    int left = ea - eb;
+    int zeros = __builtin_ctzll(mb);
+    zeros = zeros < left ? zeros : left;
+    mb >>= zeros;
+    eb += zeros;
+    left -= zeros;
+    int room = 11; /* above the 53 bits of `ma`, and then above those of `mb` */
+    do {
+        int k = left < room ? left : room;
+        ma = (ma << k) % mb;
+        left -= k;
+        room = __builtin_clzll(mb);
+    } while (left > 0 && ma != 0);
+    if (ma != 0) {
+        int up = __builtin_clzll(ma) - 11;
+        if (up < eb) {
+            ma = ((ma << up) & (one - 1)) | (uint64_t)(eb - up) << 52;
+        } else {
+            ma <<= eb - 1;
+        }
+    }
+    ma |= sign;
+    memcpy(&x, &ma, sizeof x);
+    return x;
 }
 
 /* ----------------------------------------------------- floats from text */
@@ -1977,10 +2276,18 @@ static void read_away(void *arg) {
     c->r = read_now(c->file, c->at, c->n);
 }
 
+#if defined(_WIN32)
+static bool does_block(int32_t file) {
+    zx_w_file f;
+    return !zx_w_get(file, &f) || (f.flags & ZX_W_NONBLOCK) == 0;
+}
+#else
+static bool does_block(int32_t file) { return (fcntl(file, F_GETFL) & O_NONBLOCK) == 0; }
+#endif
+
 /* Our end of a pipe doesn't block, a file does. */
 ptrdiff_t zx_read(int32_t file, uint8_t *to, size_t n) {
-    if (__atomic_load_n(&zx_io.away, __ATOMIC_ACQUIRE) != NULL &&
-        (fcntl(file, F_GETFL) & O_NONBLOCK) == 0) {
+    if (__atomic_load_n(&zx_io.away, __ATOMIC_ACQUIRE) != NULL && does_block(file)) {
         file_call c = {.file = file, .at = to, .n = n};
         zx_away(read_away, &c);
         return c.r;
@@ -2030,11 +2337,217 @@ int32_t zx_write(int32_t file, uint8_t *from, size_t n) {
 static uint8_t in_piece[1 << 16];
 static size_t in_at, in_end;
 
+#if defined(_WIN32)
+/* Standard input is read by a thread of its own where nobody can say whether a read would wait:
+ * at a console, and in a pipe that others opened. Whoever asked can leave, and what comes then is
+ * for the next one who asks.
+ *
+ * While a read waits in a pipe, the system makes all others who do anything with this pipe wait
+ * too, even a program that has it as its standard input and only starts. So from the first such
+ * program on the thread looks again and again whether there is something (`zx_in_shared`). */
+static struct {
+    SRWLOCK lock;
+    HANDLE thread;
+    /* There is one to read, for the thread; it has been read, for the others. The second one
+     * has a number, for `zx_ready`. */
+    HANDLE wanted, read;
+    int number;
+    /* From the request until everything is taken. */
+    bool busy;
+    bool there;
+    /* Somebody waits for it. */
+    bool waits;
+    /* The thread shall give up what it was asked for, unless somebody asks again. */
+    bool stop;
+    /* It may be in a read that waits; somebody stops this read. */
+    bool reads, cut;
+    /* Another program has the same input. */
+    bool shared;
+    ptrdiff_t got, taken;
+    uint8_t piece[1 << 16];
+} ahead = {.lock = SRWLOCK_INIT};
+
+static bool in_is_pipe(HANDLE *h) {
+    zx_w_file f;
+    bool r = zx_w_get(0, &f) && f.kind == ZX_W_PIPE;
+    *h = r ? f.h : NULL;
+    return r;
+}
+
+/* For the thread: false if nobody wants it any more. */
+static bool begin_ahead(void) {
+    for (int turns = 0;; turns += 1) {
+        HANDLE h;
+        DWORD some = 0;
+        AcquireSRWLockExclusive(&ahead.lock);
+        bool now = !ahead.shared;
+        ReleaseSRWLockExclusive(&ahead.lock);
+        /* An error, or the end, is for the read. */
+        bool there = now || !in_is_pipe(&h) || !PeekNamedPipe(h, NULL, 0, NULL, &some, NULL) ||
+                     some > 0;
+        AcquireSRWLockExclusive(&ahead.lock);
+        bool go = !ahead.stop;
+        if (!go) {
+            ahead.busy = ahead.stop = false;
+        }
+        there = there && (!now || !ahead.shared);
+        ahead.reads = go && there;
+        ReleaseSRWLockExclusive(&ahead.lock);
+        if (!go || there) {
+            return go;
+        }
+        zx_w_nanosleep(&(struct timespec){.tv_nsec = turns < 4 ? 1000000 : 10000000}, NULL);
+    }
+}
+
+static DWORD WINAPI read_ahead(void *arg) {
+    (void)arg;
+    for (;;) {
+        WaitForSingleObject(ahead.wanted, INFINITE);
+        for (bool again = true; again && begin_ahead();) {
+            /* Not `read_now`, which goes on after `CancelSynchronousIo`. */
+            ptrdiff_t k = zx_w_read(0, ahead.piece, sizeof ahead.piece);
+            bool cut = k < 0 && zx_errno() == EINTR;
+            k = k < 0 ? -zx_errno() : k;
+            AcquireSRWLockExclusive(&ahead.lock);
+            again = cut || (k <= 0 && ahead.cut);
+            ahead.reads = ahead.cut = false;
+            if (!again) {
+                ahead.got = k;
+                ahead.taken = 0;
+                ahead.there = true;
+                ahead.stop = false;
+                SetEvent(ahead.read);
+            }
+            ReleaseSRWLockExclusive(&ahead.lock);
+        }
+    }
+    return 0;
+}
+
+/* Another program is about to start with our standard input. What waits in a pipe has to stop.
+ *
+ * At a console nobody is kept waiting, and a read that is stopped there still takes the next line,
+ * which is lost then. So it goes on, and this one line is for whoever asks next in this program.
+ *
+ * In a program without tasks a thread reads by itself, and nobody stops it. While it waits in a
+ * pipe, starting another program with the same input waits too, until something comes. */
+void zx_in_shared(void) {
+    HANDLE h;
+    AcquireSRWLockExclusive(&ahead.lock);
+    ahead.shared = true;
+    if (ahead.busy && !ahead.there && in_is_pipe(&h)) {
+        ahead.stop = !ahead.waits;
+        ahead.cut = ahead.reads;
+        /* It may not be in the read yet. */
+        for (int turns = 0; ahead.cut && turns < 200; turns += 1) {
+            ReleaseSRWLockExclusive(&ahead.lock);
+            CancelSynchronousIo(ahead.thread);
+            Sleep(turns > 8);
+            AcquireSRWLockExclusive(&ahead.lock);
+        }
+        ahead.cut = false;
+    }
+    ReleaseSRWLockExclusive(&ahead.lock);
+}
+
+/* 0, or the error. It is locked. */
+static int start_ahead(void) {
+    if (ahead.number > 0) {
+        return 0;
+    }
+    ahead.wanted = CreateEventW(NULL, FALSE, FALSE, NULL);
+    ahead.read = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE t = NULL;
+    if (ahead.wanted != NULL && ahead.read != NULL) {
+        t = CreateThread(NULL, (size_t)1 << 18, read_ahead, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION,
+                         NULL);
+    }
+    if (t == NULL) {
+        int e = zx_w_errno(GetLastError());
+        if (ahead.wanted != NULL) {
+            CloseHandle(ahead.wanted);
+        }
+        if (ahead.read != NULL) {
+            CloseHandle(ahead.read);
+        }
+        return -e;
+    }
+    ahead.thread = t;
+    int n = zx_w_add(ahead.read, ZX_W_FILE, ZX_W_NONBLOCK);
+    if (n < 0) {
+        /* The thread waits for good; the next call starts another one. */
+        return -zx_errno();
+    }
+    ahead.number = n;
+    return 0;
+}
+
+static bool is_ahead(int kind) {
+    AcquireSRWLockShared(&ahead.lock);
+    bool r = ahead.busy || (ahead.shared && kind == ZX_W_PIPE);
+    ReleaseSRWLockShared(&ahead.lock);
+    return r;
+}
+
+static ptrdiff_t in_ahead(uint8_t *to, size_t n) {
+    for (;;) {
+        AcquireSRWLockExclusive(&ahead.lock);
+        ptrdiff_t k = start_ahead();
+        /* Before the look at `there`: what comes after it is reported. */
+        uint32_t seen = k == 0 ? zx_look(ahead.number, ZX_IN) : 0;
+        bool done = k != 0 || ahead.there;
+        if (k == 0 && ahead.there) {
+            k = ahead.got;
+            if (k > 0) {
+                k = (size_t)(k - ahead.taken) < n ? k - ahead.taken : (ptrdiff_t)n;
+                memcpy(to, ahead.piece + ahead.taken, (size_t)k);
+                ahead.taken += k;
+            }
+            if (ahead.got <= 0 || ahead.taken == ahead.got) {
+                ahead.busy = ahead.there = false;
+                ResetEvent(ahead.read);
+            }
+        } else if (!done) {
+            ahead.stop = false;
+            if (!ahead.busy) {
+                ahead.busy = true;
+                SetEvent(ahead.wanted);
+            }
+        }
+        ahead.waits = !done;
+        ReleaseSRWLockExclusive(&ahead.lock);
+        if (done) {
+            return k;
+        }
+        int32_t r = zx_ready(ahead.number, ZX_IN, seen, INT64_MAX);
+        if (r < 0) {
+            HANDLE h;
+            AcquireSRWLockExclusive(&ahead.lock);
+            ahead.waits = false;
+            /* Not at a console, as in `zx_in_shared`. */
+            ahead.stop = ahead.busy && !ahead.there && ahead.shared && in_is_pipe(&h);
+            ReleaseSRWLockExclusive(&ahead.lock);
+            return r;
+        }
+    }
+}
+#endif
+
 /* Reads standard input, which we share with others and which blocks, so we ask first
  * whether there is anything. ZX_LEAVES: the waiter has to leave. */
 static ptrdiff_t in_read(uint8_t *to, size_t n) {
     /* What was printed earlier, perhaps a question, comes out first. */
     zx_out_flush();
+#if defined(_WIN32)
+    zx_w_file f = {0};
+    if (__atomic_load_n(&zx_io.ready, __ATOMIC_ACQUIRE) != NULL && zx_w_get(0, &f) &&
+        (f.kind == ZX_W_CONSOLE || is_ahead(f.kind))) {
+        /* A console doesn't say whether there is a whole line, and in a pipe that is shared even
+         * the question may wait. */
+        return in_ahead(to, n);
+    }
+#endif
     while (__atomic_load_n(&zx_io.ready, __ATOMIC_ACQUIRE) != NULL) {
         uint32_t seen = zx_look(0, ZX_IN);
         struct pollfd p = {.fd = 0, .events = POLLIN};
@@ -2047,6 +2560,11 @@ static ptrdiff_t in_read(uint8_t *to, size_t n) {
         }
         if (r < 0) {
             /* The system can't wait for such a file. */
+#if defined(_WIN32)
+            if (f.kind == ZX_W_PIPE) {
+                return in_ahead(to, n);
+            }
+#endif
             file_call c = {.file = 0, .at = to, .n = n};
             zx_away(read_away, &c);
             return c.r;
@@ -2161,7 +2679,12 @@ static int32_t stream_error(FILE *f) {
 
 ptrdiff_t zx_write_std(bool to_err, uint8_t *from, size_t n) {
     FILE *f = to_err ? stderr : stdout;
+#if defined(_WIN32)
+    bool ok = fwrite(from, 1, n, f) == n && (memchr(from, '\n', n) == NULL || line_out(f));
+    return ok ? (ptrdiff_t)n : stream_error(f);
+#else
     return fwrite(from, 1, n, f) < n ? stream_error(f) : (ptrdiff_t)n;
+#endif
 }
 
 int32_t zx_flush_stdout(void) {
@@ -2179,7 +2702,12 @@ size_t zx_error_text(int32_t e, uint8_t *to, size_t n) {
         s = "permission denied";
         break;
     default:
+#if defined(_WIN32)
+        s = zx_w_text(-e);
+        s = s != NULL ? s : strerror(-e);
+#else
         s = strerror(-e);
+#endif
     }
     size_t k = 0;
     for (; k < n && s[k] != '\0'; k++) {
@@ -2201,18 +2729,43 @@ int8_t *zx_arg(int32_t i) {
     return (int8_t *)arg_list[i];
 }
 
+#if !defined(_WIN32)
+/* Opens /dev/null for each standard stream that is closed. Otherwise the first files that the
+ * program opens get their numbers, and `print` writes into them. */
+static void open_streams(void) {
+    for (int i = 0; i < 3; i++) {
+        if (fcntl(i, F_GETFD) == -1 && zx_errno() == EBADF) {
+            /* The lowest free number, which is `i`. The other flags of a stream don't matter here. */
+            if (open("/dev/null", O_RDWR) != i) {
+                abort();
+            }
+        }
+    }
+}
+#endif
+
 static void start(void) {
+#if defined(_WIN32)
+    begin_streams();
+#else
+    open_streams();
+#endif
     if (getentropy(zx_hash_key, sizeof zx_hash_key) != 0) {
         /* A key somebody could guess is no key. */
         fputs("the program cannot start: the system gives no random bytes\n", stderr);
         exit(101);
     }
+#if !defined(_WIN32)
     signal(SIGPIPE, SIG_IGN); /* see `zx_print` */
+#endif
     zx_run_here()->counted = true;
     watch_stack();
 }
 
 int zx_main(int argc, char **argv, int32_t (*run)(void)) {
+#if defined(_WIN32)
+    argv = zx_w_args(&argc);
+#endif
     zx_program = argc > 0 ? argv[0] : "";
     arg_count = argc > 0 ? argc - 1 : 0;
     arg_list = argv + (argc > 0);
@@ -2235,6 +2788,97 @@ int zx_main(int argc, char **argv, int32_t (*run)(void)) {
 
 /* -------------------------------------------------------------- tests */
 
+#if defined(_WIN32)
+int64_t zx_steady_ns(void) { return zx_w_steady(); }
+
+/* In the directory for temporary files, which others may write to as well: ours gets rules of its
+ * own from the start, by which only the user, the system and administrators come in. */
+int32_t zx_temp_dir(uint8_t *to, size_t n) {
+    wchar_t w[MAX_PATH + 32];
+    DWORD len = GetEnvironmentVariableW(L"TMPDIR", w, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        len = GetTempPathW(MAX_PATH, w);
+    }
+    if (len == 0 || len >= MAX_PATH) {
+        return ENOENT;
+    }
+    if (w[len - 1] != L'\\' && w[len - 1] != L'/') {
+        w[len++] = L'\\';
+    }
+    SECURITY_ATTRIBUTES own = {sizeof own, zx_w_only_us(), FALSE};
+    if (own.lpSecurityDescriptor == NULL) {
+        return zx_w_errno(GetLastError());
+    }
+    int e = EEXIST;
+    for (int i = 0; e == EEXIST && i < 100; i += 1) {
+        uint32_t x;
+        zx_random((uint8_t *)&x, sizeof x);
+        _snwprintf(w + len, 32, L"zex-test-%08x", (unsigned)x);
+        e = CreateDirectoryW(w, &own) ? 0 : zx_w_errno(GetLastError());
+    }
+    LocalFree(own.lpSecurityDescriptor);
+    char *s = e == 0 ? zx_w_narrow(w) : NULL;
+    if (e == 0 && (s == NULL || strlen(s) >= n)) {
+        RemoveDirectoryW(w);
+        e = s == NULL ? ENOMEM : ENAMETOOLONG;
+    }
+    if (e == 0) {
+        for (size_t i = 0; i <= strlen(s); i += 1) {
+            to[i] = s[i] == '\\' ? '/' : (uint8_t)s[i];
+        }
+    }
+    free(s);
+    return e;
+}
+
+/* A link goes, not what it leads to. */
+static void remove_all(const wchar_t *path, DWORD is) {
+    if ((is & FILE_ATTRIBUTE_READONLY) != 0) {
+        SetFileAttributesW(path, is & ~(DWORD)FILE_ATTRIBUTE_READONLY);
+    }
+    if ((is & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        DeleteFileW(path);
+        return;
+    }
+    size_t len = wcslen(path);
+    wchar_t *one = malloc((len + MAX_PATH + 2) * sizeof *one);
+    if (one != NULL && (is & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+        WIN32_FIND_DATAW f;
+        memcpy(one, path, len * sizeof *one);
+        wcscpy(one + len, L"\\*");
+        HANDLE all = FindFirstFileW(one, &f);
+        for (bool some = all != INVALID_HANDLE_VALUE; some; some = FindNextFileW(all, &f)) {
+            if (wcscmp(f.cFileName, L".") != 0 && wcscmp(f.cFileName, L"..") != 0) {
+                wcscpy(one + len + 1, f.cFileName);
+                remove_all(one, f.dwFileAttributes);
+            }
+        }
+        if (all != INVALID_HANDLE_VALUE) {
+            FindClose(all);
+        }
+    }
+    free(one);
+    RemoveDirectoryW(path);
+}
+
+void zx_remove_tree(int8_t *path) {
+    /* Absolute, so that what is below may be long. */
+    wchar_t *w = zx_w_path((const char *)path);
+    DWORD n = w != NULL ? GetFullPathNameW(w, 0, NULL, NULL) : 0;
+    wchar_t *whole = n != 0 ? malloc((n + 8) * sizeof *whole) : NULL;
+    if (whole != NULL) {
+        bool plain = wcsncmp(w, L"\\\\", 2) != 0;
+        wcscpy(whole, plain ? L"\\\\?\\" : L"");
+        GetFullPathNameW(w, n, whole + wcslen(whole), NULL);
+        DWORD is = GetFileAttributesW(whole);
+        if (is != INVALID_FILE_ATTRIBUTES) {
+            remove_all(whole, is);
+        }
+    }
+    free(whole);
+    free(w);
+}
+#else
 int64_t zx_steady_ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -2268,14 +2912,31 @@ static int remove_one(const char *path, const struct stat *s, int what, struct F
 void zx_remove_tree(int8_t *path) {
     nftw((const char *)path, remove_one, 16, FTW_DEPTH | FTW_PHYS);
 }
+#endif
 
 int zx_test_main(int argc, char **argv, int32_t (*init)(void), const zx_test_memory *m,
                  const zx_test *tests) {
+#if defined(_WIN32)
+    argv = zx_w_args(&argc);
+#endif
     if (argc < 2) {
         fputs("this program is for `zex test` to run\n", stderr);
         return 2;
     }
+    for (int i = 2; i < argc; i++) {
+        /* What isn't an index would be a wild address. Only `zex test` knows how many there are. */
+        size_t digits = strspn(argv[i], "0123456789");
+        if (digits == 0 || digits > 9 || argv[i][digits] != '\0') {
+            fprintf(stderr, "`%s` is not the index of a test\n", argv[i]);
+            return 2;
+        }
+    }
+#if defined(_WIN32)
+    test_file = open(argv[1], O_WRONLY | O_APPEND, 0);
+#else
+    open_streams(); /* before `test_file` can get one of their numbers */
     test_file = open(argv[1], O_WRONLY | O_APPEND | O_CLOEXEC);
+#endif
     test_program = true;
     test_main = zx_run_here();
     start();
@@ -2285,7 +2946,7 @@ int zx_test_main(int argc, char **argv, int32_t (*init)(void), const zx_test_mem
         return 101;
     }
     for (int i = 2; i < argc; i++) {
-        const zx_test *t = &tests[atoi(argv[i])];
+        const zx_test *t = &tests[zx_decimal(argv[i])];
         test_goes_on();
         if (t->skip != NULL) {
             test_says("skip\n");
@@ -2315,7 +2976,11 @@ int zx_test_main(int argc, char **argv, int32_t (*init)(void), const zx_test_mem
         pthread_mutex_lock(&report_lock);
         takes_notes = false;
         if (notes != NULL) {
+#if defined(_WIN32)
+            notes_text = zx_w_notes_end(notes, &notes_len);
+#else
             fclose(notes);
+#endif
             notes = NULL;
             said = notes_text;
             said_len = notes_len;

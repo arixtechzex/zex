@@ -1,0 +1,140 @@
+// Runs a child process under a time limit and a memory limit. macOS doesn't enforce
+// `ulimit -v`, so we poll the memory of exactly that child, by the pid we got when it
+// started, and kill that pid if it goes over. Nothing else ever gets killed.
+//
+// The test suite runs every process this way (`run/`). So does `zex test` for the
+// program it runs, if the suite asks for it through `ZEX_CHILD_LIMITS`.
+//
+// Processes that a child starts itself (`cc` under `zex build`, the program under `leaks`)
+// aren't watched: only the pid we started is ours to kill.
+//
+// This module starts no thread, so a program that imports only this package stays
+// one without task support.
+
+import core.ptr
+
+import std.env
+@if(build.os == "linux")
+import std.fs
+
+import sys
+import sys.{End, IoError, Launched}
+
+@if(build.os == "macos")
+extern "C" {
+    // libproc: `int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer)`.
+    fc proc_pid_rusage(pid: i32, flavor: i32, to: *u64): i32
+}
+
+@if(build.os == "linux")
+extern "C" fc sysconf(name: i32): i64
+
+const MB: u64 = 1024 * 1024
+/// In nanoseconds, as `sys.clock` counts.
+const MS: int = 1_000_000
+
+/// Limits for one child.
+pub type Limits: Copy {
+    pub secs: u64
+    pub mb: u64
+
+    /// Parses `secs,mb` from the environment variable `ZEX_CHILD_LIMITS`.
+    pub fc from_env(): Limits? {
+        fix v = env.get("ZEX_CHILD_LIMITS") else { return none }
+        parse(v)
+    }
+
+    /// Value for `zex test` to pass on, so that the program it runs gets them too.
+    pub fc env_value(self): str { "{self.secs},{self.mb}" }
+}
+
+/// For programs the suite runs: 60 seconds and 2 GB.
+pub const RUN: Limits = Limits(secs: 60, mb: 2048)
+/// For the compiler, which does a build and calls `cc`; busy machines are slow.
+pub const BUILD: Limits = Limits(secs: 600, mb: 2048)
+
+fc parse(v: str): Limits? {
+    fix i = v.find(",") else { return none }
+    Limits(
+        secs: u64.parse(v.slice(0, i).trim()) else { return none },
+        mb: u64.parse(v.slice(i + 1, v.len()).trim()) else { return none },
+    )
+}
+
+/// Memory of process `pid` in bytes, the way the system charges it to the machine; `none`
+/// if it can't be read because the process is gone.
+@if(build.os == "macos")
+pub fc memory_of(pid: int): u64? {
+    // `struct rusage_info_v0` is a 16-byte uuid followed by 64-bit counters. The word at
+    // index 9 is `ri_phys_footprint`. Our buffer is larger than v0.
+    var buf: [u64; 32] = [0; 32]
+    // SAFETY: the call writes no more than a `rusage_info_v0` (flavor 0), which fits in the
+    // buffer, and the buffer outlives the call
+    fix r = unsafe { proc_pid_rusage(pid.to_i32(), 0, ptr.of(mut buf).cast<u64>()) }
+    if r == 0 { buf[9] } else { none }
+}
+
+@if(build.os == "linux")
+pub fc memory_of(pid: int): u64? {
+    fix s = fs.read_str("/proc/{pid}/statm") else { return none }
+    fix pages = u64.parse(second_word(s) else { return none }) else { return none }
+    // SAFETY: `sysconf` reads a system constant (`_SC_PAGESIZE`) and touches none of our memory
+    fix page = unsafe { sysconf(30) }
+    pages * (if page > 0 { page.to_u64() } else { 4096 })
+}
+
+@if(build.os == "linux")
+fc second_word(s: str): str? {
+    fix a = s.find(" ") else { return none }
+    fix rest = s.slice(a + 1, s.len())
+    rest.slice(0, rest.find(" ") else rest.len())
+}
+
+@if(build.os != "macos" && build.os != "linux")
+pub fc memory_of(_pid: int): u64? { none }
+
+/// Waits for `child`. If it exceeds one of `limits`, kills it by pid and fails with the
+/// reason. Also returns the peak memory we saw, in bytes.
+pub fc wait(mut child: Launched, limits: Limits): (End, u64) ! IoError {
+    fix started = sys.clock()
+    var peak: u64 = 0
+    var pause = 2 * MS
+    loop {
+        fix e = try child.ended()
+        if e != none { return (e, peak) }
+        fix why = over(limits, started, child, mut peak)
+        if why != none {
+            // This is our own child and nobody has waited for it yet, so the pid still
+            // belongs to it.
+            child.kill()
+            fix _end = child.wait() else { fail sys.other(why) }
+            fail sys.other(why)
+        }
+        sys.sleep(pause)
+        pause = (pause * 2).min(50 * MS)
+    }
+}
+
+/// The limit the child exceeded, if any, as a message.
+fc over(limits: Limits, started: int, child: Launched, mut peak: u64): str? {
+    fix m = memory_of(child.id()) else 0
+    peak = peak.max(m)
+    if m > limits.mb.wrapping_mul(MB) {
+        return "stopped: it used {m / MB} MB, over the ceiling of {limits.mb} MB"
+    }
+    if (sys.clock() - started).to_u64() > limits.secs.saturating_mul(1000 * MS.to_u64()) {
+        return "stopped: it ran longer than {limits.secs} seconds"
+    }
+    none
+}
+
+test "limits from text" {
+    loop (text, secs, mb) in [("60,2048", 60, 2048), (" 1 ,\t+2\n", 1, 2), ("0,0", 0, 0)] {
+        fix l = parse(text) else panic(text)
+        assert_eq(l.env_value(), "{secs},{mb}")
+        assert_eq((parse(l.env_value()) else panic(text)).env_value(), l.env_value())
+    }
+    loop text in ["", "1", ",", "1,", ",1", "1,2,3", "-1,2", "1.5,2", "1,99999999999999999999"] {
+        assert(parse(text) == none, text)
+    }
+}

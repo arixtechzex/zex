@@ -1,0 +1,311 @@
+// Clean-up code always runs to completion (spec §17, §30.2): user-defined `drop`s and the code of a
+// `defer`. A task that is cancelled or past its deadline leaves at the first suspension point after
+// that. During unwinding the runtime takes care of this. Here the same is done for blocks that end
+// without a panic. Port of `tidy.rs`.
+//
+// Only needed where a task can be suspended, which the call graph tells. Programs without tasks and
+// time limits do not get any of this.
+
+import std.mem
+
+import app.ir.{
+    Block,
+    BlockId,
+    CallTerm,
+    Callee,
+    Func,
+    FuncId,
+    IntK,
+    LocalDecl,
+    LocalId,
+    LocalKind,
+    Module,
+    Operand,
+    Place,
+    Stmt,
+    Terminator,
+    Ty,
+    TyId,
+    no_panic,
+}
+import app.limits.{pay}
+
+/// The functions that the compiler generated for a type.
+type Glue {
+    of: {TyId: [FuncId]} = {}
+
+    fc add(mut self, t: TyId, g: FuncId) {
+        if !self.of.contains(t) { self.of[t] = [] }
+        self.of[t].push(g)
+    }
+}
+
+/// The mark of a `defer` that may suspend.
+type Mark: Copy {
+    block: int
+    stmt: int
+    /// Which `defer` it belongs to.
+    n: int
+    begins: bool
+}
+
+/// Runs before `elab`. Removes all `Stmt.Tidy`.
+pub fc tidy(mut m: Module) {
+    fix limits = m.has_limits()
+    var rests: [bool] = []
+    if limits { rests = resting(m) }
+    var drops: Set<FuncId> = Set()
+    loop a in m.adts {
+        fix g = a.user_drop
+        if g != none { drops.add(g) }
+    }
+    fix word = m.intern(Ty.Int(k: IntK.Int))
+    fix void = m.intern(Ty.Void)
+    var funcs: [Func] = []
+    mem.swap(mut funcs, mut m.funcs)
+    loop i in 0..funcs.len() {
+        m.at(i)
+        pay(1 + funcs[i].blocks.len() / 8)
+        if limits {
+            var at = wanted(m, funcs[i], rests)
+            loop b in 0..funcs[i].blocks.len() {
+                fix drop = match funcs[i].blocks[b].term {
+                    Call(c) -> match c.callee {
+                        Func(g) -> drops.contains(g) && rests[g.n]
+                        _ -> false
+                    }
+                    _ -> false
+                }
+                if drop && !funcs[i].blocks[b].cleanup { around(mut funcs[i], b, word, void) }
+            }
+            // Go backwards through each block.
+            at.sort_by(fc(a, b) {
+                if a.block != b.block { b.block - a.block } else { b.stmt - a.stmt }
+            })
+            var kept: {int: LocalId} = {}
+            loop x in at {
+                fix have = kept.get(x.n)
+                fix w = if have != none { have } else { local(mut funcs[i], word) }
+                kept[x.n] = w
+                split(mut funcs[i], x.block, x.stmt, w, x.begins, void)
+            }
+        }
+        loop b in 0..funcs[i].blocks.len() {
+            if funcs[i].blocks[b].stmts.each().any(is_mark) {
+                funcs[i].blocks[b].stmts = funcs[i].blocks[b].stmts.filter(fc(s) { !is_mark(s) })
+            }
+        }
+    }
+    m.funcs = own funcs
+}
+
+fc is_mark(s: Stmt): bool {
+    match s {
+        Tidy(_) -> true
+        _ -> false
+    }
+}
+
+/// The marks of the `defer`s that may suspend.
+fc wanted(m: Module, f: Func, rests: [bool]): [Mark] {
+    var all: [Mark] = []
+    loop b in 0..f.blocks.len() {
+        loop s in 0..f.blocks[b].stmts.len() {
+            if f.blocks[b].stmts[s] != Stmt.Tidy(begins: true) { continue }
+            var ends: [(int, int)] = []
+            var rest = false
+            var seen: Set<int> = Set()
+            seen.add(b)
+            // Where to continue, and how many `defer`s deep that is.
+            var todo = [(b, s + 1, 1)]
+            loop {
+                fix (at, from, d) = todo.pop() else { break }
+                var depth = d
+                pay(1 + f.blocks[at].stmts.len() / 8)
+                loop i in from..f.blocks[at].stmts.len() {
+                    match f.blocks[at].stmts[i] {
+                        Tidy(begins) -> { depth += if begins { 1 } else { -1 } }
+                        _ -> continue
+                    }
+                    if depth == 0 {
+                        ends.push((at, i))
+                        break
+                    }
+                }
+                if depth == 0 { continue }
+                fix t = f.blocks[at].term
+                if may_rest(m, f, t, rests) { rest = true }
+                loop x in t.successors() {
+                    if !f.blocks[x.n].cleanup && !seen.contains(x.n) {
+                        seen.add(x.n)
+                        todo.push((x.n, 0, depth))
+                    }
+                }
+            }
+            if rest {
+                fix n = all.len()
+                all.push(Mark(block: b, stmt: s, n: n, begins: true))
+                loop (at, i) in ends { all.push(Mark(block: at, stmt: i, n: n, begins: false)) }
+            }
+        }
+    }
+    all
+}
+
+fc local(mut f: Func, ty: TyId): LocalId {
+    f.locals.push(LocalDecl(ty: ty, kind: LocalKind.Plain, name: none))
+    LocalId(n: f.locals.len() - 1)
+}
+
+fc hold(w: LocalId, next: BlockId): Terminator {
+    Terminator.Call(c: CallTerm(
+        callee: Callee.Intrinsic(name: "task.hold", ts: shared []),
+        args: shared [],
+        dest: Place.local(w),
+        target: next,
+        unwind: none,
+    ))
+}
+
+fc free(mut f: Func, w: LocalId, next: BlockId, void: TyId): Terminator {
+    Terminator.Call(c: CallTerm(
+        callee: Callee.Intrinsic(name: "task.free", ts: shared []),
+        args: shared [Operand.Copy(p: Place.local(w))],
+        dest: Place.local(local(mut f, void)),
+        target: next,
+        unwind: none,
+    ))
+}
+
+fc block(mut f: Func, own stmts: [Stmt], term: Terminator, cleanup: bool): BlockId {
+    f.blocks.push(Block(stmts: own stmts, term: term, cleanup: cleanup))
+    BlockId(n: f.blocks.len() - 1)
+}
+
+/// Puts the call at the end of block `b` between `task.hold` and `task.free`.
+fc around(mut f: Func, b: int, word: TyId, void: TyId) {
+    fix w = local(mut f, word)
+    var call = f.blocks[b].term
+    match call {
+        Call(c) -> {
+            fix to = c.target
+            if to != none {
+                fix t = free(mut f, w, to, void)
+                var x = c
+                x.target = block(mut f, [], t, false)
+                call = Terminator.Call(c: x)
+            }
+        }
+        _ -> {}
+    }
+    fix next = block(mut f, [], call, false)
+    f.blocks[b].term = hold(w, next)
+}
+
+/// Replaces the mark at statement `s` of block `b` by `task.hold` or `task.free`. Any marks after
+/// it in the block have to be done already.
+fc split(mut f: Func, b: int, s: int, w: LocalId, begins: bool, void: TyId) {
+    var head: [Stmt] = []
+    var tail: [Stmt] = []
+    loop (i, x) in f.blocks[b].stmts.enumerate() { if i < s { head.push(x) } else { tail.push(x) } }
+    f.blocks[b].stmts = own head
+    fix term = f.blocks[b].term
+    fix cleanup = f.blocks[b].cleanup
+    fix next = block(mut f, own tail, term, cleanup)
+    f.blocks[b].term = if begins { hold(w, next) } else { free(mut f, w, next, void) }
+}
+
+/// For each function, whether a task may leave from inside it because it was cancelled or is past
+/// its deadline. If unknown, assume so.
+fc resting(m: Module): [bool] {
+    var glue = Glue()
+    loop (k, g) in m.glue { glue.add(k.0, g) }
+    var callers: [[int]] = m.funcs.map(fc(_f): [int] { [] })
+    var out = m.funcs.map(fc(_f) { false })
+    loop (i, f) in m.funcs.enumerate() {
+        m.at(i)
+        pay(1 + f.blocks.len() / 2)
+        loop b in f.blocks {
+            if b.cleanup { continue }
+            fix gs = callees(m, f, b.term, glue)
+            if gs != none { loop g in gs { callers[g.n].push(i) } } else { out[i] = true }
+        }
+    }
+    var todo: [int] = []
+    loop (i, x) in out.enumerate() { if x { todo.push(i) } }
+    loop {
+        fix i = todo.pop() else { break }
+        loop c in callers[i] {
+            if !out[c] {
+                out[c] = true
+                todo.push(c)
+            }
+        }
+    }
+    out
+}
+
+fc may_rest(m: Module, f: Func, t: Terminator, rests: [bool]): bool {
+    var glue = Glue()
+    match t {
+        Call(c) -> match c.callee {
+            Intrinsic(_, ts) -> {
+                if !ts.is_empty() {
+                    loop (k, g) in m.glue { if ts.contains(k.0) { glue.add(k.0, g) } }
+                }
+            }
+            _ -> {}
+        }
+        _ -> {}
+    }
+    fix gs = callees(m, f, t, glue) else { return true }
+    gs.each().any(fc(g) { rests[g.n] })
+}
+
+/// `none` if `c` is set: a task may leave there.
+fc one(c: bool): [FuncId]? { if c { none } else { [] } }
+
+/// The functions that the terminator may call. `none` if a task may leave there.
+fc callees(m: Module, f: Func, t: Terminator, glue: Glue): [FuncId]? {
+    match t {
+        Call(c) -> match c.callee {
+            Func(g) | Known(g) -> [g]
+            C(k) -> one(m.leaves(k))
+            // Tasks never leave through C frames.
+            CValue -> one(false)
+            Intrinsic(n, ts) -> {
+                fix waits = match n {
+                    "task.group_panic" | "task.hold" | "task.free" -> false
+                    "time.sleep" | "test.catch" -> true
+                    _ -> n.starts_with("task.")
+                }
+                if waits { return none }
+                fix code = ts.each().any(fc(t) {
+                    match m.ty(t) {
+                        Dyn(_) | Fn(..) | Seq(..) -> true
+                        _ -> false
+                    }
+                })
+                if code && !no_panic(n) { return none }
+                var out: [FuncId] = []
+                loop t in ts.each() {
+                    if glue.of.contains(t) { loop g in glue.of[t] { out.push(g) } }
+                }
+                out
+            }
+            Value | Virtual(..) -> none
+        }
+        Drop(d) -> {
+            fix t = m.place_ty(f, d.place) else { return none }
+            match m.ty(t) {
+                Str | Bytes -> one(false)
+                Dyn(_) | Fn(..) | Seq(..) -> one(m.drop_runs_code(t))
+                _ -> {
+                    fix g = m.drop_glue(t)
+                    if g != none { [g] } else { one(m.drop_runs_code(t)) }
+                }
+            }
+        }
+        Goto(_) | Branch(..) | Switch(..) | Return | Panic(_) | Resume | Unreachable -> one(false)
+    }
+}

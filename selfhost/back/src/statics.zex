@@ -1,0 +1,925 @@
+// Function values that get into a `static`. Port of `borrow/statics.rs`.
+//
+// A `static` lives as long as the program, so no closure that borrows may get into one. The type
+// of a function value doesn't say whether it borrows. If a function puts a parameter there, only
+// its callers know:
+//
+//     static var JOBS: [fc()] = []
+//     fc later(own f: fc()) { unsafe { JOBS.push(own f) } }   // right
+//     later(own g)                                            // wrong if `g` borrows
+//
+// So we note such parameters (`Statics.into`), and at each call check what is passed for them. What
+// came in with a parameter of the caller is noted in turn. The set only grows, and `check_all`
+// checks the module again until it stays the same.
+//
+// A value gets into a `static` by an assignment (`stored`, also behind a pointer) or through a
+// pointer to a place in one, passed to a call along with the value. We assume that a call stores
+// what it's given wherever its arguments lead, like `kept_by_call` does for other memory.
+//
+// **Unknown callees.** For a call of a function value, the callee is any function that a value of
+// this type was made from, and for a method of an interface the one in each vtable. If there's no
+// such function, or its parameters don't match the arguments, the answer is yes, and so it is for a
+// C function. For an operation of the runtime it is yes unless the operation is in `LEAVES_ALONE`.
+//
+// **Where a value comes from.** The loans say what a value borrows here. They don't say that it came
+// in with a parameter: a function value in a list is no loan of this function, and nothing says what
+// captured variables hold. So we also follow values of such types through the function, without
+// regard to order (`sources`). If one that came in gets into a `static`, its parameter is noted, and
+// for a captured variable of a body or a closure that's parameter 1 (the environment). Where the
+// closure is created, we check what goes into its environment and what the captured variables hold.
+//
+// **Behind a pointer.** `mem.take(mut self.f)` takes a function value from memory of the caller, so
+// then `self` is noted, and the caller checks what that memory holds. A borrow with a name in its
+// type (`&T`, a view, a sequence) and a closure created here that borrows are errors in the function
+// itself.
+//
+// **A `drop`** isn't called by anyone who could check what `self` holds. So the `drop` of a type of the
+// program may not put a function value of `self` into a `static` at all.
+//
+// **A pointer into a `static`** may be passed to a function value. We note that (`Statics.leads`), so
+// that a closure may not put there what it captured.
+//
+// Most programs have no `static` for function values, and then nothing of this runs.
+
+import app.asks.{Cx, How, Memo, facts, has_cell, is_raw, parts, ptr_to, reach, vals}
+import app.flow.{rvalue_operands, rvalue_places}
+import app.inline.{code_of}
+import app.ir.{
+    CallTerm,
+    Callee,
+    Func,
+    FuncId,
+    LocalId,
+    Module,
+    Operand,
+    Place,
+    Proj,
+    Rvalue,
+    Stmt,
+    TyId,
+}
+import app.kept.{raw_from}
+import app.limits.{pay}
+import app.loans.{At, Elsewhere, Froms, Ids, Kind, Node, PARAM, Part, State, Statics, Step, Way}
+import app.track.{Flow}
+
+/// The operations of the runtime that put no function value they're given into a `static`, and what
+/// they do with it.
+///
+/// Not `ptr.within` and `mem.copy`, though they put nothing there themselves. What the library
+/// writes through a raw pointer isn't followed (`stored_raw`), so with these two its functions count
+/// as taking the function values out of a list that they're lent. That's what finds a function that
+/// moves them all to a list in a `static`. The price is that such functions are checked again.
+const LEAVES_ALONE: [(str, str); 5] = [
+    ("cell.new", "the cell in the result holds it"),
+    ("mem.drop", "drops it"),
+    ("task.blocking", "runs it on another thread and waits until it returns"),
+    ("task.limited", "runs it and returns after it"),
+    ("test.catch", "runs it and returns after it or its panic"),
+]
+
+/// `none` if no `static` can hold a function or interface value.
+pub fc statics_of(m: Module): (shared Statics)? {
+    fix k = Memo.new()
+    fix cx = Cx(m: m, lenient: false, k: k)
+    var carry: {TyId: bool} = {}
+    var any = false
+    loop g in m.globals { if leads_to_fn(cx, mut carry, g.ty) { any = true } }
+    if !any { return none }
+    var made: {TyId: [FuncId]} = {}
+    var unknown: Set<TyId> = Set()
+    var elsewhere = from_elsewhere(cx)
+    loop (i, f) in m.funcs.enumerate() {
+        m.at(i)
+        loop b in f.blocks {
+            loop s in b.stmts {
+                pay(1)
+                fix (p, code) = match s {
+                    Assign(p, MakeFn(code, _, _)) -> (p, code)
+                    _ -> continue
+                }
+                fix t = m.place_ty(f, p) else {
+                    elsewhere.any = true
+                    continue
+                }
+                fix c = code_of(code)
+                if c < 0 {
+                    unknown.add(t)
+                    continue
+                }
+                if !made.contains(t) { made[t] = [] }
+                made[t].push(FuncId(n: c))
+            }
+        }
+    }
+    shared Statics(
+        into: Cell(Set()),
+        leads: Cell(Set()),
+        asked: Cell({}),
+        around: Cell({}),
+        again: Cell(Set()),
+        froms: Cell({}),
+        carry: Cell(own carry),
+        made: own made,
+        unknown: own unknown,
+        elsewhere: own elsewhere,
+    )
+}
+
+/// The function types that a value may have without a `MakeFn` for that type.
+///
+/// The module holds the code of all packages, with every generic parameter filled in, so `made` has
+/// each `MakeFn` of the program. A value keeps its type from there on: assignments and fields need
+/// equal types (`verify.zex`), a constant can't hold a function value, and C neither takes nor
+/// returns one (E0742). Only `unsafe` code gets around this:
+///
+/// - `mem.transmute`, and a cast to a pointer, whose memory may hold anything. In the program's own
+///   code this concerns each function type that the old or the new type leads to. `Module.claims`
+///   has the ones in the source. Those that the compiler makes itself name the type that the memory
+///   has;
+/// - a pointer to a function value that C code of the program hands over.
+///
+/// In the library, a cast to a pointer to a type that only has a function value somewhere inside
+/// doesn't count, since all allocated memory begins that way. The library fills it as the type that
+/// it reads.
+///
+/// The method of an interface value isn't found by type but in the vtables, see `call_takes`.
+///
+/// Calling a function value through another type than the one it was made as is undefined
+/// (LANGUAGE.md, section 22.1), so this can't be complete and gives no guarantee. It's a second net
+/// for such code: a closure that borrows can't be moved into a call of a function value, whatever
+/// its type (E0737, `kept_by_open_call`).
+fc from_elsewhere(cx: Cx): Elsewhere {
+    fix m = cx.m
+    var out = Elsewhere(ours: Set(), lib: Set(), any: false)
+    loop c in m.claims {
+        pay(1)
+        if !c.lib {
+            loop t in [c.from, c.to] {
+                add(cx, t, false, mut out)
+                match m.ty(t) {
+                    Raw(x) | Ptr(x, _) -> add(cx, x, false, mut out)
+                    _ -> {}
+                }
+            }
+            continue
+        }
+        match m.ty(c.to) {
+            Raw(x) | Ptr(x, _) -> {
+                add(cx, x, true, mut out)
+                continue
+            }
+            _ -> {}
+        }
+        var seen: Set<TyId> = Set()
+        seen.add(c.to)
+        var todo = [c.to]
+        loop {
+            fix x = todo.pop() else { break }
+            if is_fn(m, x) { out.lib.add(x) }
+            loop p in parts(cx, x) {
+                if seen.contains(p) { continue }
+                seen.add(p)
+                todo.push(p)
+            }
+        }
+    }
+    loop c in m.cfuncs {
+        if c.lib { continue }
+        loop t in c.params { loop x in reach(cx, t).list { if is_fn(m, x) { out.ours.add(x) } } }
+        loop x in reach(cx, c.ret).list { if is_fn(m, x) { out.ours.add(x) } }
+    }
+    out
+}
+
+fc is_fn(m: Module, t: TyId): bool {
+    match m.tys[t.n] {
+        Fn(..) | Seq(..) -> true
+        _ -> false
+    }
+}
+
+/// There's a pointer to memory that is now said to hold a `t`.
+fc add(cx: Cx, t: TyId, lib: bool, mut to: Elsewhere) {
+    if lib {
+        if is_fn(cx.m, t) { to.lib.add(t) }
+        return
+    }
+    loop x in vals(cx, t, How.See).list { if is_fn(cx.m, x) { to.ours.add(x) } }
+}
+
+/// Whether a value of type `head` that's called may be a function which isn't in `made`.
+fc unknown(all: shared Statics, head: TyId?): bool {
+    fix t = head else { return true }
+    if all.elsewhere.any || all.elsewhere.ours.contains(t) || all.unknown.contains(t) {
+        return true
+    }
+    // If there's no function value of this type, the call never runs: `then` of a job that has
+    // none.
+    !all.made.contains(t) && all.elsewhere.lib.contains(t)
+}
+
+/// The functions of the program that the call may run, as far as they're known.
+fc targets(m: Module, all: shared Statics, c: Callee, head: TyId?): [FuncId] {
+    match c {
+        Func(g) | Known(g) -> [g]
+        Value -> {
+            fix t = head else { return [] }
+            if all.unknown.contains(t) || !all.made.contains(t) { return [] }
+            all.made[t].map(fc(g) { g })
+        }
+        Virtual(iface, k) -> {
+            var out: [FuncId] = []
+            loop v in m.vtables {
+                if v.iface == iface && k < v.methods.len() { out.push(v.methods[k]) }
+            }
+            out
+        }
+        C(_) | CValue | Intrinsic(..) -> []
+    }
+}
+
+/// Whether `part` of parameter `i` of `g` may get into a `static`, as far as it's known now. If it
+/// turns out later that it may, the function that asked is checked again.
+fc noted(s: Flow, all: shared Statics, g: FuncId, i: int, part: Part): bool {
+    pay(1)
+    with asked = all.asked.edit() {
+        if !asked.contains(g) { asked[g] = Set() }
+        asked[g].add(s.id)
+    }
+    all.into.read().contains((g, i, part))
+}
+
+/// Takes out what was found for the functions of `again` and for those around them, so that they
+/// are checked again. Returns whether there are any.
+///
+/// The result is the same as if every function were checked again. A check reads `into` only
+/// through `noted` and, of `leads`, only the parameters of its own function, and both only grow. So
+/// a function that isn't in `again` would get the same answers as before.
+pub fc start_again(cx: Cx, all: shared Statics): bool {
+    var work: [FuncId] = []
+    with again = all.again.read() {
+        loop g in again { work.push(g) }
+    }
+    all.again.set(Set())
+    fix any = !work.is_empty()
+    loop {
+        fix g = work.pop() else { break }
+        pay(1)
+        if !cx.k.sums.read().contains(g) { continue }
+        cx.k.sums.edit().remove(g)
+        cx.k.errs.edit().remove(g)
+        fix left = cx.k.paused.read().filter(fc(p) { p.func != g })
+        cx.k.paused.set(own left)
+        with around = all.around.read() {
+            if around.contains(g) { loop o in around[g] { work.push(o) } }
+        }
+    }
+    any
+}
+
+fc takes(s: Flow, all: shared Statics, g: FuncId, args: int, i: int): bool {
+    fix f = s.cx.m.funcs[g.n]
+    f.blocks.is_empty() || f.params != args || noted(s, all, g, i + 1, Part.Value)
+}
+
+/// Whether the call may put argument `i` into a `static`. `head` is the type of the value
+/// that's called.
+fc call_takes(s: Flow, all: shared Statics, c: Callee, head: TyId?, args: int, i: int): bool {
+    match c {
+        Func(g) | Known(g) -> takes(s, all, g, args, i)
+        Value -> {
+            fix t = head else { return true }
+            if unknown(all, head) { return true }
+            if !all.made.contains(t) { return false }
+            loop g in all.made[t] { if takes(s, all, g, args, i) { return true } }
+            false
+        }
+        Virtual(iface, k) -> {
+            var found = false
+            loop v in s.cx.m.vtables {
+                if v.iface != iface { continue }
+                found = true
+                if k >= v.methods.len() || takes(s, all, v.methods[k], args, i) { return true }
+            }
+            !found
+        }
+        C(_) | CValue -> true
+        Intrinsic(n, _) -> {
+            loop (x, _why) in LEAVES_ALONE { if x == n { return false } }
+            true
+        }
+    }
+}
+
+/// Whether a value of type `t` holds a function or interface value, or leads to one through a
+/// pointer. A raw pointer counts as memory of the value (`Deque`), but not one behind another:
+/// that's how the runtime links the records of its allocators.
+fc leads_to_fn(cx: Cx, mut known: {TyId: bool}, t: TyId): bool {
+    fix have = known.get(t)
+    if have != none { return have }
+    var seen: Set<(TyId, bool)> = Set()
+    seen.add((t, false))
+    var todo = [(t, false)]
+    var found = false
+    loop {
+        fix (x, behind) = todo.pop() else { break }
+        pay(1)
+        fix of_fn = match cx.m.ty(x) {
+            Fn(..) | Dyn(_) | Seq(..) -> true
+            _ -> false
+        }
+        if of_fn {
+            found = true
+            break
+        }
+        fix raw = is_raw(cx.m, x)
+        if raw && behind { continue }
+        fix to = ptr_to(cx.m, x)
+        fix next = if to != none { [to] } else { parts(cx, x) }
+        loop p in next {
+            fix y = (p, behind || raw)
+            if seen.contains(y) { continue }
+            seen.add(y)
+            todo.push(y)
+        }
+    }
+    known[t] = found
+    found
+}
+
+/// The same, if a `static` can hold a function value.
+pub fc carries_fn(s: Flow, t: TyId): bool {
+    fix all = s.cx.k.statics.get() else { return false }
+    with known = all.carry.edit() { leads_to_fn(s.cx, mut known, t) }
+}
+
+/// Whether a value of type `t` is a pointer: what's written through one copy of it is seen through
+/// the others.
+fc points(s: Flow, t: TyId): bool { ptr_to(s.cx.m, t) != none || is_raw(s.cx.m, t) }
+
+/// The local of a place that can carry a function value.
+fc carrier(s: Flow, p: Place): LocalId? {
+    fix l = p.root_local() else { return none }
+    fix t = s.cx.m.place_ty(s.form.f, p) else { return none }
+    if carries_fn(s, t) { l } else { none }
+}
+
+/// `to` may have what `from` has.
+fc link(mut f: Froms, to: Node, from: Node) {
+    if !f.from.contains(to) { f.from[to] = [] }
+    f.from[to].push(from)
+}
+
+/// One and the same memory.
+fc both(mut f: Froms, a: Node, b: Node) {
+    link(mut f, a, b)
+    link(mut f, b, a)
+}
+
+fc place_in(o: Operand): Place? {
+    match o {
+        Copy(p) | Move(p) -> p
+        Const(..) -> none
+    }
+}
+
+fc through(p: Place): bool { p.proj.each().any(fc(x) { x == Proj.Deref }) }
+
+/// Whether a function value can get out of a value of type `t` that's only lent, and not to be
+/// changed: as a copy of a `shared`, as an item of a sequence, or out of a `Cell` or of memory that a
+/// library type manages itself. Elsewhere it can't, as a function or interface value is never copied.
+fc gets_out(s: Flow, t: TyId): bool {
+    var seen: Set<TyId> = Set()
+    seen.add(t)
+    var todo = [t]
+    loop {
+        fix x = todo.pop() else { return false }
+        pay(1)
+        match s.cx.m.ty(x) {
+            Shared(_) | Weak(_) | Seq(..) | Cell(_) | Raw(_) -> {
+                if carries_fn(s, x) { return true }
+                continue
+            }
+            _ -> {}
+        }
+        loop p in parts(s.cx, x) {
+            if seen.contains(p) { continue }
+            seen.add(p)
+            todo.push(p)
+        }
+    }
+}
+
+/// Where the function values of each local may have come from.
+///
+/// The rule: if a function value is in the local `a`, or in memory that `a` leads to, and it was in
+/// the local `b` or in memory that `b` leads to before, there's a way from the node of the first to
+/// the node of the second. The order of the statements doesn't count, so there may be more ways than
+/// the program has, never fewer. It holds because every step that moves a function value adds its
+/// way:
+///
+/// - An assignment gives `a` the value of `b`. Then both lead to the same memory, and what's put
+///   there through one is seen through the other: a way in both directions.
+/// - The memory behind a pointer is the local that it points to, with what that leads to. The memory
+///   behind a closure or an interface value is what it was made of. Behind a pointer that may not
+///   change the local, there's only what can leave it (`gets_out`) and what the local leads to.
+/// - A call may put what it's given, and what's in all memory that it can reach, into its result and
+///   into all that memory. It's given what's moved. Of what it's only lent, it can keep no function
+///   value (`gets_out`), so a closure that's lent to a call isn't in its result.
+fc froms(s: Flow, all: shared Statics): shared Froms {
+    fix have = all.froms.read().get(s.id)
+    if have != none { return have }
+    fix f = s.form.f
+    pay(f.weight())
+    var out = Froms(lent: Set())
+    loop (n, b) in f.blocks.enumerate() {
+        loop x in b.stmts {
+            match x {
+                Assign(p, r) -> from_assign(s, p, r, mut out)
+                _ -> {}
+            }
+        }
+        match b.term {
+            Call(c) -> from_call(s, Node.Call(n: n), c, mut out)
+            _ -> {}
+        }
+    }
+    fix r = shared own out
+    all.froms.edit()[s.id] = r
+    r
+}
+
+fc from_assign(s: Flow, p: Place, r: Rvalue, mut out: Froms) {
+    fix m = s.cx.m
+    fix f = s.form.f
+    fix to = carrier(s, p) else { return }
+    fix pt = m.place_ty(f, p) else { return }
+    fix ptr = points(s, pt)
+    fix (made, borrows) = match r {
+        MakeFn(_, _, owns) -> (true, !owns)
+        MakeDyn(..) -> (true, false)
+        _ -> (false, false)
+    }
+    fix inside = match r {
+        Ref(q, false) -> {
+            fix t = m.place_ty(f, q) else { return }
+            gets_out(s, t)
+        }
+        // An interface value isn't in its own data.
+        DynData(..) -> false
+        _ -> ptr || made
+    }
+    var ps = rvalue_places(r)
+    loop o in rvalue_operands(r) {
+        fix q = place_in(o) else { continue }
+        ps.push(q)
+    }
+    loop q in ps {
+        // What a closure borrows counts whatever its type is.
+        fix t = m.place_ty(f, q) else { TyId(n: -1) }
+        if borrows || made && t.n >= 0 && facts(s.cx, t).refs { out.lent.add(to) }
+        fix from = carrier(s, q) else { continue }
+        // A pointer isn't a function value, and one out of a list leads to what the list owns.
+        if !ptr {
+            link(mut out, Node.Value(l: to), Node.Value(l: from))
+            if through(q) { link(mut out, Node.Value(l: to), Node.Behind(l: from)) }
+            if through(p) { link(mut out, Node.Behind(l: to), Node.Value(l: from)) }
+        }
+        if inside { both(mut out, Node.Behind(l: to), Node.Value(l: from)) }
+        // Written into a list or a record that owns the memory.
+        if ptr && !points(s, f.locals[to.n].ty) {
+            both(mut out, Node.Value(l: to), Node.Behind(l: from))
+        }
+        both(mut out, Node.Behind(l: to), Node.Behind(l: from))
+    }
+}
+
+fc from_call(s: Flow, n: Node, c: CallTerm, mut out: Froms) {
+    fix known = match c.callee {
+        C(_) | CValue | Intrinsic(..) -> false
+        _ -> true
+    }
+    loop (i, a) in c.args.enumerate() {
+        fix q = place_in(a) else { continue }
+        fix l = carrier(s, q) else { continue }
+        fix copied = match a {
+            Copy(_) -> true
+            _ -> false
+        }
+        fix t = s.cx.m.place_ty(s.form.f, q) else { continue }
+        fix lent = known && copied && !gets_out(s, t)
+        // A closure can't give itself away.
+        if !(i == 0 && is_called(c.callee)) && !lent { link(mut out, n, Node.Value(l: l)) }
+        both(mut out, n, Node.Behind(l: l))
+    }
+    fix to = carrier(s, c.dest) else { return }
+    link(mut out, Node.Value(l: to), n)
+    both(mut out, Node.Behind(l: to), n)
+}
+
+/// The nodes that a function value in one of `places`, or in what it leads to, may have come from.
+fc sources(s: Flow, all: shared Statics, places: [LocalId]): Set<Node> {
+    var of: [Node] = []
+    loop l in places {
+        of.push(Node.Value(l: l))
+        of.push(Node.Behind(l: l))
+    }
+    sources_of(s, all, own of)
+}
+
+fc sources_of(s: Flow, all: shared Statics, own places: [Node]): Set<Node> {
+    fix f = froms(s, all)
+    var todo = own places
+    var seen: Set<Node> = Set()
+    loop l in todo { seen.add(l) }
+    loop {
+        fix l = todo.pop() else { return seen }
+        pay(1)
+        if !f.from.contains(l) { continue }
+        loop x in f.from[l] {
+            if seen.contains(x) { continue }
+            seen.add(x)
+            todo.push(x)
+        }
+    }
+}
+
+/// The locals that a step takes its values from.
+fc taken_from(step: Step): [LocalId] {
+    var out: [LocalId] = []
+    loop o in step.ops {
+        fix l = o.place.root_local() else { continue }
+        out.push(l)
+    }
+    out
+}
+
+/// Notes the parameters and captured variables that a value came from which gets into a `static`.
+/// With `outer`, only the captured variables.
+fc note_from(s: Flow, all: shared Statics, from: Set<Node>, outer: bool) {
+    fix body = s.body()
+    loop x in from {
+        fix (l, part) = match x {
+            Value(l) -> (l, Part.Value)
+            Behind(l) -> (l, Part.Behind)
+            Call(_) -> continue
+        }
+        fix captured = l.n >= s.form.outer || body && l.n == 1
+        if !captured && (outer || l.n < 1 || l.n > s.form.f.params) { continue }
+        if !carries_fn(s, s.form.f.locals[l.n].ty) { continue }
+        // The environment is a pointer.
+        if captured { note(s, all, 1, Part.Behind) } else { note(s, all, l.n, part) }
+    }
+}
+
+fc note(s: Flow, all: shared Statics, param: int, part: Part) {
+    // Of a pointer, only what it leads to counts.
+    fix of = if points(s, s.form.f.locals[param].ty) { Part.Behind } else { part }
+    if all.into.read().contains((s.id, param, of)) { return }
+    all.into.edit().add((s.id, param, of))
+    with asked = all.asked.read() {
+        if asked.contains(s.id) { loop f in asked[s.id] { all.again.edit().add(f) } }
+    }
+}
+
+/// Whether this is the `drop` of a type of the program. Nobody passes `self` to it, so there's no
+/// caller to check, and it may put nothing out of `self` into a `static`.
+fc is_drop(s: Flow): bool {
+    !s.form.f.is_lib() &&
+        s.cx.m.adts.each().any(fc(d) { d.user_drop else { FuncId(n: -1) } == s.id })
+}
+
+/// Whether one of the values in `from` was created here and borrows.
+fc lent_here(s: Flow, all: shared Statics, from: Set<Node>): bool {
+    fix f = froms(s, all)
+    loop l in f.lent { if from.contains(Node.Value(l: l)) { return true } }
+    false
+}
+
+/// `h` gets into a `static`: an error for a borrow, and a note for what came in. With `lent`, the
+/// value that holds it was created here and borrows, or has a type that names what it borrows.
+///
+/// If not, a function value can't lead to a place itself, only have been in it: a function can't
+/// return a closure that borrows what an argument points to. So then what the place holds counts.
+fc into_static(s: Flow, at: At, h: Ids, from: Set<Node>?, lent: bool, st: State) {
+    fix all = s.cx.k.statics.get()
+    fix drops = is_drop(s)
+    var todo: [int] = []
+    loop i in 0..h.v.len() { todo.push(h.v[h.v.len() - 1 - i]) }
+    var seen: Set<int> = Set()
+    loop {
+        fix x = todo.pop() else { return }
+        pay(1)
+        if seen.contains(x) { continue }
+        seen.add(x)
+        fix param = x >= PARAM
+        if param && x - PARAM >= s.form.f.locals.len() {
+            if !lent { continue }
+            s.error(at, "a value that borrows {s.what(x)} goes into a `static`", x)
+            return
+        }
+        fix t = if param { s.form.f.locals[x - PARAM].ty } else { s.d.loans[x].ty }
+        fix fs = facts(s.cx, t)
+        fix given = param && fs.any && !fs.refs
+        if lent && !given || drops && param {
+            s.error(at, "a value that borrows {s.what(x)} goes into a `static`", x)
+            return
+        }
+        if !given && !carries_fn(s, t) { continue }
+        if param {
+            // Without a way from the parameter itself, it can only be what it leads to.
+            fix value = from == none || from.contains(Node.Value(l: LocalId(n: x - PARAM)))
+            if all != none { note(s, all, x - PARAM, if value { Part.Value } else { Part.Behind }) }
+        } else {
+            loop y in memory_of(s, Ids(v: [x]), st).v { todo.push(y) }
+        }
+    }
+}
+
+/// The value of this step gets into a `static`.
+pub fc stored_static(s: Flow, step: Step, at: At, t: TyId, h: Ids, st: State) {
+    fix all = s.cx.k.statics.get() else {
+        into_static(s, at, h, none, true, st)
+        return
+    }
+    if !carries_fn(s, t) {
+        into_static(s, at, h, none, true, st)
+        return
+    }
+    fix from = sources(s, all, taken_from(step))
+    note_from(s, all, from, false)
+    // A type that names borrows may hold the pointer itself.
+    if facts(s.cx, t).refs {
+        into_static(s, at, h, none, true, st)
+    } else {
+        into_static(s, at, h, from, lent_here(s, all, from), st)
+    }
+}
+
+/// A write through a raw pointer, which may lead to the memory of a list in a `static`.
+pub fc stored_raw(mut s: Flow, p: Place, step: Step, at: At, t: TyId, h: Ids, st: State) {
+    if s.form.f.is_lib() || h.is_empty() && !carries_fn(s, t) { return }
+    var l = p.root_local() else { return }
+    fix from = raw_from(mut s)
+    loop _i in 0..from.len() + 1 {
+        pay(1)
+        fix w = from.get(l) else { return }
+        fix q = w.p else { return }
+        fix r = q.root_local() else {
+            stored_static(s, step, at, t, h, st)
+            return
+        }
+        if !q.proj.is_empty() { return }
+        l = r
+    }
+}
+
+/// An assignment through pointer `l`, which may lead into a `static`.
+pub fc stored_behind(s: Flow, l: LocalId, step: Step, t: TyId, at: At, st: State, h: Ids) {
+    fix all = s.cx.k.statics.get() else { return }
+    fix to = step.dest else { return }
+    if !to.ways.contains(Way.Mut) && !to.ways.contains(Way.Cell) { return }
+    if !facts(s.cx, t).any { return }
+    fix held = s.held(l, st)
+    if leads_to_static(s, [held.clone()], st) {
+        stored_static(s, step, at, t, h, st)
+    } else if leads_from_outside(s, all, held, st) {
+        note_from(s, all, sources(s, all, taken_from(step)), true)
+    }
+}
+
+/// Checks what a call puts into a `static`, and what the closure created here will.
+pub fc statics(s: Flow, step: Step, at: At, st: State, brought: [Ids]) {
+    if !step.call && !step.makes_fn { return }
+    fix all = s.cx.k.statics.get() else { return }
+    fix b = s.form.f.blocks[at.0]
+    var out = Ids()
+    var from: [Node] = []
+    // Whether a function of the program does it, not one of the library: those are only thought to,
+    // for what they do with raw pointers.
+    var ours = false
+    if at.1 < b.stmts.len() {
+        fix g = made_here(b.stmts[at.1]) else { return }
+        if !noted(s, all, g, 1, Part.Behind) { return }
+        loop (i, op) in step.ops.enumerate() {
+            // An environment of pointers holds the addresses of the variables.
+            if !facts(s.cx, op.ty).refs { out.join(brought[i]) }
+            ours = true
+            out.join(memory_of(s, brought[i], st))
+            fix l = op.place.root_local() else { continue }
+            from.push(Node.Behind(l: l))
+        }
+    } else {
+        match b.term {
+            Call(c) -> given_to_static(s, all, c, st, brought, mut out, mut from, mut ours)
+            _ -> return
+        }
+    }
+    if from.is_empty() { return }
+    fix of = sources_of(s, all, own from)
+    note_from(s, all, of, false)
+    fix own_ = LocalId(n: 1)
+    if ours && (of.contains(Node.Value(l: own_)) || of.contains(Node.Behind(l: own_))) &&
+            is_drop(s) {
+        fix x = PARAM + 1
+        s.error(at, "a value that borrows {s.what(x)} goes into a `static`", x)
+        return
+    }
+    into_static(s, at, out, of, lent_here(s, all, of), st)
+}
+
+/// The code of the function value that a statement makes.
+fc made_here(x: Stmt): FuncId? {
+    match x {
+        Assign(_, MakeFn(code, _, _)) -> {
+            fix c = code_of(code)
+            if c >= 0 { FuncId(n: c) } else { none }
+        }
+        _ -> none
+    }
+}
+
+/// What a call puts into a `static` (`out`), and the locals that come from (`from`).
+fc given_to_static(
+    s: Flow,
+    all: shared Statics,
+    c: CallTerm,
+    st: State,
+    brought: [Ids],
+    mut out: Ids,
+    mut from: [Node],
+    mut ours: bool,
+) {
+    fix m = s.cx.m
+    fix args = c.args.len()
+    // A function value may be called through a pointer to it.
+    fix first = if args > 0 { type_of_operand(s, c.args[0]) } else { none }
+    fix head = if first != none { ptr_to(m, first) else first } else { none }
+    fix runs = targets(m, all, c.callee, head)
+    fix through = leads_to_static(s, brought, st)
+    var outside = false
+    loop b in brought { if leads_from_outside(s, all, b, st) { outside = true } }
+    // The call may run a function that isn't in `runs`.
+    fix other = match c.callee {
+        Value -> unknown(all, head)
+        _ -> false
+    }
+    var captured: [LocalId] = []
+    // A constant has no entry in `brought`.
+    var k = -1
+    loop (i, a) in c.args.enumerate() {
+        fix p = place_in(a) else { continue }
+        k += 1
+        // For the value that's called, that's what its body does with what it captured, which was
+        // checked where it was created.
+        if i == 0 && is_called(c.callee) { continue }
+        fix t = type_of_operand(s, a) else { continue }
+        if !carries_fn(s, t) { continue }
+        fix l = p.root_local()
+        var behind = other
+        if other { ours = true }
+        loop g in runs {
+            if !noted(s, all, g, i + 1, Part.Behind) { continue }
+            behind = true
+            if !m.funcs[g.n].is_lib() { ours = true }
+        }
+        if ptr_to(m, t) != none {
+            if leads_to_static(s, [brought[k].clone()], st) ||
+                    leads_from_outside(s, all, brought[k], st) {
+                loop g in runs {
+                    if all.leads.read().contains((g, i + 1)) { continue }
+                    all.leads.edit().add((g, i + 1))
+                    // If its turn hasn't come yet, it will see this.
+                    if s.cx.k.sums.read().contains(g) { all.again.edit().add(g) }
+                }
+            }
+            // A function value behind a pointer is only lent, unless the call is known to take it
+            // from there.
+            if !behind { continue }
+            out.join(memory_of(s, brought[k], st))
+            if l != none { from.push(Node.Behind(l: l)) }
+        } else if facts(s.cx, t).any {
+            if through || call_takes(s, all, c.callee, head, args, i) {
+                out.join(brought[k])
+                if l != none {
+                    from.push(Node.Value(l: l))
+                    from.push(Node.Behind(l: l))
+                }
+            } else {
+                if behind {
+                    out.join(brought[k])
+                    if l != none { from.push(Node.Behind(l: l)) }
+                }
+                if outside && l != none { captured.push(l) }
+            }
+        }
+    }
+    if !captured.is_empty() { note_from(s, all, sources(s, all, captured), true) }
+}
+
+/// Whether the first argument is the function value that runs.
+fc is_called(c: Callee): bool {
+    match c {
+        Value | Known(_) -> true
+        _ -> false
+    }
+}
+
+fc type_of_operand(s: Flow, o: Operand): TyId? {
+    match o {
+        Copy(p) | Move(p) -> {
+            fix t = s.cx.m.place_ty(s.form.f, p) else { return none }
+            t
+        }
+        Const(_, t) -> t
+    }
+}
+
+/// The borrows of the function values in the memory that `ptrs` lead to, and the parameters with
+/// function values that they came from.
+fc memory_of(s: Flow, ptrs: Ids, st: State): Ids {
+    var all = Ids()
+    loop x in ptrs.v { all.join(memory_holds(s, x, st)) }
+    var most = s.fn_part(all)
+    loop x in all.v {
+        if x < PARAM { continue }
+        fix t = s.form.f.locals[x - PARAM].ty
+        if facts(s.cx, t).any && ptr_to(s.cx.m, t) == none { most.add(x) }
+    }
+    // A captured variable that seems to hold a borrow of itself: a closure that was called could
+    // have put that there. Where this closure is created, we see what it really holds.
+    var out = Ids()
+    loop x in most.v {
+        if x < PARAM {
+            fix r = s.d.loans[x].place.root_local()
+            if r != none && r.n >= s.form.outer { continue }
+        }
+        out.add(x)
+    }
+    out
+}
+
+/// Whether `ptrs` lead to a parameter that points into a `static`.
+fc leads_from_outside(s: Flow, all: shared Statics, ptrs: Ids, st: State): bool {
+    // A function that's called through `unsafe` code isn't known, so nobody can note what its
+    // parameters lead to.
+    fix any = all.elsewhere.any || !all.elsewhere.ours.is_empty()
+    if all.leads.read().is_empty() && !any { return false }
+    var todo = ptrs.v.map(fc(x) { x })
+    var seen: Set<int> = Set()
+    loop {
+        fix x = todo.pop() else { return false }
+        pay(1)
+        if seen.contains(x) { continue }
+        seen.add(x)
+        if x >= PARAM {
+            if any || all.leads.read().contains((s.id, x - PARAM)) { return true }
+            continue
+        }
+        fix l = s.d.loans[x].place.root_local() else { continue }
+        loop y in s.held(l, st).v { todo.push(y) }
+    }
+}
+
+/// What the memory that loan `x` points to holds. If the path goes through a pointer, that is what
+/// the memory behind the pointer holds, not the loan of the pointer variable. What is behind a
+/// pointer that came in through a parameter is the caller's business, so nothing is reported here.
+pub fc memory_holds(s: Flow, x: int, st: State): Ids {
+    var out = Ids()
+    var seen = Ids()
+    var todo = [x]
+    loop {
+        fix x = todo.pop() else { return out }
+        pay(1)
+        if x >= PARAM || !seen.add(x) { continue }
+        fix loan = s.d.loans[x]
+        fix r = loan.place.root_local() else { continue }
+        fix held = s.held(r, st)
+        if loan.ways.contains(Way.Read) || loan.ways.contains(Way.Mut) {
+            loop y in held.v { todo.push(y) }
+        } else {
+            out.join(held)
+        }
+    }
+}
+
+/// Whether the arguments lead to a place in a `static` that can hold a function or interface value
+/// and that the call may change.
+fc leads_to_static(s: Flow, brought: [Ids], st: State): bool {
+    var todo: [int] = []
+    loop b in brought { loop x in b.v { todo.push(x) } }
+    var seen: Set<int> = Set()
+    loop {
+        fix x = todo.pop() else { return false }
+        pay(1)
+        if x >= PARAM || seen.contains(x) { continue }
+        seen.add(x)
+        fix loan = s.d.loans[x]
+        if loan.kind != Kind.Mut && !has_cell(s.cx, loan.ty) { continue }
+        match loan.place.root {
+            Local(l) -> { loop y in s.held(l, st).v { todo.push(y) } }
+            Global(_) -> { if facts(s.cx, loan.ty).any { return true } }
+        }
+    }
+}

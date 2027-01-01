@@ -1,0 +1,1347 @@
+// Parses preprocessed C declarations.
+//
+// We never guess. A declaration we don't understand is dropped, with the reason. An
+// attribute either is known not to change how a function is called, or it causes its
+// declaration to be dropped.
+
+import std.mem
+
+import base.say
+import base.wide
+import base.wide.{Wide}
+import compiler.build
+import compiler.kept
+import compiler.marker
+import sys
+
+import app.eval
+import app.eval.{Val, Why, no}
+import app.lex
+import app.lex.{Decl, Kind, Limit, Reader, Tok}
+import app.limits
+import app.types
+import app.types.{CONST, NORETURN, Num, Q, RESTRICT, TagId, Ty, TyId, Types, VOLATILE}
+
+pub type TagKind: Copy, Eq {
+    | Struct
+    | Union
+    | Enum
+
+    pub fc word(self): str {
+        match self {
+            Struct -> "struct"
+            Union -> "union"
+            Enum -> "enum"
+        }
+    }
+
+    pub fc an(self): str { if self == TagKind.Enum { "an" } else { "a" } }
+}
+
+pub type Field: Copy {
+    pub name: str
+    pub ty: Q
+    pub at: int
+    pub size: int
+}
+
+pub type Body: Copy {
+    /// Only its name is known.
+    | None
+    /// Fields of a `struct` that has the same layout in Zex as in C, plus its size and
+    /// alignment.
+    | Fields(list: shared [Field], size: int, align: int)
+    /// The names in an `enum`, and a type that can hold them all.
+    | Enum(names: shared [(str, Wide)], n: Num)
+    /// Why Zex can't use a value of it.
+    | Lost(why: str)
+
+    pub fc is_none(self): bool {
+        match self {
+            None -> true
+            _ -> false
+        }
+    }
+}
+
+/// A `struct`, `union` or `enum`.
+pub type Tag: Copy {
+    pub kind: TagKind
+    pub name: str?
+    /// The first typedef that is exactly this type, and the first of those that doesn't
+    /// start with `_`.
+    first: str? = none
+    public: str? = none
+    /// Set by an attribute that comes before the body.
+    before: str? = none
+    /// File that has its body or, without one, mentions it first.
+    pub file: int
+    pub pos: int
+    pub body: Body = Body.None
+
+    /// The name people use for it: for `typedef struct _IO_FILE FILE` that's the second
+    /// one.
+    pub fc known_as(self): str? { self.public else self.name else self.first }
+
+    /// Its name in C.
+    pub fc in_c(self): str {
+        fix n = self.name else { return self.first else "" }
+        "{self.kind.word()} {n}"
+    }
+}
+
+pub type Typedef: Copy {
+    pub name: str
+    pub ty: Q
+    pub file: int
+    pub pos: int
+}
+
+pub type Param: Copy {
+    pub name: str?
+    pub ty: Q
+}
+
+pub type Func {
+    pub name: str
+    /// Files that declare it.
+    pub files: [int]
+    pub ret: Q
+    pub params: shared [Param]
+    pub variadic: bool = false
+    pub noreturn: bool = false
+    /// Why Zex can't call it.
+    pub bad: str? = none
+    /// Every declaration has a body in the header, so it may be missing from the library.
+    pub body: bool = false
+}
+
+/// A declaration we don't translate.
+pub type Lost: Copy {
+    pub name: str
+    pub why: str
+    pub file: int
+}
+
+pub type Unit {
+    pub types: Types
+    pub tags: [Tag] = []
+    tag_ids: {str: TagId} = {}
+    /// Those with a body, in the order in which the bodies end.
+    pub done: [TagId] = []
+    pub typedefs: {str: Q} = {}
+    pub typedef_list: [Typedef] = []
+    /// Names from all `enum`s.
+    pub consts: {str: Val} = {}
+    pub funcs: [Func] = []
+    fn_ids: {str: int} = {}
+    pub vars: {str: bool} = {}
+    pub lost: [Lost] = []
+    /// The prefix that the compiler gives every symbol.
+    pub prefix: str = ""
+
+    fc decl(mut self, d: Decl) {
+        if d.toks.is_empty() { return }
+        var why = d.lost else ""
+        if why == "" {
+            var p = parser(mut self, d.toks)
+            p.file = d.file
+            p.pos = d.pos
+            p.pack = d.pack
+            p.outermost(d) else { why = err.text }
+        }
+        if why == "" { return }
+        // Don't mention text from other files.
+        fix name: str? = if d.mixed { none } else { guess(d.toks) }
+        fix typedef = d.toks[0].is("typedef") || (d.toks.len() > 1 && d.toks[1].is("typedef"))
+        if name == none || typedef {
+            self.lost.push(Lost(name: name else "a declaration", why: why, file: d.file))
+            return
+        }
+        // It might add something to a function that's also declared elsewhere.
+        fix ty = self.types.add(Ty.Void)
+        self.func(Func(
+            name: name,
+            files: [d.file],
+            ret: Q(ty: ty, quals: 0),
+            params: shared [],
+            bad: why,
+        ))
+    }
+
+    /// Size and alignment of a value according to `@repr(c)`, which the C compiler is
+    /// asked to confirm. An error if Zex can't have such a value.
+    pub fc layout(self, of: TyId): (int, int) ! Why {
+        var t = of
+        var times: u64 = 1
+        var one = (0, 0)
+        // Arrays can only be nested `limits.DEPTH` deep.
+        loop {
+            match self.types.get(t) {
+                Array(_, none) | Array(_, 0) -> fail no("an array without a length")
+                Array(q, n) -> {
+                    times = times.saturating_mul(n)
+                    t = q.ty
+                    continue
+                }
+                Bool -> { one = (1, 1) }
+                Num(n) | Fixed(_, n) -> { one = (n.size(), n.size()) }
+                Ptr(_) | BadPtr(_) -> { one = (8, 8) }
+                Void | Fn(..) -> fail no("it is not a value")
+                Bad(why) -> fail no(why)
+                Tag(id) -> { one = try layout_of(self.tags[id.n]) }
+            }
+            break
+        }
+        fix size = one.0.to_u64().checked_mul(times) else { fail no("it is too large") }
+        if size > limits.RECORD.to_u64() { fail no("it is too large") }
+        (size.to_int(), one.1)
+    }
+
+    /// Drops the function `name`, because the linker knows it under another name.
+    pub fc other_name(mut self, name: str) {
+        fix i = self.fn_ids.get(name) else { return }
+        if self.funcs[i].bad == none {
+            self.funcs[i].bad = "the library has it by another name"
+        }
+    }
+
+    pub fc is_func(self, name: str): bool { self.fn_ids.contains(name) }
+
+    fc func(mut self, own f: Func) {
+        fix i = self.fn_ids.get(f.name) else {
+            self.fn_ids[f.name] = self.funcs.len()
+            self.funcs.push(own f)
+            return
+        }
+        fix old = mut self.funcs[i]
+        old.noreturn = old.noreturn || f.noreturn
+        loop file in f.files { old.files.push(file) }
+        if old.bad == none { old.bad = f.bad }
+        old.body = old.body && f.body
+    }
+}
+
+fc layout_of(t: Tag): (int, int) ! Why {
+    fix word = t.kind.word()
+    match t.body {
+        Enum(_, n) -> (n.size(), n.size())
+        Fields(_, size, align) -> {
+            if t.known_as() == none { fail no("a `struct` without a name") }
+            (size, align)
+        }
+        None -> fail no("{t.kind.an()} `{word}` without a body")
+        // One reason is enough.
+        Lost(why) if why.starts_with("the field") -> fail no("a `struct` that has no type in Zex")
+        Lost(_) if t.kind == TagKind.Union -> fail no("a `union`")
+        Lost(why) -> fail no("{t.kind.an()} `{word}`: {why}")
+    }
+}
+
+/// Attributes that affect neither the symbol of a function, nor how it's called, nor the
+/// size of a type.
+const HARMLESS: [str; 69] = [
+    "access",
+    "acquire_capability",
+    "alloc_align",
+    "alloc_size",
+    "always_inline",
+    "analyzer_noreturn",
+    "artificial",
+    "assume_aligned",
+    "assert_capability",
+    "availability",
+    "cf_audited_transfer",
+    "cf_consumed",
+    "cf_returns_not_retained",
+    "cf_returns_retained",
+    "cold",
+    "const",
+    "deprecated",
+    "diagnose_if",
+    "enum_extensibility",
+    "error",
+    "fallthrough",
+    "fd_arg",
+    "fd_arg_read",
+    "fd_arg_write",
+    "flag_enum",
+    "flatten",
+    "format",
+    "format_arg",
+    "gnu_inline",
+    "hot",
+    "leaf",
+    "malloc",
+    "maybe_unused",
+    "may_alias",
+    "no_sanitize",
+    "no_sanitize_address",
+    "nodebug",
+    "nodiscard",
+    "noescape",
+    "noinline",
+    "nonnull",
+    "nonstring",
+    "noplt",
+    "noreturn",
+    "nothrow",
+    "null_terminated_string_arg",
+    "ownership_holds",
+    "ownership_returns",
+    "ownership_takes",
+    "pure",
+    "reproducible",
+    "returns_nonnull",
+    "sentinel",
+    "swift_async",
+    "swift_async_error",
+    "swift_async_name",
+    "swift_attr",
+    "swift_name",
+    "swift_newtype",
+    "swift_private",
+    "type_visibility",
+    "unsequenced",
+    "unused",
+    "used",
+    "visibility",
+    "warn_unused_result",
+    "warning",
+    "weak",
+    "weak_import",
+]
+
+/// Functions that return twice can't be used in a program whose compiler doesn't know
+/// about it.
+const TWICE: [str; 8] = [
+    "setjmp",
+    "_setjmp",
+    "__setjmp",
+    "sigsetjmp",
+    "__sigsetjmp",
+    "savectx",
+    "getcontext",
+    "vfork",
+]
+
+/// Reads all of `r`.
+pub fc read(mut r: Reader): Unit ! Limit {
+    var u = Unit(types: types.empty())
+    // The line that `cc.expand` puts in front of the header.
+    fix first = try r.next()
+    if first != none {
+        fix n = first.toks.len()
+        if n > 5 && first.toks[n - 4].text == "int" { u.prefix = first.toks[n - 3].text }
+    }
+    r.watch = true
+    loop {
+        fix d = try r.next()
+        // A `#pragma` can refer to a function we've already seen.
+        fix renamed = mem.replace(mut r.renamed, [])
+        loop n in renamed { u.other_name(n) }
+        if d == none { break }
+        u.decl(d)
+        // Or to this one, if the `#pragma` comes first.
+        loop n in renamed { u.other_name(n) }
+        if u.types.full() { fail Limit(text: "it has more than {limits.TYPES} types") }
+    }
+    u
+}
+
+/// Guesses the name in a declaration we couldn't read: the one before the first `(` at the
+/// top level, the one after a `(*`, or else the last one.
+fc guess(toks: [Tok]): str? {
+    var depth = 0
+    var name: str? = none
+    loop i in 0..toks.len() {
+        fix t = toks[i]
+        fix text = t.text
+        fix more = i + 1 < toks.len()
+        match text {
+            "(" if depth == 0 && more && (toks[i + 1].is("*") || toks[i + 1].is("^")) -> {
+                loop k in i..(i + 16).min(toks.len()) {
+                    fix w = toks[k]
+                    if w.kind == Kind.Ident && !blank(w.text) { return w.valid() else name }
+                }
+                return name
+            }
+            "(" | "\{" | "[" -> { depth += 1 }
+            ")" | "}" | "]" -> { depth = (depth - 1).max(0) }
+            "=" if depth == 0 -> break
+            "__attribute__" | "__attribute" | "__declspec" | "asm" | "__asm" | "__asm__" -> {}
+            "struct" | "union" | "enum" | "typedef" | "static" | "extern" | "inline" -> {}
+            "__inline" | "__inline__" -> {}
+            _ if t.kind != Kind.Ident || depth > 0 || text == "" -> {}
+            _ if blank(text) || starts_type(text) -> {}
+            _ if i > 0 && lex.is_tag_word(toks[i - 1].text) -> {}
+            _ -> {
+                name = text
+                if more && toks[i + 1].is("(") { break }
+            }
+        }
+    }
+    name
+}
+
+/// Maps each token to its own index, except that an opening bracket is mapped to the
+/// closing one, or to the end if there is none.
+fc partners(toks: [Tok]): [int] {
+    var out: [int] = []
+    var open: [int] = []
+    loop i in 0..toks.len() {
+        out.push(i)
+        fix t = toks[i]
+        if t.kind != Kind.Punct { continue }
+        match t.text {
+            "(" | "[" | "\{" -> {
+                out[i] = toks.len()
+                open.push(i)
+            }
+            ")" | "]" | "}" -> {
+                fix o = open.pop() else { continue }
+                out[o] = i
+            }
+            _ -> {}
+        }
+    }
+    out
+}
+
+type Storage: Copy, Eq {
+    | None
+    | Typedef
+    | Static
+    | Extern
+}
+
+type Specs: Copy {
+    storage: Storage
+    ty: Q
+}
+
+/// What a declarator does to its base type, in the order of application.
+type Op: Copy {
+    | Ptr(quals: int)
+    | Array(len: u64?)
+    /// `known` is off for `()`, which says nothing about the parameters.
+    | Fn(known: bool, params: shared [Param], variadic: bool)
+    | Bad(why: str)
+}
+
+type Declarator {
+    name: str?
+    ops: [Op]
+}
+
+pub view type Parser {
+    mut u: Unit
+    toks: [Tok]
+    /// For each opening bracket, where it closes.
+    own close: [int]
+    at: int = 0
+    file: int = 0
+    pos: int = 0
+    pack: u64? = none
+    /// Set if we understood the declaration but can't use what it declares.
+    bad: str? = none
+    noreturn: bool = false
+    depth: int = 0
+    /// How many parameter lists we're in.
+    params: int = 0
+
+    pub fc peek(self): Tok? {
+        if self.at < self.toks.len() { self.toks[self.at] } else { none }
+    }
+
+    fc is(self, s: str): bool { self.at < self.toks.len() && self.toks[self.at].is(s) }
+
+    fc eat(mut self, s: str): bool {
+        fix yes = self.is(s)
+        if yes { self.at += 1 }
+        yes
+    }
+
+    fc expected(self, what: str): Why {
+        fix t = self.peek() else { return no("expected {what}") }
+        no("expected {what}, found `{t.shown()}`")
+    }
+
+    fc expect(mut self, s: str) ! Why { if !self.eat(s) { fail self.expected("`{s}`") } }
+
+    /// The identifier at this point, without consuming it.
+    fc word(self): str? {
+        fix t = self.peek() else { return none }
+        if t.kind == Kind.Ident { t.valid() } else { none }
+    }
+
+    /// The same, or nothing.
+    fc text(self): str { self.word() else "" }
+
+    /// Skips a token, or a whole pair of brackets if one opens here.
+    fc skip(mut self) ! Why {
+        fix end = if self.at < self.close.len() { self.close[self.at] } else { self.at }
+        self.at = end + 1
+        if self.at > self.toks.len() { fail self.expected("a closing bracket") }
+    }
+
+    fc enter(mut self) ! Why {
+        self.depth += 1
+        if self.depth > limits.NESTING { fail no("it is nested too deep") }
+    }
+
+    /// `long *)`: the type in a cast or `sizeof`, including the `)`.
+    fc type_name(mut self): TyId ! Why {
+        // Types first named here aren't visible anywhere else.
+        self.params += 1
+        fix s = try self.specs()
+        fix d = try self.declarator()
+        self.params -= 1
+        try self.expect(")")
+        self.apply(s.ty, d.ops).0.ty
+    }
+
+    fc lose(mut self, why: str) { if self.bad == none { self.bad = why } }
+
+    // ---------------------------------------------------- constant expressions
+
+    /// Parses a constant expression. After an error, everything but the position is as
+    /// before.
+    pub fc value(mut self): Val ! Why {
+        fix (depth, params, bad) = (self.depth, self.params, self.bad)
+        self.constant() else {
+            self.depth = depth
+            self.params = params
+            self.bad = bad
+            fail err
+        }
+    }
+
+    /// Parses a constant expression up to the first token that isn't part of it.
+    fc constant(mut self): Val ! Why {
+        try self.enter()
+        var v = try self.level(1)
+        if self.eat("?") {
+            fix a = try self.constant()
+            try self.expect(":")
+            fix b = try self.constant()
+            fix (x, y) = try eval.both(a, b)
+            v = if v.v.is_zero() { y } else { x }
+        }
+        self.depth -= 1
+        v
+    }
+
+    /// Parses operators with a precedence of at least `least`.
+    fc level(mut self, least: int): Val ! Why {
+        var a = try self.unary()
+        loop {
+            fix t = self.peek() else { break }
+            if t.kind != Kind.Punct { break }
+            fix l = eval.level(t.text) else { break }
+            if l < least { break }
+            self.at += 1
+            fix b = try self.level(l + 1)
+            a = try eval.binary(t.text, a, b)
+        }
+        a
+    }
+
+    fc unary(mut self): Val ! Why {
+        try self.enter()
+        fix v = try self.operand()
+        self.depth -= 1
+        v
+    }
+
+    fc operand(mut self): Val ! Why {
+        if self.eat("-") {
+            fix a = eval.widened(try self.unary())
+            return try eval.fit(-a.v, a.n)
+        }
+        if self.eat("+") { return eval.widened(try self.unary()) }
+        if self.eat("~") {
+            fix a = eval.widened(try self.unary())
+            return try eval.fit(~a.v, a.n)
+        }
+        if self.eat("!") {
+            fix a = try self.unary()
+            return eval.int_of(a.v.is_zero())
+        }
+        if self.eat("(") {
+            if !self.type_here() {
+                fix v = try self.constant()
+                try self.expect(")")
+                return v
+            }
+            fix ty = try self.type_name()
+            fix to = self.u.types.get(ty).number() else Num.Float
+            if to.sign() == none && to != Num.Char { fail no("a value that is not a whole number") }
+            fix a = try self.unary()
+            return try eval.fit(a.v, to)
+        }
+        fix t = self.peek() else { fail self.expected("a value") }
+        if t.kind == Kind.Num {
+            self.at += 1
+            return try eval.number(t.shown())
+        }
+        if t.kind == Kind.Char {
+            self.at += 1
+            return try eval.character(t.raw)
+        }
+        if t.kind != Kind.Ident { fail no("it is not a whole number") }
+        fix w = t.shown()
+        if w == "sizeof" || w == "_Alignof" || w == "alignof" || w == "__alignof__" {
+            self.at += 1
+            try self.expect("(")
+            if !self.type_here() { fail no("`sizeof` of a value") }
+            fix ty = try self.type_name()
+            fix (size, align) = try self.u.layout(ty)
+            fix n = Wide.of(if w == "sizeof" { size } else { align })
+            return try eval.fit(n, eval.size_t(kept.on_windows()))
+        }
+        fix v = self.u.consts.get(w) else { fail no("`{w}` is not a number") }
+        self.at += 1
+        try eval.fit(v.v, v.n)
+    }
+
+    fc type_here(self): bool {
+        fix w = self.word() else { return false }
+        starts_type(w) || self.u.typedefs.contains(w)
+    }
+
+    // ------------------------------------------------------------ declarations
+
+    fc outermost(mut self, d: Decl) ! Why {
+        match self.text() {
+            "_Static_assert" | "static_assert" | "asm" | "__asm" | "__asm__" -> return
+            _ -> {}
+        }
+        fix s = try self.specs()
+        if self.peek() == none { return }
+        // What follows a name applies to that name only.
+        fix (bad, noreturn) = (self.bad, self.noreturn)
+        loop {
+            self.bad = bad
+            self.noreturn = noreturn
+            fix x = try self.declarator()
+            try self.one(d, s, x)
+            if !self.eat(",") { break }
+        }
+        if self.peek() != none { fail self.expected("`;`") }
+    }
+
+    /// A single declared name, starting right after its declarator.
+    fc one(mut self, d: Decl, s: Specs, x: Declarator) ! Why {
+        var label: str? = none
+        loop {
+            fix w = self.text()
+            if w == "asm" || w == "__asm" || w == "__asm__" {
+                self.at += 1
+                label = try self.label()
+            } else if !(try self.attribute()) {
+                break
+            }
+        }
+        fix name = x.name else { fail self.expected("a name") }
+        if self.eat("=") {
+            // The value tells us nothing about the type Zex would use.
+            loop self.peek() != none && !self.is(",") { try self.skip() }
+        }
+        fix (ty, params) = self.apply(s.ty, x.ops)
+        if s.storage == Storage.Typedef {
+            fix to = self.never_back(ty)
+            self.typedef(d, name, to)
+            return
+        }
+        // A function can be declared using a typedef of its type.
+        match self.u.types.get(ty.ty) {
+            Fn(ret, types, variadic) -> {
+                fix symbol = label else self.u.prefix + name
+                var bad = self.bad
+                if s.storage == Storage.Static {
+                    bad = "`static`: no library has it"
+                } else if TWICE.contains(name) {
+                    bad = "it returns twice"
+                } else if bad == none && symbol != self.u.prefix + name {
+                    bad = "the library has it by another name (`asm`)"
+                }
+                self.u.func(Func(
+                    name: name,
+                    files: [d.file],
+                    ret: ret,
+                    params: params else unnamed(types),
+                    variadic: variadic,
+                    noreturn: self.noreturn,
+                    bad: bad,
+                    body: d.body,
+                ))
+            }
+            Bad(why) | BadPtr(why) if params != none || d.body -> self.u.func(Func(
+                name: name,
+                files: [d.file],
+                ret: ty,
+                params: shared [],
+                bad: self.bad else why,
+                body: d.body,
+            ))
+            _ -> {
+                self.u.vars[name] = true
+                self.u.lost.push(Lost(
+                    name: name,
+                    why: "Zex has no declaration for a variable of C",
+                    file: d.file,
+                ))
+            }
+        }
+    }
+
+    fc typedef(mut self, d: Decl, name: str, ty: Q) {
+        var q = self.u.types.named(name, ty)
+        fix bad = self.bad
+        if bad != none { q.ty = self.u.types.bad(bad) }
+        match self.u.types.get(q.ty) {
+            Tag(id) -> {
+                fix t = mut self.u.tags[id.n]
+                // If it comes after the body, it's just another name.
+                fix late = !t.body.is_none() && t.pos != d.pos
+                fix own_name = t.name
+                fix it = q.quals == 0 && (!late || (own_name != none && own_name == name))
+                // There might not be another, as in `typedef struct {...} const S;`.
+                if it || own_name == none {
+                    if t.first == none { t.first = name }
+                    if !name.starts_with("_") && t.public == none { t.public = name }
+                }
+            }
+            _ -> {}
+        }
+        // Repeating the same typedef is allowed.
+        if !self.u.typedefs.contains(name) {
+            self.u.typedef_list.push(Typedef(name: name, ty: q, file: d.file, pos: d.pos))
+        }
+        self.u.typedefs[name] = q
+    }
+
+    /// `("_" "open")` after `asm`: the name for the linker.
+    fc label(mut self): str ! Why {
+        try self.expect("(")
+        var parts: [bytes] = []
+        loop {
+            fix t = self.peek() else { break }
+            if t.kind != Kind.Str { break }
+            self.at += 1
+            // With an escape that isn't known it's no name of the function, whatever it is.
+            fix (part, _) = marker.unquote(t.raw) else (t.raw, t.raw)
+            parts.push(part)
+        }
+        try self.expect(")")
+        say.lossy(sys.joined(own parts))
+    }
+
+    /// Consumes an attribute if there is one.
+    fc attribute(mut self): bool ! Why {
+        if self.is("[") && self.after("[") {
+            self.at += 2
+            try self.attribute_list("]")
+            try self.expect("]")
+            return true
+        }
+        match self.text() {
+            "__attribute__" | "__attribute" -> {
+                self.at += 1
+                try self.expect("(")
+                try self.expect("(")
+                try self.attribute_list(")")
+                try self.expect(")")
+                true
+            }
+            "__declspec" -> {
+                self.at += 1
+                try self.expect("(")
+                try self.attribute_list(")")
+                true
+            }
+            "_Alignas" | "alignas" if self.after("(") -> {
+                self.at += 1
+                try self.skip()
+                self.lose("`_Alignas`")
+                true
+            }
+            _ -> false
+        }
+    }
+
+    fc after(self, s: str): bool {
+        self.at + 1 < self.toks.len() && self.toks[self.at + 1].is(s)
+    }
+
+    fc attribute_list(mut self, close: str) ! Why {
+        loop !self.eat(close) {
+            if self.eat(",") { continue }
+            var name = self.word() else { fail self.expected("an attribute") }
+            self.at += 1
+            if self.eat("::") || (self.is(":") && self.after(":")) {
+                if self.eat(":") { self.at += 1 }
+                name = self.word() else { fail self.expected("an attribute") }
+                self.at += 1
+            }
+            fix from = self.at
+            if self.is("(") { try self.skip() }
+            if name.len() > 3 && name.starts_with("__") && name.ends_with("__") {
+                name = name.slice(2, name.len() - 2)
+            }
+            match name {
+                "noreturn" | "_Noreturn" -> { self.noreturn = true }
+                // `availability(macos, unavailable)`
+                "availability" -> {
+                    var (on, not) = (false, false)
+                    loop i in from..self.at {
+                        fix t = self.toks[i]
+                        if t.is("macos") || t.is("macosx") { on = true }
+                        if t.is("unavailable") { not = true }
+                    }
+                    if on && not && build.host_os() == "macos" {
+                        self.lose("it is not available on this system")
+                    }
+                }
+                _ -> if !HARMLESS.contains(name) { self.lose("the attribute `{name}`") }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------- types
+
+    fc no_type(mut self, w: str): Q {
+        Q(ty: self.u.types.bad("`{w}` has no type in Zex"), quals: 0)
+    }
+
+    /// The specifiers before the first declarator.
+    fc specs(mut self): Specs ! Why {
+        var storage = Storage.None
+        var quals = 0
+        var ty: Q? = none
+        // `unsigned long int`: count how often each word occurs.
+        var (long, short, signed, unsigned) = (0, 0, 0, 0)
+        var base: str? = none
+        // A word that changes the type it's combined with.
+        var odd: str? = none
+        loop {
+            if try self.attribute() { continue }
+            fix w = self.word() else { break }
+            fix typed = ty != none || base != none || long + short + signed + unsigned > 0
+            match w {
+                "typedef" -> { storage = Storage.Typedef }
+                "static" -> { storage = Storage.Static }
+                "extern" -> { storage = Storage.Extern }
+                "const" | "__const" | "__const__" -> { quals = quals | CONST }
+                "volatile" | "__volatile" | "__volatile__" -> { quals = quals | VOLATILE }
+                "restrict" | "__restrict" | "__restrict__" -> { quals = quals | RESTRICT }
+                "inline" | "__inline" | "__inline__" | "register" | "auto" -> {}
+                "_Noreturn" -> { self.noreturn = true }
+                _ if blank(w) -> {}
+                "_Complex" | "__complex__" -> { odd = w }
+                "_Atomic" if !self.after("(") -> { odd = w }
+                "_Thread_local" | "__thread" | "thread_local" | "constexpr" -> {}
+                "long" -> { long += 1 }
+                "short" -> { short += 1 }
+                "signed" | "__signed" | "__signed__" -> { signed += 1 }
+                "unsigned" -> { unsigned += 1 }
+                "void" | "char" | "int" | "float" | "double" | "_Bool" -> {
+                    if base != none || ty != none { fail self.expected("a name") }
+                    base = w
+                }
+                "struct" | "union" | "enum" -> {
+                    if typed { fail self.expected("a name") }
+                    ty = try self.tag()
+                    continue
+                }
+                // `unsigned __int128`
+                "__int128" if ty == none && base == none -> { ty = self.no_type(w) }
+                _ if typed -> break
+                _ if self.u.typedefs.contains(w) -> { ty = self.u.typedefs[w] }
+                "bool" -> { base = "_Bool" }
+                "typeof" | "__typeof" | "__typeof__" | "typeof_unqual" | "_BitInt" | "_Atomic" -> {
+                    self.at += 1
+                    try self.skip()
+                    ty = self.no_type("{w}(...)")
+                    continue
+                }
+                _ if NOT_IN_ZEX.contains(w) -> { ty = self.no_type(w) }
+                _ -> fail no("`{w}` is not known")
+            }
+            self.at += 1
+        }
+        fix plain = base == none && long + short + signed + unsigned == 0
+        fix named = ty
+        var out = Q(ty: TyId(n: 0), quals: 0)
+        if named != none {
+            // `unsigned __int128`, `double _Complex`
+            fix is_bad = match self.u.types.get(named.ty) {
+                Bad(_) -> true
+                _ -> false
+            }
+            if !plain && !is_bad { fail self.expected("a name") }
+            out = named
+        } else {
+            if plain { fail self.expected("a type") }
+            out.ty = self.u.types.add(try number(base else "int", long, short, signed, unsigned))
+        }
+        fix changed = odd
+        if changed != none { out = self.no_type(changed) }
+        Specs(storage: storage, ty: Q(ty: out.ty, quals: out.quals | quals))
+    }
+
+    /// `struct S` or `enum { ... }`, starting at the keyword.
+    fc tag(mut self): Q ! Why {
+        fix kind = match self.text() {
+            "struct" -> TagKind.Struct
+            "union" -> TagKind.Union
+            _ -> TagKind.Enum
+        }
+        self.at += 1
+        // These attributes are about the type and not about what's being declared. They don't
+        // matter if only the name of the type is used.
+        fix outer = self.bad
+        self.bad = none
+        loop try self.attribute() {}
+        fix before = self.bad
+        self.bad = none
+        fix name = self.word()
+        if name != none { self.at += 1 }
+        var base: Q? = none
+        if kind == TagKind.Enum && self.eat(":") {
+            fix noreturn = self.noreturn
+            try self.enter()
+            fix s = try self.specs()
+            base = s.ty
+            self.depth -= 1
+            self.noreturn = noreturn
+        }
+        fix open = self.is("\{")
+        if name == none && !open { fail self.expected("a name") }
+        fix known = if name != none { self.u.tag_ids.get(name) } else { none }
+        var id = TagId(n: self.u.tags.len())
+        if known != none && (self.params == 0 || !open) {
+            // With a body it's a new type, even if the name is known.
+            id = known
+        } else if self.params > 0 {
+            // Not visible anywhere else.
+            if open {
+                try self.skip()
+                loop try self.attribute() {}
+            }
+            self.bad = outer
+            fix t = "`{kind.word()} {name else ""}` is first named among the parameters"
+            return Q(ty: self.u.types.bad(t), quals: 0)
+        } else {
+            self.u.tags.push(Tag(kind: kind, name: name, file: self.file, pos: self.pos))
+            if name != none { self.u.tag_ids[name] = id }
+        }
+        if open {
+            fix from = self.at
+            fix (depth, noreturn, params) = (self.depth, self.noreturn, self.params)
+            try self.enter()
+            fix read = if kind == TagKind.Enum {
+                self.enumerators(base) else Body.Lost(why: err.text)
+            } else {
+                self.fields(kind) else Body.Lost(why: err.text)
+            }
+            // However much we understood, it ends at its closing bracket.
+            self.depth = depth
+            self.noreturn = noreturn
+            self.params = params
+            self.at = from
+            try self.skip()
+            loop try self.attribute() {}
+            fix early = self.u.tags[id.n].before
+            fix why = early else before else self.bad
+            fix tag = mut self.u.tags[id.n]
+            tag.before = none
+            if tag.body.is_none() {
+                tag.file = self.file
+                tag.pos = self.pos
+                tag.body = if why != none { Body.Lost(why: why) } else { read }
+                self.u.done.push(id)
+            }
+        } else if before != none && self.u.tags[id.n].before == none {
+            // Some compilers remember it for the body, others don't.
+            self.u.tags[id.n].before = before
+        }
+        self.bad = outer
+        Q(ty: self.u.types.add(Ty.Tag(id: id)), quals: 0)
+    }
+
+    /// `{ A, B = 4 }`
+    fc enumerators(mut self, base: Q?): Body ! Why {
+        try self.expect("\{")
+        var out: [(str, Wide)] = []
+        var next: Wide? = wide.ZERO
+        var lost: str? = none
+        loop !self.eat("}") {
+            fix name = self.word() else { fail self.expected("a name") }
+            self.at += 1
+            loop try self.attribute() {}
+            if self.eat("=") {
+                var read = true
+                fix v = self.value() else {
+                    read = false
+                    fix why = err.text
+                    loop self.peek() != none && !self.is(",") && !self.is("}") { try self.skip() }
+                    if lost == none { lost = "the value of `{name}`: {why}" }
+                    eval.int_of(false)
+                }
+                next = if read { v.v } else { none }
+            }
+            fix v = next
+            if v != none {
+                fix n = if Num.Int.fits(v) { Num.Int } else { Num.UInt }
+                self.u.consts[name] = Val(v: v, n: n)
+                out.push((name, v))
+                next = v + wide.ONE
+            }
+            if !self.eat(",") {
+                try self.expect("}")
+                break
+            }
+        }
+        fix why = lost
+        if why != none { fail no(why) }
+        if base != none {
+            fix n = self.u.types.get(base.ty).number() else { fail no("its type is not read") }
+            if n.sign() == none { fail no("its type is not read") }
+            // The names have that type too.
+            loop (name, v) in out { self.u.consts[name] = Val(v: v, n: n) }
+            return Body.Enum(names: shared own out, n: n)
+        }
+        // If nothing is negative, both compilers choose `unsigned`. But the bits are the same,
+        // and C treats the names as `int`.
+        if all_fit(out, Num.Int) { return Body.Enum(names: shared own out, n: Num.Int) }
+        if all_fit(out, Num.UInt) {
+            // In gcc all the names are then `unsigned`, in clang only those that need it. So a
+            // macro that uses them has no single type.
+            loop (name, _) in out { self.u.consts.remove(name) }
+            return Body.Enum(names: shared own out, n: Num.UInt)
+        }
+        loop (name, v) in out { if !Num.Int.fits(v) { self.u.consts.remove(name) } }
+        fail no("it is larger than `int`")
+    }
+
+    /// `{ int a; struct S *b, c[3]; }`
+    fc fields(mut self, kind: TagKind): Body ! Why {
+        try self.expect("\{")
+        var out: [Field] = []
+        var (at, most) = (0, 1)
+        // Read the rest anyway, since it can name types.
+        var lost: str? = if kind == TagKind.Union { "Zex has none" } else { none }
+        loop !self.eat("}") {
+            if self.eat(";") { continue }
+            fix w = self.text()
+            if w == "_Static_assert" || w == "static_assert" {
+                self.at += 1
+                try self.skip()
+                continue
+            }
+            self.bad = none
+            self.noreturn = false
+            fix s = try self.specs()
+            fix noreturn = self.noreturn
+            if self.eat(";") {
+                fix nameless = match self.u.types.get(s.ty.ty) {
+                    Tag(id) -> {
+                        fix t = self.u.tags[id.n]
+                        t.name == none && t.kind != TagKind.Enum
+                    }
+                    _ -> true
+                }
+                if nameless && lost == none { lost = "it has a field without a name" }
+                continue
+            }
+            loop {
+                self.noreturn = noreturn
+                fix d = if self.is(":") {
+                    Declarator(name: none, ops: [])
+                } else {
+                    try self.declarator()
+                }
+                if self.eat(":") {
+                    try self.value()
+                    if lost == none { lost = "it has a bit field" }
+                }
+                loop try self.attribute() {}
+                if lost == none { lost = self.bad }
+                fix plain = self.apply(s.ty, d.ops).0
+                fix ty = self.never_back(plain)
+                fix name = d.name
+                if name == none {
+                    if lost == none { lost = "it has a field without a name" }
+                } else {
+                    // No type has the alignment 0.
+                    fix (size, align) = self.u.layout(ty.ty) else {
+                        if lost == none { lost = "the field `{name}`: {err.text}" }
+                        (0, 0)
+                    }
+                    if align > 0 {
+                        fix pack = self.pack else align.to_u64()
+                        if pack < align.to_u64() && lost == none { lost = "`#pragma pack`" }
+                        at = rounded(at, align)
+                        most = most.max(align)
+                        out.push(Field(name: name, ty: ty, at: at, size: size))
+                        at += size
+                        if at > limits.RECORD {
+                            if lost == none { lost = "it is too large" }
+                            at = 0
+                        }
+                    }
+                }
+                if !self.eat(",") { break }
+            }
+            if !self.is("}") { try self.expect(";") }
+        }
+        self.bad = none
+        fix why = lost
+        if why != none { fail no(why) }
+        if out.is_empty() { fail no("it has no fields") }
+        Body.Fields(list: shared own out, size: rounded(at, most), align: most)
+    }
+
+    /// `*(*name[3])(int)`, with or without a name.
+    fc declarator(mut self): Declarator ! Why {
+        try self.enter()
+        var ops: [Op] = []
+        loop {
+            if self.eat("*") {
+                var quals = 0
+                loop {
+                    fix w = self.text()
+                    match w {
+                        "const" | "__const" | "__const__" -> { quals = quals | CONST }
+                        "volatile" | "__volatile" | "__volatile__" -> { quals = quals | VOLATILE }
+                        "restrict" | "__restrict" | "__restrict__" -> { quals = quals | RESTRICT }
+                        "_Atomic" -> ops.push(Op.Bad(why: "`_Atomic`"))
+                        _ if blank(w) -> {}
+                        _ -> {
+                            if try self.attribute() { continue }
+                            break
+                        }
+                    }
+                    self.at += 1
+                }
+                ops.push(Op.Ptr(quals: quals))
+            } else if self.eat("^") {
+                ops.push(Op.Bad(why: "a block (`^`)"))
+            } else if blank(self.text()) {
+                self.at += 1
+            } else if !(try self.attribute()) {
+                break
+            }
+        }
+        var inner: [Op] = []
+        var name: str? = none
+        if self.is("(") && self.nested() {
+            self.at += 1
+            fix d = try self.declarator()
+            try self.expect(")")
+            fix Declarator(name: its, ops: below) = own d
+            name = its
+            inner = own below
+        } else {
+            // The name can also be that of a type; after a type it's a new name.
+            name = self.word()
+            if name != none { self.at += 1 }
+        }
+        var after: [Op] = []
+        loop {
+            if self.is("[") && !self.after("[") {
+                after.push(Op.Array(len: try self.length()))
+            } else if self.eat("(") {
+                after.push(try self.parameters())
+            } else if !(try self.attribute()) {
+                break
+            }
+        }
+        after.reverse()
+        loop op in after { ops.push(op) }
+        loop op in inner { ops.push(op) }
+        self.depth -= 1
+        Declarator(name: name, ops: own ops)
+    }
+
+    /// `[4 * 2]`, `[static 3]`, `[]`
+    fc length(mut self): u64? ! Why {
+        fix from = self.at
+        self.at += 1
+        var n: u64? = none
+        if !self.is("]") {
+            fix v = self.value() else Val(v: -wide.ONE, n: Num.Int)
+            if self.is("]") { n = v.v.to_u64() }
+        }
+        self.at = from
+        try self.skip()
+        n
+    }
+
+    /// Whether this `(` starts a nested declarator and not a parameter list.
+    fc nested(self): bool {
+        if self.at + 1 >= self.toks.len() { return false }
+        fix t = self.toks[self.at + 1]
+        if t.kind == Kind.Punct { return t.is("*") || t.is("^") || t.is("(") }
+        fix w = t.text
+        t.kind == Kind.Ident &&
+            (w.starts_with("__attribute") || blank(w) ||
+                !(starts_type(w) || self.u.typedefs.contains(w)))
+    }
+
+    /// The parameters of a function, after the `(`.
+    fc parameters(mut self): Op ! Why {
+        if self.eat(")") { return Op.Fn(known: false, params: shared [], variadic: false) }
+        var out: [Param] = []
+        var variadic = false
+        self.params += 1
+        // An attribute on a parameter doesn't apply to the function.
+        fix noreturn = self.noreturn
+        loop {
+            if self.eat("...") {
+                variadic = true
+                break
+            }
+            self.noreturn = false
+            fix s = try self.specs()
+            fix d = try self.declarator()
+            fix q = self.apply(s.ty, d.ops).0
+            fix ty = match self.u.types.get(q.ty) {
+                Void if d.name == none && out.is_empty() && self.is(")") -> break
+                // If an array is `const`, so are its elements.
+                Array(of, _) -> {
+                    fix to = Q(ty: of.ty, quals: of.quals | q.quals)
+                    self.u.types.add(Ty.Ptr(to: to))
+                }
+                Fn(..) -> self.u.types.add(Ty.Ptr(to: q))
+                _ -> q.ty
+            }
+            // A `const` on the parameter itself doesn't matter to callers.
+            out.push(Param(name: d.name, ty: self.never_back(Q(ty: ty, quals: 0))))
+            if !self.eat(",") { break }
+        }
+        try self.expect(")")
+        self.noreturn = noreturn
+        self.params -= 1
+        Op.Fn(known: true, params: shared own out, variadic: variadic)
+    }
+
+    /// The type `q` with `noreturn` added if the attribute was there.
+    fc never_back(mut self, q: Q): Q {
+        if !self.noreturn { return q }
+        match self.u.types.get(q.ty) {
+            Ptr(f) if self.u.types.get(f.ty).is_fn() -> {
+                fix to = Q(ty: f.ty, quals: f.quals | NORETURN)
+                Q(ty: self.u.types.add(Ty.Ptr(to: to)), quals: q.quals)
+            }
+            _ -> q
+        }
+    }
+
+    /// Applies a declarator to `from`. Returns the resulting type and, if that's a
+    /// function, its parameters.
+    fc apply(mut self, from: Q, ops: [Op]): (Q, (shared [Param])?) {
+        var q = from
+        var last: (shared [Param])? = none
+        loop op in ops {
+            last = none
+            match op {
+                Ptr(quals) -> { q = Q(ty: self.u.types.add(Ty.Ptr(to: q)), quals: quals) }
+                Array(none) -> {
+                    q = Q(ty: self.u.types.add(Ty.Array(of: q, len: none)), quals: 0)
+                }
+                Array(n) -> { q = Q(ty: self.u.types.add(Ty.Array(of: q, len: n)), quals: 0) }
+                Bad(why) -> { q = Q(ty: self.u.types.bad(why), quals: 0) }
+                Fn(known, ps, variadic) -> {
+                    last = ps
+                    fix params = shared ps.map(fc(p) { p.ty })
+                    fix t = if known {
+                        Ty.Fn(ret: q, params: params, variadic: variadic)
+                    } else {
+                        Ty.Bad(why: "it says nothing about its parameters: `()`")
+                    }
+                    q = Q(ty: self.u.types.add(t), quals: 0)
+                }
+            }
+        }
+        (q, last)
+    }
+}
+
+pub fc parser(mut u: Unit, toks: [Tok]): Parser {
+    Parser(u: mut u, toks: toks, close: partners(toks))
+}
+
+const NOT_IN_ZEX: [str; 15] = [
+    "__int128_t",
+    "__uint128_t",
+    "__builtin_va_list",
+    "__fp16",
+    "_Float16",
+    "_Float32",
+    "_Float64",
+    "_Float128",
+    "_Float32x",
+    "_Float64x",
+    "__float128",
+    "__float80",
+    "_Decimal32",
+    "_Decimal64",
+    "_Decimal128",
+]
+
+fc unnamed(types: shared [Q]): shared [Param] {
+    shared types.map(fc(q) { Param(name: none, ty: q) })
+}
+
+fc all_fit(names: [(str, Wide)], n: Num): bool {
+    loop (_, v) in names { if !n.fits(v) { return false } }
+    true
+}
+
+/// The least multiple of `align` that is not below `n`.
+fc rounded(n: int, align: int): int { (n + align - 1) / align * align }
+
+/// Keywords that only matter to the compiler and change nothing here.
+fc blank(w: str): bool {
+    match w {
+        "__extension__" | "_Nonnull" | "_Nullable" | "_Nullable_result" -> true
+        "_Null_unspecified" | "__nonnull" | "__nullable" | "__null_unspecified" -> true
+        _ -> false
+    }
+}
+
+/// Whether a parameter type can start with the keyword `w`.
+fc starts_type(w: str): bool {
+    match w {
+        "void" | "char" | "int" | "float" | "double" | "long" | "short" -> true
+        "signed" | "unsigned" | "__signed" | "__signed__" | "_Bool" | "bool" -> true
+        "struct" | "union" | "enum" | "const" | "volatile" | "restrict" -> true
+        "register" | "_Atomic" | "typeof" -> true
+        _ -> (w.starts_with("__") && !w.starts_with("__attribute")) || w.starts_with("_Float")
+    }
+}
+
+/// The type for words like `unsigned long int`. `base` is `int` if none of them says it.
+fc number(base: str, long: int, short: int, signed: int, un: int): Ty ! Why {
+    fix unknown = no("its type is not known")
+    if signed + un > 1 || long > 2 || short > 1 || (long > 0 && short > 0) { fail unknown }
+    fix plain = signed + un == 0
+    fix pick = fc(s: Num, u: Num): Ty { Ty.Num(n: if un > 0 { u } else { s }) }
+    match (base, long, short) {
+        ("void", 0, 0) if plain -> Ty.Void
+        ("_Bool", 0, 0) if plain -> Ty.Bool
+        ("float", 0, 0) if plain -> Ty.Num(n: Num.Float)
+        ("double", 0, 0) if plain -> Ty.Num(n: Num.Double)
+        ("double", 1, 0) if plain -> Ty.Bad(why: "`long double` has no type in Zex")
+        ("char", 0, 0) if plain -> Ty.Num(n: Num.Char)
+        ("char", 0, 0) -> pick(Num.SChar, Num.UChar)
+        ("int", 0, 0) -> pick(Num.Int, Num.UInt)
+        ("int", 0, 1) -> pick(Num.Short, Num.UShort)
+        ("int", 1, 0) -> pick(Num.Long, Num.ULong)
+        ("int", 2, 0) -> pick(Num.LongLong, Num.ULongLong)
+        _ -> fail unknown
+    }
+}

@@ -1,0 +1,1362 @@
+// The lexer and the parser. Expected trees and codes are written by hand from the rules of the
+// language, never copied from what the parser prints.
+//
+// The parser in Zex reads only the current spelling. A test whose Rust original also reads the one
+// before it (`fn`, `let`, `=>`, `-> T`) has the name with "(current spelling)" after it, and leaves
+// that half out.
+
+import std.text.{StrBuilder}
+
+import compiler.ast.{FnDecl, Module, TypeExpr}
+import compiler.codes
+import compiler.diag
+import compiler.embed
+import compiler.lexer
+import compiler.num.{U128}
+import compiler.span
+import compiler.token.{Kw, StrPiece, Tok}
+
+import app.aid.{body, body_errs, lex_codes, module_of, only_codes, parse, same, toks}
+import app.aid.{tree_of}
+import app.printer
+
+// ------------------------------------------------------------------ lexer
+
+test "lex keywords and idents" {
+    fix (t, e) = toks("fix x_1 = mut _y")
+    assert(e.is_empty())
+    assert_eq(
+        t,
+        [
+            Tok.Kw(k: Kw.Fix),
+            Tok.Ident(name: "x_1"),
+            Tok.Assign,
+            Tok.Kw(k: Kw.Mut),
+            Tok.Ident(name: "_y"),
+            Tok.Eof,
+        ],
+    )
+    // Contextual words are ordinary identifiers to the lexer.
+    fix (words, _) = toks("test view group select after on annotation")
+    assert(
+        words.slice(0, 7).each().all(fc(t) {
+            match t {
+                Ident(_) -> true
+                _ -> false
+            }
+        }),
+    )
+    // Unicode identifiers.
+    fix (u, errs) = toks("tên")
+    assert(errs.is_empty())
+    assert_eq(u[0], Tok.Ident(name: "tên"))
+}
+
+test "lex numbers" {
+    fix (t, e) = toks("42 1_000 0xff 0o17 0b101 2.75 1e3 2.5e-1")
+    assert(e.is_empty(), "{e}")
+    assert_eq(t[0], Tok.Int(v: U128.of(42)))
+    assert_eq(t[1], Tok.Int(v: U128.of(1000)))
+    assert_eq(t[2], Tok.Int(v: U128.of(255)))
+    assert_eq(t[3], Tok.Int(v: U128.of(15)))
+    assert_eq(t[4], Tok.Int(v: U128.of(5)))
+    assert_eq(t[5], Tok.Float(v: 2.75))
+    assert_eq(t[6], Tok.Float(v: 1000.0))
+    assert_eq(t[7], Tok.Float(v: 0.25))
+}
+
+test "lex units" {
+    fix (t, e) = toks("5ms 2m 1h 1.5s 4kb 1mb 10b")
+    assert(e.is_empty(), "{e}")
+    assert_eq(t[0], Tok.Duration(v: 5_000_000))
+    assert_eq(t[1], Tok.Duration(v: 120_000_000_000))
+    assert_eq(t[2], Tok.Duration(v: 3_600_000_000_000))
+    assert_eq(t[3], Tok.Duration(v: 1_500_000_000))
+    assert_eq(t[4], Tok.Size(v: 4096))
+    assert_eq(t[5], Tok.Size(v: 1 << 20))
+    assert_eq(t[6], Tok.Size(v: 10))
+}
+
+test "lex punctuation" {
+    fix (t, e) = toks("?. ? -> => .. ..= ... != !in << >> += <<= >>= && || @ ~ ^ %")
+    assert(e.is_empty(), "{e}")
+    assert_eq(
+        t.slice(0, 19),
+        [
+            Tok.QDot,
+            Tok.Question,
+            Tok.Arrow,
+            Tok.FatArrow,
+            Tok.DotDot,
+            Tok.DotDotEq,
+            Tok.Ellipsis,
+            Tok.Ne,
+            Tok.NotIn,
+            Tok.Shl,
+            Tok.Shr,
+            Tok.PlusEq,
+            Tok.ShlEq,
+            Tok.ShrEq,
+            Tok.AndAnd,
+            Tok.OrOr,
+            Tok.At,
+            Tok.Tilde,
+            Tok.Caret,
+        ],
+    )
+}
+
+test "lex strings and chars" {
+    fix (t, e) = toks("\"a\\n\\t\\\"\\\\\\\{x\" 'c' '\\n' '\\u\{41}'")
+    assert(e.is_empty(), "{e}")
+    assert_eq(t[0], Tok.Str(pieces: shared [StrPiece.Text(text: "a\n\t\"\\\{x")]))
+    assert_eq(t[1], Tok.Char(c: 'c'))
+    assert_eq(t[2], Tok.Char(c: '\n'))
+    assert_eq(t[3], Tok.Char(c: 'A'))
+}
+
+test "lex interpolation" {
+    fix (t, e) = toks("\"x = \{x + 1:>5}!\"")
+    assert(e.is_empty(), "{e}")
+    fix pieces = match t[0] {
+        Str(p) -> p
+        _ -> panic("not a string")
+    }
+    assert_eq(pieces.len(), 3)
+    match pieces[1] {
+        Interp(tokens, format, _) -> {
+            assert_eq(tokens.len(), 4) // x + 1 Eof
+            assert_eq(format.width, 5)
+        }
+        _ -> panic("no interpolation")
+    }
+}
+
+test "lex multiline string" {
+    fix src = "fix s = \"\"\"\n    a\n      b\n    \"\"\""
+    fix (t, e) = toks(src)
+    assert(e.is_empty(), "{e}")
+    assert_eq(t[3], Tok.Str(pieces: shared [StrPiece.Text(text: "a\n  b")]))
+}
+
+test "lex comments and newlines" {
+    fix (t, e) = toks("a // c\n\n/* b\n */ b")
+    assert(e.is_empty())
+    assert_eq(t, [Tok.Ident(name: "a"), Tok.Newline, Tok.Ident(name: "b"), Tok.Eof])
+}
+
+test "lex errors" {
+    assert_eq(lex_codes("fix x = 5 $ 3"), ["E0101 1:11"])
+    assert_eq(lex_codes("fix s = \"abc"), ["E0102 1:9"])
+    assert_eq(only_codes(lex_codes("\"a\\qb\"")), ["E0103"])
+    assert_eq(only_codes(lex_codes("0b102")), ["E0104"])
+    assert_eq(only_codes(lex_codes("5sec")), ["E0105"])
+    assert_eq(only_codes(lex_codes("1.3b")), ["E0106"])
+    assert_eq(only_codes(lex_codes("/* open")), ["E0107"])
+    assert_eq(only_codes(lex_codes("'ab'")), ["E0108"])
+    assert_eq(only_codes(lex_codes("\"\"\"text\n\"\"\"")), ["E0109"])
+    assert_eq(only_codes(lex_codes("\"\"\"\n  a\n    \"\"\"")), ["E0110"])
+    assert_eq(only_codes(lex_codes("\"\{x:>>q}\"")), ["E0111"])
+    assert_eq(only_codes(lex_codes("\"v \{}\"")), ["E0112"])
+    assert_eq(only_codes(lex_codes("999999999999999999999999999999999999999999")), ["E0113"])
+}
+
+// expressions
+
+test "precedence" {
+    assert_eq(body("1 + 2 * 3"), "(+ 1 (* 2 3))")
+    assert_eq(body("a || b && c == d"), "(|| a (&& b (== c d)))")
+    assert_eq(body("a | b ^ c & d << 1"), "(| a (^ b (& c (<< d 1))))")
+    assert_eq(body("-a.b(1)[0]"), "(- (index (call (. a b) 1) 0))")
+    assert_eq(body("x else 0 + 1"), "(else x (+ 0 1))")
+    assert_eq(body("a == b else c"), "(== a (else b c))")
+    assert_eq(body("0..n + 1"), "(.. 0 (+ n 1))")
+    assert_eq(body("x in 1..=5"), "(in x (..= 1 5))")
+    assert_eq(body("try f() + 1"), "(+ (try (call f)) 1)")
+    // The operand of `shared` is `[ "own" ] unary`.
+    assert_eq(body("shared own n"), "(shared own n)")
+    assert_eq(body("shared f() + 1"), "(+ (shared (call f)) 1)")
+    assert_eq(body("a as i64 + 1"), "(+ (as a i64) 1)")
+}
+
+test "chained comparison is error" {
+    assert_eq(only_codes(body_errs("1 < x < 5")), ["E0203"])
+    assert_eq(only_codes(body_errs("a == b == c")), ["E0203"])
+    assert_eq(only_codes(body_errs("0..1..2")), ["E0203"])
+    assert(body_errs("a < b && b < c").is_empty())
+}
+
+test "literals and collections" {
+    assert_eq(body("[1, 2, 3,]"), "[1 2 3]")
+    assert_eq(body("(1, \"a\")"), "(tuple 1 (str \"a\"))")
+    assert_eq(body("(1 + 2) * 3"), "(* (+ 1 2) 3)")
+    assert_eq(body("fix m = \{\"a\": 1, \"b\": 2}"), "(let m \{(str \"a\"): 1, (str \"b\"): 2})")
+    assert_eq(body("p.0 + p.1"), "(+ (. p 0) (. p 1))")
+    assert_eq(body("a?.b?.c"), "(?. (?. a b) c)")
+    assert_eq(body("\"n = \{n}\""), "(str \"n = \" \{n})")
+}
+
+test "calls and generics" {
+    assert_eq(body("f(1, mut x, own y, name: 2)"), "(call f 1 mut x own y name: 2)")
+    assert_eq(body("List<int>()"), "(call List<int>)")
+    assert_eq(body("Map<str, List<int>>()"), "(call Map<str, List<int>>)")
+    assert_eq(body("a < b"), "(< a b)")
+    assert_eq(body("f(a < b, c > d)"), "(call f (< a b) (> c d))")
+    assert_eq(body("parse<int>(s)"), "(call parse<int> s)")
+    assert_eq(only_codes(body_errs("f(name: 1, 2)")), ["E0204"])
+}
+
+test "closures" {
+    assert_eq(body(r"fc(x) { x + 1 }"), r"(fn (x) {(+ x 1)})")
+    assert_eq(body(r"own fc(x: int): int { x }"), r"(own fn (x: int) -> int {x})")
+}
+
+test "if and match" {
+    assert_eq(body(r"if a { 1 } else if b { 2 } else { 3 }"), r"(if a {1} (if b {2} {3}))")
+    // An `else` on the next line continues the `if`.
+    assert_eq(body("if a \{\n1\n}\nelse \{\n2\n}"), r"(if a {1} {2})")
+    assert_eq(
+        body("match x \{\n0 -> \"a\"\n1 | 2 -> \"b\", n if n > 5 -> \{ n }\n_ -> return\n}"),
+        "(match x [0 => (str \"a\")] [1 | 2 => (str \"b\")] [n if (> n 5) => \{n}] [_ => (return)])",
+    )
+    assert_eq(
+        body(r"""
+                match s {
+                Circle(r) -> r
+                Rect(w: w, ..) -> w
+                none -> 0
+                (a, b) -> a
+                1..=9 -> 1
+                }
+                """),
+        "(match s [Circle(r) => r] [Rect(w: w, ..) => w] [none => 0] [(a, b) => a] [1..=9 => 1])",
+    )
+}
+
+test "newline rules" {
+    // A newline ends a statement.
+    assert_eq(body("a\nb"), "a b")
+    // A trailing operator continues the line.
+    assert_eq(body("a +\nb"), "(+ a b)")
+    assert_eq(body("f(\n1,\n2\n)"), "(call f 1 2)")
+    // A leading `.` continues the line.
+    assert_eq(body("xs\n.len()"), "(call (. xs len))")
+    assert_eq(body("x\n?.y"), "(?. x y)")
+    assert_eq(body("f()\nelse 0"), "(else (call f) 0)")
+    // A leading `+` does not continue the line, and `+b` is not an expression.
+    assert_eq(only_codes(body_errs("fix t = a\n+ b")), ["E0201"])
+    assert_eq(
+        body("fix m = \{\n\"a\": 1,\n\"b\": 2\n}"),
+        "(let m \{(str \"a\"): 1, (str \"b\"): 2})",
+    )
+    assert_eq(only_codes(body_errs("fix m = \{\"a\"\n: 1}")), ["E0201"])
+    assert_eq(body("[1,\n2]"), "[1 2]")
+}
+
+test "jumps only where allowed" {
+    assert_eq(body("fix x = f() else return"), "(let x (else (call f) (return)))")
+    assert_eq(
+        body("fix x = f() else \{ fail \"e\" }"),
+        "(let x (else (call f) \{(fail (str \"e\"))}))",
+    )
+    assert_eq(only_codes(body_errs("fix x = 1 + return")), ["E0201"])
+}
+
+// statements
+
+test "statements" {
+    assert_eq(body("fix x: int = 1"), "(let x: int 1)")
+    assert_eq(body("var (a, b) = p"), "(var (a, b) p)")
+    assert_eq(body("x += 1"), "(+= x 1)")
+    assert_eq(body("a.b[0] = own c"), "(= (index (. a b) 0) own c)")
+    assert_eq(body(r"loop { break }"), r"(loop {(break)})")
+    assert_eq(body(r"loop i in 0..3 { continue }"), r"(loop i in (.. 0 3) {(continue)})")
+    assert_eq(body(r"loop (k, v) in m { }"), r"(loop (k, v) in m {})")
+    assert_eq(body(r"loop x < 3 { }"), r"(loop (< x 3) {})")
+    assert_eq(body("outer: loop \{\nbreak outer\n}"), r"(outer: loop {(break outer)})")
+    assert_eq(body(r"defer { close() }"), r"(defer {(call close)})")
+    assert_eq(body("defer close()"), "(defer (call close))")
+    assert_eq(body("const N = 3"), "(const N = 3)")
+    assert_eq(body("fix b = own a"), "(let b own a)")
+    assert_eq(body("a; b"), "a b")
+}
+
+test "statement errors" {
+    assert_eq(only_codes(body_errs("f() = 3")), ["E0207"])
+    assert_eq(only_codes(body_errs("fix x = 1 fix y = 2")), ["E0209"])
+    assert_eq(only_codes(body_errs("x = mut y")), ["E0212"])
+    assert_eq(only_codes(body_errs("var x = mut y")), ["E0212"])
+    assert_eq(only_codes(body_errs("fix v = [mut a]")), ["E0212"])
+    assert_eq(only_codes(body_errs("fix = 5")), ["E0208"])
+    assert_eq(only_codes(body_errs(r"match s { Status.Pending -> 0 }")), ["E0208"])
+    assert_eq(only_codes(body_errs(r"match s { -1 -> 0 }")), ["E0208"])
+    assert_eq(only_codes(body_errs("fix x: int?? = none")), ["E0211"])
+}
+
+test "errors do not cascade" {
+    // Two independent errors on two lines; the valid line between them still parses.
+    fix errs = body_errs("fix = 1\nfix ok = 2\nf() = 3")
+    assert_eq(only_codes(errs), ["E0208", "E0207"])
+    assert_eq(errs[0], "E0208 2:5")
+    assert_eq(errs[1], "E0207 4:1")
+}
+
+// items
+
+test "items" {
+    fix (out, errs) = parse(r"""
+            import std.math
+            import std.io as io
+            import util.{a, b}
+            pub const PI = 3
+            pub fc add<T: Num>(a: T, b: T = 1): T { a + b }
+            type Age = int where 0..=150
+            type P: Shape {
+                x: int
+                pub y: int = 0
+                fc area(self): int { self.x }
+            }
+            type S {
+                | A | B
+                | C(r: f64) = 3
+            }
+            interface Shape {
+                fc area(self): int
+                fc twice(self): int { 2 }
+            }
+            test "adds" { add(1, 2) }
+            fc f(): int ! str { 0 }
+            fc g() ! { }
+            """)
+    assert(errs.is_empty(), "{errs}")
+    fix lines = out.lines().to_list()
+    assert_eq(lines[0], "(import std math)")
+    assert_eq(lines[1], "(import std io as io)")
+    assert_eq(lines[2], r"(import util {a b})")
+    assert_eq(lines[3], "(pub const PI = 3)")
+    assert_eq(lines[4], r"(pub fn add<T> ([a: T] [b: T = 1]) -> T {(+ a b)})")
+    assert_eq(lines[5], "(type Age = int where (..= 0 150))")
+    assert_eq(
+        lines[6],
+        r"(type P : Shape [x: int] [pub y: int = 0] (fn area ([self]) -> int {(. self x)}))",
+    )
+    assert_eq(lines[7], "(type S (| A) (| B) (| C([r: f64]) = 3))")
+    assert_eq(lines[8], r"(interface Shape fn area ([self]) -> int fn twice ([self]) -> int {2})")
+    assert_eq(lines[9], "(test \"adds\" \{(call add 1 2)})")
+    assert_eq(lines[10], r"(fn f () -> int ! str {0})")
+    assert_eq(lines[11], r"(fn g () -> ! {})")
+}
+
+test "item errors" {
+    fix (_, e1) = parse("print(1)")
+    assert_eq(only_codes(e1), ["E0206"])
+    fix (_, e2) = parse("type T \{\n    x: int\n    | A\n}")
+    assert_eq(only_codes(e2), ["E0205"])
+    fix (_, e3) = parse("test \"case \{n}\" \{ }")
+    assert_eq(only_codes(e3), ["E0213"])
+    fix (_, e4) = parse("@route\nfc f() \{ }")
+    assert_eq(only_codes(e4), ["W0001"])
+    fix (_, e5) = parse("@skip(\"slow\")\ntest \"t\" \{ }")
+    assert(e5.is_empty(), "{e5}")
+}
+
+// unsupported forms (E09xx)
+
+test "unsupported forms are reported and parsing continues" {
+    fix cases: [(str, str)] = [
+        (r"const loop x in xs { }", "E0904"),
+        ("const assert(true)", "E0904"),
+        ("fix a = x.[1, 2]", "E0908"),
+    ]
+    loop (src, code) in cases {
+        // An unrelated error after the unsupported form must still be found.
+        fix errs = body_errs("{src}\nf() = 3")
+        same(only_codes(errs), [code, "E0207"], src)
+    }
+    fix item_cases: [(str, str)] = [
+        (r"annotation Route { }", "E0902"),
+        (r"const fc sq(n: int): int { n }", "E0904"),
+        (r"fc f(const n: int) { }", "E0904"),
+    ]
+    loop (src, code) in item_cases {
+        fix (_, errs) = parse("{src}\nprint(1)")
+        same(only_codes(errs), [code, "E0206"], src)
+    }
+}
+
+// robustness
+
+test "hostile inputs do not panic" {
+    fix (_, e1) = parse("")
+    assert(e1.is_empty())
+    fix (_, e2) = parse("fc main() \{\n    fix x = f(1,")
+    assert(only_codes(e2).contains("E0202"), "{e2}")
+    parse("\u{0}\u{7f}\u{feff}ﷺ 😀 \\ ` # $")
+    parse(r"}}}))) ]]] fc fc fc type { | | | ")
+    parse(r"fc main() { match { } } } type T: { interface")
+    parse("\"\{\"\{\"\{\"")
+    fix nested = "fc main() \{ fix x = {"(".repeat(1000)}1{")".repeat(1000)} }"
+    fix (_, e3) = parse(nested)
+    assert(e3.is_empty(), "{e3}")
+    fix deeper = "fc main() \{ fix x = {"(".repeat(100_000)}1{")".repeat(100_000)} }"
+    fix (_, e4) = parse(deeper)
+    assert_eq(only_codes(e4), ["E0210"])
+    parse("fc main() \{ fix x = {"[".repeat(5000)}")
+    // Truncate a valid program at every byte.
+    fix prog = r"""
+        fc main() {
+            fix xs = [1, 2]
+            loop x in xs { print("{x:>3}") }
+            match xs.len() { 0 -> none, n -> n }
+        }
+
+        """
+    loop i in 0..prog.len() { parse(prog.slice(0, i)) }
+}
+
+// The spelling with `fc`, `fix`, `->` in `match`, `: T` after a signature, `[T]` and `{K: V}`.
+
+test "new keywords by dialect (current spelling)" {
+    fix (t, e) = toks("fc fix fn let var")
+    assert(e.is_empty(), "{e}")
+    assert_eq(
+        t.slice(0, 5),
+        [
+            Tok.Kw(k: Kw.Fc),
+            Tok.Kw(k: Kw.Fix),
+            Tok.Kw(k: Kw.Fn),
+            Tok.Kw(k: Kw.Let),
+            Tok.Kw(k: Kw.Var),
+        ],
+    )
+    // Also in an interpolation, even when nested in another one.
+    assert_eq(deepest(toks("\"\{fix}\"").0[0]), Tok.Kw(k: Kw.Fix))
+    assert_eq(deepest(toks("\"\{\"\{fc}\"}\"").0[0]), Tok.Kw(k: Kw.Fc))
+}
+
+/// The first token in the innermost interpolation.
+fc deepest(t: Tok): Tok {
+    match t {
+        Str(p) -> {
+            match p[0] {
+                Interp(tokens, _, _) -> deepest(tokens[0].tok)
+                _ -> panic("no interpolation")
+            }
+        }
+        _ -> t
+    }
+}
+
+test "signatures of the current spelling" {
+    fix out = tree_of(r"""
+            fc a(x: int): int { x }
+            fc b() ! { }
+            fc c() ! str { }
+            fc d(): int ! str { 0 }
+            fc e(): int! { 0 }
+            fc f() { }
+            fc g(): {str: int} { m }
+            fc h(): [int] { xs }
+            interface I {
+                fc m(self): int
+                fc n(self) !
+                fc o(self) ! str
+            }
+            type T {
+                pub fc p(self): [T; 4] { q }
+                unsafe fc r(self) { }
+            }
+            extern "C" fc puts(s: *u8): i32
+            unsafe fc u(): int { 1 }
+            """)
+    fix lines = out.lines().to_list()
+    assert_eq(lines[0], r"(fn a ([x: int]) -> int {x})")
+    assert_eq(lines[1], r"(fn b () -> ! {})")
+    // `! E` means `: void ! E`, as `-> ! E` did in the old spelling.
+    assert_eq(lines[2], r"(fn c () -> void ! str {})")
+    assert_eq(lines[3], r"(fn d () -> int ! str {0})")
+    assert_eq(lines[4], r"(fn e () -> int ! {0})")
+    assert_eq(lines[5], r"(fn f () {})")
+    // A type must follow `:`, so the first `{` is a map type and the next one the body.
+    assert_eq(lines[6], r"(fn g () -> Map<str, int> {m})")
+    assert_eq(lines[7], r"(fn h () -> List<int> {xs})")
+    assert_eq(
+        lines[8],
+        "(interface I fn m ([self]) -> int fn n ([self]) -> ! fn o ([self]) -> void ! str)",
+    )
+    assert_eq(lines[9], r"(type T (fn p ([self]) -> [T; 4] {q}) (fn r ([self]) {}))")
+    assert_eq(lines[10], "(fn puts ([s: *u8]) -> i32)")
+    assert_eq(lines[11], r"(fn u () -> int {1})")
+}
+
+test "closures and function types of the current spelling" {
+    assert_eq(body(r"fc(a, b) { a.compare(b) }"), r"(fn (a b) {(call (. a compare) b)})")
+    assert_eq(body(r"fc(a, b): bool { a < b }"), r"(fn (a b) -> bool {(< a b)})")
+    assert_eq(body(r"fc(x) ! { fail x }"), r"(fn (x) -> ! {(fail x)})")
+    assert_eq(body(r"fc(x) ! str { fail x }"), r"(fn (x) -> void ! str {(fail x)})")
+    assert_eq(body(r"fc(x): int ! str { x }"), r"(fn (x) -> int ! str {x})")
+    assert_eq(body(r"own fc(x) { x }"), r"(own fn (x) {x})")
+    assert_eq(body(r"shared own fc(x) { x }"), r"(shared (own fn (x) {x}))")
+    assert_eq(body(r"xs.map(fc(x) { x })"), r"(call (. xs map) (fn (x) {x}))")
+    assert_eq(body(r"f(own fc() { })"), r"(call f (own fn () {}))")
+    // A function type takes a following `: T` greedily.
+    assert_eq(body("fix f: fc(int, int): bool = g"), "(let f: fn(int, int) -> bool g)")
+    assert_eq(body("fix f: fc(int): str? = g"), "(let f: fn(int) -> str? g)")
+    assert_eq(body("fix f: fc() = g"), "(let f: fn() g)")
+    assert_eq(body("fix f: fc(mut int) ! = g"), "(let f: fn(mut int) -> ! g)")
+    assert_eq(body("fix f: fc(int) ! str = g"), "(let f: fn(int) -> void ! str g)")
+    assert_eq(body("fix f: extern fc(int): int = g"), "(let f: fn(int) -> int g)")
+    assert_eq(body("fix f: fc(int)? = g"), "(let f: fn(int)? g)")
+    assert_eq(body("fix f: [fc(int): int] = g"), "(let f: List<fn(int) -> int> g)")
+    assert_eq(
+        body("fix f: fc(fc(int): int): fc(): int = g"),
+        "(let f: fn(fn(int) -> int) -> fn() -> int g)",
+    )
+    // A map whose key is a function type has to use the long form.
+    assert_eq(body("fix m: Map<fc(int), str> = g"), "(let m: Map<fn(int), str> g)")
+    assert_eq(body(r"fix m: {str: fc(int): str} = g"), "(let m: Map<str, fn(int) -> str> g)")
+}
+
+test "map key function type says to write the long form" {
+    fix d = module_of("fc main() \{\n    fix m: \{fc(int): str} = g\n}").diags
+    fix errs = d.list.filter(fc(d) { d.is_error() })
+    assert_eq(errs.len(), 1)
+    assert_eq(errs[0].code, "E0201")
+    fix help = errs[0].help else ""
+    assert(help.contains("`Map<fc(int), str>`"), help)
+    // If no function type is involved, the error is the plain one.
+    fix plain = module_of("fc main() \{\n    fix m: \{str int} = g\n}").diags
+    assert_eq(plain.list.len(), 1)
+    assert_eq(plain.list[0].code, "E0201")
+    assert(plain.list[0].help == none)
+}
+
+test "fix forms" {
+    assert_eq(body("fix x = 1"), "(let x 1)")
+    assert_eq(body("fix (a, b) = p"), "(let (a, b) p)")
+    assert_eq(body(r"fix x = f() else { return }"), r"(let x (else (call f) {(return)}))")
+    assert_eq(body("fix x: [int] = mut ys"), "(let x: List<int> mut ys)")
+    assert_eq(body("var x = 1"), "(var x 1)")
+    assert_eq(body("loop i in 0..3 \{\nfix j = i\n}"), r"(loop i in (.. 0 3) {(let j i)})")
+}
+
+/// The type `t`, printed.
+fc ty(t: str): str {
+    fix out = body("fix x: {t} = y")
+    out.slice("(let x: ".len(), out.len() - " y)".len())
+}
+
+test "short types" {
+    assert_eq(ty("[int]"), "List<int>")
+    assert_eq(ty("[[int]]"), "List<List<int>>")
+    assert_eq(ty(r"{str: int}"), "Map<str, int>")
+    assert_eq(ty(r"{str: [int]}"), "Map<str, List<int>>")
+    assert_eq(ty(r"{str: {int: [bool]}}"), "Map<str, Map<int, List<bool>>>")
+    assert_eq(ty(r"[{str: int}]"), "List<Map<str, int>>")
+    assert_eq(ty("[int; 3]"), "[int; 3]")
+    assert_eq(ty("[[int]; 3]"), "[List<int>; 3]")
+    assert_eq(ty("[int]?"), "List<int>?")
+    assert_eq(ty(r"{str: int}?"), "Map<str, int>?")
+    assert_eq(ty("[int]!"), "List<int> !")
+    assert_eq(ty("[int] ! str"), "List<int> ! str")
+    assert_eq(ty("[(int, str)]"), "List<(int, str)>")
+    assert_eq(ty("[*u8]"), "List<*u8>")
+    assert_eq(ty("[\n  int\n]"), "List<int>")
+    assert_eq(ty("\{\n  str:\n  int\n}"), "Map<str, int>")
+    // The long forms remain valid, and short forms work as type arguments.
+    assert_eq(ty("List<int>"), "List<int>")
+    assert_eq(ty(r"Seq<{str: int}>"), "Seq<Map<str, int>>")
+    assert_eq(ty("Set<[int]>"), "Set<List<int>>")
+    assert_eq(body(r"f<{str: int}>(x)"), "(call f<Map<str, int>> x)")
+    assert_eq(body("x as [int]"), "(as x List<int>)")
+    // `[` and `{` start a type only where a type is expected.
+    assert_eq(body("[int]"), "[int]")
+    assert_eq(body(r"fix m = {k: v}"), r"(let m {k: v})")
+}
+
+fc types_in(t: TypeExpr, mut out: [TypeExpr]) {
+    out.push(t.clone())
+    match t.kind {
+        Path(_, args) -> {
+            loop a in args {
+                match a {
+                    Type(_, x) -> types_in(x, mut out)
+                    Expr(_) -> {}
+                }
+            }
+        }
+        Optional(x) -> types_in(x, mut out)
+        Pointer(x) -> types_in(x, mut out)
+        Result(ok, none) -> types_in(ok, mut out)
+        Result(ok, e) -> {
+            types_in(ok, mut out)
+            types_in(e, mut out)
+        }
+        Array(elem, _) -> types_in(elem, mut out)
+        _ -> {}
+    }
+}
+
+/// Every type node in the functions of a module, in visiting order.
+fc types_of(m: Module): [TypeExpr] {
+    var out: [TypeExpr] = []
+    loop it in m.items {
+        match it.kind {
+            Fn(f) -> types_of_fn(f, mut out)
+            _ -> {}
+        }
+    }
+    out
+}
+
+fc types_of_fn(f: shared FnDecl, mut out: [TypeExpr]) {
+    loop p in f.params {
+        fix t = p.ty
+        if t != none { types_in(t, mut out) }
+    }
+    match f.ret {
+        Type(t) -> types_in(t, mut out)
+        _ -> {}
+    }
+    fix b = f.body.here() else { return }
+    loop s in b.stmts {
+        match s.kind {
+            Let(_, _, none, _) -> {}
+            Let(_, _, t, _) -> types_in(t, mut out)
+            Expr(e) -> {
+                match e.kind {
+                    As(_, t) -> types_in(t, mut out)
+                    _ -> {}
+                }
+            }
+            _ -> {}
+        }
+    }
+}
+
+test "short and long forms give the same tree" {
+    fix short = r"""
+        fc f(a: [int], b: {str: [int]}): [int] {
+            fix c: {[int]: bool}? = d
+        }
+        """
+    fix long = r"""
+        fc f(a: List<int>, b: Map<str, List<int>>): List<int> {
+            fix c: Map<List<int>, bool>? = d
+        }
+        """
+    fix (s, l) = (module_of(short), module_of(long))
+    assert(s.codes.is_empty() && l.codes.is_empty(), "{s.codes} {l.codes}")
+    assert_eq(printer.module(s.tree), printer.module(l.tree))
+    // Same number of node ids, handed out in the same order.
+    assert_eq(s.ids, l.ids)
+    fix (ss, ll) = (types_of(s.tree), types_of(l.tree))
+    assert_eq(ss.len(), ll.len())
+    loop i in 0..ss.len() {
+        assert_eq(ss[i].id, ll[i].id)
+        assert(!ll[i].is_short_form(), "type {i}")
+    }
+    // Exactly the List and Map nodes written in short form are marked as such.
+    fix marked = ss
+        .filter(fc(t) { t.is_short_form() })
+        .map(fc(t) { short.slice(t.span.lo, t.span.hi) })
+    assert_eq(marked, ["[int]", r"{str: [int]}", "[int]", "[int]", r"{[int]: bool}", "[int]"])
+}
+
+test "short form mark" {
+    fix marked = fc(t: str): bool {
+        fix p = module_of("fc f(x: {t}) \{ }")
+        assert(p.codes.is_empty(), "{p.codes}")
+        types_of(p.tree)[0].is_short_form()
+    }
+    assert(marked("[int]"))
+    assert(marked(r"{str: int}"))
+    assert(!marked("List<int>"))
+    assert(!marked("Map<str, int>"))
+    assert(!marked("List"))
+    assert(!marked("[int; 3]"))
+    assert(!marked("Set<int>"))
+    assert(!marked("[int]?"))
+}
+
+/// Each old form used in the current spelling gives one error with its own code. The
+/// parser recovers by reading the old word as the new one, so the tree is the same.
+test "old forms give one error each" {
+    fix cases: [(str, str, [str])] = [
+        // E0216: `fn` everywhere a function can start.
+        (r"fn main() { }", r"fc main() { }", ["E0216 1:1"]),
+        (r"pub fn f() { }", r"pub fc f() { }", ["E0216 1:5"]),
+        ("type T \{\n    fn m(self) \{ }\n}", "type T \{\n    fc m(self) \{ }\n}", ["E0216 2:5"]),
+        (
+            "type T \{\n    pub fn m(self) \{ }\n}",
+            "type T \{\n    pub fc m(self) \{ }\n}",
+            ["E0216 2:9"]
+        ),
+        (
+            "type T \{\n    unsafe fn m(self) \{ }\n}",
+            "type T \{\n    unsafe fc m(self) \{ }\n}",
+            ["E0216 2:12"]
+        ),
+        ("interface I \{\n    fn m(self)\n}", "interface I \{\n    fc m(self)\n}", ["E0216 2:5"]),
+        (
+            "interface I \{\n    unsafe fn m(self)\n}",
+            "interface I \{\n    unsafe fc m(self)\n}",
+            ["E0216 2:12"]
+        ),
+        (r"unsafe fn f() { }", r"unsafe fc f() { }", ["E0216 1:8"]),
+        ("extern \"C\" fn puts(s: *u8)", "extern \"C\" fc puts(s: *u8)", ["E0216 1:12"]),
+        (
+            "extern \"C\" \{\n    fn puts(s: *u8)\n}",
+            "extern \"C\" \{\n    fc puts(s: *u8)\n}",
+            ["E0216 2:5"]
+        ),
+        (r"fc f() { g(fn(x) { x }) }", r"fc f() { g(fc(x) { x }) }", ["E0216 1:12"]),
+        (r"fc f() { g(own fn(x) { x }) }", r"fc f() { g(own fc(x) { x }) }", ["E0216 1:16"]),
+        (r"fc f(g: fn(int)) { }", r"fc f(g: fc(int)) { }", ["E0216 1:9"]),
+        (r"fc f(g: extern fn(int)) { }", r"fc f(g: extern fc(int)) { }", ["E0216 1:16"]),
+        (
+            "fc f() \{ print(\"\{g(fn() \{ 1 })}\") }",
+            "fc f() \{ print(\"\{g(fc() \{ 1 })}\") }",
+            ["E0216 1:20"]
+        ),
+        // E0217: `let` in every kind of binding.
+        (r"fc f() { let x = 1 }", r"fc f() { fix x = 1 }", ["E0217 1:10"]),
+        (r"fc f() { let (a, b) = p }", r"fc f() { fix (a, b) = p }", ["E0217 1:10"]),
+        (
+            r"fc f() { let x = g() else { return } }",
+            r"fc f() { fix x = g() else { return } }",
+            ["E0217 1:10"]
+        ),
+        (r"fc f() { let x: [int] = y }", r"fc f() { fix x: [int] = y }", ["E0217 1:10"]),
+        // E0218: `=>` in a match arm.
+        (r"fc f() { match x { _ => 1 } }", r"fc f() { match x { _ -> 1 } }", ["E0218 1:22"]),
+        (
+            "fc f() \{ match x \{\n    0 => 1\n    n if n > 1 => \{ n }\n} }",
+            "fc f() \{ match x \{\n    0 -> 1\n    n if n > 1 -> \{ n }\n} }",
+            ["E0218 2:7", "E0218 3:16"]
+        ),
+        // E0219: `->` after a signature, with each kind of return type.
+        (r"fc f() -> int { 1 }", r"fc f(): int { 1 }", ["E0219 1:8"]),
+        (r"fc f() -> ! { }", r"fc f() ! { }", ["E0219 1:8"]),
+        (r"fc f() -> ! str { }", r"fc f() ! str { }", ["E0219 1:8"]),
+        (r"fc f() -> int ! str { 1 }", r"fc f(): int ! str { 1 }", ["E0219 1:8"]),
+        (r"fc f() -> int! { 1 }", r"fc f(): int! { 1 }", ["E0219 1:8"]),
+        (r"fc f() -> [int] { 1 }", r"fc f(): [int] { 1 }", ["E0219 1:8"]),
+        (
+            "interface I \{\n    fc m(self) -> int\n}",
+            "interface I \{\n    fc m(self): int\n}",
+            ["E0219 2:16"]
+        ),
+        (r"fc f() { g(fc(x) -> int { x }) }", r"fc f() { g(fc(x): int { x }) }", ["E0219 1:18"]),
+        (r"fc f(g: fc(int) -> int) { }", r"fc f(g: fc(int): int) { }", ["E0219 1:17"]),
+        (r"fc f(g: fc(int) -> !) { }", r"fc f(g: fc(int) !) { }", ["E0219 1:17"]),
+        // All four at once: exactly one error per old word.
+        (
+            "fn f() -> int \{\n    let x = match 1 \{ _ => 2 }\n    x\n}",
+            "fc f(): int \{\n    fix x = match 1 \{ _ -> 2 }\n    x\n}",
+            ["E0216 1:1", "E0217 2:5", "E0219 1:8", "E0218 2:25"]
+        ),
+    ]
+    loop (old, new, want) in cases {
+        fix (t_old, e_old) = parse(old)
+        same(e_old, want, old)
+        fix t_new = tree_of(new)
+        same(t_old, t_new, old)
+    }
+    // `const fn` is still unsupported, and `fn` is reported only once.
+    fix (_, e1) = parse("const fn sq(n: int) \{ }\nprint(1)")
+    assert_eq(only_codes(e1), ["E0216", "E0904", "E0206"])
+    // `=>` outside a match arm is just an unexpected token.
+    fix (_, e2) = parse(r"fc f() { x => 1 }")
+    assert_eq(only_codes(e2), ["E0209"])
+}
+
+/// The first few of a list that may be very long.
+fc few<T: Clone>(all: [T]): [T] { all.each().take(3).to_list() }
+
+test "hostile inputs in both spellings (current spelling)" {
+    loop src in [
+        "fn fn fn let let => => -> -> fc fix fc fix",
+        r"fc f() -> -> -> { } fn g() ! ! ! { }",
+        r"fc f(): { fc f(): [ fc(): {",
+        r"fix x: {{{{{{[[[[[[ = 1",
+        r"fix x: {fc(int): str} = 1 fix y: {fc(): {fc(): str}: int} = 2",
+        r"match x { => -> => -> }",
+        r"type T { fn fc fix let }",
+        "\"\{fn}\{let}\{=>}\{fc}\{fix}\{\"\{fn(x) -> int \{ x }}\"}\"",
+        r"fc f(x: List<List<List<int>>>>>>>= y) { }",
+    ] {
+        parse(src)
+        parse("fc main() \{ {src} }")
+        parse("fn main() \{ {src} }")
+    }
+    fix (_, e1) = parse("fc f(x: {"[".repeat(100_000)}int{"]".repeat(100_000)}) \{ }")
+    assert(only_codes(e1).contains("E0210"), "{few(e1)}")
+    fix (_, e2) = parse("fc f(x: {"\{str: ".repeat(100_000)}int{"}".repeat(100_000)}) \{ }")
+    assert(!e2.is_empty())
+    parse("fn ".repeat(100_000))
+    // Truncate a program at every byte.
+    fix prog = r"""
+        fc main(): int ! str {
+            fix xs: [int] = [1, 2]
+            fix m: {str: [int]} = {}
+            loop x in xs { print("{x:>3}") }
+            match xs.len() { 0 -> none, n -> n }
+            fix f = fc(a: int): bool { a > 0 }
+        }
+
+        """
+    loop i in 0..prog.len() { parse(prog.slice(0, i)) }
+}
+
+/// One part of an explanation: the text after `Example:` or `Corrected:`.
+fc explain_part(text: str, head: str): str? {
+    fix mark = "\n\n{head}:\n"
+    fix at = text.find(mark) else { return none }
+    var out = StrBuilder()
+    loop l in text.slice(at + mark.len(), text.len()).lines() {
+        if l.starts_with("    ") {
+            out.add(l.slice(4, l.len()))
+        } else if !l.is_empty() {
+            break
+        }
+        out.add("\n")
+    }
+    out.to_str()
+}
+
+/// Whether a declaration starts on this line.
+fc starts_declaration(l: str): bool {
+    fix all = [
+        "fc ",
+        "type ",
+        "import ",
+        "test ",
+        "const ",
+        "extern ",
+        "static ",
+        "@",
+        "interface ",
+        "unsafe interface ",
+        "pub ",
+        "unsafe fc",
+        "fn ",
+        "unsafe fn",
+        "view ",
+    ]
+    all.each().any(fc(d) { l.starts_with(d) })
+}
+
+/// The name of a file on a comment line of its own, such as `// src/a.zex`.
+fc file_name(l: str): str? {
+    fix n = if l.starts_with("// ") {
+        l.slice(3, l.len())
+    } else if l.starts_with("# ") {
+        l.slice(2, l.len())
+    } else {
+        return none
+    }
+    if !n.contains(" ") && (n.ends_with(".zex") || n == "zex.toml") { n } else { none }
+}
+
+/// Splits an example into Zex files, each a whole module. Top-level lines that don't start a
+/// declaration are wrapped in `fc main`. Returns nothing for shell commands (`$ zex build`).
+fc example_files(example: str): [str] {
+    if example.starts_with("$ ") { return [] }
+    var files: [str] = []
+    var cur = StrBuilder()
+    var zex = true
+    loop l in example.lines() {
+        fix n = file_name(l)
+        if n != none {
+            fix text = cur.to_str()
+            if zex && !text.trim().is_empty() { files.push(text) }
+            cur = StrBuilder()
+            zex = n.ends_with(".zex")
+            continue
+        }
+        cur.add(l)
+        cur.add("\n")
+    }
+    fix text = cur.to_str()
+    if zex && !text.trim().is_empty() { files.push(text) }
+    if example.starts_with("// src/") || example.starts_with("# zex.toml") { return files }
+    files.map(whole_file)
+}
+
+fc whole_file(f: str): str {
+    var top = StrBuilder()
+    var body = StrBuilder()
+    var at_start = true
+    var in_top = false
+    loop l in f.lines() {
+        fix goes_on = l.is_empty() ||
+            [" ", "}", ")", "|", "//"].each().any(fc(s) { l.starts_with(s) })
+        if at_start || !goes_on { in_top = starts_declaration(l) }
+        at_start = false
+        if in_top {
+            top.add(l)
+            top.add("\n")
+        } else {
+            body.add(l)
+            body.add("\n")
+        }
+    }
+    fix rest = body.to_str()
+    if !rest.trim().is_empty() { top.add("\nfc main() \{\n{rest}}\n") }
+    top.to_str()
+}
+
+/// The explanations of `zex explain`: code and text.
+fc explanations(): [(str, str)] {
+    var out: [(str, str)] = []
+    loop part in embed.ERRORS_MD.split("\n## ").skip(1) {
+        fix colon = part.find(": ") else panic("no title: {part}")
+        fix start = part.find("```text\n") else panic("no text: {part}")
+        fix rest = part.slice(start + "```text\n".len(), part.len())
+        fix end = rest.find("\n```") else panic("no end: {part}")
+        out.push((part.slice(0, colon), rest.slice(0, end + 1)))
+    }
+    out
+}
+
+fc is_old_word(t: Tok): bool {
+    match t {
+        Kw(Fn) | Kw(Let) | FatArrow -> true
+        _ -> false
+    }
+}
+
+fc starts_with_one_of(e: str, all: [str]): bool { all.each().any(fc(c) { e.starts_with(c) }) }
+
+/// The examples in `zex explain` use the current spelling: old words appear only in the examples of
+/// E0216 to E0219, every correction parses without errors, and every syntax example gives the code
+/// it documents.
+test "explain examples are in the current spelling" {
+    // Not parseable programs: too many brackets to print, an internal compiler error (E0441), a
+    // command line (E1101).
+    fix not_checked = ["E0210", "E0215", "E0441", "E0805", "E0909", "E1101", "E1102"]
+    // E02xx codes reported by the checker rather than the parser.
+    fix checker = ["E0214"]
+    fix old_codes = ["E0216", "E0217", "E0218", "E0219"]
+    var bad: [str] = []
+    // `title` gives "error" for a code that it does not know.
+    loop r in ["E1546", "E1547"] { same(codes.title(r), "error", r) }
+    fix all = explanations()
+    assert(!all.is_empty())
+    loop (code, text) in all {
+        assert(codes.title(code) != "error", "{code} has no title")
+        fix wrong = explain_part(text, "Example") else ""
+        fix right = explain_part(text, "Corrected") else ""
+        if wrong.is_empty() || right.is_empty() {
+            bad.push("{code}: no Example or Corrected")
+            continue
+        }
+        loop (which, text) in [("example", wrong), ("correction", right)] {
+            if which == "example" && old_codes.contains(code) { continue }
+            if toks(text).0.each().any(is_old_word) { bad.push("{code}: old word in the {which}") }
+            loop f in example_files(text) {
+                fix (_, e) = parse(f)
+                if e.each().any(fc(e) { starts_with_one_of(e, old_codes) }) {
+                    bad.push("{code}: old spelling in the {which}: {e}")
+                }
+            }
+        }
+        if not_checked.contains(code) { continue }
+        loop f in example_files(right) {
+            fix e = parse(f).1.filter(fc(e) { !e.starts_with("W") })
+            if !e.is_empty() { bad.push("{code}: the correction gives {e}\n{f}") }
+        }
+        if (code.starts_with("E01") || code.starts_with("E02")) && !checker.contains(code) {
+            var said: [str] = []
+            loop f in example_files(wrong) { loop e in parse(f).1 { said.push(e) } }
+            if !said.each().any(fc(e) { e.starts_with(code) }) {
+                bad.push("{code}: the example does not give it: {said}")
+            }
+        }
+    }
+    assert(bad.is_empty(), bad.join("\n"))
+}
+
+/// Long chains of type prefixes stop at the nesting limit with E0210 instead of overflowing the
+/// stack that `zex` runs on.
+test "long type chains stop at the nesting limit (current spelling)" {
+    loop src in [
+        "fc f(x: {"*".repeat(400_000)}int) \{ }",
+        "fc f(x: {"shared ".repeat(590_000)}int) \{ }",
+        "fc f(x: {"weak ".repeat(590_000)}int) \{ }",
+        "fc f(x: {"fc() ! ".repeat(300_000)}int) \{ }",
+        "fc f(x: int ! {"fc() ! ".repeat(300_000)}int) \{ }",
+    ] {
+        fix (_, e) = parse(src)
+        assert(only_codes(e).contains("E0210"), "{src.slice(0, 20)}: {e}")
+    }
+}
+
+/// Codes and help of what the lexer reports.
+fc lexer_helps(src: str): [(str, str?)] {
+    var sm = span.source_map()
+    fix f = sm.add("t.zex", src)
+    var d = diag.no_diags()
+    lexer.lex(src, f, mut d)
+    d.list.map(fc(x) { (x.code, x.help) })
+}
+
+/// A closure with `: T` directly inside an interpolation. The `:` starts the format spec, like any
+/// top-level `:` there, and E0111 suggests putting the closure in parentheses.
+test "closure return type in an interpolation (current spelling)" {
+    loop src in [
+        "\"\{fc(x): int \{ x }(1)}\"",
+        "\"\{ own fc(x): int \{ x }(1)}\"",
+        "\"\{fc(): str \{ s }()}\"",
+    ] {
+        fix said = lexer_helps(src)
+        same(said.len(), 1, src)
+        assert_eq(said[0].0, "E0111")
+        fix help = said[0].1 else ""
+        assert(help.contains("parentheses"), "{src}: {help}")
+    }
+    // Other invalid formats don't get that suggestion.
+    loop src in ["\"\{x:>q}\"", "\"\{fcx(1): int}\""] {
+        fix said = lexer_helps(src)
+        same(said.len(), 1, src)
+        assert_eq(said[0].0, "E0111")
+        assert(said[0].1 == none, src)
+    }
+    // In parentheses, or nested inside a call, it parses as a closure.
+    assert_eq(body("\"\{(fc(x): int \{ x })(1)}\""), r"(str {(call (fn (x) -> int {x}) 1)})")
+    assert_eq(
+        body("\"\{xs.map(fc(x): int \{ x })}\""),
+        r"(str {(call (. xs map) (fn (x) -> int {x}))})",
+    )
+}
+
+/// With a `:` after the signature but no type before the body, the error asks for a type there, not
+/// for the `:` of a map.
+test "forgotten return type after colon" {
+    loop src in [r"fc f(x: int): { x }", r"fc main() { g(fc(x): { x }) }", "fc f(): \{\n    1\n}"] {
+        fix all = module_of(src).diags.list
+        same(all.len(), 1, src)
+        assert_eq(all[0].code, "E0201")
+        assert(all[0].label.contains("a type after the `:`"), all[0].label)
+        fix at = all[0].span.lo
+        assert_eq(src.slice(at, at + 1), "\{")
+    }
+    // A map type in that position still works.
+    assert_eq(tree_of(r"fc f(): {str: int} { m }"), r"(fn f () -> Map<str, int> {m})")
+}
+
+/// Some map types in the short form give the same tree as in the long one.
+test "map keys that end in a function type stay long (current spelling)" {
+    loop (key, short) in [
+        ("fc(int)?", r"{fc(int)?: str}"),
+        ("(fc(int), int)", r"{(fc(int), int): str}"),
+        ("fc(int) !", r"{fc(int) !: str}"),
+        ("*fc(int): int", r"{*fc(int): int: str}"),
+        ("fc(): int!", r"{fc(): int!: str}"),
+        ("shared int", r"{shared int: str}"),
+        // A function or an error, using grouping parentheses.
+        ("(fc(int))!", r"{(fc(int))!: str}"),
+        ("(*fc(int)) ! str", r"{(*fc(int)) ! str: str}"),
+    ] {
+        fix long = tree_of("fc f(m: Map<{key}, str>) \{ }")
+        same(long, tree_of("fc f(m: {short}) \{ }"), key)
+    }
+}
+
+/// Code, place and label of each error.
+fc labels(src: str): [(str, int, str)] {
+    module_of(src).diags.list.map(fc(e) { (e.code, e.span.lo, e.label) })
+}
+
+fc says_type(e: [(str, int, str)]): bool {
+    e.each().any(fc(x) { x.2.contains("a type after the `:`") })
+}
+
+/// After a signature's `:`, only a `{` that can't start a map type gives "expected a type after the
+/// `:`". A malformed map type keeps its own error.
+test "broken map type after a signature keeps its error" {
+    fix e1 = labels(r"fc f(): {str: int")
+    assert(e1.each().any(fc(x) { x.0 == "E0202" }), "{e1}")
+    assert(!says_type(e1), "{e1}")
+    fix src1 = r"fc f(): {str: in t} { }"
+    fix e2 = labels(src1)
+    assert(!says_type(e2), "{e2}")
+    assert_eq(e2[0].1, src1.find("in t"))
+    fix src2 = r"fc f(): {str: [int} { }"
+    fix e3 = labels(src2)
+    assert(!says_type(e3), "{e3}")
+    assert_eq(e3[0].1, src2.find("}"))
+    fix e4 = labels("fc f(): {"\{".repeat(1_000_000)}")
+    assert(e4.each().any(fc(x) { x.0 == "E0210" }), "{few(e4)}")
+    assert(!says_type(e4))
+    // A function type as the key keeps its own help text.
+    fix help = module_of(r"fc f(): {fc(int): str} { }").diags.list[0].help else ""
+    assert(help.contains("Map<fc(int), str>"), help)
+    // The type was forgotten: the body holds a name, or nothing that looks like a type.
+    loop src in [r"fc f(): { x }", r"fc f(): { }", r"fc f(): { 1 }", r"fc f(): { x.y() }"] {
+        fix e = labels(src)
+        same(e.len(), 1, "{src}: {e}")
+        assert(says_type(e), "{src}: {e}")
+        assert_eq(e[0].1, src.find("\{"))
+    }
+}
+
+/// A function type in an interpolation, `"{x as fc(): int}"`, gets the same help.
+test "function type in an interpolation gets the help" {
+    loop src in ["\"\{x as fc(): int}\"", "\"\{f(x) as fc (int): int}\""] {
+        fix s = lexer_helps(src)
+        same(s.len(), 1, src)
+        fix help = s[0].1 else ""
+        assert(help.contains("parentheses"), "{src}: {help}")
+    }
+    loop src in ["\"\{fcx(1): int}\"", "\"\{afc(1): int}\"", "\"\{x.fc_(1): int}\""] {
+        fix s = lexer_helps(src)
+        same(s.len(), 1, src)
+        assert(s[0].1 == none, src)
+    }
+}
+
+/// Where a type is expected, `!` after a function type belongs to that function. "A function or an
+/// error" needs grouping parentheses, and parentheses around a single type mean just that type.
+test "grouping parentheses in types (current spelling)" {
+    // A function that may fail: the `!` binds to the function.
+    assert_eq(ty("fc(int) !"), "fn(int) -> !")
+    assert_eq(ty("fc(int): str!"), "fn(int) -> str !")
+    assert_eq(ty("fc(int): str ! E"), "fn(int) -> str ! E")
+    // A function, or an error.
+    assert_eq(ty("(fc(int))!"), "fn(int) !")
+    assert_eq(ty("(fc(int)) ! E"), "fn(int) ! E")
+    assert_eq(ty("((int))"), "int")
+    assert_eq(ty("(int)?"), "int?")
+    assert_eq(ty("[(fc(int))!]"), "List<fn(int) !>")
+    assert_eq(ty("(fc(int))?"), "fn(int)?")
+    assert_eq(ty("([int])"), "List<int>")
+    // With grouping parentheses, a map with a function key can use the short form. It is the same
+    // type as the long form, which error messages still suggest.
+    assert_eq(ty(r"{(fc(int)): str}"), ty("Map<fc(int), str>"))
+    assert_eq(ty(r"{(fc(int)): str}"), "Map<fn(int), str>")
+    // A tuple stays a tuple; `(T,)` and `()` are still not types.
+    assert_eq(ty("(int, str)"), "(int, str)")
+    assert_eq(ty("((int), (str))"), "(int, str)")
+    assert_eq(only_codes(body_errs("fix x: (int,) = y")), ["E0201"])
+    assert_eq(only_codes(body_errs("fix x: () = y")), ["E0201"])
+    // The span of the inner type is the type without its parentheses. A short form inside
+    // parentheses is still marked as one.
+    fix new = r"fc f(g: (fc(int))!, h: ([int])) { }"
+    fix p = module_of(new)
+    assert(p.codes.is_empty(), "{p.codes}")
+    fix ts = types_of(p.tree)
+    fix texts = ts.map(fc(t) { new.slice(t.span.lo, t.span.hi) })
+    assert_eq(texts, ["(fc(int))!", "fc(int)", "[int]", "int"])
+    assert(ts[2].is_short_form())
+}
+
+// Look-aheads and line ends. These compare printed trees.
+
+const MODE_HEAD: str = r"""
+    fc mk(): [int] { [1, 2] }
+    fc take(own xs: [int]): int { xs.len() }
+    fc grow(mut xs: [int]) { xs.push(1) }
+    fc call(f: fc(): int): int { f() }
+    """
+
+fc mode_main(body: str): str {
+    "{MODE_HEAD}\nfc main() \{\n    var xs = mk()\n    {body}\n}\n"
+}
+
+fc plain_main(body: str): str { "fc main() \{\n    {body}\n}\n" }
+
+fc has_error(e: [str]): bool { e.each().any(fc(x) { x.starts_with("E") }) }
+
+/// Checks that `given` parses without errors, to the same tree and codes as `one`. Warnings, such
+/// as W0001 for an unknown annotation, must match too. Any mismatch is added to `wrong`.
+fc reads_as(given: str, one: str, mut wrong: [str]) {
+    fix (tg, eg) = parse(given)
+    fix (to, eo) = parse(one)
+    if has_error(eg) || has_error(eo) || only_codes(eg) != only_codes(eo) {
+        wrong.push("{given} {eg} | {one} {eo}")
+    } else if tg != to {
+        wrong.push("{given}: {tg}\n  and not: {to}")
+    }
+}
+
+/// Inside `(...)` and `[...]` line ends are ignored, also after a mode word: `own`, a line end and
+/// `fc` make an `own` closure, exactly as on one line. The mistake to guard against is reading
+/// `own` as the mode of an argument that is a closure without `own`.
+test "a line end after own before fn (current spelling)" {
+    var wrong: [str] = []
+    loop (g, o) in [
+        // As an argument.
+        ("print(call(own \nfc(): int \{ 1 }))", r"print(call(own fc(): int { 1 }))"),
+        // In parentheses.
+        (
+            "fix f = (own \nfc(): int \{ 1 })\n    print(f())",
+            "fix f = (own fc(): int \{ 1 })\n    print(f())"
+        ),
+        // In a list.
+        ("fix f = [own \nfc(): int \{ 1 }]", r"fix f = [own fc(): int { 1 }]"),
+        // After `shared`.
+        ("fix f = (shared own \nfc(): int \{ 1 })", r"fix f = (shared own fc(): int { 1 })"),
+        // `const`, a line end and `if` form `const if` in the same way.
+        ("print((const \nif true \{ 1 } else \{ 2 }))", r"print((const if true { 1 } else { 2 }))"),
+        // With a comment in between.
+        ("print(call(own // c\nfc(): int \{ 1 }))", r"print(call(own fc(): int { 1 }))"),
+    ] {
+        reads_as(mode_main(g), mode_main(o), mut wrong)
+    }
+    assert(wrong.is_empty(), wrong.join("\n"))
+}
+
+/// A line end after a mode word in every other position. Inside brackets it is ignored; in a block
+/// it ends the statement, so the value is missing and that is an error.
+test "a line end after a mode word (current spelling)" {
+    var wrong: [str] = []
+    loop g in [
+        "print(take(own \nxs))",
+        "grow(mut \nxs)",
+        "fix s = (shared own \nmk())",
+        "fix f = fc(own \nx: [int]): int \{ x.len() }",
+        "fix g = fc(mut \nx: [int]) \{ x.push(1) }",
+        "print((match own \nxs \{ _ -> 1 }))",
+        "print((match mut \nxs \{ _ -> 1 }))",
+    ] {
+        reads_as(mode_main(g), mode_main(g.replace(" \n", " ")), mut wrong)
+    }
+    loop g in [
+        "fc t(own \nxs: [int]): int \{ xs.len() }\n",
+        "fc t(mut \nxs: [int]) \{ xs.push(1) }\n",
+        "fc c(f: fc(own \n[int]): int): int \{ f([1]) }\n",
+        "fc c(f: fc(mut \n[int])) \{}\n",
+    ] {
+        reads_as(g, g.replace(" \n", " "), mut wrong)
+    }
+    loop g in [
+        "fix v = own \nxs",
+        "fix v = mut \nxs",
+        "fix v = own \nfc(): int \{ 1 }",
+        "fix v = shared own \nfc(): int \{ 1 }",
+        "fix v = match own \nxs \{ _ -> 1 }",
+        "loop x in own \nxs \{ print(x) }",
+        "loop x in mut \nxs \{ print(x) }",
+    ] {
+        fix text = mode_main(g)
+        // It has to be an error, not just a warning.
+        if !has_error(parse(text).1) { wrong.push("{text} is taken") }
+        // The line end is the only thing wrong: joined, the line parses.
+        fix one = mode_main(g.replace(" \n", " "))
+        fix e = parse(one).1
+        if !e.is_empty() { wrong.push("{one} is refused: {e}") }
+    }
+    assert(wrong.is_empty(), wrong.join("\n"))
+}
+
+/// A line end after `.` is ignored, so `x as io.`, a line end and `Failure` is the cast
+/// `x as io.Failure`. The same holds when the next line starts with `.Failure`. It must not be
+/// parsed as `(x as io).Failure`, which would be a field access on the result of the cast.
+test "a line end after a dot in a cast (current spelling)" {
+    var wrong: [str] = []
+    fix given = plain_main("fix f = err as io.\n        Failure")
+    loop (other, same) in [
+        ("fix f = err as io.Failure", true),
+        ("fix f = err as io\n        .Failure", true),
+        ("fix f = (err as io).Failure", false),
+    ] {
+        fix other = plain_main(other)
+        fix (tg, eg) = parse(given)
+        fix (to, eo) = parse(other)
+        if !eg.is_empty() || !eo.is_empty() || (tg == to) != same {
+            wrong.push("{given} and {other}: {tg} | {to}")
+        }
+    }
+    reads_as(plain_main("g(err as io.\nFailure)"), plain_main("g(err as io.Failure)"), mut wrong)
+    // Check the tree itself, not just that both forms agree.
+    fix t = tree_of(plain_main("fix f = err as io.\n    Failure"))
+    assert(t.contains("(as err io.Failure)"), t)
+    assert(wrong.is_empty(), wrong.join("\n"))
+}
+
+/// The parser's other look-aheads treat line ends the same way: one inside `(...)`, or after a `.`,
+/// gives the same tree as the program written on one line.
+test "a line end in a look ahead (current spelling)" {
+    var wrong: [str] = []
+    loop (given, one) in [
+        // A named argument.
+        ("f(a\n: 1)", "f(a: 1)"),
+        ("f(fc() \{ h(x\n: 1) })", r"f(fc() { h(x: 1) })"),
+        // A named sub-pattern.
+        ("f(match v \{ Some(x\n: p) -> 1, _ -> 2 })", r"f(match v { Some(x: p) -> 1, _ -> 2 })"),
+        // A path in a pattern.
+        ("f(match v \{ A.\nB(x) -> 1, _ -> 2 })", r"f(match v { A.B(x) -> 1, _ -> 2 })"),
+        // A value as a type argument.
+        ("f(g<N\n+ 1>(x))", "f(g<N + 1>(x))"),
+        // `with x = ...` inside brackets.
+        ("f(with x\n= y \{ 1 })", r"f(with x = y { 1 })"),
+        // Paths in types.
+        ("fix x: a.\nb = 1", "fix x: a.b = 1"),
+        ("f(fc() \{ fix v: m.\nT = 1 })", r"f(fc() { fix v: m.T = 1 })"),
+        // `group` and `select`, a line end and `{` inside brackets start a group, as on one line.
+        ("f(group\n\{ })", r"f(group { })"),
+        ("f(select\n\{ v = c.recv() -> v })", r"f(select { v = c.recv() -> v })"),
+    ] {
+        reads_as(plain_main(given), plain_main(one), mut wrong)
+    }
+    // Paths in a signature and in an annotation.
+    reads_as("fc f(x: a.\nb) \{}\n", "fc f(x: a.b) \{}\n", mut wrong)
+    reads_as("@a.\nb\nfc f() \{}\n", "@a.b\nfc f() \{}\n", mut wrong)
+    // `else ->` on its own line is a separate arm, not an `else` for the arm before it.
+    loop (given, one) in [
+        ("v = c.recv() -> v\nelse -> 1", "v = c.recv() -> v, else -> 1"),
+        ("c.recv() -> \{ 1 }\nafter 1s -> 2", r"c.recv() -> { 1 }, after 1s -> 2"),
+        ("c.recv() -> a\nelse 2\nelse -> 1", "c.recv() -> a else 2, else -> 1"),
+    ] {
+        reads_as(
+            plain_main("fix x = select \{\n{given}\n}"),
+            plain_main("fix x = select \{\n{one}\n}"),
+            mut wrong,
+        )
+    }
+    assert(wrong.is_empty(), wrong.join("\n"))
+}
+
+/// Code and help of the first diagnostic.
+fc first_help(src: str): (str, str) {
+    fix all = module_of(src).diags.list
+    assert(!all.is_empty(), "no error for {src}")
+    (all[0].code, all[0].help else "")
+}
+
+/// A guard ending in a cast to a function type: `_ if f as fc() -> 1`. The arm's `->` directly
+/// follows `fc()`, where it looks like the old return type arrow. We report an error rather than
+/// guess: E0219 suggests parentheses around the cast, and `_ if (f as fc()) -> 1` parses as the arm.
+test "a cast to a function type ends a guard" {
+    fix main = fc(arm: str): str {
+        "fc main() \{\n    match v \{\n        {arm}\n        _ -> 2\n    }\n}\n"
+    }
+    fix parens = "write the cast to a function type in parentheses: `_ if (f as fc()) -> 1`"
+    // The error comes with the help for this case.
+    loop arm in ["_ if f as fc() -> 1", "_ if ok && f as fc(int) -> 1"] {
+        fix (code, help) = first_help(main(arm))
+        assert_eq(code, "E0219")
+        assert(help.contains(parens), help)
+    }
+    // With parentheses it parses as an arm with the cast in its guard.
+    fix t = tree_of(main("_ if (f as fc()) -> 1"))
+    assert(t.contains("(as f "), t)
+    // Everywhere else E0219 keeps its usual help: in brackets inside a guard, in a parameter of the
+    // cast's function type, in the cast's type arguments, in the condition of an `if` inside a
+    // guard, in an arm's value, and in a signature.
+    loop src in [
+        main("_ if g(f as fc() -> int) -> 1"),
+        main("_ if (f as fc(fc() -> int)) -> 1"),
+        main("_ if f as Box<fc() -> int> -> 1"),
+        main("_ if f as fc(): Box<fc() -> int> -> 1"),
+        main(r"_ if if g as fc() -> int { a } else { b } -> 1"),
+        main("_ -> f as fc() -> int"),
+        "fc f() -> int \{ 1 }\n",
+    ] {
+        fix (code, help) = first_help(src)
+        same(code, "E0219", src)
+        assert(!help.contains("parentheses"), "{src}: {help}")
+    }
+}

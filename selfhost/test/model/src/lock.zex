@@ -1,0 +1,126 @@
+// Steps of `Mutex` and `Line` in lib/std/sync.zex. For those of a wait, b has 1 when it has a time,
+// and 2 when that time is over (`more` is false). a is the lock.
+
+import app.program.{M}
+import app.state.{NO, P, Taken}
+import app.thread.{Bad, X}
+
+/// `Mutex.lock`: the `compare_swap(0, 1)`.
+pub fc at_lk_try(mut x: X) ! Bad {
+    fix f = x.f
+    fix on = x.on
+    fix v = f.a.to_int()
+    if x.s.m[v].is != 0 {
+        x.fr().go(P.LkSwap, f.a, f.b)
+        return x.ok("finds lock {v} taken")
+    }
+    if f.b & 4 != 0 {
+        fail Bad(what: "task {on} was told to end and takes lock {v}")
+    }
+    try x.takes(f.a, on)
+    x.s.m[v].is = 1
+    x.fr().pop()
+    x.s.t[on.to_int()].ip += 1
+    x.ok("has lock {v} at once")
+}
+
+/// `Mutex.wait`: `line.lock` and `state.swap(2)`. Between the two, others can only do what they
+/// can do before.
+pub fc at_lk_swap(mut x: X) ! Bad {
+    fix f = x.f
+    fix on = x.on
+    fix me = x.me
+    fix v = f.a.to_int()
+    if x.c.m != M.SwapNoLine {
+        if x.s.v[v].lock != NO {
+            return
+        }
+        x.s.v[v].lock = me
+    }
+    fix was = x.s.m[v].is
+    x.s.m[v].is = 2
+    if was == 0 {
+        try x.takes(f.a, on)
+        if x.c.m == M.TakesWithOne {
+            x.s.m[v].is = 1
+        }
+        x.fr().go(P.LkFree, f.a, f.b)
+    } else if f.b & 2 != 0 {
+        x.fr().go(P.LkFail, f.a, f.b)
+    } else {
+        x.fr().go(P.LkAdd, f.a, f.b)
+    }
+    x.ok("sets lock {v} to 2, it was {was}")
+}
+
+/// `Mutex.wait`: `line.unlock`, with the lock or without it.
+pub fc at_lk_free(mut x: X) {
+    fix f = x.f
+    fix on = x.on
+    if x.c.m != M.SwapNoLine {
+        x.s.v[f.a.to_int()].lock = NO
+    }
+    x.fr().pop()
+    if f.p == P.LkFail {
+        x.leave(on)
+        return x.ok("gives up lock {f.a}")
+    }
+    x.s.t[on.to_int()].ip += 1
+    x.ok("has lock {f.a}")
+}
+
+/// `Line.rest`: `zx_wait_sleep`, `zx_wait_in`.
+pub fc at_lk_add(mut x: X) {
+    fix f = x.f
+    fix on = x.on
+    fix q = mut x.s.v[f.a.to_int()]
+    if x.c.m == M.SwapNoLine && q.lock != NO {
+        return
+    }
+    q.q.put(on)
+    q.lock = NO
+    fix t = mut x.s.t[on.to_int()]
+    t.taken = Taken.Rests
+    t.timed = f.b & 1 != 0
+    x.fr().go(P.LkBack, f.a, f.b)
+    x.fr().push(P.WaitList, f.a, 0)
+    x.ok("is in the line of lock {f.a}")
+}
+
+/// `Line.rest`: `zx_wait_leaves`.
+pub fc at_lk_back(mut x: X) {
+    fix f = x.f
+    fix on = x.on
+    if x.leaves(on) {
+        x.fr().pop()
+        x.leave(on)
+        if x.c.m != M.LeaverKeeps {
+            x.fr().push(P.LineWake, f.a, 0)
+        }
+        return x.ok("leaves lock {f.a}")
+    }
+    x.fr().go(P.LkSwap, f.a, f.b)
+    x.ok("tries lock {f.a} again")
+}
+
+/// `Line.wake`: `zx_wait_wake(1)`, `zx_wait_claim`.
+pub fc at_line_wake(mut x: X) {
+    fix f = x.f
+    fix me = x.me
+    fix v = f.a.to_int()
+    if x.s.v[v].lock != NO {
+        return
+    }
+    loop x.s.v[v].q.n > 0 {
+        fix t = x.s.v[v].q.take()
+        if x.s.t[t.to_int()].taken == Taken.Rests {
+            x.s.t[t.to_int()].taken = Taken.Woken
+            x.s.v[v].lock = me
+            x.fr().go(P.PostDone, f.a, 0)
+            x.fr().push(P.Wake, t, 0)
+            return x.ok("claims t{t} for lock {v}")
+        }
+    }
+    x.fr().pop()
+    x.ok("finds nobody in the line of lock {v}")
+}

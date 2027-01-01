@@ -1,0 +1,328 @@
+//! The built programs, started as a user would. Run `zex build --release` first: the setup
+//! comes from `target/release` here, and zex.exe from `target/release` of the repository.
+//! No test leaves out `--no-path`, so none can reach the PATH of this machine.
+import std.fs
+import std.path
+import std.proc
+import std.proc.{Command, Output, Stdio}
+import std.test
+import std.thread
+
+import zex_setup.payload
+import zex_setup.payload.{NAMES, TRAILER}
+
+const SETUP: str = "target\\release\\zex_setup.exe"
+const PACK: str = "target\\release\\pack.exe"
+const ZEX: str = "..\\..\\target\\release\\zex.exe"
+
+/// Runs the setup `exe` on `folder`, and never on the PATH.
+fc setup(exe: str, folder: str, more: [str]): Output! {
+    var c = Command(exe)
+    c.args(["--dir", folder, "--no-path", "--yes"])
+    c.args(more)
+    c.run()
+}
+
+/// The arguments of `pack` for the files of a setup. The texts hold `word` and are in `d\\in`.
+fc parts(d: str, program: str, word: str): [str]! {
+    try fs.make_dirs("{d}\\in\\licenses")
+    var out = ["{NAMES[0]}={program}"]
+    loop i in 1..NAMES.len() {
+        fix file = "{d}\\in\\{NAMES[i]}"
+        try fs.write_str(file, text(NAMES[i], word))
+        out.push("{NAMES[i]}={file}")
+    }
+    out
+}
+
+fc text(name: str, word: str): str { "{word} of {name}: é\n" }
+
+fc pack(setup: str, out: str, files: [str]): Output! {
+    var c = Command(PACK)
+    c.args([setup, out])
+    c.args(files)
+    c.run()
+}
+
+/// A setup in `d` that carries `program`.
+fc packed(d: str, program: str, word: str = "text"): str! {
+    fix out = "{d}\\zex-setup.exe"
+    fix r = try pack(SETUP, out, try parts(d, program, word))
+    if r.code != 0 { fail error("pack: {r.stderr_str()}") }
+    out
+}
+
+/// Fails unless `bin` holds the files that `packed` put into the setup, the list, and no more.
+fc check_installed(bin: str, program: str, word: str = "text") ! {
+    assert((try fs.read("{bin}\\zex.exe")) == try fs.read(program))
+    loop i in 1..NAMES.len() {
+        assert_eq(try fs.read_str("{bin}\\{NAMES[i]}"), text(NAMES[i], word))
+    }
+    assert_eq((try fs.list(bin)).len(), 5)
+    assert_eq((try fs.list("{bin}\\licenses")).len(), 2)
+    assert_eq((try fs.read_str("{bin}\\zex-setup.txt")).lines().count(), NAMES.len())
+}
+
+fc changed(file: str, to: str, change: fc(mut [u8])) ! {
+    var all: [u8] = []
+    loop b in (try fs.read(file)).view() { all.push(b) }
+    change(mut all)
+    try fs.write(to, all[..])
+}
+
+test "install, install again, remove" {
+    with d = test.temp_dir() {
+        fix exe = try packed(d, PACK)
+        fix bin = "{d}\\Zex\\bin"
+        loop _ in 0..2 {
+            fix r = try setup(exe, bin, [])
+            assert_eq(r.stderr_str(), "")
+            assert_eq(r.code, 0)
+            assert(r.stdout_str().contains("Installed "))
+            assert(r.stdout_str().trim().ends_with("{bin.replace("/", "\\")}\\licenses"))
+            try check_installed(bin, PACK)
+        }
+        fix r = try setup(exe, bin, ["--remove"])
+        assert_eq(r.stderr_str(), "")
+        assert_eq(r.code, 0)
+        assert(!fs.exists("{d}\\Zex") && fs.exists(d))
+        // There is nothing left to remove, and that is no error.
+        assert_eq((try setup(exe, bin, ["--remove"])).code, 0)
+    }
+}
+
+test "a file of somebody else stays" {
+    with d = test.temp_dir() {
+        fix exe = try packed(d, PACK)
+        fix bin = "{d}\\é 😀\\bin"
+        try fs.make_dirs(bin)
+        try fs.write_str("{bin}\\mine.txt", "mine")
+        fix no = try setup(exe, bin, [])
+        assert_eq(no.code, 1)
+        assert(no.stderr_str().contains("mine.txt"))
+        assert(!no.stdout_str().contains("This installs"))
+        assert_eq((try fs.list(bin)).len(), 1)
+
+        try fs.remove("{bin}\\mine.txt")
+        assert_eq((try setup(exe, bin, [])).code, 0)
+        try fs.write_str("{bin}\\mine.txt", "mine")
+        fix r = try setup(exe, bin, ["--remove"])
+        assert_eq(r.code, 0)
+        assert(r.stdout_str().contains("stays"))
+        assert_eq((try fs.list(bin)).len(), 1)
+        assert_eq(try fs.read_str("{bin}\\mine.txt"), "mine")
+        // The list is gone, so this deletes nothing and says so.
+        fix again = try setup(exe, bin, ["--remove"])
+        assert_eq(again.code, 0)
+        assert(again.stdout_str().contains("nothing was deleted"))
+        assert_eq(try fs.read_str("{bin}\\mine.txt"), "mine")
+        // The same for a zex.exe that no setup has put there, but then it is an error.
+        try fs.write_str("{bin}\\zex.exe", "mine")
+        fix other = try setup(exe, bin, ["--remove"])
+        assert_eq(other.code, 1)
+        assert(other.stderr_str().contains("Nothing was deleted"))
+        assert_eq((try fs.list(bin)).len(), 2)
+    }
+}
+
+test "the texts are printed and nothing is written" {
+    with d = test.temp_dir() {
+        fix exe = try packed(d, PACK)
+        fix before = try fs.list(d)
+        fix r = try proc.run(exe, ["--licenses"])
+        assert_eq(r.code, 0)
+        assert_eq(r.stderr_str(), "")
+        var want = ""
+        loop i in 1..NAMES.len() {
+            want = "{want}===== {NAMES[i]} =====\n{text(NAMES[i], "text")}\n"
+        }
+        assert_eq(r.stdout_str(), want)
+        assert_eq((try fs.list(d)).len(), before.len())
+        // Not from a damaged one.
+        try changed(exe, "{d}\\bad.exe", own fc(mut f) { flip(mut f, TRAILER + 1) })
+        fix bad = try proc.run("{d}\\bad.exe", ["--licenses"])
+        assert_eq(bad.code, 1)
+        assert_eq(bad.stdout_str(), "")
+        assert(bad.stderr_str().contains("SHA-256"))
+    }
+}
+
+test "a setup without a program writes nothing" {
+    with d = test.temp_dir() {
+        // The magic is in its code, and that is no trailer.
+        assert_eq(payload.trailers(try fs.read(SETUP)), 0)
+        fix r = try setup(SETUP, "{d}\\Zex\\bin", [])
+        assert_eq(r.code, 1)
+        assert(r.stderr_str().contains("carries no zex.exe"))
+        assert_eq((try fs.list(d)).len(), 0)
+    }
+}
+
+test "a cut or changed setup writes nothing" {
+    with d = test.temp_dir() {
+        fix exe = try packed(d, PACK)
+        fix size = (try fs.info(exe)).size - (try fs.info(SETUP)).size - TRAILER
+        fix bad = "{d}\\bad.exe"
+        fix changes: [(str, fc(mut [u8]))] = [
+            ("carries no zex.exe", own fc(mut f) { f.pop() }),
+            ("carries no zex.exe", own fc(mut f) { f.push(0) }),
+            ("carries no zex.exe", own fc(mut f) { loop _ in 0..size / 2 { f.pop() } }),
+            ("SHA-256", own fc(mut f) { f.remove(f.len() - TRAILER - 1) }),
+            ("SHA-256", own fc(mut f) { flip(mut f, TRAILER + 1) }),
+            ("SHA-256", own fc(mut f) { flip(mut f, TRAILER + size) }),
+            ("SHA-256", own fc(mut f) { flip(mut f, 1) }),
+            ("SHA-256", own fc(mut f) { flip(mut f, TRAILER - 12) }),
+            ("length", own fc(mut f) { flip(mut f, TRAILER - 19) }),
+            ("format", own fc(mut f) { flip(mut f, TRAILER - 8) }),
+            (
+                "more than one",
+                own fc(mut f) {
+                    // The whole of what it carries once more, trailer and all.
+                    fix from = f.len() - size - TRAILER
+                    loop i in from..f.len() { f.push(f[i]) }
+                }
+            ),
+        ]
+        loop (want, change) in changes {
+            try changed(exe, bad, change)
+            fix r = try setup(bad, "{d}\\Zex\\bin", [])
+            assert_eq(r.code, 1)
+            assert(r.stderr_str().contains(want))
+            assert(!fs.exists("{d}\\Zex"))
+        }
+    }
+}
+
+/// Changes the byte that is `from_end` bytes before the end.
+fc flip(mut f: [u8], from_end: int) {
+    fix at = f.len() - from_end
+    f[at] = f[at] ^ 1
+}
+
+test "a zex.exe that runs is not replaced" {
+    with d = test.temp_dir() {
+        fix exe = try packed(d, ZEX)
+        fix bin = "{d}\\Zex\\bin"
+        fix file = "{bin}\\zex.exe"
+        assert_eq((try setup(exe, bin, [])).code, 0)
+        try check_installed(bin, ZEX)
+        fix newer = try packed(d, PACK, "newer")
+        // The language server waits for its input.
+        var c = Command(file)
+        c.arg("lsp")
+        c.stdin(Stdio.Pipe)
+        c.stdout(Stdio.None)
+        c.stderr(Stdio.None)
+        var running = try c.start()
+        defer { running.kill() else {} }
+        fix again = try setup(newer, bin, [])
+        fix gone = try setup(newer, bin, ["--remove"])
+        // Every file is the old one, and the program still starts.
+        try check_installed(bin, ZEX)
+        fix version = try proc.run(file, ["--version"])
+        try running.kill()
+        fix _ = try running.wait()
+        assert_eq(version.code, 0)
+        assert_eq(again.code, 1)
+        assert(again.stderr_str().contains("cannot be replaced"))
+        assert_eq(gone.code, 1)
+        assert(gone.stderr_str().contains("cannot be deleted"))
+        assert_eq((try setup(newer, bin, [])).code, 0)
+        try check_installed(bin, PACK, "newer")
+        assert_eq((try setup(newer, bin, ["--remove"])).code, 0)
+        assert(!fs.exists("{d}\\Zex"))
+    }
+}
+
+test "a setup that is killed can be run again" {
+    with d = test.temp_dir() {
+        fix exe = try packed(d, ZEX)
+        fix bin = "{d}\\Zex\\bin"
+        loop repair in [true, false] {
+            loop ms in [0, 1, 2, 20, 40, 50, 60, 80] {
+                var c = Command(exe)
+                c.args(["--dir", bin, "--no-path", "--yes"])
+                c.stdout(Stdio.None)
+                var running = try c.start()
+                // It has begun to write once the list is there.
+                loop _ in 0..5000 {
+                    if fs.exists("{bin}\\zex-setup.txt") { break }
+                    thread.sleep(1ms)
+                }
+                thread.sleep(1ms * ms)
+                running.kill() else {}
+                fix _ = try running.wait()
+                assert(fs.exists("{bin}\\zex-setup.txt"))
+                if repair {
+                    fix r = try setup(exe, bin, [])
+                    assert_eq(r.stderr_str(), "")
+                    try check_installed(bin, ZEX)
+                }
+                fix r = try setup(exe, bin, ["--remove"])
+                assert_eq(r.stderr_str(), "")
+                assert(!fs.exists("{d}\\Zex"))
+            }
+        }
+    }
+}
+
+test "a wrong command writes nothing" {
+    with d = test.temp_dir() {
+        fix exe = try packed(d, PACK)
+        fix bin = "{d}\\Zex\\bin"
+        assert_eq((try setup(exe, bin, ["--what"])).code, 2)
+        assert_eq((try setup(exe, bin, ["--dir"])).code, 2)
+        loop folder in ["bin", "{d}\\a;b", "{d}\\%TEMP%", "{d}\\a\"b"] {
+            fix r = try setup(exe, folder, [])
+            assert_eq(r.code, 2)
+            assert(r.stderr_str().contains("the folder"))
+        }
+        assert_eq((try fs.list(d)).len(), 2)
+        assert((try setup(exe, bin, ["--help"])).stdout_str().contains("usage:"))
+        assert((try setup(exe, bin, ["--version"])).stdout_str().starts_with("zex-setup "))
+    }
+}
+
+test "what pack refuses" {
+    with d = test.temp_dir() {
+        fix exe = try packed(d, PACK)
+        fix before = try fs.read(exe)
+        fix good = try parts(d, PACK, "text")
+        fix out = "{d}\\out.exe"
+        try fs.write_str("{d}\\empty", "")
+        fix twice = try pack(exe, out, good)
+        assert_eq(twice.code, 1)
+        assert(twice.stderr_str().contains("already"))
+        fix inside = try pack(SETUP, out, try parts(d, exe, "text"))
+        assert_eq(inside.code, 1)
+        assert(inside.stderr_str().contains("more than one"))
+        fix cases: [(str, int, str)] = [
+            ("is missing", 0, ""),
+            ("is missing", 4, ""),
+            ("is not a program", 0, "zex.exe={d}\\in\\LICENSE"),
+            ("is empty", 1, "LICENSE={d}\\empty"),
+            ("no such file", 1, "LICENSE={d}\\nothing"),
+            ("is not a file that a setup carries", 1, "license={d}\\in\\LICENSE"),
+            ("is not a file that a setup carries", 1, "..\\LICENSE={d}\\in\\LICENSE"),
+            ("is not <name>=<path>", 1, "{d}\\in\\LICENSE"),
+            ("would be replaced", 1, "LICENSE={d}\\OUT.exe"),
+        ]
+        loop (want, at, to) in cases {
+            var files = good.clone()
+            fix _ = files.remove(at)
+            if to != "" { files.push(to) }
+            fix r = try pack(SETUP, out, files)
+            assert_eq(r.code, 1)
+            if !r.stderr_str().contains(want) { fail error("{want}: {r.stderr_str()}") }
+        }
+        var files = good.clone()
+        files.push(good[2])
+        fix more = try pack(SETUP, out, files)
+        assert_eq(more.code, 1)
+        assert(more.stderr_str().contains("THIRD-PARTY.md is in this setup twice"))
+        assert_eq((try pack(SETUP, "{d}\\in\\license", good)).code, 1)
+        assert_eq((try pack(SETUP, out, [])).code, 2)
+        assert(!fs.exists(out))
+        assert((try fs.read(exe)) == before)
+    }
+}

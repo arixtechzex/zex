@@ -1,0 +1,140 @@
+// Finds out what the code of a package can do beyond safe Zex (spec §38.3). Looks at
+// the tokens only, so a file counts whether or not it's built.
+
+import compiler.diag
+import compiler.lexer
+import compiler.manifest
+import compiler.manifest.{Manifest}
+import compiler.paths
+import compiler.span.{FileId}
+import compiler.token.{Kw, StrPiece, Tok, Token}
+import compiler.trust
+import sys
+
+import app.types.{Can}
+
+/// No source file is longer than this. Its tokens take a few hundred times as much
+/// memory, and a package has many files.
+const MAX_FILE: int = 1 << 20
+
+/// What its `zex.toml` alone says.
+pub fc from_toml(m: Manifest): Can {
+    Can(c_code: !(m.libs.is_empty() && m.c_sources.is_empty() && m.c_include.is_empty()))
+}
+
+/// Anything we can't read counts as being able to do everything.
+pub fc scan(dir: str, m: Manifest): Can {
+    var can = from_toml(m)
+    var dirs = [dir]
+    loop {
+        fix d = dirs.pop() else { break }
+        loop name in sys.list(d) else [] {
+            fix p = paths.join(d, name)
+            fix kind = sys.link_metadata(p) else { continue }
+            if !kind.is_dir() {
+                if is_zex(name) { file(p, mut can) }
+                continue
+            }
+            // Build output, and other people's packages.
+            if d == dir && (name == "target" || name == "vendor") { continue }
+            dirs.push(p)
+        }
+    }
+    can
+}
+
+/// On case-insensitive file systems, `a.ZEX` is the file of the module `a`.
+fc is_zex(name: str): bool {
+    fix x = paths.extension(name) else { return false }
+    x.len() == 3 && x.to_lower() == "zex"
+}
+
+fc file(p: str, mut can: Can) {
+    fix text = small_text(p)
+    if text != none {
+        var d = diag.no_diags()
+        fix ts = lexer.lex(text, FileId(n: 0), mut d)
+        if !d.has_errors() {
+            words(shared own ts, mut can)
+            return
+        }
+    }
+    can = Can(unsafe_code: true, extern_fns: true, c_code: true)
+}
+
+fc small_text(p: str): str? {
+    fix m = sys.metadata(p) else { return none }
+    if !m.is_file() || m.size > MAX_FILE { return none }
+    fix b = sys.read(p) else { return none }
+    b.to_str() else { return none }
+}
+
+fc words(ts: shared [Token], mut can: Can) {
+    loop i in 0..ts.len() {
+        match ts[i].tok {
+            Kw(k) -> {
+                if k == Kw.Unsafe { can.unsafe_code = true }
+                if k == Kw.Extern { can.extern_fns = true }
+            }
+            At -> {
+                fix next = ts.get(i + 1) else { continue }
+                match next.tok {
+                    Ident(n) if n == "link" -> { can.c_code = true }
+                    _ -> {}
+                }
+            }
+            Str(pieces) -> {
+                loop k in 0..pieces.len() {
+                    match pieces[k] {
+                        Interp(tokens: inner, ..) -> words(inner, mut can)
+                        _ -> {}
+                    }
+                }
+            }
+            _ -> {}
+        }
+    }
+}
+
+test "all_files_count" {
+    fix d = paths.join(sys.temp_dir(), "zex-scan-{trust.random_hex(8)}")
+    defer sys.remove_all(d) else {}
+    try sys.make_dir(d, 0o700)
+    fix src = paths.join(d, "src")
+    try sys.make_dir(src, 0o700)
+    fix say = fc(name: str, text: str): str {
+        fix f = paths.join(src, name)
+        trust.put(f, text.to_bytes()) else panic(err.message())
+        fix can = scan(d, manifest.no_manifest())
+        sys.remove(f) else panic(err.message())
+        three(can)
+    }
+    fix text = "fc f() \{ unsafe \{ g() } }\n"
+    assert_eq(say("a.zex", text), "true false false")
+    assert_eq(say("a.ZEX", text), "true false false")
+    assert_eq(say("a.c", text), "false false false")
+    // A file that's too long to check, or isn't text, can do everything.
+    fix long = "\n".repeat(1 << 20)
+    assert_eq(say("a.zex", long), "false false false")
+    assert_eq(say("a.zex", "{long}\n"), "true true true")
+    assert_eq(say("a.zex", "\""), "true true true")
+}
+
+fc three(can: Can): str { "{can.unsafe_code} {can.extern_fns} {can.c_code}" }
+
+fc of(text: str): str {
+    var can = Can()
+    var d = diag.no_diags()
+    words(shared lexer.lex(text, FileId(n: 0), mut d), mut can)
+    if d.has_errors() { panic(text) }
+    three(can)
+}
+
+test "words_count_and_texts_do_not" {
+    assert_eq(of("// unsafe\nfix a = \"unsafe extern @link\"\n"), "false false false")
+    assert_eq(of("fix unsafely = 1\n"), "false false false")
+    assert_eq(of("fc f() \{ unsafe \{ g() } }\n"), "true false false")
+    assert_eq(of("fix a = \"x \{unsafe \{ g() }}\"\n"), "true false false")
+    assert_eq(of("extern \"C\" fc f()\n"), "false true false")
+    assert_eq(of("@link(\"m\")\nextern \"C\" \{}\n"), "false true true")
+}

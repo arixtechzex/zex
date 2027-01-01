@@ -1,0 +1,136 @@
+// What the parts of this package share: the options, the errors, and what a package can do.
+
+import compiler.diag.{Diags}
+import compiler.kept
+import compiler.paths
+import compiler.span.{SourceMap}
+import compiler.trust
+import sys
+
+import app.address.{scrub}
+
+/// Options shared by all commands.
+pub type Options: Copy {
+    /// Where fetched packages are kept: `ZEX_HOME`, or `.zex` in the home directory.
+    pub home: str
+    /// `--offline`: never use the network.
+    pub offline: bool = false
+    /// `--locked`: `zex.lock` must match exactly what is needed.
+    pub locked: bool = false
+    /// Largest allowed size of a package.
+    pub max_bytes: int = 200 << 20
+    pub max_files: int = 50_000
+    /// Time limit for a server to deliver one package.
+    pub seconds: int = 600
+
+    /// The `kind` directory of the cache. Its path must be absolute, since a relative
+    /// one could be a cache that came with the project.
+    pub fc store(self, kind: str): str ! Fail {
+        if !paths.is_absolute(self.home) {
+            fail failure("E1111", "there is no directory to keep packages in").with_help(
+                "set `ZEX_HOME` to the full path of one",
+            )
+        }
+        // Someone else could have planted a package there, or a note that points to one.
+        trust.kept_dir(self.home, kind) else {
+            fix (at, why) = (err.at, err.why)
+            if !why.is_security() {
+                fail failure("E1111", "cannot make {sys.shown(at)}: {why.message()}")
+            }
+            fix place = trust.where_kept(at, self.home)
+            fail failure(
+                "E1122",
+                "zex does not keep packages in {place}: {why.message()}",
+            ).with_help(why.remedy(at, self.home))
+        }
+    }
+}
+
+pub fc options_from_env(): Options { Options(home: kept.home()) }
+
+/// What went wrong. Never contains the part of an address before the `@`.
+pub type Problem: Error {
+    /// At specific places in `zex.toml` or `zex.lock`.
+    | At(sm: SourceMap, diags: Diags)
+    /// Not tied to a place.
+    | Plain(code: str, msg: str, help: str?)
+
+    pub fc message(self): str {
+        match self {
+            At(..) -> "the packages cannot be found"
+            Plain(msg: m, ..) -> m
+        }
+    }
+}
+
+/// An error from below, before we know which dependency it's about.
+pub type Fail: Error {
+    pub code: str
+    pub msg: str
+    pub notes: [str] = []
+    pub help: str? = none
+
+    pub fc message(self): str { self.msg }
+
+    pub fc with_help(own self, help: str): Fail {
+        var f = own self
+        f.help = help
+        f
+    }
+
+    pub fc with_note(own self, note: str): Fail {
+        var f = own self
+        f.notes.push(note)
+        f
+    }
+}
+
+pub fc failure(code: str, msg: str): Fail { Fail(code: code, msg: msg) }
+
+fc scrub_help(help: str?): str? {
+    fix h = help else { return none }
+    scrub(h)
+}
+
+/// At places in `zex.toml` or `zex.lock`, with passwords removed from all texts.
+pub fc problem_at(own sm: SourceMap, own diags: Diags): Problem {
+    var d = own diags
+    loop i in 0..d.list.len() {
+        d.list[i].label = scrub(d.list[i].label)
+        loop k in 0..d.list[i].notes.len() { d.list[i].notes[k] = scrub(d.list[i].notes[k]) }
+        d.list[i].help = scrub_help(d.list[i].help)
+    }
+    Problem.At(sm: own sm, diags: own d)
+}
+
+/// Any of the texts may quote a name or value that someone typed, and that could be an
+/// address with a password in the wrong place.
+pub fc problem(f: Fail): Problem {
+    var msg = scrub(f.msg)
+    loop n in f.notes { msg = "{msg}\n           {scrub(n)}" }
+    Problem.Plain(code: f.code, msg: msg, help: scrub_help(f.help))
+}
+
+/// What a package can do beyond safe Zex.
+pub type Can: Copy {
+    pub unsafe_code: bool = false
+    /// Declares C functions, or exports some to C.
+    pub extern_fns: bool = false
+    /// Contains C code or links a library.
+    pub c_code: bool = false
+
+    pub fc to_str(self): str {
+        var has: [str] = []
+        if self.unsafe_code { has.push("`unsafe`") }
+        if self.extern_fns { has.push("`extern`") }
+        if self.c_code { has.push("C code") }
+        if has.is_empty() { "only safe Zex" } else { has.join(", ") }
+    }
+
+    /// The error for a `zex.lock` that says this while the files say otherwise.
+    pub fc but(self, files: Can): Fail {
+        failure("E1105", "`zex.lock` does not say what this package can do")
+            .with_note("`zex.lock` says {self.to_str()}")
+            .with_note("the files say {files.to_str()}")
+    }
+}

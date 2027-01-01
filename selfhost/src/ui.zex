@@ -1,0 +1,463 @@
+// The pages of a `std.ui.webview` program. `[ui]` in `zex.toml` names a directory, and the build
+// puts its files into the program as a table of constants. When it runs, the window serves that
+// table and never reads the disk.
+//
+// What goes in is checked strictly, because pages are served under the program's own origin. The
+// directory must be inside the package and not its root. Any symbolic link is an error, even one
+// that points inside. Files and directories whose name starts with `.` (`.env`, `.git`) are never
+// included. Every file needs an ending listed in `MIME`, so `zex.toml` and Zex source can't get in.
+// The table is sorted by path, so building twice gives the same bytes.
+
+import std.text.{StrBuilder}
+
+import sys
+import sys.{IoError}
+
+import app.kept
+import app.options.{Trouble}
+import app.paths
+import app.trust
+
+/// The endings a page can have, and the type each is served as.
+pub const MIME: [(str, str); 12] = [
+    ("css", "text/css; charset=utf-8"),
+    ("html", "text/html; charset=utf-8"),
+    ("ico", "image/x-icon"),
+    ("jpg", "image/jpeg"),
+    ("js", "text/javascript; charset=utf-8"),
+    ("json", "application/json"),
+    ("mjs", "text/javascript; charset=utf-8"),
+    ("png", "image/png"),
+    ("svg", "image/svg+xml"),
+    ("txt", "text/plain; charset=utf-8"),
+    ("webp", "image/webp"),
+    ("woff2", "font/woff2"),
+]
+
+/// Limits: the number of files, the bytes of each, and of all together.
+const MOST_FILES: int = 4096
+const MOST_FILE: int = 16 << 20
+const MOST_ALL: int = 64 << 20
+/// The longest path in the table; the bridge reads it into a buffer of 1024 bytes.
+const MOST_PATH: int = 1000
+
+/// `[ui]` of `zex.toml` with the files it names.
+pub type App {
+    /// Sorted by path, without duplicates.
+    pub assets: [Asset] = []
+    /// `https://host[:port][/path]`: what links the user clicks may open in the browser.
+    pub open: [str] = []
+    /// `https://host[:port]`: additions to `connect-src` and `img-src`.
+    pub connect: [str] = []
+    pub img: [str] = []
+}
+
+pub type Asset: Copy {
+    /// `index.html`, `js/app.js`.
+    pub path: str
+    pub mime: str
+    pub data: bytes
+}
+
+fc wrong(code: str, what: str): Trouble { Trouble.Ui(code: code, what: what) }
+
+/// Loads `[ui]` of the package in `pkg`; `dir` is as written in `zex.toml`.
+pub fc read(pkg: str, dir: str, open: [str], connect: [str], img: [str]): App ! Trouble {
+    if !is_plain(dir) {
+        fail wrong(
+            "E1451",
+            "`[ui] dir = \"{dir}\"` of `zex.toml` must be a directory inside the package and not the package itself: a relative path with no `.` or `..`",
+        )
+    }
+    // Every directory on the way must be a real one, not a link.
+    var at = pkg
+    loop name in paths.components(dir) {
+        if name.starts_with(".") {
+            fail wrong(
+                "E1451",
+                "`[ui] dir = \"{dir}\"`: a name that starts with `.` is never served",
+            )
+        }
+        at = paths.join(at, name)
+        fix m = sys.link_metadata(at) else {
+            fail wrong(
+                "E1451",
+                "`[ui] dir = \"{dir}\"`: cannot read `{sys.shown(at)}`: {err.message()}",
+            )
+        }
+        if m.is_link() { fail a_link(at) }
+        if !m.is_dir() {
+            fail wrong("E1451", "`[ui] dir = \"{dir}\"`: `{sys.shown(at)}` is not a directory")
+        }
+    }
+    var app = App()
+    var total = 0
+    try walk(at, "", mut app.assets, mut total)
+    app.assets.sort_by(fc(a, b) { a.path.compare(b.path) })
+    app.open = try addresses("open", open, true)
+    app.connect = try addresses("connect", connect, false)
+    app.img = try addresses("img", img, false)
+    app
+}
+
+/// Whether it is a relative path of names only.
+fc is_plain(dir: str): bool {
+    dir != "" && !dir.contains("\\") && paths.components(dir).each().all(paths.is_name)
+}
+
+/// The addresses of `key`, if all have the right form.
+fc addresses(key: str, list: [str], path: bool): [str] ! Trouble {
+    loop u in list {
+        if https_address(u, path) { continue }
+        fix form = if path { "https://host[:port][/path]" } else { "https://host[:port]" }
+        fail wrong(
+            "E1454",
+            "`[ui] {key}` of `zex.toml`: `{u}` is not `{form}` (no `user@`, query, `%`, or other characters)",
+        )
+    }
+    list.clone()
+}
+
+fc a_link(p: str): Trouble {
+    wrong(
+        "E1452",
+        "`{sys.shown(p)}` is a symbolic link: the pages of `[ui]` are files and directories of the package, and no link is followed",
+    )
+}
+
+fc cannot(p: str, e: IoError): Trouble {
+    wrong("E1451", "cannot read `{sys.shown(p)}`: {e.message()}")
+}
+
+/// Adds the files under `dir`; their paths in the table start with `prefix`.
+fc walk(dir: str, prefix: str, mut out: [Asset], mut total: int) ! Trouble {
+    fix all = sys.list_all(dir) else { fail cannot(dir, err) }
+    loop name in all {
+        fix p = paths.join(dir, name)
+        if sys.has_marks(name) { fail bad_name(p) }
+        if name.starts_with(".") { continue }
+        if name == "" || !every(name, name_byte) { fail bad_name(p) }
+        fix path = "{prefix}{name}"
+        fix shown = sys.shown(p)
+        fix m = sys.link_metadata(p) else { fail cannot(p, err) }
+        if m.is_link() { fail a_link(p) }
+        if m.is_dir() {
+            try walk(p, "{path}/", mut out, mut total)
+            continue
+        }
+        if !m.is_file() { fail wrong("E1453", "`{shown}` is neither a file nor a directory") }
+        fix mime = mime_of(name) else {
+            var endings: [str] = []
+            loop (e, _) in MIME { endings.push(e) }
+            fail wrong(
+                "E1453",
+                "`{shown}`: a page of `[ui]` has one of these extensions: {endings.join(", ")}",
+            )
+        }
+        if path.len() > MOST_PATH || out.len() >= MOST_FILES {
+            fail wrong(
+                "E1455",
+                "`{shown}`: more than {MOST_FILES} files, or a path of more than {MOST_PATH} bytes",
+            )
+        }
+        // Check the open file: it may have changed since we looked at the path.
+        var f = sys.open(p, sys.READ) else { fail cannot(p, err) }
+        fix fm = f.metadata() else { fail cannot(p, err) }
+        if fm.links > 1 {
+            fail wrong(
+                "E1452",
+                "`{shown}` has more than one name (a hard link): the pages of `[ui]` are files of their own, so that no other file of the package can be served",
+            )
+        }
+        if !fm.is_file() || fm.size > MOST_FILE || total + fm.size > MOST_ALL {
+            fail wrong(
+                "E1455",
+                "`{shown}`: a page has at most {MOST_FILE >> 20} MiB, and all of them {MOST_ALL >> 20} MiB",
+            )
+        }
+        fix data = f.read_to_end() else { fail cannot(p, err) }
+        if data.len() != fm.size { fail wrong("E1455", "`{shown}` changed while it was read") }
+        total += fm.size
+        out.push(Asset(path: path, mime: mime, data: data))
+    }
+}
+
+fc mime_of(name: str): str? {
+    var ending = ""
+    loop (i, x) in name.split(".").enumerate() { ending = if i == 0 { "" } else { x } }
+    loop (e, mime) in MIME { if e == ending { return mime } }
+    none
+}
+
+fc is_letter_or_digit(b: u8): bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fc every(s: str, holds: fc(u8): bool): bool {
+    fix b = s.to_bytes()
+    loop i in 0..b.len() { if !holds(b[i]) { return false } }
+    true
+}
+
+/// Letters, digits and `. _ -`.
+fc name_byte(b: u8): bool { is_letter_or_digit(b) || b == 46 || b == 95 || b == 45 }
+
+fc bad_name(p: str): Trouble {
+    wrong("E1453", "`{sys.shown(p)}`: names of pages are made of `A-Z a-z 0-9 . _ -`")
+}
+
+/// Accepts `https://host[:port][/path]`, and no path at all if `path` is false. Stricter than the
+/// bridge, so what passes here passes there.
+pub fc https_address(u: str, path: bool): bool {
+    if !u.starts_with("https://") { return false }
+    fix rest = u.slice(8, u.len())
+    fix cut = rest.find("/") else rest.len()
+    fix (place, p) = (rest.slice(0, cut), rest.slice(cut, rest.len()))
+    fix colon = place.find(":")
+    fix host = if colon == none { place } else { place.slice(0, colon) }
+    if host == "" || host.len() > 253 { return false }
+    // Letters, digits, `.` and `-`.
+    if !every(host, fc(b) { is_letter_or_digit(b) || b == 46 || b == 45 }) { return false }
+    if colon != none && !is_port(place.slice(colon + 1, place.len())) { return false }
+    if p == "" { return true }
+    path && p.len() <= 1024 && every(p, fc(b) { name_byte(b) || b == 47 })
+}
+
+fc is_port(p: str): bool {
+    if p == "" || p.len() > 5 || p.starts_with("0") { return false }
+    if !every(p, fc(b) { b >= 48 && b <= 57 }) { return false }
+    (int.parse(p) else 0) <= 65535
+}
+
+/// The program's C file: the table, the lists and the flags of the window. `debug` turns on the Web
+/// Inspector, which a release build never has.
+pub fc c_file(app: App, debug: bool): str {
+    var s = StrBuilder()
+    s.add("/* Made by zex from `[ui]` of zex.toml. */\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include \"zex_wv.h\"\n\n")
+    // The bytes go out as one string, which the C compiler stores as it is; a list of numbers costs
+    // it about 120 bytes of memory for each. The array has no room for the zero at the end.
+    loop (i, a) in app.assets.enumerate() {
+        if a.data.is_empty() {
+            s.add("static const uint8_t zx_wv_d{i}[1] = \{0};\n")
+            continue
+        }
+        s.add("static const uint8_t zx_wv_d{i}[{a.data.len()}] =")
+        loop j in 0..a.data.len() {
+            if j % 64 == 0 { s.add(if j == 0 { "\n    \"" } else { "\"\n    \"" }) }
+            fix b = a.data[j]
+            // Printable, except for `"`, `\` and `?`.
+            if b >= 32 && b <= 126 && b != 34 && b != 92 && b != 63 {
+                s.add_char(b.to_char() else '?')
+            } else {
+                s.add("\\{b:03o}")
+            }
+        }
+        s.add("\";\n")
+    }
+    // Paths, types and addresses are printable ASCII without `"` or `\`.
+    s.add("\nstatic const zx_wv_asset zx_wv_table[] = \{\n")
+    loop (i, a) in app.assets.enumerate() {
+        s.add("    \{\"{a.path}\", \"{a.mime}\", zx_wv_d{i}, {a.data.len()}},\n")
+    }
+    if app.assets.is_empty() { s.add("    \{0, 0, 0, 0},\n") }
+    s.add("};\n")
+    loop (name, all) in [
+        ("zx_wv_open", app.open.clone()),
+        ("zx_wv_connect", app.connect.clone()),
+        ("zx_wv_img", app.img.clone()),
+    ] {
+        s.add("static const char *const {name}[] = \{")
+        loop u in all { s.add("\"{u}\", ") }
+        s.add("0};\n")
+    }
+    s.add(SETUP.replace("COUNT", "{app.assets.len()}"))
+    s.add(FLAGS.replace("INSPECT", if debug { "ZX_WV_INSPECTABLE" } else { "0" }))
+    s.to_str()
+}
+
+const SETUP: str = r"""
+
+/* Gives the window its pages and lists: 0, or -1. */
+int32_t zx_wv_app_setup(zx_wv *w) {
+    if (zx_wv_assets(w, zx_wv_table, COUNT) != 0) {
+        return -1;
+    }
+    for (int i = 0; zx_wv_open[i] != 0; i++) {
+        const char *u = zx_wv_open[i];
+        if (zx_wv_allow_open(w, (const uint8_t *)u, (int64_t)strlen(u)) != 0) {
+            return -1;
+        }
+    }
+    for (int i = 0; zx_wv_connect[i] != 0; i++) {
+        const char *u = zx_wv_connect[i];
+        if (zx_wv_allow_connect(w, (const uint8_t *)u, (int64_t)strlen(u)) != 0) {
+            return -1;
+        }
+    }
+    for (int i = 0; zx_wv_img[i] != 0; i++) {
+        const char *u = zx_wv_img[i];
+        if (zx_wv_allow_img(w, (const uint8_t *)u, (int64_t)strlen(u)) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+"""
+
+const FLAGS: str = r"""
+
+/* The flags of `zx_wv_new`. `ZEX_WV_HIDDEN=1` keeps the window off the screen,
+ * for tests: it gives nothing that the program could not do itself. */
+int32_t zx_wv_app_flags(void) {
+    int32_t f = INSPECT;
+    const char *h = getenv("ZEX_WV_HIDDEN");
+    if (h != NULL && strcmp(h, "1") == 0) {
+        f |= ZX_WV_HIDDEN;
+    }
+    return f;
+}
+
+"""
+
+/// What the build cache has to know about the pages: everything that goes into the C file.
+pub fc key(app: App): str {
+    var s = StrBuilder()
+    s.add("ui {app.open.join(" ")} {app.connect.join(" ")} {app.img.join(" ")}")
+    loop a in app.assets {
+        fix twice = kept.fnv(sys.joined([".".to_bytes(), a.data]))
+        s.add("\n{a.path} {a.mime} {kept.fnv(a.data):016x}{twice:016x}")
+    }
+    s.to_str()
+}
+
+/// A new directory with these files, for a test.
+fc package(files: [(str, str)]): str {
+    fix pkg = fresh_temp()
+    loop (p, text) in files { put(pkg, p, text) }
+    pkg
+}
+
+fc put(pkg: str, p: str, text: str) {
+    fix f = paths.join(pkg, p)
+    trust.make_dirs(paths.parent(f) else pkg, trust.DIR_MODE) else { panic(err.message()) }
+    trust.put(f, text.to_bytes()) else { panic(err.message()) }
+}
+
+fc fresh_temp(): str { trust.fresh_temp() else { panic(err.message()) } }
+
+/// The code of the error from reading `dir`, or `ok`.
+fc code_of(pkg: str, dir: str, open: [str]): str {
+    read(pkg, dir, open, [], []) else {
+        return match err {
+            Ui(code, _) -> code
+            _ -> err.message()
+        }
+    }
+    "ok"
+}
+
+test "the table" {
+    fix pkg = package([
+        ("ui/index.html", "<p>"),
+        ("ui/a-c.js", "1"),
+        ("ui/a/b.js", "2"),
+        ("ui/.env", "SECRET"),
+        ("ui/.git/x.js", "3"),
+        ("ui/img/i.png", ""),
+        ("zex.toml", "[package]"),
+    ])
+    defer { sys.remove_all(pkg) else {} }
+    fix app = read(pkg, "ui", [], [], []) else { panic(err.message()) }
+    // `-` comes before `/`: by bytes, as the bridge expects.
+    assert_eq(app.assets.map(fc(a) { a.path }).join(" "), "a-c.js a/b.js img/i.png index.html")
+    assert_eq(app.assets[3].mime, "text/html; charset=utf-8")
+    assert(app.assets[3].data == "<p>".to_bytes())
+    fix c = c_file(app, false)
+    assert(c.contains("\{\"a-c.js\", \"text/javascript; charset=utf-8\", zx_wv_d0, 1}"))
+    assert(c.contains("int32_t f = 0;"))
+    assert(c.contains("    return 0;\n}\n\n/* The flags") && c.ends_with("    return f;\n}\n"), c)
+    assert(c_file(app, true).contains("int32_t f = ZX_WV_INSPECTABLE;"))
+    assert(!c.contains("SECRET"))
+    // Reading twice gives the same.
+    fix again = read(pkg, "ui", [], [], []) else { panic(err.message()) }
+    assert_eq(c_file(again, false), c)
+    assert_eq(key(again), key(app))
+}
+
+test "what is refused" {
+    fix base = [
+        ("zex.toml", "[package]"),
+        ("src/main.zex", "x"),
+        ("ui/index.html", "<p>"),
+        (".git/c.js", "x"),
+    ]
+    fix pkg = package(base)
+    loop d in [".", "", "../ui", "ui/../ui", "/tmp", "nowhere", ".git", "src/main.zex"] {
+        assert(code_of(pkg, d, []) == "E1451", d)
+    }
+    assert_eq(code_of(pkg, "ui", []), "ok")
+    loop bad in ["http://example.com", "https://example.com@evil.test", "https://*.example.com"] {
+        assert(code_of(pkg, "ui", [bad]) == "E1454", bad)
+    }
+    loop name in ["zex.toml", "main.zex", "a.exe", "noext", "a b.html", "a%2e.html"] {
+        put(pkg, "ui/{name}", "x")
+        assert(code_of(pkg, "ui", []) == "E1453", name)
+        sys.remove(paths.join(pkg, "ui/{name}")) else { panic(err.message()) }
+    }
+    // Links, and at last a second name of a file that is not a page.
+    loop (to, at, dir) in [
+        ("ui/index.html", "ui/copy.html", "ui"),
+        ("src", "ui/src", "ui"),
+        ("ui", "pages", "pages"),
+    ] {
+        fix place = paths.join(pkg, at)
+        sys.symlink(paths.join(pkg, to), place) else { panic(err.message()) }
+        assert(code_of(pkg, dir, []) == "E1452", at)
+        sys.remove(place) else { panic(err.message()) }
+    }
+    sys.link(paths.join(pkg, "zex.toml"), paths.join(pkg, "ui/z.txt")) else {
+        panic(err.message())
+    }
+    assert_eq(code_of(pkg, "ui", []), "E1452")
+    sys.remove_all(pkg) else {}
+}
+
+test "the bytes in C" {
+    fix data = sys.of_list([34, 92, 63, 10, 0, 255, 42, 47, 111, 107])
+    fix app = App(assets: [Asset(path: "a.txt", mime: "text/plain; charset=utf-8", data: data)])
+    fix c = c_file(app, false)
+    assert(c.contains("zx_wv_d0[10] =\n    \"\\042\\134\\077\\012\\000\\377*/ok\";"), c)
+}
+
+test "addresses" {
+    loop u in [
+        "https://example.com",
+        "https://example.com:8443",
+        "https://example.com/docs/",
+        "https://a-b.example.com/x_y.z",
+    ] {
+        assert(https_address(u, true), u)
+    }
+    loop u in [
+        "http://example.com",
+        "https://",
+        "https://example.com@evil.test",
+        "https://user@example.com",
+        "https://example.com:0",
+        "https://example.com:65536",
+        "https://example.com:08",
+        "https://example.com:",
+        "https://example.com/?q",
+        "https://example.com/#f",
+        "https://example.com/%2e",
+        "https://[::1]",
+        "HTTPS://example.com",
+        "https://exa mple.com",
+        "https://example.com\\@evil.test",
+    ] {
+        assert(!https_address(u, true), u)
+    }
+    assert(!https_address("https://example.com/x", false))
+    assert(https_address("https://example.com", false))
+}

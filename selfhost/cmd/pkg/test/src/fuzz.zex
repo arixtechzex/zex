@@ -1,0 +1,317 @@
+// Tries 2,000 variants each of a `zex.toml` with dependencies and of a `zex.lock`. None may
+// cause a panic or take longer than a second.
+
+import base.say
+import compiler.diag
+import compiler.manifest
+import compiler.manifest.{Manifest}
+import compiler.span
+import compiler.span.{FileId}
+import pkg
+import pkg.{Add, Options, Problem}
+import pkg.lock
+import sys
+
+import app.common.{
+    Said,
+    commit,
+    dir,
+    graph,
+    options,
+    package,
+    read,
+    resolve,
+    save,
+    told,
+    url,
+    write,
+}
+
+const VARIANTS: int = 2_000
+
+/// A random number generator with a fixed sequence.
+type Random {
+    n: u64
+
+    fc next(mut self, below: int): int {
+        self.n = self.n ^ self.n.wrapping_mul(1 << 13)
+        self.n = self.n ^ self.n >> 7
+        self.n = self.n ^ self.n.wrapping_mul(1 << 17)
+        ((self.n >> 11) % below.max(1).to_u64()).to_int()
+    }
+
+    fc piece(mut self): str { PIECES[self.next(PIECES.len())] }
+}
+
+const PIECES: [str; 75] = [
+    "[",
+    "]",
+    "[[",
+    "]]",
+    "\{",
+    "}",
+    "=",
+    ",",
+    ".",
+    "#",
+    "\"",
+    "'",
+    "\"\"\"",
+    "\\",
+    "\\u\{1F600}",
+    "\\u\{110000}",
+    "\n",
+    "\r\n",
+    "\r",
+    "\t",
+    "\0",
+    "\u{feff}",
+    "\u{202e}",
+    "é",
+    "a",
+    "a.b.c = 1\n",
+    "-1",
+    "0",
+    "99999999999999999999",
+    "4294967295",
+    "4294967296",
+    "1_0",
+    "0x7f",
+    "true",
+    "false",
+    "git",
+    "tag",
+    "rev",
+    "path",
+    "features",
+    "optional",
+    "default",
+    "dep:",
+    "dep:a",
+    "a/x",
+    "a/",
+    "/",
+    "..",
+    "../",
+    "../a",
+    "../b",
+    ".",
+    "~",
+    "[dependencies]\n",
+    "[dev-dependencies]\n",
+    "[features]\n",
+    "[workspace]\n",
+    "[package]\n",
+    "[\"a 1\"]\n",
+    "[\"b 0\"]\n",
+    "a 1",
+    "b 0",
+    "a 4294967295",
+    "v1.0.0",
+    "v4294967295.4294967295.4294967295",
+    "1.0.0",
+    "sha256:",
+    "https://example.com/",
+    "https://u:p@x/",
+    "ssh://",
+    "git@x:y",
+    "--upload-pack=x",
+    "vendor = true\n",
+    "lock = 1\n",
+    "lock = 2\n",
+]
+
+/// `b` with what is between `i` and `j` replaced by `new`.
+fc spliced(b: bytes, i: int, j: int, new: bytes): bytes {
+    sys.joined([b.slice(0, i), new, b.slice(j, b.len())])
+}
+
+/// `seed` with a few random changes.
+fc variant(seed: str, mut r: Random): bytes {
+    var b = seed.to_bytes()
+    fix times = 1 + r.next(4) * r.next(2)
+    loop _ in 0..times {
+        fix (x, y) = (r.next(b.len() + 1), r.next(b.len() + 1))
+        fix (i, j) = (x.min(y), x.max(y))
+        match r.next(8) {
+            0 -> { b = spliced(b, i, j.min(i + 40), "".to_bytes()) }
+            1 -> {
+                if i < b.len() {
+                    fix new: [u8] = [b[i] ^ (1 << r.next(8)).to_u8()]
+                    b = spliced(b, i, i + 1, sys.of_list(own new))
+                }
+            }
+            2 -> {
+                fix p = r.piece()
+                // Very deep or long ones are rare, but they do occur.
+                fix most = if r.next(50) == 0 { 20_000 } else { 3 }
+                b = spliced(b, i, i, p.repeat(1 + r.next(most)).to_bytes())
+            }
+            3 -> { b = spliced(b, i, j.min(i + 8), r.piece().to_bytes()) }
+            // Copies a piece of the file elsewhere, once or many times.
+            4 | 5 -> {
+                fix part = b.slice(i, j.min(i + 200))
+                fix n = if r.next(50) == 0 { 300 } else { 1 }
+                fix at = r.next(b.len() + 1)
+                var all: [bytes] = []
+                loop _ in 0..n { all.push(part) }
+                b = spliced(b, at, at, sys.joined(own all))
+            }
+            6 -> { b = b.slice(0, j) }
+            // Swaps two lines.
+            _ -> {
+                var lines = lines_of(b)
+                fix (i, j) = (r.next(lines.len()), r.next(lines.len()))
+                fix (one, two) = (lines[i], lines[j])
+                lines[i] = two
+                lines[j] = one
+                var all: [bytes] = []
+                loop (k, l) in lines.enumerate() {
+                    if k > 0 { all.push("\n".to_bytes()) }
+                    all.push(l)
+                }
+                b = sys.joined(own all)
+            }
+        }
+    }
+    b
+}
+
+/// What is between the line ends.
+fc lines_of(b: bytes): [bytes] {
+    var out: [bytes] = []
+    var start = 0
+    loop i in 0..b.len() {
+        if b[i] == 10 {
+            out.push(b.slice(start, i))
+            start = i + 1
+        }
+    }
+    out.push(b.slice(start, b.len()))
+    out
+}
+
+/// Runs `f` on each variant. A slow one gets two more tries, since the machine
+/// may be busy with other things.
+fc each(seeds: [str], seed: u64, f: fc(bytes): bool) {
+    var r = Random(n: seed)
+    var (worst, good) = (0, 0)
+    loop i in 0..VARIANTS {
+        fix text = variant(seeds[i % seeds.len()], mut r)
+        var least = 0
+        loop n in 0..3 {
+            fix start = sys.clock()
+            fix ok = f(text)
+            fix took = (sys.clock() - start) / 1_000_000
+            least = if n == 0 { took } else { least.min(took) }
+            if ok && n == 0 { good += 1 }
+            if least < 1000 { break }
+        }
+        assert(least < 1000, "{least} ms for\n{say.lossy(text)}")
+        worst = worst.max(least)
+    }
+    print("{good} of {VARIANTS} were accepted, the slowest took {worst} ms")
+    // Otherwise we'd be testing little more than the parser.
+    assert(good > VARIANTS / 100, "{good}")
+}
+
+/// A package with two path dependencies and two from repositories, which are in
+/// the cache and in `vendor/`.
+fc world(d: str, o: Options): str ! Said {
+    fix (top, a, b) = ("{d}/top", "{d}/a", "{d}/b")
+    package("{d}/p", "p", "1.2.3", "[features]\nx = []\n")
+    package("{d}/q", "q", "0.1.0", "[dependencies]\np = \{ path = \"../p\" }\n")
+    package(b, "b", "0.1.0", "[features]\nx = []\n")
+    commit(b, "v0.1.0")
+    fix of_b = "b = \{ git = \"{url(b)}\", tag = \"v0.1.0\" }\n"
+    package(a, "a", "1.0.0", "[dependencies]\n{of_b}")
+    commit(a, "v1.0.0")
+    fix text = """
+        [dependencies]
+        a = \{ git = "{url(a)}", tag = "v1.0.0" }
+        q = \{ path = "../q", optional = true }
+
+        [dependencies.p]
+        path = "../p"
+        features = ["x"]
+
+        [dev-dependencies]
+        {of_b}
+        [features]
+        default = ["y"]
+        y = ["dep:q", "p/x"]
+
+        """
+    package(top, "top", "1.0.0", text)
+    fix _ = try told(fc(out): void ! Problem { try pkg.update(top, none, [], o, out) })
+    top
+}
+
+fc is_built(top: str, m: shared Manifest, o: Options): bool {
+    fix _ = pkg.resolve(top, m, true, o) else { return false }
+    true
+}
+
+/// Runs a command; whether it fails doesn't matter.
+fc attempt(f: fc(fc(str)) ! Problem) { fix _ = told(f) else "" }
+
+test "variants_of_zex_toml" {
+    with d = dir() {
+        fix o = options(d)
+        fix top = try world(d, o)
+        fix (file, lock_file) = ("{top}/zex.toml", "{top}/zex.lock")
+        fix (seed, lock) = (read(file), read(lock_file))
+        var off = o
+        off.offline = true
+        each([seed], 0x2545_f491_4f6c_dd1d, fc(b): bool {
+            fix text = say.lossy(b)
+            var sm = span.source_map()
+            var diags = diag.no_diags()
+            fix m = manifest.read(text, sm.add("zex.toml", text), mut diags)
+            loop e in diags.list { e.render(sm) }
+            fix built = !diags.has_errors() && is_built(top, shared own m, off)
+            // The commands edit the file and check their own result.
+            save(file, b)
+            attempt(fc(out): void ! Problem { try pkg.remove(top, "p", [], off, out) })
+            save(file, b)
+            fix a = Add(from: "{d}/q", is_path: true)
+            attempt(fc(out): void ! Problem { try pkg.add(top, a, off, out) })
+            write(lock_file, lock)
+            built
+        })
+    }
+}
+
+test "variants_of_zex_lock" {
+    with d = dir() {
+        fix o = options(d)
+        fix top = try world(d, o)
+        fix file = "{top}/zex.lock"
+        fix cached = read(file)
+        fix _ = try told(fc(out): void ! Problem { try pkg.vendor(top, false, o, out) })
+        fix vendored = read(file)
+        fix want = graph(try resolve(top, true, o))
+        var off = o
+        off.offline = true
+        var exact = off
+        exact.locked = true
+        each([cached, vendored], 0x9e37_79b9_7f4a_7c15, fc(b): bool {
+            save(file, b)
+            comes_back(b)
+            attempt(fc(out): void ! Problem { try pkg.vendor(top, true, off, out) })
+            // Whatever the file says, we build exactly this or nothing.
+            fix r = resolve(top, true, off) else { return false }
+            assert_eq(graph(r), want)
+            fix _ = resolve(top, true, exact) else { return true }
+            true
+        })
+    }
+}
+
+/// A lock that can be read is the same after it was written.
+fc comes_back(b: bytes) {
+    fix text = b.to_str() else { return }
+    fix l = lock.read(text, FileId(n: 0)) else { return }
+    fix again = lock.read(l.write(), FileId(n: 0)) else panic(text)
+    assert(again == l, text)
+}

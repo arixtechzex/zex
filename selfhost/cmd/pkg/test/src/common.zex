@@ -1,0 +1,245 @@
+// Creates packages and repositories in a temporary directory. No test uses
+// the network, because a git configuration redirects
+// `https://example.com/` to that directory.
+
+import std.env
+import std.proc
+import std.sync.{Atomic, Once}
+import std.text.{StrBuilder}
+
+import compiler.diag
+import compiler.manifest
+import compiler.paths
+import compiler.span
+import kit
+import pkg
+import pkg.{Options, Problem, Resolved}
+import sys
+
+static BASE: Once<str> = Once()
+static NEXT: Atomic<int> = Atomic(0)
+
+fc base(): str {
+    BASE.get(fc(): str {
+        fix d = paths.join(sys.temp_dir(), "zex-pkg-{proc.id()}")
+        sys.remove_all(d) else {}
+        kit.make_dirs(d)
+        fix full = sys.canonicalize(d) else panic(err.message())
+        fix config = paths.join(full, "gitconfig")
+        kit.write(config, "[url \"file://{full}/\"]\n\tinsteadOf = https://example.com/\n")
+        env.set("GIT_CONFIG_GLOBAL", config)
+        full
+    })
+}
+
+/// A test's own directory.
+pub fc dir(): Lend<str> {
+    fix d = "{base()}/{NEXT.add(1)}"
+    kit.make_dirs(d)
+    defer sys.remove_all(d) else {}
+    yield d
+}
+
+/// The URL of the repository in `d`.
+pub fc url(d: str): str {
+    fix rest = paths.strip_prefix(d, base()) else panic(d)
+    "https://example.com/{rest}"
+}
+
+pub fc options(d: str): Options {
+    var o = pkg.options_from_env()
+    o.home = "{d}/zex-home"
+    o
+}
+
+pub fc write(file: str, text: str) { kit.write(file, text) }
+
+pub fc read(file: str): str { kit.read_text(file) else panic("cannot read {file}") }
+
+pub fc rename(from: str, to: str) { sys.rename(from, to) else panic("{from}: {err.message()}") }
+
+pub fc remove(p: str) {
+    if !exists(p) { panic("there is no {p}") }
+    sys.remove_all(p) else panic("{p}: {err.message()}")
+}
+
+/// Whether there is something, even a link that leads nowhere.
+pub fc exists(p: str): bool {
+    fix _ = sys.link_metadata(p) else { return false }
+    true
+}
+
+/// The names in a directory, sorted.
+pub fc names(d: str): [str] {
+    var all = sys.list(d) else panic("{d}: {err.message()}")
+    all.sort()
+    all
+}
+
+/// The size of all files below `d`.
+pub fc size(d: str): int {
+    var all = 0
+    loop n in names(d) {
+        fix p = "{d}/{n}"
+        fix m = sys.link_metadata(p) else panic(p)
+        all += if m.is_dir() { size(p) } else { m.size }
+    }
+    all
+}
+
+/// A library with this name and version, and `more` in its `zex.toml`.
+pub fc package(d: str, name: str, version: str, more: str) {
+    write("{d}/zex.toml", "[package]\nname = \"{name}\"\nversion = \"{version}\"\n{more}")
+    write("{d}/src/lib.zex", "pub fc f(): int \{ 1 }\n")
+}
+
+pub fc save(file: str, b: bytes) {
+    var f = sys.open(file, sys.WRITE | sys.CREATE | sys.TRUNCATE) else panic(err.message())
+    f.write_all(b) else panic(err.message())
+}
+
+fc pkt(s: str): str {
+    fix n = s.len() + 4
+    fix digit = fc(k: int): str { "0123456789abcdef".slice(k, k + 1) }
+    "{digit(n >> 12)}{digit(n >> 8 & 15)}{digit(n >> 4 & 15)}{digit(n & 15)}{s}"
+}
+
+/// Creates a command in `d` that git uses as `ssh`. It writes its process id to the
+/// file `endless`, `slow` or `silent`, depending on the URL, and then sends a pack
+/// with one endless file, or nothing.
+pub fc server(d: str): str {
+    fix id = "1".repeat(40)
+    fix can = "shallow allow-tip-sha1-in-want allow-reachable-sha1-in-want ofs-delta"
+    fix refs = "{pkt("{id} refs/tags/v1.0.0\0 {can}\n")}0000"
+    fix agreed = "{pkt("shallow {id}\n")}0000{pkt("NAK\n")}"
+    fix head: [u8] = [80, 65, 67, 75, 0, 0, 0, 2, 0, 0, 0, 1]
+    // A file of 2^40 bytes; the size has four bits first, then seven per byte.
+    fix file: [u8] = [0xb0, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02, 0x78, 0x01]
+    save(
+        "{d}/start",
+        sys.joined(["{refs}{agreed}".to_bytes(), sys.of_list(own head), sys.of_list(own file)]),
+    )
+    var part: [u8] = [0, 0xff, 0xff, 0, 0]
+    loop _ in 0..0xffff { part.push(7) }
+    fix one = sys.of_list(own part)
+    save("{d}/part", one)
+    var many: [bytes] = []
+    loop _ in 0..16 { many.push(one) }
+    save("{d}/parts", sys.joined(own many))
+    write("{d}/ssh.sh", """
+        cd '{d}'
+        case "$*" in
+        *silent*) echo $$ >silent; exec sleep 600;;
+        *slow*) echo $$ >slow; cat start; while cat part; do sleep 0.1; done;;
+        *endless*) echo $$ >endless; cat start; while cat parts; do sleep 0.01; done;;
+        esac
+
+        """)
+    "sh '{d}/ssh.sh'"
+}
+
+pub fc git_in(d: str, args: [str]): str { git_with(d, args, "".to_bytes()) }
+
+pub fc git_with(d: str, args: [str], input: bytes): str {
+    var c = kit.program(
+        "git",
+        [
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "init.defaultBranch=main",
+            "-c",
+            "core.autocrlf=false",
+        ],
+    )
+    c.args(args)
+    c.dir(d)
+    c.env("GIT_CONFIG_GLOBAL", "/dev/null")
+    c.env("GIT_CONFIG_NOSYSTEM", "1")
+    c.input(input)
+    fix r = c.run()
+    if r.code != 0 { panic("git {args.join(" ")}: {r.text()}") }
+    r.out_str().trim()
+}
+
+/// Commits everything in `d`, creating the repository if needed.
+pub fc commit(d: str, tag: str?): str {
+    if !exists("{d}/.git") { git_in(d, ["init", "-q"]) }
+    git_in(d, ["add", "-A"])
+    git_in(d, ["commit", "-q", "--allow-empty", "-m", "x"])
+    if tag != none { git_in(d, ["tag", "-a", "-m", tag, tag]) }
+    git_in(d, ["rev-parse", "HEAD"])
+}
+
+/// An error as the user sees it.
+pub type Said: Error {
+    pub text: str
+
+    pub fc message(self): str { self.text }
+}
+
+/// Resolves the dependencies in the `zex.toml` in `d`.
+pub fc resolve(d: str, dev: bool, o: Options): Resolved ! Said {
+    fix text = read("{d}/zex.toml")
+    var sm = span.source_map()
+    var diags = diag.no_diags()
+    fix m = manifest.read(text, sm.add("zex.toml", text), mut diags)
+    if diags.has_errors() { panic(diags.list[0].render(sm)) }
+    pkg.resolve(d, shared own m, dev, o) else { fail Said(text: said(own err)) }
+}
+
+pub fc said(own p: Problem): str {
+    match own p {
+        Problem.At(sm: sm, diags: d) -> d.list.map(fc(e) { e.render(sm) }).join("")
+        Problem.Plain(code: code, msg: msg, help: none) -> "error[{code}]: {msg}\n"
+        Problem.Plain(code: code, msg: msg, help: h) -> "error[{code}]: {msg}\n  = help: {h}\n"
+    }
+}
+
+/// Runs a command and returns what it printed.
+pub fc told(f: fc(fc(str)) ! Problem): str ! Said {
+    var out = StrBuilder()
+    f(fc(s) { out.add(s) }) else { fail Said(text: said(own err)) }
+    out.to_str()
+}
+
+/// Asserts this error code, and that the message contains all of `has`.
+pub fc fails(f: fc() ! Said, code: str, has: [str]): str {
+    f() else {
+        fix text = err.text
+        if !text.starts_with("error[{code}]") { panic("{code} is expected, not {text}") }
+        loop h in has { if !text.contains(h) { panic("no `{h}` in\n{text}") } }
+        return text
+    }
+    panic("no error, but {code} is expected")
+}
+
+/// The same for `resolve`.
+pub fc refused(d: str, dev: bool, o: Options, code: str, has: [str]): str {
+    fails(fc(): void ! Said { fix _ = try resolve(d, dev, o) }, code, has)
+}
+
+/// How often `what` is in `text`.
+pub fc count(text: str, what: str): int { text.split(what).count() - 1 }
+
+/// The graph in short form: `name version[features] -> name, name`.
+pub fc graph(r: Resolved): [str] {
+    assert_eq(r.graph.packages.len(), r.can.len())
+    var out: [str] = []
+    loop p in r.graph.packages {
+        fix m = p.manifest
+        var on: [str] = []
+        loop (f, is) in m.features { if is { on.push(f) } }
+        var deps: [str] = []
+        loop k in 0..p.deps.len() {
+            fix e = p.deps[k]
+            fix to = r.graph.packages[e.to].manifest
+            assert_eq(to.name, e.name)
+            deps.push("{to.name} {to.version.to_str()}{if e.dev { " (dev)" } else { "" }}")
+        }
+        out.push("{m.name} {m.version.to_str()}[{on.join(",")}] -> {deps.join(", ")}")
+    }
+    out
+}

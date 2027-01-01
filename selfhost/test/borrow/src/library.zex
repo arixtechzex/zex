@@ -1,0 +1,340 @@
+// The ownership check leaves out functions of the library that a program does not use
+// (`compiler.reach`). That it may do so rests on two things, and each is a part here: the library
+// passes the check whole, in every build there is, and a function that was left out by mistake is
+// never lowered without it.
+
+import std.thread
+
+import back.print
+import compiler.ast.{NodeId}
+import compiler.backend
+import compiler.build.{BuildCfg}
+import compiler.check
+import compiler.diag.{Diags}
+import compiler.embed
+import compiler.facts.{OwnFacts}
+import compiler.loader
+import compiler.loader.{LoadMode, STARTERS}
+import compiler.lower
+import compiler.owner
+import compiler.program.{Loaded, Program, Task}
+import compiler.reach
+import compiler.types.{DefId}
+import kit.{write}
+import zex.front
+
+import app.job.{Job, Verdict}
+
+/// One way to build: everything a condition in the library can ask for.
+pub type Way: Clone {
+    os: str
+    arch: str
+    release: bool
+    test_: bool
+    tasks: bool
+
+    pub fc name(self): str {
+        "{self.os} {self.arch}{if self.release { " release" } else { "" }}{if self.test_ { " test" } else { "" }}{if self.tasks { " tasks" } else { "" }}"
+    }
+
+    fc cfg(self): BuildCfg { BuildCfg(os: self.os, arch: self.arch, release: self.release) }
+
+    fc mode(self): LoadMode { if self.test_ { LoadMode.Test } else { LoadMode.Run } }
+}
+
+pub fc ways(): [Way] {
+    var out: [Way] = []
+    loop os in ["linux", "macos", "windows"] {
+        loop arch in ["x86_64", "aarch64"] {
+            loop n in 0..8 {
+                out.push(Way(
+                    os: os,
+                    arch: arch,
+                    release: n % 2 == 1,
+                    test_: n / 2 % 2 == 1,
+                    tasks: n / 4 == 1,
+                ))
+            }
+        }
+    }
+    out
+}
+
+/// The program that imports these modules.
+fc importing(names: [str]): str {
+    var text = ""
+    loop n in names { text = "{text}import {n}\n" }
+    "{text}\nfc main() \{}\n"
+}
+
+fc load(file: str, w: Way): Loaded? { load_with(file, w, w.cfg()) }
+
+fc load_with(file: str, w: Way, cfg: BuildCfg): Loaded? {
+    fix (l, said) = loader.load_program(file, none, loader.from_disk(), w.mode(), cfg) else {
+        return none
+    }
+    if said.has_errors() { return none }
+    front.for_check(own l)
+}
+
+fc has(l: Loaded, name: str): bool { l.modules.each().any(fc(m) { m.lib_named(name) }) }
+
+fc has_tasks(l: Loaded): bool {
+    loop s in STARTERS { if has(l, s) { return true } }
+    false
+}
+
+/// Checks the whole library, built this way, with nothing left out. Without tasks it is the part of
+/// the library that does not start any.
+pub fc whole(w: Way, file: str): Verdict {
+    var names: [str] = []
+    // The modules that come with one that starts tasks.
+    var beside: Set<str> = Set()
+    loop (name, _) in embed.LIB {
+        write(file, importing([name]))
+        // A module that only the library itself may import comes with those that do.
+        fix l = load(file, w) else { continue }
+        if !w.tasks && has_tasks(l) {
+            loop (other, _) in embed.LIB { if has(l, other) { beside.add(other) } }
+        } else {
+            names.push(name)
+        }
+    }
+    write(file, importing(names))
+    fix l = load(file, w) else { return Verdict.Wrong(why: "the program does not load") }
+    if !w.tasks && has_tasks(l) { return Verdict.Wrong(why: "it has tasks") }
+    loop (name, _) in embed.LIB {
+        if !has(l, name) && !beside.contains(name) {
+            return Verdict.Wrong(why: "no program has `{name}`")
+        }
+    }
+    fix (found, said) = check.check(l, if w.test_ { Task.Test } else { Task.Run })
+    fix p = own found else { return Verdict.Wrong(why: errors(said, l)) }
+    if said.has_errors() { return Verdict.Wrong(why: errors(said, l)) }
+    fix all = shared own p
+    fix (facts, more) = owner.check(all)
+    if more.has_errors() { return Verdict.Wrong(why: errors(more, l)) }
+    var cfg = w.cfg()
+    cfg.later = true
+    fix part = load_with(file, w, cfg) else { return Verdict.Wrong(why: "it does not load again") }
+    fix other = regions(part, all)
+    if other != none { return Verdict.Wrong(why: other) }
+    var n = 0
+    loop id in functions(all) {
+        if !facts.bodies.contains(id) { return Verdict.Wrong(why: "a body was not checked") }
+        n += 1
+    }
+    if n < 500 { return Verdict.Wrong(why: "only {n} functions") }
+    fix copies = owner.library_copies(all)
+    if !copies.is_empty() {
+        return Verdict.Wrong(why: "these copy a parameter: {copies.join(" ")}")
+    }
+    Verdict.Right
+}
+
+fc errors(said: Diags, l: Loaded): str {
+    var out: [str] = []
+    loop d in said.list { if d.is_error() { out.push(d.render_at(l.sm.file(d.span.file))) } }
+    out.join("\n")
+}
+
+/// Where the parser says something else about the `with allocator(...)` in the bodies of a module
+/// that it passed over than what is in them. The code of every program depends on it.
+fc regions(part: Loaded, all: shared Program): str? {
+    var calls: Set<NodeId> = Set()
+    loop (id, c) in all.calls { if lower.is_allocator(all, c.kind) { calls.add(id) } }
+    fix found = owner.exprs_by_id(all, calls)
+    if found.len() != calls.len() { return "a call of `allocator` is not in the tree" }
+    var files: Set<str> = Set()
+    loop (_, e) in found { files.add(all.sm.file(e.span.file).name) }
+    loop m in part.modules.each() {
+        fix name = part.sm.file(m.ast.file).name
+        if m.ast.regions != files.contains(name) { return "`with allocator(...)` in {name}" }
+    }
+    none
+}
+
+/// Every function and method of the library with a body.
+fc functions(p: shared Program): Set<NodeId> {
+    var out: Set<NodeId> = Set()
+    loop (i, d) in p.defs.enumerate() {
+        if !p.modules[d.module].is_lib { continue }
+        match d.kind {
+            Fn(_) | Method(..) -> {}
+            _ -> continue
+        }
+        fix f = p.fn_decl(DefId(n: i))
+        if f.body.exists() { out.add(f.id) }
+    }
+    out
+}
+
+/// The compiler has a stack of this size, and some of the wrong programs need it.
+const STACK: int = 512 << 20
+
+/// Checks and lowers a program with the whole library read and checked, with what `reach` asks for,
+/// and with no body of the library at all. The messages and the ZIR must be the same. A function
+/// that was not checked must never be in the ZIR: the lowering says by itself that one is missing.
+pub fc left(j: Job): Verdict {
+    fix path = j.path
+    fix t = thread.spawn_sized(STACK, own fc() { thrice(path) })
+    t.join() else Verdict.Wrong(why: err.message())
+}
+
+/// A program after the checks.
+type Checked: Clone {
+    p: shared Program
+    facts: shared OwnFacts
+    said: str
+    failed: bool
+}
+
+/// `none` if the program does not load, or has an error that is found before the ownership check;
+/// `said` then has the messages.
+fc checked(path: str, later: bool, pick: check.Pick?, mut said: str): Checked? {
+    fix cfg = BuildCfg(later: later)
+    fix (l, diags) = loader.load_program(path, none, loader.from_disk(), LoadMode.Run, cfg) else {
+        said = "does not load"
+        return none
+    }
+    fix all = front.for_check(own l)
+    if diags.has_errors() {
+        said = errors(diags, all)
+        return none
+    }
+    fix (found, first) = if pick != none {
+        check.check_picked(all, Task.Run, pick)
+    } else {
+        check.check(all, Task.Run)
+    }
+    fix made = own found else {
+        said = errors(first, all)
+        return none
+    }
+    fix p = shared own made
+    fix (facts, more) = owner.check(p)
+    fix text = "{shown(first, p)}\n{shown(more, p)}"
+    Checked(p: p, facts: shared own facts, said: text, failed: more.has_errors())
+}
+
+fc no_body(mut _c: check.Checker) {}
+
+fc thrice(path: str): Verdict {
+    var said = ["", "", ""]
+    fix full = checked(path, false, none, mut said[0])
+    fix used = checked(path, true, reach.pick, mut said[1])
+    fix bare = checked(path, true, no_body, mut said[2])
+    fix a = own full else {
+        if used != none || said[1] != said[0] {
+            return Verdict.Wrong(why: "other messages with `reach`")
+        }
+        // Less is counted without the library, so the program can get further than where it has too
+        // much (E0439): to another error, or to the lowering, which checks all of it after all.
+        if said[0].contains("E0439") && said[2] != said[0] {
+            if bare == none || bare.failed { return Verdict.Noted(what: NO_PROGRAM) }
+            said[2] = refusal(bare)
+        }
+        if said[2] != said[0] { return Verdict.Wrong(why: "other messages without the library") }
+        return Verdict.Noted(what: NO_PROGRAM)
+    }
+    fix b = own used else { return Verdict.Wrong(why: "refused with `reach`") }
+    fix c = own bare else { return Verdict.Wrong(why: "refused without the library") }
+    if b.said != a.said { return Verdict.Wrong(why: "other messages with `reach`") }
+    // If a function matters for the sizes of types, the checker has started again with all of them.
+    if !c.p.unread.is_empty() {
+        loop id in functions(c.p) {
+            if c.facts.bodies.contains(id) {
+                return Verdict.Wrong(why: "a function was not left out")
+            }
+        }
+    }
+    if a.failed {
+        // Without the library the error may only come when all of it is checked after all.
+        fix late = if c.failed { c.said } else { "{c.said}{refusal(c)}" }
+        if late != a.said { return Verdict.Wrong(why: "other messages without the library") }
+        return Verdict.Noted(what: "refused")
+    }
+    if c.said != a.said { return Verdict.Wrong(why: "other messages without the library") }
+    fix za = zir(a.p, a.facts) else {
+        return Verdict.Wrong(why: "not lowered with everything checked")
+    }
+    fix zb = zir(b.p, b.facts)
+    fix zc = zir(c.p, c.facts)
+    if zb != none {
+        if za != zb { return Verdict.Wrong(why: "other ZIR with `reach`") }
+        fix x = unchecked(b.p, b.facts)
+        if x != none { return Verdict.Wrong(why: "`reach`: {x} was lowered unchecked") }
+    }
+    if zc != none {
+        if za != zc { return Verdict.Wrong(why: "other ZIR without the library") }
+        fix x = unchecked(c.p, c.facts)
+        if x != none { return Verdict.Wrong(why: "{x} was lowered unchecked") }
+    }
+    // What a build does: it gets there in every case.
+    fix want = built(a)
+    loop x in [own b, own c] {
+        if built(x) != want { return Verdict.Wrong(why: "another module") }
+    }
+    if want.starts_with(NOT_BUILT) { return Verdict.Noted(what: "refused later") }
+    if zb == none { return Verdict.Noted(what: MISSED) }
+    if zc == none { Verdict.Noted(what: AGAIN) } else { Verdict.Right }
+}
+
+const NOT_BUILT: str = "error: "
+
+/// The ZIR of the program, or why there is none.
+fc built(c: Checked): str {
+    fix (m, _) = backend.lowered(backend.Checked(program: c.p, facts: c.facts)) else {
+        return "{NOT_BUILT}{why(err, c.p)}"
+    }
+    print.module(m, true)
+}
+
+/// The errors of a program that is refused only when it is lowered.
+fc refusal(c: Checked): str {
+    backend.lowered(backend.Checked(program: c.p, facts: c.facts)) else { return why(err, c.p) }
+    ""
+}
+
+fc why(e: backend.Failed, p: shared Program): str {
+    fix all = match e {
+        Bugs(all) -> return all.join("\n")
+        TooMuch(at) -> [backend.too_much(at)]
+        Refused(ds) -> ds.clone()
+    }
+    all.map(fc(x) { x.render_at(p.sm.file(x.span.file)) }).join("\n")
+}
+
+/// A function of the ZIR whose body is not in `facts`, found by its place in the text.
+fc unchecked(p: shared Program, facts: shared OwnFacts): str? {
+    fix raw = lower.raw(p, facts) else { return none }
+    var out: Set<str> = Set()
+    loop (i, d) in p.defs.enumerate() {
+        match d.kind {
+            Fn(_) | Method(..) | IfaceMethod(..) -> {}
+            _ -> continue
+        }
+        fix f = p.fn_decl(DefId(n: i))
+        if f.body.exists() && !facts.bodies.contains(f.id) { out.add(p.location(d.span)) }
+    }
+    loop f in raw.m.funcs { if !f.blocks.is_empty() && out.contains(f.loc) { return f.name } }
+    none
+}
+
+pub const NO_PROGRAM: str = "no program"
+/// `reach` left out something that the program needs. That only costs time.
+pub const MISSED: str = "checked twice"
+pub const AGAIN: str = "checked twice when nothing of the library was"
+
+fc shown(d: Diags, p: shared Program): str {
+    d.list.map(fc(x) { x.render_at(p.sm.file(x.span.file)) }).join("\n")
+}
+
+/// The ZIR as text with everything else the lowering found; `none` if a function was not checked.
+fc zir(p: shared Program, facts: shared OwnFacts): str? {
+    fix raw = lower.raw(p, facts) else { return none }
+    fix refused = raw.refused.map(fc(d) { d.render_at(p.sm.file(d.span.file)) })
+    fix sure = raw.sure.map(fc(f) { "{f.n}" })
+    fix parts = [print.module(raw.m, true), raw.bugs.join("\n"), refused.join("\n"), sure.join(" ")]
+    parts.join("\n")
+}

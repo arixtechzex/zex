@@ -1,0 +1,947 @@
+// Runs `git`. That's the only program this package runs, apart from one line of shell
+// that ends it (`WAIT_AND_END`).
+//
+// Getting files out of a repository takes two steps with different privileges.
+// *Fetching* uses the network and the user's configuration (proxy, keys, credential
+// helpers), and creates no files except the objects of a bare repository of ours.
+// *Reading* uses neither of them and returns the files as bytes. Since git never writes a
+// work tree, there are no hooks, no filters and no submodules.
+//
+// The configuration of such a repository is the one `git init` wrote. Fetching doesn't
+// change it, and nobody can push to it. Apart from that, only the user can write to the
+// cache directory. File modes never depend on the umask: git creates files with
+// `core.sharedRepository=0600`, and we set the modes again afterwards (`own_modes`). If any
+// part of a repository belongs to another user or is writable by others, we don't reuse it
+// and fetch everything again (`not_safe`).
+
+import std.mem
+import std.sync.{Once}
+import std.text.{StrBuilder}
+
+import base.say
+import compiler.apple
+import compiler.paths
+import compiler.sha256
+import compiler.trust
+import sys
+import sys.{File}
+
+import app.address.{check_rev, is_hex, scrub, shown, split_first}
+import app.files.{cache_temp, new_temp}
+import app.run
+import app.run.{Child, Command, command}
+import app.types.{Fail, Options, failure}
+
+/// Environment variables of git that are about reaching a server. Any others could
+/// change what a command works on, as happens in a hook, or print what it sends.
+const KEEP: [str; 10] = [
+    "GIT_ASKPASS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_EXEC_PATH",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_SSH_VARIANT",
+]
+const KEEP_START: [str; 5] = [
+    "GIT_CONFIG_KEY_",
+    "GIT_CONFIG_VALUE_",
+    "GIT_HTTP_",
+    "GIT_PROXY_",
+    "GIT_SSL_",
+]
+
+/// Limit on git's output for one question. A server has a few thousand tags at most, and
+/// we don't wait for one that never stops.
+const MAX_SAID: int = 16 << 20
+
+/// The first version with `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM`.
+pub const MIN_VERSION: (int, int) = (2, 32)
+
+const SECOND: int = 1_000_000_000
+const MS: int = 1_000_000
+
+fc git(repo: str, network: bool): Command {
+    var c = command("git")
+    loop (name, value) in run.variables() {
+        var kept = false
+        loop k in KEEP { kept = kept || name == k }
+        loop s in KEEP_START { kept = kept || name.starts_with(s) }
+        if !name.starts_with("GIT_") || network && kept { c.set(name, value) }
+    }
+    c.set("GIT_TERMINAL_PROMPT", "0")
+    c.set("GIT_ATTR_NOSYSTEM", "1")
+    c.set("GIT_NO_LAZY_FETCH", "1")
+    c.set("LC_ALL", "C")
+    c.add(["--no-replace-objects", "--no-pager", "--git-dir", trust.path_arg(repo)])
+    if network {
+        // `file` is for addresses that the user's configuration redirects to a directory.
+        // `check_url` rejects those written in a package.
+        c.set("GIT_ALLOW_PROTOCOL", "https:ssh:file")
+    } else {
+        c.set("GIT_ALLOW_PROTOCOL", "")
+        c.set("GIT_CONFIG_NOSYSTEM", "1")
+        c.set("GIT_CONFIG_SYSTEM", "/dev/null")
+        c.set("GIT_CONFIG_GLOBAL", "/dev/null")
+    }
+    loop x in [
+        // Only for this user, whatever the umask is.
+        "core.sharedRepository=0600",
+        "core.hooksPath=/dev/null",
+        "protocol.ext.allow=never",
+        "gc.auto=0",
+        "maintenance.auto=false",
+        "submodule.recurse=false",
+        // Everything arrives in a single file, so we can watch its size.
+        "fetch.unpackLimit=1",
+        // Give up on a server that sends nothing for a minute.
+        "http.lowSpeedLimit=1",
+        "http.lowSpeedTime=60",
+    ] {
+        c.add(["-c", x])
+    }
+    c
+}
+
+fc failed(what: str, notes: str): Fail {
+    // The reason is in the last lines.
+    var lines: [str] = []
+    loop l in notes.lines() { if !l.trim().is_empty() { lines.push(l) } }
+    var f = failure("E1110", what)
+    loop i in (lines.len() - 8).max(0)..lines.len() {
+        var start = StrBuilder()
+        loop c in lines[i].chars().take(300) { start.add_char(c) }
+        f.notes.push(start.to_str())
+    }
+    f
+}
+
+/// Run by the shell in `network`. Waits for a line or the end of its input, then kills
+/// the process group whose id is the shell's own pid. No other group can have that id while
+/// the shell exists. If the shell is in somebody else's group, because creating one failed,
+/// then there is no such group and nothing is killed. Never use `0` here, which means the
+/// group one is in.
+const WAIT_AND_END: str = "read x; kill -s KILL -- -$$"
+
+/// How much of a command's stderr is kept.
+const MOST: int = 1 << 16
+
+/// A running `git`. Killed on drop.
+type Running: Drop {
+    git: Child
+    /// Set for a `git` that uses the network.
+    dog: Child? = none
+    /// The last 64 KB of its stderr or a little more.
+    said: [bytes] = []
+    said_len: int = 0
+    ended: bool = false
+
+    /// Waits for one of the streams for at most `ms` milliseconds, or without a limit, and
+    /// takes what is on stderr: git would stop once that pipe is full. Whether the other
+    /// two are ready.
+    fc listen(mut self, ms: int): run.Ready {
+        fix r = self.git.ready(ms)
+        if r.err { self.take_said() }
+        r
+    }
+
+    fc take_said(mut self) {
+        fix b = self.git.read_err(4096) else "".to_bytes()
+        if b.is_empty() {
+            // The end, or an error, which nobody asks about.
+            self.git.err = none
+            return
+        }
+        self.said_len += b.len()
+        self.said.push(b)
+        if self.said_len > 2 * MOST {
+            fix all = self.said_so_far()
+            self.said.push(all.slice(all.len() - MOST, all.len()))
+            self.said_len = MOST
+        }
+    }
+
+    /// Leaves nothing in `said`.
+    fc said_so_far(mut self): bytes {
+        var parts: [bytes] = []
+        mem.swap(mut parts, mut self.said)
+        sys.joined(own parts)
+    }
+
+    /// What it said on stderr. Doesn't wait for the end of it long, since something started
+    /// by git may hold on to the pipe and keep running.
+    fc all_said(mut self): str {
+        fix end = sys.clock() + 2 * SECOND
+        loop self.git.err != none {
+            fix left = end - sys.clock()
+            if left <= 0 { return "" }
+            self.listen(left / MS + 1)
+        }
+        scrub(say.lossy(self.said_so_far()))
+    }
+
+    /// Waits for git to exit and returns whether it succeeded. `look` can stop it.
+    fc wait(mut self, most: int, look: fc() ! Fail): bool ! Fail {
+        fix start = sys.clock()
+        var looked = start
+        loop {
+            fix done = self.git.try_wait() else {
+                fail failure("E1110", "`git` was lost: {err.message()}")
+            }
+            if done != none {
+                self.ended = true
+                end(mem.take(mut self.dog))
+                return done
+            }
+            if sys.clock() - start >= most { fail too_slow() }
+            if self.git.err == none { sys.sleep(2 * MS) } else { self.listen(2) }
+            if sys.clock() - looked > 100 * MS {
+                looked = sys.clock()
+                try look()
+            }
+        }
+    }
+
+    fc drop(mut self) {
+        if self.ended { return }
+        fix dog = mem.take(mut self.dog)
+        if dog != none {
+            var d = own dog
+            // Write a line instead of just closing the pipe. Another process could have the
+            // pipe too, if it was started while we created it.
+            if !d.feed("\n".to_bytes()) { d.kill() }
+            fix _ = d.wait() else false
+        }
+        self.git.kill()
+        fix _ = self.git.wait() else false
+    }
+}
+
+fc local(c: Command): Running ! Fail { try start(c, none) }
+
+/// When `git` talks to a server it starts other processes: `ssh` or `git-remote-https`,
+/// and the one that writes the incoming data. If we only killed `git`, those would go on
+/// with nobody watching how much they write. So all of them are in one process group,
+/// together with a process that waits for us. It kills the group when we tell it to, and
+/// also when we're gone, whether by Ctrl-C or in any other way.
+///
+/// That process is a shell, started for this one purpose: `kill` is built into every shell
+/// but isn't a file on every system. The script it runs is constant.
+fc network(own c: Command): Running ! Fail {
+    var sh = command("/bin/sh")
+    sh.add(["-c", WAIT_AND_END])
+    sh.pipes(true, false, false)
+    sh.in_group(0)
+    fix dog = sh.start() else { fail failure("E1110", "cannot start /bin/sh: {err.message()}") }
+    var git = own c
+    git.in_group(dog.id())
+    try start(git, own dog)
+}
+
+fc start(c: Command, own dog: Child?): Running ! Fail {
+    fix git = c.start() else {
+        end(own dog)
+        if err.not_found() {
+            fail failure("E1110", "there is no `git` on this machine").with_help(
+                "install git; `zex doctor` shows whether it is found",
+            )
+        }
+        fail failure("E1110", "`git` did not start: {err.message()}")
+    }
+    Running(git: own git, dog: own dog)
+}
+
+/// Ends only the process that waits. git may have started something that's meant to stay,
+/// like a credential cache.
+fc end(own dog: Child?) {
+    if dog == none { return }
+    var d = own dog
+    d.kill()
+    fix _ = d.wait() else false
+}
+
+fc too_slow(): Fail { failure("E1110", "the server takes too long, so `git` was ended") }
+
+/// git's output if it succeeded, else its error messages.
+type Answer {
+    ok: bool
+    /// The exit code; -1 if a signal ended it.
+    code: int
+    out: bytes
+    said: str
+}
+
+/// The most that surely fits into a pipe that has room.
+const PIPE_BUF: int = 512
+
+fc ask(own running: Running, most: int, input: bytes): Answer ! Fail {
+    var git = own running
+    fix start = sys.clock()
+    fix too_much = "git says more than can be right"
+    var all: [bytes] = []
+    var len = 0
+    var fed = 0
+    loop {
+        fix left = most - (sys.clock() - start)
+        if left <= 0 { fail too_slow() }
+        if fed == input.len() { git.git.input = none }
+        fix r = git.listen(left / MS + 1)
+        if r.input {
+            fix next = (fed + PIPE_BUF).min(input.len())
+            // Whoever stopped reading has seen enough.
+            fed = if git.git.feed(input.slice(fed, next)) { next } else { input.len() }
+        }
+        if r.out {
+            fix b = git.git.read_out((MAX_SAID + 1 - len).min(MOST)) else {
+                fail failed(too_much, "")
+            }
+            if b.is_empty() { break }
+            len += b.len()
+            all.push(b)
+            if len > MAX_SAID { fail failed(too_much, "") }
+        }
+    }
+    git.git.input = none
+    git.git.out = none
+    fix ok = try git.wait((most - (sys.clock() - start)).max(0), fc(): void ! Fail {})
+    if ok { return Answer(ok: true, code: 0, out: sys.joined(own all), said: "") }
+    fix end = git.git.end
+    fix code = if end != none && end.signal == 0 { end.code } else { -1 }
+    Answer(ok: false, code: code, out: "".to_bytes(), said: git.all_said())
+}
+
+/// Same for a command that only looks at local data.
+fc ask_local(own c: Command): Answer ! Fail {
+    var git = own c
+    git.pipes(false, true, true)
+    try ask(try local(git), 600 * SECOND, "".to_bytes())
+}
+
+/// `ssh` reads passwords from the terminal, which it can't do in a process group of its
+/// own. It would be suspended without anyone seeing why. So tell it not to ask, unless the
+/// user has configured their own ssh command.
+fc never_ask(mut c: Command, dir: str) ! Fail {
+    fix set = run.variables()
+    if set.contains("GIT_SSH") || set.contains("GIT_SSH_COMMAND") { return }
+    var ours = git(dir, true)
+    ours.add(["config", "--get", "core.sshCommand"])
+    ours.in_dir(dir)
+    fix a = try ask_local(own ours)
+    if !a.ok { c.set("GIT_SSH_COMMAND", "ssh -oBatchMode=yes") }
+}
+
+/// The output of `git --version`.
+pub fc version(): str? {
+    if apple.only_asks("git") { return none }
+    var c = command("git")
+    loop (name, value) in run.variables() { c.set(name, value) }
+    c.arg("--version")
+    c.set("LC_ALL", "C")
+    c.pipes(false, true, false)
+    var child = c.start() else { return none }
+    var said: [bytes] = []
+    var left = 1000
+    loop left > 0 {
+        fix b = child.read_out(left) else { return none }
+        if b.is_empty() { break }
+        left -= b.len()
+        said.push(b)
+    }
+    child.out = none
+    fix done = child.wait() else { return none }
+    if !done { return none }
+    fix text = sys.joined(own said).to_str() else { return none }
+    scrub(text.lines().first() else "")
+}
+
+static SAID: Once<str?> = Once()
+
+/// Checks that git is new enough to be told not to read the user's configuration. An older
+/// one would read it anyway.
+fc new_enough() ! Fail {
+    if apple.only_asks("git") { fail failure("E1110", "packages need git, and {apple.NO_TOOLS}") }
+    // If it's not there, starting it again will show what's wrong.
+    fix said = SAID.get(version) else { return }
+    fix words = said.split(" ").to_list()
+    fix n = (words.get(2) else "").split(".").to_list()
+    fix (major, minor) = (number(n.get(0) else ""), number(n.get(1) else ""))
+    fix (a, b) = MIN_VERSION
+    if major < a || major == a && minor < b {
+        fail failure("E1110", "this is {said}, and packages need git {a}.{b} or a newer one")
+    }
+}
+
+/// The number, or 0 if it isn't one of 32 bits.
+fc number(s: str): int {
+    fix b = s.to_bytes()
+    var n = 0
+    loop i in (if s.starts_with("+") && b.len() > 1 { 1 } else { 0 })..b.len() {
+        if b[i] < 48 || b[i] > 57 { return 0 }
+        n = n * 10 + b[i].to_int() - 48
+        if n > 0xFFFF_FFFF { return 0 }
+    }
+    n
+}
+
+/// A bare repository of ours with everything fetched from one address. Locked, so no other
+/// process uses it at the same time. All commits passed to it are ids of 40 or 64 digits.
+pub type Repo: Drop {
+    dir: str
+    url: str
+    lock: File
+
+    /// Still holding the lock, set the modes of what git wrote in the meantime.
+    fc drop(mut self) { own_modes(self.dir) }
+
+    /// Whether we have the commit including all of its files.
+    pub fc has(self, commit: str): bool ! Fail {
+        var c = git(self.dir, false)
+        c.add(["rev-parse", "--verify", "--quiet", "{commit}^\{commit}"])
+        // git takes any id with 40 digits as is, even the one of a tag object, and that
+        // would give us a different commit.
+        fix a = try ask_local(own c)
+        a.ok && say.lossy(a.out).trim() == commit
+    }
+
+    /// Fetches the commit from the address. If the server only gives out things that have a
+    /// name, fetches everything that has one. Adds the number of bytes to `came`, which
+    /// never exceeds what ten packages may have.
+    pub fc fetch(self, commit: str, o: Options, mut came: int) ! Fail {
+        fix end = sys.clock() + times(o.seconds, SECOND)
+        fix one = self.get(["--depth=1"], [commit], o.max_bytes, o, end, mut came)
+        if try self.has(commit) { return }
+        if one != none && (one.code != "E1110" || sys.clock() >= end) { fail one }
+        // As deep as possible. Commits we fetched on their own have no history here, and
+        // otherwise the server wouldn't send it.
+        fix deep = ["--depth=2147483647", "--prune"]
+        fix all = ["+refs/heads/*:refs/zex/heads/*", "+refs/tags/*:refs/zex/tags/*"]
+        fix r = self.get(deep, all, times(o.max_bytes, 8), o, end, mut came)
+        // We may have it even if one of the names can't be a file name here.
+        if try self.has(commit) { return }
+        if r != none { fail r }
+        fail failure("E1117", "{shown(self.url)} does not have the commit {commit}")
+    }
+
+    /// One fetch within what is left for this command. What went wrong, if anything.
+    fc get(self, how: [str], what: [str], most: int, o: Options, end: int, mut came: int): Fail? {
+        fix left = (times(o.max_bytes, 10) - came).max(0)
+        fix (n, r) = self.fetch_as(how, what, most.min(left), end)
+        came = plus(came, n)
+        r
+    }
+
+    /// Removes leftovers of an interrupted fetch. No other fetch is running.
+    fc clean(self, packs: str) {
+        sys.remove(paths.join(self.dir, "shallow.lock")) else {}
+        loop name in sys.list(packs) else [] {
+            if name.starts_with("tmp_") { sys.remove(paths.join(packs, name)) else {} }
+        }
+    }
+
+    /// Returns how many bytes came, even if they weren't kept, and what went wrong.
+    fc fetch_as(self, how: [str], what: [str], most: int, end: int): (int, Fail?) {
+        fix packs = paths.join(paths.join(self.dir, "objects"), "pack")
+        self.clean(packs)
+        fix before = size(packs)
+        var came = 0
+        fix look = fc(): void ! Fail {
+            came = came.max(size(packs) - before)
+            // Packs are smaller than the files in them.
+            if came > most { fail too_large(shown(self.url)) }
+        }
+        var why: Fail? = none
+        self.run_fetch(how, what, end, look) else { why = own err }
+        // The last bytes came in after the last check.
+        look() else { if why == none { why = own err } }
+        self.clean(packs)
+        own_modes(self.dir)
+        (came, own why)
+    }
+
+    fc run_fetch(self, how: [str], what: [str], end: int, look: fc() ! Fail) ! Fail {
+        var c = git(self.dir, true)
+        c.add(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules"])
+        c.add(["--no-write-fetch-head", "--no-auto-maintenance"])
+        c.add(how)
+        c.add(["--", self.url])
+        c.add(what)
+        c.pipes(false, false, true)
+        c.in_dir(self.dir)
+        try never_ask(mut c, self.dir)
+        var git = try network(own c)
+        if !(try git.wait((end - sys.clock()).max(0), look)) {
+            fail failed("cannot fetch from {shown(self.url)}", git.all_said())
+        }
+    }
+
+    /// Calls `each` for every file and directory of a commit until it returns an error.
+    pub fc list(self, commit: str, each: fc(Listed) ! Fail) ! Fail {
+        var c = git(self.dir, false)
+        // Include directories (`-t`), as there may be thousands without any files.
+        c.add(["ls-tree", "-r", "-t", "-z", "-l", "--full-tree", commit])
+        c.pipes(false, true, true)
+        var git = try local(c)
+        var held = "".to_bytes()
+        var at = 0
+        loop {
+            fix end = zero_in(held, at, LINE)
+            if end != none {
+                fix l = listed(held.slice(at, end)) else {
+                    fail failed("git gives a list of files that cannot be read", "")
+                }
+                try each(l)
+                at = end + 1
+                continue
+            }
+            if held.len() - at >= LINE { fail long_name() }
+            loop !git.listen(-1).out {}
+            fix b = git.git.read_out(MOST) else { break }
+            if b.is_empty() {
+                if at < held.len() { fail long_name() }
+                break
+            }
+            held = sys.joined([held.slice(at, held.len()), b])
+            at = 0
+        }
+        git.git.out = none
+        if !(try git.wait(60 * SECOND, fc(): void ! Fail {})) {
+            fail failed("git cannot read the files of the commit", git.all_said())
+        }
+    }
+
+    /// A reader for the contents of files.
+    pub fc blobs(self): Blobs ! Fail {
+        var c = git(self.dir, false)
+        c.add(["cat-file", "--batch"])
+        c.pipes(true, true, false)
+        Blobs(git: try local(c), held: "".to_bytes())
+    }
+}
+
+/// Longer than any path we accept.
+const LINE: int = 8192
+
+fc long_name(): Fail { failure("E1108", "a file has a name of 8000 bytes or more") }
+
+/// Where the first zero is among the `most` bytes from `at` on.
+fc zero_in(b: bytes, at: int, most: int): int? {
+    loop i in at..b.len().min(at + most) { if b[i] == 0 { return i } }
+    none
+}
+
+const LARGEST: int = 9_223_372_036_854_775_807
+
+/// The largest number instead of an overflow.
+pub fc times(a: int, b: int): int { a.checked_mul(b) else LARGEST }
+pub fc plus(a: int, b: int): int { a.checked_add(b) else LARGEST }
+
+/// The repository for `url`. `id` is a commit in it, because longer ids need a different
+/// kind of repository.
+pub fc open(o: Options, url: str, id: str): Repo ! Fail {
+    fix no = check_rev(id)
+    if no != none { fail failure("E1117", no) }
+    try new_enough()
+    fix home = try o.store("git")
+    fix hash = sha256.hex(url.to_bytes())
+    fix name = if id.len() == 64 { "{hash}-sha256" } else { hash }
+    fix dir = paths.join(home, name)
+    fix lock = paths.join(home, "{name}.lock")
+    fix file = trust.lock_file(lock) else { fail cannot_use(lock, err) }
+    // The system releases the lock when the process ends, however that happens.
+    file.lock() else { fail cannot_use(lock, err) }
+    fix why = if is_there(dir) { not_safe(dir) } else { none }
+    if why != none {
+        fix from = shown(url)
+        eprint("zex fetches {from} again: the repository kept for it in `{sys.shown(dir)}` {why}")
+    }
+    if why != none || !sys.is_file(paths.join(dir, "HEAD")) {
+        remove_dir_all(dir)
+        if is_there(dir) { fail failure("E1110", "cannot remove {sys.shown(dir)}") }
+        // Create it with mode 0700 and check it before git puts anything in, like in
+        // `ignored`. git would create it with modes from the umask and only fix them
+        // afterwards.
+        trust.new_own_dir(dir) else {
+            fail failure("E1110", "cannot make {sys.shown(dir)}: {err.message()}")
+        }
+        try make_repository(dir, id.len() == 64)
+    }
+    own_modes(dir)
+    Repo(dir: dir, url: url, lock: own file)
+}
+
+fc is_there(p: str): bool {
+    fix _ = sys.link_metadata(p) else { return false }
+    true
+}
+
+/// `fs::remove_dir_all`: a link goes itself, and a file stays.
+fc remove_dir_all(p: str) {
+    fix m = sys.link_metadata(p) else { return }
+    if m.is_dir() || m.is_link() { sys.remove_all(p) else {} }
+}
+
+fc cannot_use(lock: str, e: sys.IoError): Fail {
+    failure("E1110", "cannot use {sys.shown(lock)}: {e.message()}")
+}
+
+fc make_repository(dir: str, long_ids: bool) ! Fail {
+    var c = git(dir, false)
+    c.add(["init", "--quiet", "--bare", "--template="])
+    if long_ids { c.arg("--object-format=sha256") }
+    fix a = try ask_local(own c)
+    if !a.ok { fail failed("git could not make a repository", a.said) }
+}
+
+/// The commit that the tag `tag` at `url` points to.
+pub fc commit_of_tag(o: Options, url: str, tag: str): str ! Fail {
+    fix full = "refs/tags/{tag}"
+    fix peeled = "{full}^\{}"
+    fix all = try remote(o, url, [full, peeled])
+    // The second one exists if it's an annotated tag.
+    loop name in [peeled, full] { loop r in all { if r.1 == name { return r.0 } } }
+    fail failure("E1117", "{shown(url)} has no tag `{tag}`")
+}
+
+/// The refs at `url` that match the patterns, with the ids they point to.
+pub fc remote(o: Options, url: str, names: [str]): [(str, str)] ! Fail {
+    try new_enough()
+    // Run it in a directory of ours. The project's own may be a repository, and we don't
+    // want to use its configuration.
+    fix home = try o.store("git")
+    var c = git(home, true)
+    c.add(["ls-remote", "--quiet", "--", url])
+    c.add(names)
+    c.in_dir(home)
+    c.pipes(false, true, true)
+    try never_ask(mut c, home)
+    fix a = try ask(try network(own c), times(o.seconds, SECOND), "".to_bytes())
+    if !a.ok { fail failed("cannot ask {shown(url)} for its tags", a.said) }
+    try refs_in(say.lossy(a.out), url)
+}
+
+/// What `git ls-remote` printed: an id, a tab and a name on each line. A line that is not like that
+/// is an error: without it a tag could look as if it did not exist.
+fc refs_in(text: str, url: str): [(str, str)] ! Fail {
+    var refs: [(str, str)] = []
+    loop l in text.lines() {
+        fix (id, name) = split_first(l, "\t") else { fail no_tags(url) }
+        if !is_hex(id, 40) && !is_hex(id, 64) { fail no_tags(url) }
+        refs.push((id, name))
+    }
+    refs
+}
+
+fc no_tags(url: str): Fail {
+    failed("git gives a list of tags of {shown(url)} that cannot be read", "")
+}
+
+/// Which of the files below `top`, the root of the project's repository, git would ignore
+/// when adding everything. Reads nothing from that repository's configuration, which may
+/// have come with the project and can name programs to run. Instead git gets an empty
+/// repository of ours and just the files, with every `.gitignore` among them. The user's
+/// global ignore rules apply too.
+pub fc ignored(o: Options, top: str, files: [str]): [str] ! Fail {
+    try new_enough()
+    fix ours = try cache_temp(try o.store("git"))
+    try make_repository(ours.at, false)
+    var c = git(ours.at, true)
+    c.add(["--work-tree", trust.path_arg(top), "check-ignore", "--no-index", "-z", "--stdin"])
+    c.in_dir(top)
+    c.pipes(true, true, true)
+    // With 1 it says that there are none.
+    fix a = try ask(try local(c), 60 * SECOND, files.join("\0").to_bytes())
+    var out: [str] = []
+    if a.code == 1 { return out }
+    if !a.ok { fail failed("git does not say which files in `vendor/` it leaves out", a.said) }
+    loop f in say.lossy(a.out).split("\0") { out.push(f) }
+    // Each has a zero behind it.
+    if (out.last() else "x") == "" { out.pop() }
+    out
+}
+
+/// Why the repository in `dir` can't be used again: some part of it belongs to another user,
+/// can be written by others (`g+w`, `o+w`), or is a link or something else that's neither
+/// file nor directory. Someone who can write there, for example to its configuration, could
+/// make git run a program of theirs.
+fc not_safe(dir: str): str? {
+    var todo = [dir]
+    loop {
+        fix d = todo.pop() else { return none }
+        fix m = sys.link_metadata(d) else {
+            return "cannot be read: `{sys.shown(d)}`: {err.message()}"
+        }
+        fix why = trust.judge(m, m.is_dir(), trust.is_me)
+        if why != none { return "is not only yours: `{sys.shown(d)}`: {why.message()}" }
+        if !m.is_dir() { continue }
+        fix all = sys.list_all(d) else {
+            return "cannot be read: `{sys.shown(d)}`: {err.message()}"
+        }
+        loop name in all { todo.push(paths.join(d, name)) }
+    }
+}
+
+/// Sets the mode of every directory of the repository in `dir` to 0700, and of every file to
+/// 0600, or 0700 if it's executable, whatever git and the umask made of them. Works on open
+/// files with `fchmod`; directories are opened for reading. Called after git creates the
+/// repository, after every fetch, and when we're done with it. Skips anything that doesn't
+/// belong to this user or is neither file nor directory. `not_safe` finds that before the
+/// repository is used again.
+fc own_modes(dir: str) {
+    var todo = [dir]
+    loop {
+        fix d = todo.pop() else { return }
+        fix seen = sys.link_metadata(d) else { continue }
+        // Never open a fifo or a device, since that could block.
+        if !seen.is_dir() && !seen.is_file() { continue }
+        fix f = trust.open_nofollow(d, sys.READ) else { continue }
+        fix m = f.metadata() else { continue }
+        if !trust.is_me(m.uid) { continue }
+        fix want = if m.is_dir() || m.mode & 0o111 != 0 { 0o700 } else { 0o600 }
+        if m.mode != want { f.set_mode(want) else {} }
+        if m.is_dir() { loop name in sys.list(d) else [] { todo.push(paths.join(d, name)) } }
+    }
+}
+
+pub fc too_large(what: str): Fail {
+    failure("E1109", "{what} is larger than a package may be").with_help(
+        "`--max-size 500mb` gives another limit",
+    )
+}
+
+/// Total size of the files in the pack directory, which only git writes to. When a pack is
+/// complete, git gives it its final name first and removes the temporary one after that.
+/// Such a file was only transferred once, so we count it once.
+///
+/// Don't use this for the files of a package, where every name counts (`tree.Paths`).
+fc size(dir: str): int {
+    var seen: Set<(int, int)> = Set()
+    var all = 0
+    loop name in sys.list(dir) else [] {
+        fix m = sys.link_metadata(paths.join(dir, name)) else { continue }
+        if seen.contains((m.dev, m.ino)) { continue }
+        seen.add((m.dev, m.ino))
+        all += m.size
+    }
+    all
+}
+
+/// One line from `git ls-tree`.
+pub type Listed {
+    pub mode: str
+    pub id: str
+    /// For files only.
+    pub size: int?
+    pub path: bytes
+}
+
+/// `mode type id size`, a tab, and the path.
+fc listed(line: bytes): Listed? {
+    var tab = 0
+    loop tab < line.len() && line[tab] != 9 { tab += 1 }
+    if tab == line.len() { return none }
+    fix front = line.slice(0, tab).to_str() else { return none }
+    var words = front.split(" ").to_list()
+    words = words.filter(fc(w) { w != "" })
+    if words.len() < 4 || !is_hex(words[2], 40) && !is_hex(words[2], 64) { return none }
+    Listed(
+        mode: words[0],
+        id: words[2],
+        size: size_of(words[3]),
+        path: line.slice(tab + 1, line.len()),
+    )
+}
+
+/// A number of 64 bits, as large as an `int` can be; `none` for anything else, such as `-`.
+pub fc size_of(s: str): int? {
+    fix b = s.to_bytes()
+    fix start = if s.starts_with("+") { 1 } else { 0 }
+    if start == b.len() { return none }
+    var n: u64 = 0
+    loop i in start..b.len() {
+        if b[i] < 48 || b[i] > 57 { return none }
+        n = n.checked_mul(10) else { return none }
+        n = n.checked_add((b[i] - 48).to_u64()) else { return none }
+    }
+    n.min(LARGEST.to_u64()).to_int()
+}
+
+/// `git cat-file --batch`.
+pub type Blobs {
+    git: Running
+    /// What came and is not used yet: `held[at..]`.
+    held: bytes
+    at: int = 0
+
+    /// Passes on the content of a file of `size` bytes in pieces.
+    pub fc read(mut self, id: str, size: int, piece: fc(bytes) ! Fail) ! Fail {
+        if !self.git.git.feed("{id}\n".to_bytes()) { fail unreadable() }
+        if (try self.line(200)) != "{id} blob {size}\n".to_bytes() { fail unreadable() }
+        var left = size
+        loop left > 0 {
+            fix b = try self.some(left)
+            if b.is_empty() { fail failed("git stopped in the middle of a file", "") }
+            try piece(b)
+            left -= b.len()
+        }
+        if (try self.some(1)).is_empty() { fail unreadable() }
+    }
+
+    /// Up to the end of the line, which is among the first `most` bytes, or all of those.
+    fc line(mut self, most: int): bytes ! Fail {
+        var out: [bytes] = []
+        loop _ in 0..most {
+            fix b = try self.some(1)
+            if b.is_empty() { break }
+            out.push(b)
+            if b[0] == 10 { break }
+        }
+        sys.joined(own out)
+    }
+
+    /// Between one byte and `most`; none at the end.
+    fc some(mut self, most: int): bytes ! Fail {
+        if self.at == self.held.len() {
+            self.held = self.git.git.read_out(MOST) else { fail unreadable() }
+            self.at = 0
+        }
+        fix end = self.held.len().min(plus(self.at, most))
+        fix b = self.held.slice(self.at, end)
+        self.at = end
+        b
+    }
+}
+
+fc unreadable(): Fail { failed("git cannot read a file of the commit", "") }
+
+fc alive(pid: str): bool {
+    var c = command("/bin/sh")
+    c.add(["-c", "kill -0 \"$1\" 2>/dev/null", "sh", pid])
+    ran(c)
+}
+
+fc ran(c: Command): bool {
+    var p = c.start() else panic(err.message())
+    p.wait() else panic(err.message())
+}
+
+/// A shell that starts another program, prints its pid and waits.
+fc two(): Command {
+    var c = command("/bin/sh")
+    c.add(["-c", "sleep 600 & echo $!; wait"])
+    c.pipes(false, true, false)
+    c
+}
+
+/// The first line it prints. Its output is closed after that.
+fc first_line(mut c: Child): str {
+    var line = StrBuilder()
+    loop {
+        fix b = c.read_out(1) else panic(err.message())
+        if b.is_empty() || b[0] == 10 { break }
+        line.add(say.lossy(b))
+    }
+    c.out = none
+    line.to_str()
+}
+
+fc nothing() ! Fail {}
+
+/// git gives a pack its final name before it removes the temporary one.
+test "a_file_with_two_names_came_once" {
+    fix d = try new_temp(sys.temp_dir())
+    fix write = fc(name: str, text: str) {
+        trust.put(paths.join(d.at, name), text.to_bytes()) else panic(err.message())
+    }
+    write("tmp_pack_x", "1".repeat(1000))
+    write("pack-y.idx", "2".repeat(30))
+    assert_eq(size(d.at), 1030)
+    try sys.link(paths.join(d.at, "tmp_pack_x"), paths.join(d.at, "pack-x.pack"))
+    assert_eq(size(d.at), 1030)
+    // Separate files all count, even with the same content.
+    write("pack-z.pack", "1".repeat(1000))
+    assert_eq(size(d.at), 2030)
+}
+
+test "only_what_git_started_is_ended" {
+    // One in our group and one in a group of its own.
+    var sleep = command("sleep")
+    sleep.arg("600")
+    sleep.set("PATH", "/usr/bin:/bin")
+    var ours = try sleep.start()
+    var other = try network(two())
+    fix others = first_line(mut other.git)
+    var git = try network(two())
+    fix below = first_line(mut git.git)
+    assert(alive(below) && alive(others))
+    fix drop = own fc(own _r: Running) {}
+    drop(own git)
+    fix end = sys.clock() + 5 * SECOND
+    loop alive(below) {
+        assert(sys.clock() < end)
+        sys.sleep(20 * MS)
+    }
+    assert((try ours.try_wait()) == none)
+    assert((try other.git.try_wait()) == none && alive(others))
+    drop(own other)
+    ours.kill()
+    assert(!(try ours.wait()))
+}
+
+/// In a group that isn't its own, the shell kills nobody, not even itself.
+test "a_group_of_someone_else_is_not_ended" {
+    var sh = command("/bin/sh")
+    sh.add(["-c", "{WAIT_AND_END}; echo here"])
+    sh.pipes(false, true, false)
+    var p = try sh.start()
+    assert_eq(first_line(mut p), "here")
+    assert(try p.wait())
+}
+
+/// When `git` is done, whatever it left running stays.
+test "what_stays_is_left_alone" {
+    var c = command("/bin/sh")
+    c.add(["-c", "sleep 600 >/dev/null & echo $!"])
+    c.pipes(false, true, false)
+    fix below = first_of(own c)
+    assert(alive(below))
+    var kill = command("/bin/sh")
+    kill.add(["-c", "kill \"$1\"", "sh", below])
+    assert(ran(kill))
+}
+
+fc first_of(own c: Command): str {
+    var git = network(own c) else panic(err.msg)
+    fix below = first_line(mut git.git)
+    fix ok = git.wait(60 * SECOND, nothing) else panic(err.msg)
+    assert(ok)
+    below
+}
+
+test "sizes" {
+    loop (s, n) in [
+        ("0", 0),
+        ("+12", 12),
+        ("9223372036854775807", LARGEST),
+        ("18446744073709551615", LARGEST),
+    ] {
+        assert((size_of(s) else -1) == n, s)
+    }
+    loop s in ["", "+", "-", "-1", "1 ", "18446744073709551616"] { assert(size_of(s) == none, s) }
+}
+
+test "the lines of ls-remote" {
+    fix id = "0123456789abcdef0123456789abcdef01234567"
+    fix all = [(id, "refs/tags/v1.0.0"), (id, "refs/tags/v1.1.0")]
+    loop end in ["\n", "\r\n"] {
+        fix text = "{id}\trefs/tags/v1.0.0{end}{id}\trefs/tags/v1.1.0{end}"
+        assert(try refs_in(text, "u") == all)
+    }
+    assert((try refs_in("", "u")).is_empty())
+    loop bad in ["{id} refs/tags/v1.0.0\n", "\n", "{id}\ta\nwarning: b\n", "0123\ta\n"] {
+        fix r = refs_in(bad, "u") else { continue }
+        panic("{bad} gives {r.len()} tags")
+    }
+}

@@ -1,0 +1,185 @@
+// The diagnostics that `zex check` prints and those that the server publishes, in one form: the
+// output of `zex check` without the source line. Sorted, because the order differs: the server sorts
+// by position, while `zex check` reports those of its last phase function by function.
+
+import std.path
+import std.text.{StrBuilder}
+
+import compiler.chars
+import kit.{zex}
+import lsp.json.{Value}
+import lsp.uri
+import sys
+
+import app.editor.{Editor, int_at, list_at, read, text_at}
+
+/// By file.
+pub type Found {
+    pub files: {str: [str]} = {}
+
+    fc add(mut self, file: str, text: str) {
+        var all = self.files.get(file) else []
+        all.push(text)
+        self.files[file] = own all
+    }
+
+    /// Those of a file from now on.
+    fc set(mut self, file: str, own all: [str]) {
+        if all.is_empty() { self.files.remove(file) } else { self.files[file] = own all }
+    }
+
+    fc is(self, o: Found): bool {
+        self.files.len() == o.files.len() &&
+            self.files.keys().all(fc(f) {
+                o.files.contains(f) && o.files[f] == self.files[f]
+            })
+    }
+
+    fc to_str(self): str {
+        var out = StrBuilder()
+        loop (f, all) in self.files { out.add("\n    {f}: {all.join("\n        ")}") }
+        out.to_str()
+    }
+}
+
+/// `s` without `p` at its start, or nothing.
+fc after(s: str, p: str): str? {
+    if s.starts_with(p) { s.slice(p.len(), s.len()) } else { none }
+}
+
+/// The two sides of the last `:`.
+fc at_last_colon(s: str): (str, str) {
+    var i = s.len()
+    fix b = s.to_bytes()
+    loop i > 0 && b[i - 1] != 58 { i -= 1 }
+    if i == 0 { panic("no `:` in {s}") }
+    (s.slice(0, i - 1), s.slice(i, s.len()))
+}
+
+/// Parses the output of `zex check` or `zex test`. Diagnostics without a position, or with one in
+/// the library, are filed under `nowhere`.
+fc printed(stderr: str, dir: str, nowhere: str): Found {
+    var out = Found()
+    fix lines = stderr.lines().to_list()
+    var i = 0
+    loop i < lines.len() {
+        fix head = lines[i]
+        i += 1
+        if head.starts_with("error: could not compile") { continue }
+        fix below = if i < lines.len() { after(chars.trim_start(lines[i]), "--> ") } else { none }
+        fix place = below else {
+            fix m = after(head, "error: ") else panic(stderr)
+            out.add(nowhere, "error: {m}")
+            continue
+        }
+        fix (at, col) = at_last_colon(place)
+        fix (file, line) = at_last_colon(at)
+        fix mark = lines[i + 3]
+        i += 4
+        var label = mark
+        loop label.starts_with(" ") || label.starts_with("|") {
+            label = label.slice(1, label.len())
+        }
+        loop label.starts_with("^") { label = label.slice(1, label.len()) }
+        label = chars.trim_start(label)
+        fix cut = head.find("]: ") else panic(stderr)
+        fix (kind, title) = (head.slice(0, cut), head.slice(cut + 3, head.len()))
+        // The server doesn't repeat itself.
+        fix what = if label == "" {
+            title
+        } else if label.starts_with(title) {
+            label
+        } else {
+            "{title}: {label}"
+        }
+        fix lib = file.starts_with("<") || file.starts_with("/<")
+        var text = if lib { "{kind}] 1:1 {what}" } else { "{kind}] {line}:{col} {what}" }
+        // A note or help text can span several lines.
+        var more = false
+        loop i < lines.len() {
+            fix l = chars.trim_start(lines[i])
+            fix n = after(l, "= ")
+            if n != none {
+                text = "{text}\n{n}"
+                more = true
+            } else if more && !l.starts_with("error") && !l.starts_with("warning[") {
+                text = "{text}\n{l}"
+            } else {
+                break
+            }
+            i += 1
+        }
+        if lib { text = "{text}\nnote: the place is in the library, {file}:{line}:{col}" }
+        out.add(if lib { nowhere } else { path.join(dir, file) }, text)
+    }
+    var sorted = Found()
+    loop (f, all) in out.files {
+        var l = all.clone()
+        l.sort()
+        sorted.set(f, own l)
+    }
+    sorted
+}
+
+/// The same, taken from a `publishDiagnostics` message.
+pub fc published(m: Value): (str, [str]) {
+    fix file = uri.to_path(text_at(m, ["params", "uri"]) else "") else panic(m.to_str())
+    fix lines = read(file).split("\n").to_list()
+    fix list = list_at(m, ["params", "diagnostics"]) else panic(m.to_str())
+    var all: [str] = []
+    loop d in list {
+        assert_eq(text_at(d, ["source"]) else "", "zex")
+        // Counts lines the way the server does: some test files contain a lone `\r`.
+        fix line = int_at(d, ["range", "start", "line"])
+        var left = int_at(d, ["range", "start", "character"])
+        var col = 1
+        loop c in lines[line].chars() {
+            fix units = units_of(c)
+            if left < units { break }
+            left -= units
+            col += 1
+        }
+        fix kind = if int_at(d, ["severity"]) == 1 { "error" } else { "warning" }
+        fix said = text_at(d, ["message"]) else panic(d.to_str())
+        fix message = said.lines().map(fc(l) { chars.trim_start(l) }).to_list().join("\n")
+        fix code = text_at(d, ["code"]) else {
+            all.push("{kind}: {message}")
+            continue
+        }
+        all.push("{kind}[{code}] {line + 1}:{col} {message}")
+    }
+    all.sort()
+    (file, own all)
+}
+
+/// How many UTF-16 units a character takes.
+pub fc units_of(c: char): int { if c.to_int() > 0xFFFF { 2 } else { 1 } }
+
+/// Opens one file and waits until the diagnostics of all files match the output of
+/// `zex check <target>`.
+pub fc same_as(mut e: Editor, target: str, file: str) ! {
+    var c = zex(["check", target])
+    c.dir("/")
+    fix r = try c.try_run()
+    fix nowhere = if sys.is_dir(target) { "{target}/zex.toml" } else { target }
+    fix want = printed(r.err_str(), "/", nowhere)
+    e.open(file)
+    var got = Found()
+    var acked = false
+    fix until = sys.clock() + (20s).to_ns()
+    // If a package can't be loaded, no message comes for the file.
+    loop !got.is(want) || (want.files.is_empty() && !acked) {
+        fix m = e.within(1ns * (until - sys.clock()).max(0)) else {
+            fail error("{target}: {err.message()}\n  want {want}\n   got {got}")
+        }
+        fix (f, list) = published(m)
+        if f == file { acked = true }
+        got.set(f, own list)
+    }
+    e.close(file)
+    // After closing, no diagnostics may remain.
+    loop !got.files.is_empty() {
+        fix (f, list) = published(try e.next())
+        if list.is_empty() { got.set(f, []) }
+    }
+}

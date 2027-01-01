@@ -1,0 +1,262 @@
+// Steps that wake a worker or start one: `call_help`, `seeks_no_more`, `start_worker`, `wake` and
+// `zx_task_start` of runtime/zex_task.c.
+
+import app.program.{M}
+import app.state.{How, NO, P, St}
+import app.thread.{Bad, X}
+
+/// `call_help`. a: 1 when it gives the role of the seeker back first.
+pub fc at_help(mut x: X) {
+    fix f = x.f
+    if f.a == 1 {
+        x.s.seekers -= 1
+        x.fr().go(P.Help, 0, 0)
+        return x.ok("seeks no longer, calls")
+    }
+    if x.s.seekers != 0 {
+        x.fr().pop()
+        return x.ok("somebody seeks already")
+    }
+    x.fr().go(P.HelpSleepers, 0, 0)
+    x.ok("nobody seeks")
+}
+
+/// `call_help`.
+pub fc at_help_sleepers(mut x: X) {
+    if x.s.sleepers == 0 {
+        if x.s.wn < x.c.wmax {
+            x.fr().go(P.NewWorker, 0, 0)
+        } else {
+            x.fr().pop()
+        }
+        return x.ok("nobody sleeps")
+    }
+    fix n = x.s.wn
+    x.fr().go(P.HelpCas, n, 0)
+    x.ok("somebody sleeps")
+}
+
+/// `call_help`: the compare-exchange on `seekers`.
+pub fc at_help_cas(mut x: X) {
+    fix f = x.f
+    if x.s.seekers != 0 {
+        x.fr().pop()
+        return x.ok("another calls")
+    }
+    x.s.seekers = 1
+    x.fr().go(P.HelpFind, 0, f.a)
+    x.ok("looks for a sleeper")
+}
+
+/// `call_help`, one worker a step. a: the worker, b: how many there are.
+pub fc at_help_find(mut x: X) {
+    fix f = x.f
+    fix (i, n) = (f.a, f.b)
+    if i == n {
+        x.fr().go(P.HelpGive, 0, 0)
+        return x.go_on()
+    }
+    if x.s.w[i.to_int()].asleep {
+        x.fr().go(P.HelpLock, i, n)
+    } else {
+        x.fr().go(P.HelpFind, i + 1, n)
+    }
+    x.ok("W{i} asleep: {x.s.w[i.to_int()].asleep}")
+}
+
+/// `call_help`: the first half of `rouse`.
+pub fc at_help_lock(mut x: X) {
+    fix f = x.f
+    fix me = x.me
+    fix i = f.a.to_int()
+    if x.s.w[i].lock != NO {
+        return
+    }
+    if x.s.w[i].asleep {
+        x.s.w[i].seeks = true
+        x.s.w[i].asleep = false
+        x.s.w[i].lock = me
+        x.fr().go(P.HelpCount, f.a, 0)
+        return x.ok("W{i} is to seek")
+    }
+    x.fr().go(P.HelpFind, f.a + 1, f.b)
+    x.ok("W{i} woke up meanwhile")
+}
+
+/// `call_help`: all are awake.
+pub fc at_help_give(mut x: X) {
+    x.s.seekers -= 1
+    if x.c.m == M.HelpOnce {
+        x.fr().pop()
+    } else {
+        x.fr().go(P.HelpAgain, 0, 0)
+    }
+    x.ok("found no sleeper")
+}
+
+/// `call_help` looks once more: one worker a step, then the sleepers.
+pub fc at_help_again(mut x: X) {
+    fix f = x.f
+    fix i = f.a
+    if i == x.s.wn {
+        x.fr().pop()
+        return x.ok("nothing is left")
+    }
+    if x.s.w[i.to_int()].unborn.n > 0 {
+        fix more = x.s.wn < x.c.wmax && x.s.made & 0x80 == 0 && x.c.m != M.NoMoreWorkers
+        if x.s.sleepers != 0 || more {
+            x.fr().go(P.Help, 0, 0)
+        } else {
+            x.fr().pop()
+        }
+        return x.ok("W{i} has one, sleepers {x.s.sleepers}")
+    }
+    x.fr().go(P.HelpAgain, i + 1, 0)
+    x.ok("W{i} has none")
+}
+
+/// `seeks_no_more`.
+pub fc at_no_more(mut x: X) {
+    fix w = x.w
+    x.s.seekers -= 1
+    x.fr().go(P.Scan, 0, 0)
+    x.ok("W{w} seeks no more")
+}
+
+/// `unborn_somewhere`, then `call_help`.
+pub fc at_scan(mut x: X) {
+    fix f = x.f
+    fix i = f.a
+    if x.s.w[i.to_int()].unborn.n > 0 {
+        x.fr().go(P.Help, 0, 0)
+        return x.ok("W{i} has one left")
+    }
+    if i + 1 < x.s.wn {
+        x.fr().go(P.Scan, i + 1, 0)
+    } else {
+        x.fr().pop()
+    }
+    x.ok("W{i} has none left")
+}
+
+/// `start_worker`, also when the system gives no thread.
+pub fc at_new_worker(mut x: X) {
+    if x.s.wn >= x.c.wmax {
+        x.fr().pop()
+        return x.ok("there are enough workers")
+    }
+    if !x.c.nofail {
+        var y = x.again()
+        y.s.seekers += 1
+        y.fr().go(P.NoMore, 0, 0)
+        // `workers_max` is what there is from now on: as often as it fails, no new one comes
+        y.s.made |= 0x80
+        if x.s.made & 0x80 == 0 {
+            x.more(y.s, "the system gives no thread")
+        }
+    }
+    if x.s.made & 0x80 != 0 {
+        x.fr().pop()
+        return x.ok("there are enough workers")
+    }
+    fix n = x.s.wn.to_int()
+    fix k = x.new_ex() else panic("the model has too few threads")
+    x.s.e[k].made = true
+    x.s.e[k].w = n.to_u8()
+    x.s.e[k].fr.push(P.Loop, 0, 0)
+    x.s.w[n].st = St(who: k.to_u8())
+    x.s.w[n].seeks = true
+    x.s.seekers += 1
+    x.s.wn += 1
+    x.fr().pop()
+    x.ok("starts W{n} with E{k}")
+}
+
+/// `wake`. a: the task.
+pub fc at_wake(mut x: X) ! Bad {
+    fix f = x.f
+    fix w = x.w
+    fix me = x.me
+    fix t = f.a
+    fix h = x.s.t[t.to_int()].home
+    fix k = x.s.w[h.to_int()].st
+    if w == h && k.who == me && k.how == How.Active {
+        try x.ready(h, t, false)
+        x.fr().pop()
+        return x.ok("wakes t{t}, has W{h}")
+    }
+    if w == h && k.who == me && k.how == How.InTask {
+        if x.c.m != M.OwnWakeNoCas {
+            x.s.w[h.to_int()].st.how = How.Active
+        }
+        x.fr().go(P.WakeBack, t, h)
+        x.fr().top().s = k
+        return x.ok("takes W{h} for a moment")
+    }
+    if x.s.w[h.to_int()].lock != NO {
+        return
+    }
+    if x.s.w[h.to_int()].inbox.has(t) {
+        fail Bad(what: "task {t} is twice in the inbox")
+    }
+    x.s.w[h.to_int()].inbox.put(t)
+    if x.s.w[h.to_int()].asleep && x.c.m != M.WakeNoLook {
+        x.s.w[h.to_int()].asleep = false
+        x.s.w[h.to_int()].lock = me
+        x.fr().go(P.WakeCount, h, 0)
+    } else {
+        x.fr().pop()
+    }
+    x.ok("t{t} into the inbox of W{h}")
+}
+
+/// `wake` from a task: gives its worker back. a: the task, b: the worker.
+pub fc at_wake_back(mut x: X) ! Bad {
+    fix f = x.f
+    if x.c.m == M.OwnWakeNoCas {
+        x.s.w[f.b.to_int()].ready.put(f.a)
+    } else {
+        try x.ready(f.b, f.a, false)
+    }
+    x.s.w[f.b.to_int()].st = f.s
+    x.fr().pop()
+    x.ok("wakes t{f.a}, gives W{f.b} back")
+}
+
+/// `zx_task_start`. a: the worker, b: the task.
+pub fc at_start_lock(mut x: X) ! Bad {
+    fix f = x.f
+    fix me = x.me
+    fix k = mut x.s.w[f.a.to_int()]
+    if k.lock != NO {
+        return
+    }
+    if k.asleep {
+        k.asleep = false
+        k.lock = me
+        x.fr().go(P.StartCount, f.a, f.b)
+        return x.ok("starts t{f.b}, W{f.a} sleeps")
+    }
+    try x.nowhere(f.b, "unborn")
+    x.s.w[f.a.to_int()].unborn.put(f.b)
+    x.fr().go(P.Help, 0, 0)
+    x.ok("t{f.b} into W{f.a}")
+}
+
+/// `zx_task_start`: the second half of `rouse`.
+pub fc at_start_count(mut x: X) {
+    fix f = x.f
+    x.s.sleepers -= 1
+    x.fr().go(P.StartPut, f.a, f.b)
+    x.ok("W{f.a} is awake")
+}
+
+/// `zx_task_start`.
+pub fc at_start_put(mut x: X) ! Bad {
+    fix f = x.f
+    try x.nowhere(f.b, "unborn")
+    x.s.w[f.a.to_int()].unborn.put(f.b)
+    x.s.w[f.a.to_int()].lock = NO
+    x.fr().go(P.HelpPoke, f.a, 0)
+    x.ok("t{f.b} into W{f.a}")
+}

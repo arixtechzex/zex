@@ -5,10 +5,15 @@
 // others. In release builds each of them is instantiated once more for that value, as if it were a
 // type argument. The call of the value then names its code directly, and the C compiler can inline
 // it.
+//
+// `par.sum(0..n, fc(i) { … })` passes it on differently: a library closure captures it and carries
+// it to the tasks. In programs with tasks that closure is specialized too, for the code of the
+// function values it captures.
 
 import app.inline.{code_of}
 import app.ir.{
     Callee,
+    Const,
     Func,
     FuncId,
     FuncKind,
@@ -17,7 +22,9 @@ import app.ir.{
     Operand,
     Place,
     Proj,
+    Root,
     Rvalue,
+    Stmt,
     Terminator,
 }
 import app.limits.{Span, pay}
@@ -31,36 +38,52 @@ const BIG: int = 300
 /// The parameters of a function whose code is known, with that code.
 type Given = [(int, int)]
 
+/// What is known about a function: some of its parameters and some fields of its environment.
+type Has {
+    params: Given = []
+    env: Given = []
+
+    fc is_empty(self): bool { self.params.is_empty() && self.env.is_empty() }
+}
+
+/// The copies made so far.
+type Made {
+    /// Keyed by the function and what is known about it, as text.
+    made: {str: int} = {}
+    /// For each function of the module.
+    given: [Has]
+    total: int = 0
+}
+
 pub fc known(mut m: Module) {
-    // Keyed by the function and what it is given, as text.
-    var made: {str: int} = {}
-    var given: [Given] = m.funcs.map(fc(_f): Given { [] })
-    var total = 0
+    var d = Made(given: m.funcs.map(fc(_f) { Has() }))
+    fix tasks = m.has_contexts()
     var i = 0
     // New functions are appended to the list and visited too.
     loop i < m.funcs.len() {
         m.at(i)
         pay(m.funcs[i].weight())
-        loop s in calls(m, m.funcs[i], given[i]) {
+        if tasks && m.funcs[i].lib && !d.given[i].is_empty() {
+            loop c in closures(m, m.funcs[i], d.given[i]) {
+                fix id = again(mut m, mut d, c.f, Has(env: c.env.clone()))
+                if id < 0 { continue }
+                match m.funcs[i].blocks[c.b].stmts[c.s] {
+                    Assign(p, MakeFn(Const(_, t), e, owned)) -> {
+                        fix code = Operand.Const(c: Const.Func(f: FuncId(n: id)), t: t)
+                        m.funcs[i].blocks[c.b].stmts[c.s] = Stmt.Assign(
+                            p: p,
+                            r: Rvalue.MakeFn(a: code, b: e, owned: owned),
+                        )
+                    }
+                    _ -> {}
+                }
+            }
+        }
+        loop s in calls(m, m.funcs[i], d.given[i]) {
             var to = Callee.Known(f: FuncId(n: s.f))
             if !s.value {
-                fix key = "{s.f} {s.args}"
-                var id = made.get(key) else -1
-                if id < 0 {
-                    fix n = size(m.funcs[s.f])
-                    if total + n > MOST { continue }
-                    total += n
-                    id = m.funcs.len()
-                    pay(4 * m.funcs[s.f].weight())
-                    var f = m.funcs[s.f].clone()
-                    loop (_p, g) in s.args { f.name = "{f.name} with {m.funcs[g].name}" }
-                    m.funcs.push(own f)
-                    fix at = m.spans.get(s.f)
-                    m.spans.push(if at != none { at } else { Span() })
-                    given.push(s.args.clone())
-                    if m.quiet.contains(FuncId(n: s.f)) { m.quiet.add(FuncId(n: id)) }
-                    made[key] = id
-                }
+                fix id = again(mut m, mut d, s.f, Has(params: s.args.clone()))
+                if id < 0 { continue }
                 to = Callee.Func(f: FuncId(n: id))
             }
             match m.funcs[i].blocks[s.b].term {
@@ -76,6 +99,105 @@ pub fc known(mut m: Module) {
     }
 }
 
+/// Copies `h`, specialized for what is known about it. -1 if there are too many copies.
+fc again(mut m: Module, mut d: Made, h: int, own has: Has): int {
+    fix key = "{h} {has.params} {has.env}"
+    fix have = d.made.get(key)
+    if have != none { return have }
+    fix n = size(m.funcs[h])
+    if d.total + n > MOST { return -1 }
+    d.total += n
+    fix id = m.funcs.len()
+    pay(4 * m.funcs[h].weight())
+    var f = m.funcs[h].clone()
+    loop (_p, g) in has.params { f.name = "{f.name} with {m.funcs[g].name}" }
+    loop (_p, g) in has.env { f.name = "{f.name} with {m.funcs[g].name}" }
+    m.funcs.push(own f)
+    fix at = m.spans.get(h)
+    m.spans.push(if at != none { at } else { Span() })
+    d.given.push(own has)
+    if m.quiet.contains(FuncId(n: h)) { m.quiet.add(FuncId(n: id)) }
+    d.made[key] = id
+    id
+}
+
+/// A closure that borrows a function value with known code: the statement that creates it, its own
+/// code, and the known fields of its environment.
+type Closure {
+    b: int
+    s: int
+    f: int
+    env: Given
+}
+
+/// Those that `f` creates.
+fc closures(m: Module, f: Func, given: Has): [Closure] {
+    var out: [Closure] = []
+    var defs: [Def] = []
+    loop (b, blk) in f.blocks.enumerate() {
+        loop (s, x) in blk.stmts.enumerate() {
+            fix (g, q) = match x {
+                Assign(_, MakeFn(code, Copy(e), false)) -> (code_of(code), e)
+                _ -> continue
+            }
+            if g < 0 { continue }
+            fix e = q.as_local() else { continue }
+            pay(f.blocks.len())
+            if defs.is_empty() { all_defs(f, mut defs) }
+            fix tuple = match defs[e.n] {
+                From(l) -> l
+                _ -> continue
+            }
+            match m.ty(f.locals[tuple.n].ty) {
+                Tuple(_) -> {}
+                _ -> continue
+            }
+            fix parts = parts_of(f, tuple) else { continue }
+            var env: Given = []
+            loop (k, o) in parts.enumerate() {
+                fix l = match o {
+                    Copy(p) -> p.as_local() else { continue }
+                    _ -> continue
+                }
+                fix c = code_at(defs, given, l)
+                if c >= 0 { env.push((k, c)) }
+            }
+            if !env.is_empty() { out.push(Closure(b: b, s: s, f: g, env: own env)) }
+        }
+    }
+    out
+}
+
+/// The elements of the tuple `l`, provided it is created only once and never modified.
+fc parts_of(f: Func, l: LocalId): (shared [Operand])? {
+    fix is_it = fc(p: Place): bool { p.root == Root.Local(l: l) }
+    var found: (shared [Operand])? = none
+    loop b in f.blocks {
+        loop s in b.stmts {
+            match s {
+                Assign(p, r) -> {
+                    match r {
+                        Ref(q, true) -> { if is_it(q) { return none } }
+                        _ -> {}
+                    }
+                    if !is_it(p) { continue }
+                    match r {
+                        Aggregate(Tuple, os) if p.proj.is_empty() && found == none -> { found = os }
+                        _ -> return none
+                    }
+                }
+                Init(x) -> { if x == l { return none } }
+                _ -> {}
+            }
+        }
+        match b.term {
+            Call(c) -> { if is_it(c.dest) { return none } }
+            _ -> {}
+        }
+    }
+    found
+}
+
 /// A call that could name its target more precisely.
 type Site {
     b: int
@@ -86,7 +208,7 @@ type Site {
 }
 
 /// The calls of a function that could name their target more precisely, by block.
-fc calls(m: Module, f: Func, given: Given): [Site] {
+fc calls(m: Module, f: Func, given: Has): [Site] {
     var defs: [Def] = []
     var sites: [Site] = []
     loop (b, blk) in f.blocks.enumerate() {
@@ -120,7 +242,7 @@ fc calls(m: Module, f: Func, given: Given): [Site] {
 }
 
 /// The function whose code the function value `o` has, -1 if there is none or it is unknown.
-fc code(m: Module, f: Func, given: Given, o: Operand, mut defs: [Def]): int {
+fc code(m: Module, f: Func, given: Has, o: Operand, mut defs: [Def]): int {
     fix l: LocalId = match o {
         Copy(p) -> p.as_local() else { return -1 }
         _ -> return -1
@@ -135,14 +257,22 @@ fc code(m: Module, f: Func, given: Given, o: Operand, mut defs: [Def]): int {
     if !is_fn { return -1 }
     pay(1)
     if defs.is_empty() { all_defs(f, mut defs) }
+    code_at(defs, given, l)
+}
+
+fc found(given: Given, at: int): int {
+    loop (p, g) in given { if p == at { return g } }
+    -1
+}
+
+fc code_at(defs: [Def], given: Has, l: LocalId): int {
     var at = l.n
     loop _step in 0..100 {
         pay(1)
         match defs[at] {
-            None -> {
-                loop (p, g) in given { if p == at { return g } }
-                return -1
-            }
+            None -> return found(given.params, at)
+            // The environment of a borrowing closure is never written to.
+            Env(k) -> return found(given.env, k)
             From(x) -> { at = x.n }
             Code(g) -> return g
             Other -> return -1
@@ -157,6 +287,8 @@ type Def: Copy {
     /// The address of another local, or a copy of it.
     | From(l: LocalId)
     | Code(f: int)
+    /// A field of what the first parameter points to.
+    | Env(k: int)
     | Other
 }
 
@@ -166,11 +298,20 @@ fc see(mut defs: [Def], p: Place, d: Def) {
     defs[l.n] = if defs[l.n] == Def.None && p.proj.is_empty() { d } else { Def.Other }
 }
 
-/// `From` if the place is a local or what it points to.
-fc from(q: Place): Def {
+/// `From` if the place is a local or what it points to. `Env` if it is a field of what a closure's
+/// environment pointer leads to, or what that field points to.
+fc from(f: Func, q: Place): Def {
     fix l = q.root_local() else { return Def.Other }
-    fix x = q.proj.get(0)
-    if x == none || (q.proj.len() == 1 && x == Proj.Deref) { Def.From(l: l) } else { Def.Other }
+    fix x = q.proj.get(0) else { return Def.From(l: l) }
+    if x != Proj.Deref { return Def.Other }
+    if q.proj.len() == 1 { return Def.From(l: l) }
+    if l.n != 1 || f.kind != FuncKind.Closure || q.proj.len() > 3 { return Def.Other }
+    fix k = match q.proj.get(1) {
+        Field(k) -> k
+        _ -> return Def.Other
+    }
+    fix last = q.proj.get(2)
+    if last == none || last == Proj.Deref { Def.Env(k: k) } else { Def.Other }
 }
 
 fc all_defs(f: Func, mut defs: [Def]) {
@@ -191,9 +332,9 @@ fc all_defs(f: Func, mut defs: [Def]) {
                             fix g = code_of(code)
                             if g >= 0 { Def.Code(f: g) } else { Def.Other }
                         }
-                        Ref(q, false) -> from(q)
+                        Ref(q, false) -> from(f, q)
                         Use(o) -> match o {
-                            Copy(q) -> from(q)
+                            Copy(q) -> from(f, q)
                             _ -> Def.Other
                         }
                         _ -> Def.Other

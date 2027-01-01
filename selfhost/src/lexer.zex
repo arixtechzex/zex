@@ -49,6 +49,23 @@ pub fc lex_all(
     out
 }
 
+/// Lexes the part of a file at `at`, which starts and ends with a whole token.
+pub fc lex_part(src: str, at: Span, mut diags: Diags): [Token] {
+    lex_fragment(src.slice(at.lo, at.hi), at.lo, at.file, 0, mut diags)
+}
+
+const OPEN_BRACE: str = "a `\{` in a string starts an interpolation, and here one never ends; write `\\\{` for a brace"
+
+const ONLY_TEXT: str = "write the text without the braces; if a brace was meant, as in `\"\{\" + x`, write `\\\{`"
+
+/// Whether the tokens are one string, and the end.
+fc is_only_text(tokens: [Token]): bool {
+    tokens.len() == 2 && match tokens[0].tok {
+        Str(_) -> true
+        _ -> false
+    }
+}
+
 /// Lexes the expression part of an interpolation. `base` is the source offset of `src`, and
 /// `nested` the number of strings around it.
 fc lex_fragment(src: str, base: int, file: FileId, nested: int, mut diags: Diags): [Token] {
@@ -88,6 +105,58 @@ pub fc code_bytes(toks: [Token]): int {
         }
     }
     sum
+}
+
+/// Whether `<of>.<name>` appears anywhere in the code, including inside interpolations. The
+/// stack is explicit because strings and interpolations can nest without limit here.
+pub fc has_path(toks: [Token], of: str, name: str): bool {
+    var stack: [shared [Token]] = []
+    var state = Path3()
+    loop t in toks {
+        if state.next(t.tok, of, name) { return true }
+        interps(t.tok, mut stack)
+    }
+    loop {
+        fix list = stack.pop() else { return false }
+        state = Path3()
+        loop i in 0..list.len() {
+            fix t = list[i].tok
+            if state.next(t, of, name) { return true }
+            interps(t, mut stack)
+        }
+    }
+}
+
+fc interps(t: Tok, mut stack: [shared [Token]]) {
+    match t {
+        Str(pieces) -> {
+            loop i in 0..pieces.len() {
+                match pieces[i] {
+                    Interp(tokens, _, _) -> stack.push(tokens)
+                    Text(_) -> {}
+                }
+            }
+        }
+        _ -> {}
+    }
+}
+
+/// How much of `<of>.<name>` the most recent tokens match.
+type Path3 {
+    /// 0: nothing, 1: `<of>`, 2: `<of>.`.
+    had: int = 0
+
+    fc next(mut self, t: Tok, of: str, name: str): bool {
+        match t {
+            Ident(n) -> {
+                if self.had == 2 && n == name { return true }
+                self.had = if n == of { 1 } else { 0 }
+            }
+            Dot -> { self.had = if self.had == 1 { 2 } else { 0 } }
+            _ -> { self.had = 0 }
+        }
+        false
+    }
 }
 
 /// Whether the code of an interpolation starts with a closure (`fc(`, `own fc(`) or contains a
@@ -544,6 +613,7 @@ type Lexer {
             '\'' -> '\''
             '0' -> '\0'
             '{' -> '{'
+            '}' -> '}'
             'u' -> {
                 if i >= cs.len() || cs[i].c != '{' {
                     self.bad_escape(esc_pos, cs, i)
@@ -666,7 +736,7 @@ type Lexer {
         }
         self.bump() // "
         var cs: [SChar] = []
-        var closed = false
+        var (closed, open) = (false, false)
         // Scan to the closing quote, skipping over interpolations.
         loop {
             fix c = self.peek() else { break }
@@ -683,7 +753,7 @@ type Lexer {
                     if n != none && n != '\n' { self.take(mut cs, n) }
                 } else if c == '{' {
                     // Skip a whole interpolation, including nested strings.
-                    self.skip_interp(mut cs)
+                    open = !self.skip_interp(mut cs)
                 }
             }
         }
@@ -698,36 +768,35 @@ type Lexer {
             return
         }
         if !closed {
-            self.diags.error(
-                "E0102",
-                self.span(lo, (lo + 1).max(self.pos)),
-                "string literal is never closed",
-            )
+            fix span = self.span(lo, (lo + 1).max(self.pos))
+            var d = diag.an_error("E0102", span, "string literal is never closed")
+            if open { d.help = OPEN_BRACE }
+            self.diags.push(own d)
         }
         fix pieces = self.string_body(cs, raw)
         self.push(Tok.Str(pieces: shared own pieces), lo)
     }
 
     /// Consumes source characters of an interpolation (after its `{`) up to and
-    /// including the matching `}`, appending them to `cs`.
-    fc skip_interp(mut self, mut cs: [SChar]) {
+    /// including the matching `}`, appending them to `cs`. Whether there is that `}`.
+    fc skip_interp(mut self, mut cs: [SChar]): bool {
         var depth = 1
         loop {
-            fix c = self.peek() else { return }
-            if c == '\n' { return }
+            fix c = self.peek() else { return false }
+            if c == '\n' { return false }
             self.take(mut cs, c)
             match c {
                 '{' | '(' | '[' -> { depth += 1 }
                 '}' | ')' | ']' -> {
                     depth -= 1
-                    if depth == 0 { return }
+                    if depth == 0 { return true }
                 }
                 '"' -> {
                     self.strings += 1
                     if self.strings > MAX_STRINGS {
                         // To the end of the line, where all callers stop.
                         self.pos = self.line_end()
-                        return
+                        return false
                     }
                     self.skip_nested_string(mut cs)
                     if self.strings <= MAX_STRINGS { self.strings -= 1 }
@@ -766,7 +835,7 @@ type Lexer {
                     if n != none { self.take(mut cs, n) }
                 }
                 '"' -> return
-                '{' -> self.skip_interp(mut cs)
+                '{' -> { self.skip_interp(mut cs) }
                 _ -> {}
             }
         }
@@ -927,11 +996,10 @@ type Lexer {
             j += 1
         }
         if close < 0 {
-            self.diags.error(
-                "E0112",
-                Span(file: self.file, lo: open_pos, hi: open_pos + 1),
-                "this interpolation is never closed with `}`",
-            )
+            fix span = Span(file: self.file, lo: open_pos, hi: open_pos + 1)
+            var d = diag.an_error("E0112", span, "this interpolation is never closed with `}`")
+            d.help = "write `\\\{` for a brace"
+            self.diags.push(own d)
             i = cs.len()
             return StrPiece.Text(text: "")
         }
@@ -939,8 +1007,18 @@ type Lexer {
         // `start` and `colon` are not after `close`, which exists.
         fix expr_base = cs[start].pos
         fix span = Span(file: self.file, lo: open_pos, hi: cs[close].pos + 1)
-        if expr_src.trim().is_empty() { self.diags.error("E0112", span, "empty interpolation") }
+        if expr_src.trim().is_empty() {
+            var d = diag.an_error("E0112", span, "empty interpolation")
+            d.help = "write `\\\{` for a brace"
+            self.diags.push(own d)
+        }
         fix tokens = lex_fragment(expr_src, expr_base, self.file, self.nested + 1, mut self.diags)
+        if colon < 0 && is_only_text(tokens) {
+            // `"{" + "}"` is the text ` + ` between two braces of an interpolation.
+            var d = diag.a_warning("W0005", span, "nothing but a string is in this interpolation")
+            d.help = ONLY_TEXT
+            self.diags.push(own d)
+        }
         var format: FormatSpec? = none
         if colon >= 0 {
             fix spec = text_of(cs, colon + 1, close)

@@ -1,0 +1,188 @@
+// Whatever zex keeps between builds must be safe to reuse, and whatever it writes or removes must stay
+// inside its own directories. File modes and links are tested for real here.
+
+import std.path
+
+import kit.{Cmd, after, make_dirs, mode, ok, program, stderr_has, tree, write, zex}
+import sys
+
+import app.common.{byte, code_is, name_of, on_macos, symlink}
+
+/// `zex` run in `at`, with this `ZEX_HOME`.
+fc zex_in(at: str, home: str, args: [str]): Cmd {
+    var c = zex(args)
+    c.dir(at)
+    loop v in [
+        "ZEX_TARGET_DIR",
+        "ZEX_CFLAGS",
+        "ZEX_LDFLAGS",
+        "ZEX_LIB_DIRS",
+        "CPATH",
+        "C_INCLUDE_PATH",
+        "SDKROOT",
+        "MACOSX_DEPLOYMENT_TARGET",
+        "DEVELOPER_DIR",
+    ] {
+        c.env_remove(v)
+    }
+    c.env("ZEX_HOME", home)
+    c
+}
+
+/// Writes a package that can be bundled.
+fc package(p: str) {
+    write(
+        "{p}/zex.toml",
+        "[package]\nname = \"pb\"\nversion = \"0.1.0\"\nzex = \"0.2\"\n\n[bundle]\nid = \"com.example.pb\"\n",
+    )
+    write("{p}/src/main.zex", "fc main() \{\n    print(\"hi\")\n}\n")
+}
+
+/// What the line of `text` that begins with `start` says after it.
+fc told(text: str, start: str): str {
+    loop l in text.lines() {
+        fix rest = after(l.trim(), start)
+        if rest != none { return rest }
+    }
+    panic("no line `{start}`\n{text}")
+}
+
+/// A folder in the system's `TMPDIR`, which on macOS is below `/var`, a link owned by root.
+fc in_system_temp(name: str): Lend<str> {
+    fix top = ok(program("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"])).trim()
+    fix p = path.join(top, name)
+    sys.make_dir(p, 0o700) else panic("{p}: {err.message()}")
+    defer sys.remove_all(p) else {}
+    yield p
+}
+
+/// `zex bundle` puts the app next to the program in the cache, also when that cache isn't `target/`: below a
+/// `ZEX_HOME` that is a link made by the user, or in a temporary cache whose `TMPDIR` is a link. Links above
+/// the cache are allowed if they belong to the user or root; one at `bundle` itself is still rejected.
+test "an app is bundled from a cache below a link" {
+    if !on_macos() { return }
+    with d = tree([]) {
+        fix (home, tmp, p) = ("{d}/home", "{d}/tmp", "{d}/p")
+        make_dirs(home)
+        make_dirs(tmp)
+        mode(tmp, 0o700)
+        symlink(home, "{d}/hl")
+        symlink(tmp, "{d}/tl")
+        package(p)
+        // Not used as it is open to everybody, so zex builds in its cache.
+        make_dirs("{p}/target")
+        mode("{p}/target", 0o777)
+        with system = in_system_temp("zex-m5-trust-{name_of(d)}") {
+            loop (what, home_at, tmpdir) in [
+                ("ZEX_HOME by a link", "{d}/hl", tmp),
+                ("TMPDIR by a link", home, "{d}/tl"),
+                ("TMPDIR of the system", home, system),
+            ] {
+                // With a temporary cache, the directory holding the app is kept and zex says so. With
+                // `ZEX_HOME` there is nothing to say.
+                fix temp = !what.starts_with("ZEX")
+                mode(home, if temp { 0o775 } else { 0o700 })
+                var c = zex_in(p, home_at, ["bundle", "--no-dmg"])
+                c.env("TMPDIR", tmpdir)
+                fix r = c.run()
+                fix said = r.err_str()
+                assert(r.code == 0 && said.contains("app:"), "{what}: {said}")
+                assert(!said.contains("E1404"), "{what}: {said}")
+                assert(
+                    said.contains("zex does not remove that directory") == temp,
+                    "{what}: {said}",
+                )
+                if !temp { continue }
+                fix app = told(said, "app: ")
+                var kept = app
+                loop !name_of(kept).starts_with("zex-build-") {
+                    kept = path.parent(kept) else panic("{what}: {app}")
+                }
+                assert(sys.is_dir(app), "{what}: {app}")
+                stderr_has(r, "`{kept}`")
+                assert(!sys.exists("{kept}/.zex-temp"), "{what}: not swept later")
+                try sys.remove_all(kept)
+            }
+        }
+    }
+}
+
+/// `zex bundle` makes the app and its disk image for a package whose path has a space, a tab, `é`, quotes, or
+/// a component that starts with `-` or `@`, also with a relative `ZEX_TARGET_DIR` that starts that way.
+/// `codesign`, `ditto` and `hdiutil` get each path unchanged and never read it as an option. An `@` path must
+/// not be read as an argument file either: one is planted under `t/...` for every file under `@t`, and none
+/// may be used.
+test "an app is bundled from a path with odd characters" {
+    if !on_macos() { return }
+    with d = tree([]) {
+        fix (home, tmp) = ("{d}/home", "{d}/tmp")
+        // A private `TMPDIR`, as in every test where zex might keep a temporary directory.
+        make_dirs(tmp)
+        mode(tmp, 0o700)
+        loop name in ["sp ace", "t\tab", "é", "q\"uo\\te", "-dash", "@at"] {
+            fix p = "{d}/{name}/p"
+            package(p)
+            var c = zex_in(p, home, ["bundle"])
+            c.env("TMPDIR", tmp)
+            if name == "-dash" { c.env("ZEX_TARGET_DIR", "-t") }
+            if name == "@at" {
+                c.env("ZEX_TARGET_DIR", "@t")
+                var build = zex_in(p, home, ["build", "--release"])
+                build.env("ZEX_TARGET_DIR", "@t")
+                ok(build)
+                fix n = plant_mirror("{p}/@t", "{p}/t", "-o {d}/planted.bundle\n")
+                assert(n > 5, "{n}")
+                var clean = zex_in(p, home, ["clean"])
+                clean.env("ZEX_TARGET_DIR", "@t")
+                ok(clean)
+            }
+            fix r = c.run()
+            code_is(r, 0)
+            // Both paths may be relative to the package.
+            fix app = path.join(p, told(r.err_str(), "app: "))
+            fix dmg = path.join(p, told(r.err_str(), "dmg: "))
+            fix out = program("{app}/Contents/MacOS/pb", []).run().out_str()
+            assert_eq((name, out), (name, "hi\n"))
+            assert(sys.is_file(dmg), "{name}: {dmg}")
+        }
+        // A C compiler creates one if it reads a planted argument file.
+        loop name in try sys.list(d) { assert(!name.starts_with("planted"), name) }
+    }
+}
+
+/// For every file under `from`, writes a file at the same relative path under `to` that contains `text`. Any
+/// tool that takes `@<from>/...` for an argument file will read it. Returns how many there are.
+fc plant_mirror(from: str, to: str, text: str): int {
+    var n = 0
+    loop name in sys.list(from) else panic("{from}: {err.message()}") {
+        fix p = "{from}/{name}"
+        fix m = sys.link_metadata(p) else panic("{p}: {err.message()}")
+        if m.is_dir() {
+            n += plant_mirror(p, "{to}/{name}", text)
+        } else {
+            write("{to}/{name}", text)
+            n += 1
+        }
+    }
+    n
+}
+
+const PROGRAM: str = r"""
+fc main() {
+    fix words = "b a c".split(" ").to_list()
+    print("{words.len()} {words}")
+}
+"""
+
+/// A command-line argument that isn't valid UTF-8 (such as a path) gives a clear error and status 2, never a
+/// panic (101).
+test "an argument that is not utf8 is said" {
+    with d = tree([("p/a.zex", "{PROGRAM}\n")]) {
+        fix bad = "n{byte(0xff)}{byte(0xfe)}u/a.zex"
+        fix r = zex_in("{d}/p", "{d}/home", ["run", bad]).run()
+        code_is(r, 2)
+        stderr_has(r, "argument 2")
+        stderr_has(r, "not UTF-8")
+        assert(!r.err_str().contains("panicked"), r.err_str())
+    }
+}

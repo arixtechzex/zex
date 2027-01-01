@@ -1,0 +1,219 @@
+// Tests of what `parser.parse_source` says about long forms, and of the limits on types.
+
+import std.text.{StrBuilder}
+
+import sys.deep
+
+import app.build.{BuildCfg}
+import app.diag
+import app.diag.{Diags}
+import app.dump
+import app.parser
+import app.parser.{LongForm, ShortKind}
+import app.span.{FileId, Span}
+
+/// The outcome for one source: the tree as text without spans, the number of node ids, the long
+/// forms and the diagnostics.
+type Parsed {
+    tree: str
+    ids: int
+    long: [LongForm]
+    diags: Diags
+}
+
+fc parse(src: str): Parsed {
+    var diags = diag.no_diags()
+    var ids = 0
+    fix (m, long) = parser.parse_source(src, FileId(n: 0), mut ids, mut diags, BuildCfg())
+    var out = StrBuilder()
+    loop i in m.items {
+        dump.item(mut out, i)
+        out.add("\n")
+    }
+    Parsed(tree: without_spans(out.to_str()), ids: ids, long: own long, diags: own diags)
+}
+
+/// The text without every `<number>..<number>`.
+fc without_spans(s: str): str {
+    fix b = s.to_bytes()
+    fix digits = fc(from: int): int {
+        var i = from
+        loop i < b.len() && b[i] >= 48 && b[i] <= 57 { i += 1 }
+        i
+    }
+    var out = StrBuilder()
+    var (i, copied) = (0, 0)
+    loop i < b.len() {
+        fix a = digits(i)
+        if a == i {
+            i += 1
+            continue
+        }
+        if a + 1 < b.len() && b[a] == 46 && b[a + 1] == 46 && digits(a + 2) > a + 2 {
+            out.add(s.slice(copied, i))
+            copied = digits(a + 2)
+            i = copied
+            continue
+        }
+        i = a
+    }
+    out.add(s.slice(copied, s.len()))
+    out.to_str()
+}
+
+/// The tree of a source without errors.
+fc tree(src: str): str {
+    fix p = parse(src)
+    assert(p.diags.list.is_empty())
+    p.tree
+}
+
+/// The long forms of `src`, each as `<open><comma>@<offset of close>`.
+fc long_forms(src: str): [str] {
+    parse(src).long.map(fc(l) {
+        fix text = fc(s: Span): str { src.slice(s.lo, s.hi) }
+        assert_eq(text(l.close), ">")
+        fix c = l.comma
+        fix comma = if c != none { text(c) } else { "" }
+        assert_eq(text(l.open), if l.kind == ShortKind.Map { "Map<" } else { "List<" })
+        "{text(l.open)}{comma}@{l.close.lo}"
+    })
+}
+
+/// Their kinds: `L` or `M` for each.
+fc kinds(src: str): str {
+    parse(src).long.map(fc(l) { if l.kind == ShortKind.Map { "M" } else { "L" } }).join("")
+}
+
+fc place(src: str, what: str): int { src.find(what) else panic("{what} is not in {src}") }
+
+test "long forms and their spans" {
+    // `>>` is split, one `>` for each list.
+    var src = "fc f(x: List<List<int>>) \{ }"
+    var at = place(src, ">>")
+    assert_eq(long_forms(src), ["List<@{at}", "List<@{at + 1}"])
+    // A map type that spans two lines.
+    src = "fc f(m: Map<str,\n  int>) \{ }"
+    assert_eq(long_forms(src), ["Map<,@{place(src, ">")}"])
+    // `>>=` and `>=` are split too.
+    src = "fc f() \{ var x: Map<str, List<int>>= y\nvar z: List<int>= w }"
+    at = place(src, ">>=")
+    fix last = place(src, ">= w")
+    assert_eq(long_forms(src), ["List<@{at}", "Map<,@{at + 1}", "List<@{last}"])
+    // Only plain `List` and `Map` with all their type arguments, and only where a type goes.
+    assert_eq(kinds("fc f(a: Set<int>, b: std.List<int>, c: List, d: Map<int>) \{ }"), "")
+    assert_eq(kinds("fc f() \{ g(List<int>.new(), Map<str, int>()) }"), "")
+    // A type argument inside an expression counts as a type position.
+    src = "fc f() \{ g(List<List<int>>.new()) }"
+    assert_eq(long_forms(src), ["List<@{place(src, ">>")}"])
+    // If a `<` turns out to be a comparison, long forms recorded after it are dropped.
+    assert_eq(kinds("fc f() \{ g(a < List<int>, b > c) }"), "")
+    // `as`, `static`, `const`, fields, aliases, generics, returns, interpolations.
+    src = "type A = List<int>\ntype B \{\n    m: Map<str, int>\n}\nstatic S: List<int> = x\nconst C: List<int> = y\nfc f<T: Seq<List<int>>>(x: T) \{ print(\"\{x as List<int>}\") }"
+    assert_eq(kinds(src).len(), 6)
+    // Long forms are also found in code that `@if` or `const if` excludes from the build.
+    src = "@if(build.test)\nfc f(x: List<int>) \{ }\nfc g() \{\n    const if build.test \{ fix a: Map<str, int> = b } else \{ fix c: List<str> = d }\n}\ntype T \{\n    @if(build.test)\n    fc m(self): List<int> \{ x }\n}"
+    assert(parse(src).diags.list.is_empty())
+    assert_eq(kinds(src), "LMLL")
+    // Short forms are not reported as long forms.
+    assert_eq(kinds("fc f(x: [int], y: \{str: [int]}) \{ }"), "")
+}
+
+test "long forms that cannot be short are not reported" {
+    fix cases = [
+        ("fc f() ! Map<str, int> \{ }", ""),
+        ("fc f(): int ! Map<str, int> \{ }", ""),
+        ("fc f(x: int ! Map<str, int>?) \{ }", ""),
+        ("fc f(x: fc_t ! Map<str, int>) \{ }", ""),
+        // Types inside it, and a `List` in that position, are still reported.
+        ("fc f() ! Map<str, List<int>> \{ }", "L"),
+        ("fc f() ! List<int> \{ }", "L"),
+        ("fc f(x: Map<str, int> ! str) \{ }", "M"),
+        // Function type keys. One that already has a return type reads back correctly.
+        ("fc f(m: Map<fc(int), str>) \{ }", ""),
+        ("fc f(m: Map<fc(int): int, str>) \{ }", "M"),
+        ("fc f(m: Map<str, fc(int)>) \{ }", "M"),
+        ("fc f(m: Map<fc(int), List<str>>) \{ }", "L"),
+    ]
+    loop (src, want) in cases { assert_eq(kinds(src), want) }
+    // Whatever is reported parses to the same tree in its short form.
+    fix long = "fc f() ! List<int> \{ }\nfc g(m: Map<str, fc(int)>): Map<str, int> ! str \{ m }"
+    fix short = "fc f() ! [int] \{ }\nfc g(m: \{str: fc(int)}): \{str: int} ! str \{ m }"
+    assert_eq(kinds(long).len(), 3)
+    assert_eq(tree(long), tree(short))
+}
+
+test "map keys that end in a function type stay long" {
+    fix stay = ["*fc(int)", "shared fc(int)", "weak fc(int)", "int ! fc(int)", "fc(): fc(int)"]
+    loop key in stay { assert_eq(kinds("fc f(m: Map<{key}, str>) \{ }"), "") }
+    // These end in `?`, `)`, a signature's `!`, or a plain type. They are reported, and the short
+    // form gives the same tree.
+    fix keys = [
+        "fc(int)?",
+        "(fc(int), int)",
+        "fc(int) !",
+        "*fc(int): int",
+        "fc(): int!",
+        "shared int",
+        // A function or an error, using grouping parentheses.
+        "(fc(int))!",
+        "(*fc(int)) ! str",
+    ]
+    loop key in keys {
+        fix long = "fc f(m: Map<{key}, str>) \{ }"
+        assert_eq(kinds(long), "M")
+        assert_eq(tree(long), tree("fc f(m: \{{key}: str}) \{ }"))
+    }
+}
+
+test "short and long forms give the same tree" {
+    fix short = parse(
+        "fc f(a: [int], b: \{str: [int]}): [int] \{\n    fix c: \{[int]: bool}? = d\n}",
+    )
+    fix long = parse("fc f(a: List<int>, b: Map<str, List<int>>): List<int> \{\n    fix c: Map<List<int>, bool>? = d\n}")
+    assert(short.diags.list.is_empty() && long.diags.list.is_empty())
+    assert_eq(short.tree, long.tree)
+    assert_eq(short.ids, long.ids)
+}
+
+// The limits are for the stack that the compiler has.
+test "long type chains stop at the nesting limit" { try deep.run(chains) }
+
+extern "C" fc chains() {
+    fix cases = [
+        "fc f(x: {"*".repeat(400_000)}int) \{ }",
+        "fc f(x: {"shared ".repeat(590_000)}int) \{ }",
+        "fc f(x: {"weak ".repeat(590_000)}int) \{ }",
+        "fc f(x: {"fc() ! ".repeat(300_000)}int) \{ }",
+        "fc f(x: int ! {"fc() ! ".repeat(300_000)}int) \{ }",
+        "fc f(x: {"[".repeat(100_000)}int{"]".repeat(100_000)}) \{ }",
+    ]
+    loop src in cases { assert(parse(src).diags.said("E0210")) }
+}
+
+test "hostile inputs" { try deep.run(hostile) }
+
+extern "C" fc hostile() {
+    fix cases = [
+        "fn fn fn let let => => -> -> fc fix fc fix",
+        "fc f() -> -> -> \{ } fn g() ! ! ! \{ }",
+        "fc f(): \{ fc f(): [ fc(): \{",
+        "fix x: \{\{\{\{\{\{[[[[[[ = 1",
+        "fix x: \{fc(int): str} = 1 fix y: \{fc(): \{fc(): str}: int} = 2",
+        "match x \{ => -> => -> }",
+        "type T \{ fn fc fix let }",
+        "\"\{fn}\{let}\{=>}\{fc}\{fix}\{\"\{fn(x) -> int \{ x }}\"}\"",
+        "fc f(x: List<List<List<int>>>>>>>= y) \{ }",
+    ]
+    loop src in cases {
+        parse(src)
+        parse("fc main() \{ {src} }")
+        parse("fn main() \{ {src} }")
+    }
+    fix maps = "fc f(x: {"\{str: ".repeat(100_000)}int{"}".repeat(100_000)}) \{ }"
+    assert(parse(maps).diags.has_errors())
+    parse("fn ".repeat(100_000))
+    // A program cut off at every byte.
+    fix prog = "fc main(): int ! str \{\n    fix xs: [int] = [1, 2]\n    fix m: \{str: List<int>} = \{}\n    loop x in xs \{ print(\"\{x:>3}\") }\n    match xs.len() \{ 0 -> none, n -> n }\n    fix f = fc(a: Map<str, int>): bool \{ a > 0 }\n}\n"
+    loop i in 0..prog.len() { parse(prog.slice(0, i)) }
+}

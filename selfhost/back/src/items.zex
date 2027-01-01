@@ -4,7 +4,7 @@
 // `_3@1.0`, so no loan says that `_3` must stay as it is. Port of `borrow/parts.rs`.
 
 import app.asks.{is_mut_ptr, is_raw, type_of, ways}
-import app.flow.{edges, rvalue_operands, rvalue_places, term_operands}
+import app.flow.{each_operand, each_term_operand, edges, rvalue_places}
 import app.form.{defs}
 import app.ir.{
     BinOp,
@@ -24,13 +24,13 @@ import app.ir.{
 import app.limits.{pay}
 import app.loans.{
     At,
-    Bits,
     Def,
     Ids,
     Kind,
     NO_LOAN,
     Need,
     PARAM,
+    Paged,
     Run,
     SOME,
     State,
@@ -67,10 +67,10 @@ fc make_same(s: Flow, d: [Def]): {LocalId: LocalId} {
                 _ -> continue
             }
             loop q in rvalue_places(r) { see(q, now, mut uses) }
-            loop o in rvalue_operands(r) {
+            each_operand(r, fc(o) {
                 fix q = place_of(o)
                 if q != none { see(q, now, mut uses) }
-            }
+            })
             see(p, now, mut uses)
             fix l = p.as_local() else { continue }
             now = now.filter(fc(x) { x.of != l })
@@ -85,10 +85,10 @@ fc make_same(s: Flow, d: [Def]): {LocalId: LocalId} {
                 _ -> {}
             }
         }
-        loop o in term_operands(b.term) {
+        each_term_operand(b.term, fc(o) {
             fix q = place_of(o)
             if q != none { see(q, now, mut uses) }
-        }
+        })
         match b.term {
             Call(c) -> see(c.dest, now, mut uses)
             Drop(d) -> see(d.place, now, mut uses)
@@ -141,6 +141,11 @@ fc make_behind(mut s: Flow) {
 
 fc no_place(): Place? { none }
 
+/// Whether `l` is the pointer to the captures of this closure.
+fc is_env(s: Flow, l: LocalId?): bool {
+    s.form.f.kind == FuncKind.Closure && l != none && l.n == 1
+}
+
 fc points_to(s: Flow, d: Def): Place? {
     match d {
         One(Ref(q, _)) -> q
@@ -152,6 +157,10 @@ fc points_to(s: Flow, d: Def): Place? {
                 _ -> false
             }
             if boxed && is_raw(s.cx.m, t) { q.deref() } else { none }
+        }
+        // The captures of a closure that a task runs: it takes its own box apart.
+        One(Cast(Copy(q), t)) -> {
+            if is_env(s, q.as_local()) && is_raw(s.cx.m, t) { q.deref() } else { none }
         }
         _ -> none
     }
@@ -207,11 +216,14 @@ fc needs(mut s: Flow, p: Place, mut out: [int]) {
 fc taken(mut s: Flow, from: Place, p: Place): int {
     fix form = s.form
     fix w = ways(s.cx, form.f, p)
-    // Glue that frees memory takes everything apart, including the memory itself.
+    fix v = ways(s.cx, form.f, from)
+    // Glue that frees memory takes everything apart, including the memory itself. So does the
+    // closure of a task with its captures.
     if form.f.kind == FuncKind.Glue || w.contains(Way.Raw) { return -1 }
+    if v.contains(Way.Raw) && is_env(s, p.root_local()) { return -1 }
     // The verifier tracks what belongs to the frame, and `rooms.zex` what is carried into or out of
     // a body.
-    if all_in(w) && all_in(ways(s.cx, form.f, from)) { return -1 }
+    if all_in(w) && all_in(v) { return -1 }
     fix l = p.root_local()
     if l != none && l.n >= form.outer && is_mut_ptr(s.cx.m, form.f.locals[l.n].ty) { return -1 }
     item(mut s, p, What.Taken)
@@ -286,7 +298,7 @@ pub fc make_parts(mut s: Flow) {
             fix dest = s.plain(at)
             var used: [Place] = []
             loop q in rvalue_places(r) { used.push(s.plain(q)) }
-            loop o in rvalue_operands(r) { use(mut s, o, mut does, mut used) }
+            each_operand(r, fc(o) { use(mut s, o, mut does, mut used) })
             loop q in used { needs(mut s, q, mut does.needs) }
             needs(mut s, dest, mut does.needs)
             fix made: int? = match r {
@@ -300,7 +312,7 @@ pub fc make_parts(mut s: Flow) {
         }
         var does = Does()
         var used: [Place] = []
-        loop o in term_operands(blk.term) { use(mut s, o, mut does, mut used) }
+        each_term_operand(blk.term, fc(o) { use(mut s, o, mut does, mut used) })
         var dest: Place? = none
         match blk.term {
             Call(c) -> {
@@ -795,10 +807,10 @@ pub fc parts_step(
     }
     loop (to, from) in d.gains { if !st.unsure.has(from) { st.unsure.remove(to) } }
     var cells: [Place] = []
-    var old = Bits()
+    var old = Paged.new()
     if st.cells.len() > 1 {
         cells = twice(s, st)
-        if !cells.is_empty() { old = st.unsure.clone() }
+        if !cells.is_empty() { old = st.unsure.copy() }
     }
     if d.call {
         loop h in brought { loop p in leads(mut s, h) { unsure_from(s, p, mut st) } }

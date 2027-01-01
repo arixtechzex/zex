@@ -8,7 +8,7 @@ for a lifetime annotation. When a tool is finished, it is one executable.
 
 Documentation and guides in several languages: [zex-lang.com](https://zex-lang.com)
 
-Zex 0.1.0 is a preview: the language can still change and it has known limits
+Zex 0.2.0 is a preview: the language can still change and it has known limits
 ([release notes](docs/RELEASE-0.x.md)), so do not use it where a bug costs money, data or safety.
 
 ## Edit and run
@@ -221,7 +221,7 @@ your editor (`zex lsp`).
 
 The standard library covers files, processes, time zones, TCP and Unix sockets, HTTP/1.1 messages and routing, JSON,
 TOML, CSV, regular expressions, gzip, decimal numbers and command-line arguments. `zex explain E0906` lists the modules.
-[What is not in 0.1.0 yet](docs/RELEASE-0.x.md#what-is-not-in-it) is in the release notes.
+[What is not in 0.2.0 yet](docs/RELEASE-0.x.md#what-is-not-in-it) is in the release notes.
 
 ## Install
 
@@ -238,9 +238,12 @@ zex doctor
 - You need a C compiler, clang or gcc; `zex doctor` checks for one. Without it, `zex run --interp` runs programs that do
   not use `unsafe`, `extern` or certain parts of the standard library.
 - macOS blocks a copy downloaded with a browser, because the build is not signed with Apple. If you trust the source and
-  the checksum matched, run `xattr -d com.apple.quarantine zex-*/zex`.
-- Linux needs glibc 2.34 or newer. The package was built on Ubuntu 24.04 and checked on Ubuntu 22.04, nowhere else.
-- On Linux ARM64, build from source. Intel Macs are untested, and Windows is not supported yet.
+  the checksum matched, run `xattr -dr com.apple.quarantine zex-*/`.
+- Linux needs glibc 2.34 at most, by the symbols the programs ask for. The package was built and run on Ubuntu 24.04; it was
+  not run on Ubuntu 22.04.
+- Linux ARM64 has no package. Building 0.2.0 takes a released `zex`, and the only way to one there is to build 0.1.0 from
+  its source, with Rust; going on from that to 0.2.0 was not tried. Intel Macs are untested, and Windows is not
+  supported yet.
 
 ## First steps
 
@@ -256,26 +259,24 @@ diagnostics from `zex lsp`. It passes its automated tests but has not been tried
 
 ## Building from source
 
-You need stable Rust and a C compiler; there are no other libraries to install. Rust 1.97.1 and 1.100.1 were used so
-far; other versions were not tried. On Linux this was only done on Ubuntu 24.04 (x86-64 and ARM64).
+Zex is written in Zex, so you need a released Zex to build it, and a C compiler; there are no other libraries to install.
 
 ```bash
 git clone https://github.com/arixtechzex/zex
 cd zex
-cargo build
-./target/debug/zex run examples/hello.zex
+bash selfhost/build.sh "$(command -v zex)" --release --whole
+./selfhost/cmd/whole/target/release/zex run examples/hello.zex
 ```
 
-`cargo install --path compiler/zex_cli` puts `zex` in `~/.cargo/bin`, and `tools/package.sh` builds a release archive for
-your machine. `cargo test` runs the tests.
+It takes about 2 GB of memory. `tools/package.sh "$(command -v zex)"` builds a release archive for your machine.
+[selfhost/README.md](selfhost/README.md) says how the compiler is tested, and how it builds itself again byte for byte.
 
 ## Repository layout
 
-- `compiler/`: the compiler, the interpreter and the `zex` command, in Rust
+- `selfhost/`: the compiler, the interpreter, the language server and the `zex` command, in Zex; see
+  [selfhost/README.md](selfhost/README.md)
 - `lib/`: the standard library, in Zex
 - `runtime/`: the C code that is part of every compiled program
-- `selfhost/`: a second compiler, written in Zex. It can build itself, but does not know tasks and threads and is not the
-  one we release; see [selfhost/README.md](selfhost/README.md)
 - `tests/`: the language test suite
 - `examples/`: example programs and packages
 - `editors/`: the VS Code extension

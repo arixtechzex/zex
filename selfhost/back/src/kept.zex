@@ -53,7 +53,7 @@ fc holding(s: Flow, all: shared Types, but: TyId?): Types {
 type Goal {
     but: int
     l: LocalId?
-    w: Types
+    w: shared Types
 }
 
 /// What a call may keep. An open callee (`open_call`) may store whatever any argument holds; any
@@ -63,7 +63,9 @@ type Goal {
 /// parameter or has other owners (`keep_behind`).
 pub fc kept_by_open_call(s: Flow, step: Step, at: At, mut st: State, brought: [Ids], look: bool) {
     if !step.call { return }
-    if look { given_to_code(s, step, at, brought) }
+    // The function that passes a task to a group does not call anything it is given, and does not
+    // keep it beyond the lifetime of the group, which holds it (see below).
+    if look && !step.grouped { given_to_code(s, step, at, brought) }
     fix m = s.cx.m
     fix in_lib = s.form.f.is_lib()
     var to: [Goal] = []
@@ -75,19 +77,19 @@ pub fc kept_by_open_call(s: Flow, step: Step, at: At, mut st: State, brought: [I
                 // An argument that leads to memory with other owners: a `shared` or `weak` handle,
                 // or raw memory.
                 fix w = holding(s, vals(s.cx, op.ty, How.Shared), none)
-                if !w.list.is_empty() { to.push(Goal(but: i, l: none, w: own w)) }
+                if !w.list.is_empty() { to.push(Goal(but: i, l: none, w: shared own w)) }
                 continue
             }
         }
         // Only values that can hold a borrow matter.
         fix w = holding(s, vals(s.cx, op.ty, How.Write), op.ty)
-        if !w.list.is_empty() { to.push(Goal(but: i, l: l, w: own w)) }
+        if !w.list.is_empty() { to.push(Goal(but: i, l: l, w: shared own w)) }
         // The callee may write a `shared` or a `weak` made from its arguments there, as
         // for the result below. A body in `lib/` is not asked this itself; its callers
         // are.
         if !in_lib && (mt || has_cell(s.cx, a)) {
             fix w = behind_shared(s, a)
-            if !w.list.is_empty() { to.push(Goal(but: i, l: none, w: own w)) }
+            if !w.list.is_empty() { to.push(Goal(but: i, l: none, w: w)) }
         }
     }
     // The result: a `shared` that the callee creates from its arguments is memory with several
@@ -97,7 +99,7 @@ pub fc kept_by_open_call(s: Flow, step: Step, at: At, mut st: State, brought: [I
     fix dest = step.dest
     if dest != none && !in_lib {
         fix w = behind_shared(s, dest.ty)
-        if !w.list.is_empty() { to.push(Goal(but: -1, l: none, w: own w)) }
+        if !w.list.is_empty() { to.push(Goal(but: -1, l: none, w: w)) }
     }
     loop goal in to {
         // We do not know what is inside an interface value that can be written there, so it may be
@@ -173,7 +175,18 @@ fc is_code(s: Flow, t: TyId): bool {
 
 /// The types that can hold a borrow behind a `shared` or a `weak` owned by a `t`, since a callee
 /// may have created that one. A pointer or raw memory in it leads to memory that already existed.
-fc behind_shared(s: Flow, t: TyId): Types {
+///
+/// The answer is kept: it depends on the types of the module and on `lenient`, and both stay as they
+/// are for as long as a `Memo` lives.
+fc behind_shared(s: Flow, t: TyId): shared Types {
+    fix have = s.cx.k.shareds.read().get(t)
+    if have != none { return have }
+    fix r: shared Types = shared find_behind(s, t)
+    s.cx.k.shareds.edit()[t] = r
+    r
+}
+
+fc find_behind(s: Flow, t: TyId): Types {
     var out = Types.new()
     var walk = Walk.from(t)
     loop {
@@ -218,12 +231,12 @@ fc given_to_code(s: Flow, step: Step, at: At, brought: [Ids]) {
         if h.is_empty() { continue }
         var w = Types.new()
         loop e in vals(s.cx, op.ty, How.See).list { if is_code(s, e) { w.add(e) } }
-        goes_to_others(s, at, w, h)
+        goes_to_others(s, at, shared own w, h)
     }
 }
 
 /// Whether memory of type `t`, viewed as `how`, can hold a value of a type in `w`.
-fc meets(s: Flow, t: TyId, how: How, w: Types): bool {
+fc meets(s: Flow, t: TyId, how: How, w: shared Types): bool {
     fix v = vals(s.cx, t, how)
     pay(1 + v.list.len() / 8)
     v.list.each().any(fc(e) { w.has(e) })
@@ -234,7 +247,7 @@ fc meets(s: Flow, t: TyId, how: How, w: Types): bool {
 /// be written. Returns the parameters that lead there and whether memory with other owners was
 /// reached: a global, or something behind a `shared` or `weak` (other handles to it have no loan to
 /// follow). Such memory lives as long as its last owner, and no loan here tells how long that is.
-fc keep_behind(s: Flow, l: LocalId, w: Types, h: Ids, mut st: State): ([int], bool) {
+fc keep_behind(s: Flow, l: LocalId, w: shared Types, h: Ids, mut st: State): ([int], bool) {
     var seen: Set<LocalId> = Set()
     seen.add(l)
     var work = [l]
@@ -287,7 +300,7 @@ fc lent(s: Flow, x: int): bool {
 }
 
 /// Stores `h` behind the parameters `to`: an error unless it is the parameter's own.
-fc goes_into_params(s: Flow, at: At, w: Types, h: Ids, to: [int]) {
+fc goes_into_params(s: Flow, at: At, w: shared Types, h: Ids, to: [int]) {
     loop q in to {
         loop x in h.v {
             if s.is_own(x, q) || !lent(s, x) { continue }
@@ -319,13 +332,13 @@ pub fc written_for_others(s: Flow, p: Place, t: TyId, h: Ids, at: At, st: State)
         }
         k += 1
     }
-    fix w = Types.of(t)
+    fix w: shared Types = shared Types.of(t)
     // A body in `lib/` writes to its raw memory through such pointers. Its callers check where that
     // leads, as for `kept_by_raw`.
     if !behind && !s.form.f.is_lib() && has_deref(p.proj) {
         fix l = p.root_local()
         if l != none {
-            var next = st.copy()
+            var next = st.brief()
             fix (_params, others) = keep_behind(s, l, w, h, mut next)
             behind = others
         }
@@ -350,16 +363,16 @@ pub fc made_for_others(s: Flow, t: TyId, h: Ids, at: At) {
     }
     // Checked even with `lenient`: here the borrow comes from what the value is made of, not from
     // the assumption that such memory may hold one.
-    if holds(s.cx, of) { say_others(s, at, Types.of(of), h) }
+    if holds(s.cx, of) { say_others(s, at, shared Types.of(of), h) }
 }
 
 /// Stores `h` in memory with other owners. An error for any borrow, except that `lenient` turns
 /// this check off.
-fc goes_to_others(s: Flow, at: At, w: Types, h: Ids) {
+fc goes_to_others(s: Flow, at: At, w: shared Types, h: Ids) {
     if !s.cx.lenient { say_others(s, at, w, h) }
 }
 
-fc say_others(s: Flow, at: At, w: Types, h: Ids) {
+fc say_others(s: Flow, at: At, w: shared Types, h: Ids) {
     loop x in h.v {
         if !lent(s, x) { continue }
         if w.list.each().any(fc(e) { holds_loan(s, e, x) }) {
@@ -377,7 +390,7 @@ fc say_others(s: Flow, at: At, w: Types, h: Ids) {
 /// For each local that is a raw pointer and not a parameter: the place it is copied from, if it is
 /// assigned exactly once, whole, that way. A write through it writes to a part of the local, which
 /// `Form.d` counts as another value.
-fc raw_from(mut s: Flow): shared {LocalId: From} {
+pub fc raw_from(mut s: Flow): shared {LocalId: From} {
     fix have = s.d.raw_from
     if have != none { return have }
     fix form = s.form
@@ -423,7 +436,8 @@ pub fc kept_by_raw(mut s: Flow, p: Place, h: Ids, mut st: State, at: At, look: b
         pay(1)
         fix w = from.get(l) else { break }
         fix q = w.p else { break }
-        fix r = q.root_local() else { break }
+        // Otherwise it's the memory of a list in a `static`, for example (`stored_raw`).
+        fix r = q.root_local() else { return }
         if q.proj.is_empty() && from.contains(r) {
             l = r
             continue

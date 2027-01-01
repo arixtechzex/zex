@@ -1,0 +1,143 @@
+//! Puts a folder on the `PATH` in a key of the registry, and takes it off again.
+import std.path
+import std.test
+
+import app.path_list
+import app.path_list.{units_of}
+import app.win
+
+const NAME: str = "Path"
+
+/// Returns whether anything changed: the folder may be there already.
+pub fc add(key: win.Key, folder: str): bool! {
+    fix raw = (try key.read(NAME)) else win.Raw(kind: path_list.REG_EXPAND_SZ, data: [])
+    fix old = try path_list.decode(raw.kind, raw.data)
+    fix new = (try path_list.with_folder(old, units_of(folder))) else return false
+    try key.write(NAME, win.Raw(kind: raw.kind, data: path_list.encode(new)))
+    true
+}
+
+/// Returns whether anything changed: the folder may not be there.
+pub fc remove(key: win.Key, folder: str): bool! {
+    fix raw = (try key.read(NAME)) else return false
+    fix old = try path_list.decode(raw.kind, raw.data)
+    fix new = path_list.without_folder(old, units_of(folder)) else return false
+    try path_list.check_length(new.len())
+    try key.write(NAME, win.Raw(kind: raw.kind, data: path_list.encode(new)))
+    true
+}
+
+const FOLDER: str = "C:\\Zex\\bin"
+
+fc stored(key: win.Key): win.Raw! {
+    (try key.read(NAME)) else fail error("there is no value")
+}
+
+fc text(kind: u32, s: str): win.Raw { win.Raw(kind: kind, data: path_list.encode(units_of(s))) }
+
+test "both types are kept, and removing gives back every byte" {
+    with d = test.temp_dir() {
+        var key = try win.private_hive(path.join(d, "hive"))
+        loop kind in [path_list.REG_SZ, path_list.REG_EXPAND_SZ] {
+            loop s in ["", "C:\\a", "%X%\\b;;\"C:\\c d\";", "C:\\é😀;"] {
+                fix before = text(kind, s)
+                try key.write(NAME, before)
+                assert_eq(try add(key, FOLDER), true)
+                fix after = try stored(key)
+                assert_eq(after.kind, kind)
+                fix sep = if s == "" { "" } else { ";" }
+                assert_eq(after.data, text(kind, "{s}{sep}{FOLDER}").data)
+                assert_eq(try add(key, "c:\\zex\\BIN"), false)
+                assert_eq((try stored(key)).data, after.data)
+                assert_eq(try remove(key, FOLDER), true)
+                fix again = try stored(key)
+                assert_eq(again.kind, kind)
+                assert_eq(again.data, before.data)
+                assert_eq(try remove(key, FOLDER), false)
+            }
+        }
+        try key.close()
+    }
+}
+
+test "a missing value is made, and is there after the key was closed" {
+    with d = test.temp_dir() {
+        fix file = path.join(d, "hive")
+        var key = try win.private_hive(file)
+        assert_eq(try remove(key, FOLDER), false)
+        assert_eq((try key.read(NAME)) == none, true)
+        assert_eq(try add(key, FOLDER), true)
+        try key.close()
+        var again = try win.private_hive(file)
+        fix got = try stored(again)
+        assert_eq(got.kind, path_list.REG_EXPAND_SZ)
+        assert_eq(got.data, text(0, FOLDER).data)
+        try again.close()
+    }
+}
+
+test "units that are no text stay in the registry" {
+    with d = test.temp_dir() {
+        var key = try win.private_hive(path.join(d, "hive"))
+        fix data: [u8] = [0x00, 0xD8, 0x3B, 0, 0x41, 0, 0x00, 0xDC, 0, 0]
+        try key.write(NAME, win.Raw(kind: path_list.REG_SZ, data: data.clone()))
+        assert_eq(try add(key, FOLDER), true)
+        assert_eq((try stored(key)).data.slice(0, 8), data.slice(0, 8))
+        assert_eq(try remove(key, FOLDER), true)
+        assert_eq((try stored(key)).data, data)
+        try key.close()
+    }
+}
+
+test "a value that is not understood is left alone" {
+    with d = test.temp_dir() {
+        var key = try win.private_hive(path.join(d, "hive"))
+        fix fine: [u8] = [0x61, 0, 0, 0]
+        fix odd: [u8] = [0x61, 0, 0x62]
+        fix zero: [u8] = [0x61, 0, 0, 0, 0x62, 0, 0, 0]
+        loop (kind, data) in [
+            (3, fine.clone()),
+            (7, fine.clone()),
+            (4, fine.clone()),
+            (1, odd.clone()),
+            (2, odd.clone()),
+            (1, zero.clone()),
+            (2, zero.clone()),
+        ] {
+            try key.write(NAME, win.Raw(kind: kind.to_u32(), data: data.clone()))
+            // Windows itself puts a zero over the last byte of an odd text.
+            fix before = try stored(key)
+            assert_eq(before.data.len(), data.len())
+            assert(test.expect_fail(add(key, FOLDER)).message() != "")
+            assert(test.expect_fail(remove(key, FOLDER)).message() != "")
+            fix now = try stored(key)
+            assert_eq(now.kind, kind.to_u32())
+            assert_eq(now.data, before.data)
+        }
+        try key.close()
+    }
+}
+
+test "a value that would be too long is left alone" {
+    with d = test.temp_dir() {
+        var key = try win.private_hive(path.join(d, "hive"))
+        fix long = text(path_list.REG_SZ, "a".repeat(path_list.MOST_UNITS - FOLDER.len()))
+        try key.write(NAME, long)
+        assert(test.expect_fail(add(key, FOLDER)).message().contains("32768"))
+        assert_eq((try stored(key)).data == long.data, true)
+        // One less fits.
+        try key.write(
+            NAME,
+            text(path_list.REG_SZ, "a".repeat(path_list.MOST_UNITS - FOLDER.len() - 1)),
+        )
+        assert_eq(try add(key, FOLDER), true)
+        try key.close()
+    }
+}
+
+test "an error names the call and its number" {
+    with d = test.temp_dir() {
+        fix e = test.expect_fail(win.private_hive(path.join(d, "no such folder/hive")))
+        assert(e.message().starts_with("RegLoadAppKeyW failed with Windows error "))
+    }
+}

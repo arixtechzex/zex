@@ -6,6 +6,9 @@
 #endif
 
 #define ZX_RUNTIME
+#if defined(_WIN32)
+#include "zex_win.h"
+#endif
 #include "zex_ctx.h"
 #include "zex_rt.h"
 #include "zex_wait.h"
@@ -15,19 +18,41 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Never the libc default for a thread: that is 128 KiB with musl and 512 KiB on macOS.
- * Only what is touched takes memory. */
-#define THREAD_STACK ((size_t)8 << 20)
+/* Below this not even a panic can be told. Tasks have the same limit. */
+#define LEAST_STACK ((size_t)64 << 10)
 /* Larger than what one probe of a frame reaches (PROBE_REACH in zex_rt.c). */
 #define THREAD_GUARD ((size_t)128 << 10)
 
+/* The rest is what the new thread needs to start. */
+typedef struct {
+    zx_job j;
+    size_t stack;
+} thread;
+
+/* Bytes of stack for a thread that asks for `n`: whole pages, and what the system wants at
+ * least. 0: more than an address can have. */
+static size_t stack_size(int64_t n) {
+    size_t least = LEAST_STACK;
+    long system = sysconf(_SC_THREAD_STACK_MIN);
+    if (system > 0 && (size_t)system > least) {
+        least = (size_t)system;
+    }
+    size_t size = n < 0 || (uint64_t)n < least ? least : (size_t)n;
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    if (size > (size_t)INT64_MAX - page - THREAD_GUARD) {
+        return 0;
+    }
+    return (size + page - 1) / page * page;
+}
+
 static void *thread_main(void *arg) {
-    zx_job *j = arg;
+    thread *t = arg;
+    zx_job *j = &t->j;
     zx_fp_default();
     zx_here = &j->r.c;
     uintptr_t here = (uintptr_t)__builtin_frame_address(0);
     j->r.stack_top = here + 4096;
-    j->r.stack_low = here - THREAD_STACK;
+    j->r.stack_low = here - t->stack;
     void *alt = zx_watch_thread();
     zx_job_run(j);
     zx_here = NULL;
@@ -37,11 +62,13 @@ static void *thread_main(void *arg) {
     return NULL;
 }
 
-uint8_t *zx_thread_start(uint8_t *f, uint8_t *g) {
-    zx_job *j = zx_job_new((const zx_fn *)(void *)f, sizeof(zx_job));
+uint8_t *zx_thread_start(uint8_t *f, uint8_t *g, int64_t stack) {
+    zx_job *j = zx_job_new((const zx_fn *)(void *)f, sizeof(thread));
     if (j == NULL) {
         return NULL;
     }
+    size_t size = stack_size(stack);
+    ((thread *)j)->stack = size;
     if (g != NULL) {
         /* The group can tell it to end. */
         zx_wait_leaving();
@@ -51,7 +78,11 @@ uint8_t *zx_thread_start(uint8_t *f, uint8_t *g) {
     pthread_t t;
     pthread_attr_init(&a);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-    int e = pthread_attr_setstacksize(&a, THREAD_STACK);
+#if defined(__GLIBC__)
+    /* It takes the guard out of the stack. */
+    size += size != 0 ? THREAD_GUARD : 0;
+#endif
+    int e = size == 0 ? EINVAL : pthread_attr_setstacksize(&a, size);
     if (e == 0) {
         e = pthread_attr_setguardsize(&a, THREAD_GUARD);
     }

@@ -1,0 +1,117 @@
+// A counted handle whose holders can be asked for, as `Rc` in Rust.
+//
+// `shared T` doesn't say how many handles there are, and it is copied wherever a value
+// is used. The interpreter destroys a value when its last holder lets go, so it has to
+// know the number at each point. An `Rc` is copied only where `clone` is written.
+//
+// What it holds is read through `body.v` and doesn't change. A part that changes is a
+// `Cell`. To take the contents out of the last handle, ask `is_only` and swap that cell.
+
+import std.mem
+import std.sync.{Atomic}
+
+static NEXT: Atomic<int> = Atomic(1)
+
+pub type Body<T> {
+    /// Different for every body that the program makes.
+    pub id: int
+    count: Cell<int>
+    pub v: T
+}
+
+pub type Rc<T>: Drop, Clone {
+    pub body: shared Body<T>
+
+    pub fc new(own v: T): Rc<T> {
+        Rc(body: shared Body(id: NEXT.add(1), count: Cell(1), v: own v))
+    }
+
+    /// One more handle to the same body.
+    pub fc clone(self): Rc<T> {
+        self.body.count.set(self.body.count.get() + 1)
+        Rc(body: self.body)
+    }
+
+    pub fc count(self): int { self.body.count.get() }
+
+    /// Whether this is the only handle. Weak ones don't count.
+    pub fc is_only(self): bool { self.body.count.get() == 1 }
+
+    /// Whether both are handles to the same body.
+    pub fc same(self, o: Rc<T>): bool { self.body.id == o.body.id }
+
+    pub fc to_weak(self): Weak<T> { Weak(body: self.body.weak()) }
+
+    fc drop(mut self) { self.body.count.set(self.body.count.get() - 1) }
+}
+
+/// Refers to a body without keeping it.
+pub type Weak<T>: Clone {
+    body: weak Body<T>
+
+    pub fc clone(self): Weak<T> { Weak(body: self.body) }
+
+    /// A new handle, or `none` when the last one is gone.
+    pub fc get(self): Rc<T>? {
+        fix b = self.body.get() else { return none }
+        if b.count.get() == 0 { return none }
+        b.count.set(b.count.get() + 1)
+        Rc(body: b)
+    }
+}
+
+test "every clone is counted, and none is after its end" {
+    fix a = Rc.new(7)
+    fix b = a.clone()
+    assert(a.count() == 2 && a.same(b) && b.body.v == 7)
+    if true {
+        fix c = b.clone()
+        assert(c.count() == 3)
+    }
+    assert(a.count() == 2 && !a.is_only())
+}
+
+test "equal contents are not the same body" {
+    fix a = Rc.new("x")
+    fix b = Rc.new("x")
+    assert(!a.same(b) && a.is_only())
+}
+
+test "a weak handle keeps nothing" {
+    var a: Rc<str>? = Rc.new("x")
+    fix w = (a else { return }).to_weak()
+    if true {
+        fix b = w.get() else { panic("it is still held") }
+        assert(b.count() == 2)
+    }
+    a = none
+    assert(w.get() == none)
+}
+
+type Link { next: Cell<Rc<Link>?> }
+
+/// Takes a chain apart from its start, for as long as nobody else holds a link.
+fc end(own first: Rc<Link>): int {
+    var n = 0
+    var at: Rc<Link>? = own first
+    loop {
+        fix l = mem.replace(mut at, none) else { return n }
+        if !l.is_only() { return n }
+        n += 1
+        with next = l.body.v.next.edit() { at = mem.replace(mut next, none) }
+    }
+}
+
+test "a chain of a million ends without a call for each link" {
+    var first = Rc.new(Link(next: Cell(none)))
+    loop _ in 1..1_000_000 { first = Rc.new(Link(next: Cell(own first))) }
+    assert(end(own first) == 1_000_000)
+}
+
+test "a chain is taken apart only up to a link that somebody holds" {
+    fix last = Rc.new(Link(next: Cell(none)))
+    fix kept = Rc.new(Link(next: Cell(last.clone())))
+    fix first = Rc.new(Link(next: Cell(kept.clone())))
+    assert(end(own first) == 1)
+    assert(kept.is_only() && last.count() == 2)
+}

@@ -5,8 +5,10 @@
 // Nothing in it is read, linked or run unless zex wrote it there for this user. The rules are
 // documented at `prepare`, `own_target` and `place`; `trust.zex` has those for a single path.
 
-import std.env
 import std.mem
+
+import sys
+import sys.{File, IoError}
 
 import app.exe
 import app.kept
@@ -17,8 +19,6 @@ import app.options.{Moved, Options, Trouble}
 import app.paths
 import app.sha256
 import app.stamps
-import app.sys
-import app.sys.{File, IoError}
 import app.target
 import app.trust
 import app.trust.{Chmod, Distrust, Unsafe}
@@ -338,7 +338,7 @@ fc link_to(t: str, levels: [str]): str {
 fc above(t: str): [str] {
     if kept.set("ZEX_TARGET_DIR") != none { return [] }
     fix whole = paths.is_absolute(t)
-    fix here = if whole { env.cwd() else { return [] } } else { "" }
+    fix here = if whole { sys.cwd() else { return [] } } else { "" }
     var all: [str] = []
     fix up = paths.ancestors(t)
     loop i in 1..up.len() {
@@ -620,19 +620,43 @@ fc own_target_once(o: Options): Reuse ! Trouble {
 ///
 /// If this fails, a temporary cache it created is removed again. Afterwards the caller has to
 /// remove it if the build produces no program (`exe.drop_temp`).
-pub fc prepare(mut o: Options): bool ! Trouble {
+///
+/// `pgo` is whether the build runs a command that uses the program.
+pub fc prepare(mut o: Options, pgo: bool = false): bool ! Trouble {
     try place(mut o)
-    looked_at(o) else {
+    looked_at(o, pgo) else {
         exe.drop_temp(o)
         fail err
     }
 }
 
-fc looked_at(o: Options): bool ! Trouble {
+fc looked_at(o: Options, pgo: bool): bool ! Trouble {
+    // The command might run something in `target/` that zex didn't put there, so refuse before
+    // building anything.
+    if pgo { try pgo_allowed(o) }
     // If it doesn't exist yet, it is only created once there is something to build.
     fix reuse = if names.is_there(o.cache_dir) { try own_target(o) } else { true }
     try no_links(o)
     reuse
+}
+
+/// Refuses `zex build --pgo` with E1128 if the cache isn't in `target/` (`place`). The command is
+/// the user's, and it may reach the program in `target/` by some route other than its plain name (a
+/// script, `sh -c`, `target/release/../release/a`), where anyone who can write there could have
+/// planted another program. We can't tell what a command will run, so we run none.
+fc pgo_allowed(o: Options) ! Trouble {
+    fix m = o.moved else { return }
+    fix there = sys.shown(o.target_dir)
+    fix help = if m.copy {
+        "{trust.chmod(trust.Chmod.Group, m.levels)} makes `{there}` safe (with umask 002 the group can write every new directory), or set `ZEX_TARGET_DIR` to a directory of your own that nobody else can write"
+    } else {
+        "make `{there}` safe (`chmod go-w` on the directories that others can write, from `{sys.shown(m.at)}`), or set `ZEX_TARGET_DIR` to a directory of your own that nobody else can write"
+    }
+    fail Trouble.Refused(
+        code: "E1128",
+        what: "`--pgo` runs a command, and zex does not build in `{there}`: {m.why}, so the command could start a program that someone else put there",
+        help: help,
+    )
 }
 
 /// Chooses where zex builds and keeps reusable files for `o` (`Options.cache_dir`), before anything
@@ -1195,7 +1219,14 @@ test "the place of a project on one line" {
     fix e = escaped(b)
     assert(e == "/a \\x5c b\\x0a\\x7f/é".to_bytes())
     assert((unescaped(e) else "".to_bytes()) == b)
-    loop bad in ["a\n", "\\", "\\x4", "\\x4g", "\\n41"] {
+    loop p in ["/a/b", "/a\nb/t", "/x\\y\u{1}\u{7f}/\r", "\\x41"] {
+        fix line = escaped(p.to_bytes())
+        loop i in 0..line.len() { assert(line[i] >= 32 && line[i] != 127, p) }
+        assert((unescaped(line) else "".to_bytes()) == p.to_bytes(), p)
+    }
+    // A plain path stays as it is.
+    assert(escaped("/a/b".to_bytes()) == "/a/b".to_bytes())
+    loop bad in ["a\n", "a\nb", "\\", "\\x4", "\\x4g", "\\xzz", "\\n41", "\\y41"] {
         assert(unescaped(bad.to_bytes()) == none, bad)
     }
 }
@@ -1210,4 +1241,153 @@ test "the key of a cache" {
     fix b = cache_key("/t") else panic("it has a last name")
     assert(a.name == b.name && a.record == b.record && stamps.is_hash(a.name))
     assert(cache_key("/") == none)
+}
+
+/// A file that zex removes when it cleans the output directory `t`.
+fc plant(t: str): str ! IoError {
+    fix objects = paths.join(paths.join(t, "debug"), options.GEN_O)
+    try trust.make_dirs(objects, trust.DIR_MODE)
+    fix p = paths.join(objects, "{"0".repeat(32)}.o")
+    try trust.put(p, "x".to_bytes())
+    p
+}
+
+// As on a file system that reports other modes than zex sets.
+test "a stamp that is never good does not stop a build" {
+    fix d = try sys.canonicalize(try trust.fresh_temp())
+    defer sys.remove_all(d) else {}
+    fix planted = try plant(d)
+    // The copy overwrites the stamp, so the two differ after every clean. Cleaning again and again
+    // would end in an error after `TRIES` times.
+    fix copy = paths.join(d, options.STAMP)
+    fix way = Way(t: d, real: d, home: d, levels: [d], link: "", copy: copy)
+    fix good = try good_target(way)
+    assert(!good.reuse && !good.again)
+    assert(!names.is_there(planted))
+    // The lock is held.
+    fix f = try trust.lock_file(paths.join(d, options.STAMP_LOCK))
+    assert(good.held != none && ask(f, false) == Asked.Busy)
+}
+
+test "a directory that is gone is not one without locks" {
+    fix d = try trust.fresh_temp()
+    fix (file, gone) = split(try stamp_lock(d))
+    assert(file != none && !gone)
+    try sys.remove_all(d)
+    fix (no_file, now_gone) = split(try stamp_lock(d))
+    assert(no_file == none && now_gone)
+}
+
+test "after a wait the way is looked at without locks too" {
+    fix d = try sys.canonicalize(try trust.fresh_temp())
+    defer {
+        sys.set_mode(d, 0o700) else {}
+        sys.remove_all(d) else {}
+    }
+    fix planted = try plant(d)
+    fix elsewhere = paths.join(d, "elsewhere")
+    try trust.make_dir(elsewhere, trust.DIR_MODE)
+    fix lock = paths.join(d, options.STAMP_LOCK)
+    fix f = try trust.lock_file(lock)
+    // Another process holds the lock, long enough for this one to start waiting even on a busy
+    // machine. Then the lock file can't be opened any more, except by root, who makes it again.
+    fix script = "use Fcntl ':flock'; open(my $f, '+<', $ARGV[0]) or die; flock($f, LOCK_EX) or die; sleep 3; unlink $ARGV[0]; chmod 0500, $ARGV[1];"
+    var other = try sys.launch("perl", ["-e", script, lock, d], sys.vars(), "", false)
+    fix end = sys.clock() + 10_000_000_000
+    loop ask(f, true) != Asked.Busy {
+        try f.unlock()
+        assert(sys.clock() < end, "the other process does not take the lock")
+        sys.sleep(1_000_000)
+    }
+    // The path no longer leads to the directory.
+    fix way = Way(t: elsewhere, real: d, home: d, levels: [d], link: "", copy: "")
+    fix good = try good_target(way)
+    assert_eq((try other.wait()).code, 0)
+    assert(good.again && !good.reuse && good.held == none)
+    try sys.set_mode(d, 0o700)
+    assert(names.is_there(planted), "it was cleaned")
+}
+
+/// A directory in `base` that is named like a temporary cache.
+fc temp_cache(base: str, digit: str, mark: bool): str ! IoError {
+    fix d = paths.join(base, "{options.TEMP_PREFIX}{digit.repeat(32)}")
+    try trust.make_dir(d, 0o700)
+    if mark { try trust.put(paths.join(d, options.TEMP_MARK), "".to_bytes()) }
+    d
+}
+
+// The decision alone, without `clean` and its own wait for the lock behind it.
+test "a temporary cache is swept only when nobody holds it" {
+    fix base = try trust.fresh_temp()
+    defer sys.remove_all(base) else {}
+    fix d = try temp_cache(base, "a", true)
+    assert(may_sweep(d), "marked, 0700, nobody holds it")
+    // A zex that runs holds its lock.
+    fix held = try trust.lock_file(paths.join(d, options.STAMP_LOCK))
+    try held.lock(true)
+    assert(!may_sweep(d), "its lock is held")
+    mem.drop(own held)
+    // A process that another test is starting right now also has the file open until its `exec`.
+    fix end = sys.clock() + 10_000_000_000
+    loop !may_sweep(d) {
+        assert(sys.clock() < end, "its lock was let go")
+        sys.sleep(1_000_000)
+    }
+    assert(!may_sweep(try temp_cache(base, "b", false)), "no mark")
+    fix open = try temp_cache(base, "c", true)
+    try sys.set_mode(open, 0o755)
+    assert(!may_sweep(open), "0755")
+    fix other = paths.join(base, "zex-build-x")
+    try trust.make_dir(other, 0o700)
+    try trust.put(paths.join(other, options.TEMP_MARK), "".to_bytes())
+    assert(!may_sweep(other), "not the name of zex")
+    fix link = paths.join(base, "{options.TEMP_PREFIX}{"d".repeat(32)}")
+    try sys.symlink(d, link)
+    assert(!may_sweep(link), "a link")
+    fix mark = paths.join(d, options.TEMP_MARK)
+    try sys.remove(mark)
+    try trust.make_dir(mark, trust.DIR_MODE)
+    assert(!may_sweep(d), "a mark that is not a file")
+}
+
+// Another `zex clean` can remove it between two checks.
+test "a target that is gone meanwhile is nothing to clean" {
+    fix t = paths.join(sys.temp_dir(), "zex_gone_{trust.random_hex(8)}")
+    try judge_levels(t)
+    assert((try clean(t)) == Cleaned.Nothing)
+}
+
+fc refusal(e: Trouble): (str, str, str) {
+    match e {
+        Refused(code, what, help) -> (code, what, help)
+        _ -> panic("not refused")
+    }
+}
+
+test "a link of another user above says to go without it" {
+    fix d = try trust.fresh_temp()
+    defer sys.remove_all(d) else {}
+    fix (a, zb) = (paths.join(d, "a"), paths.join(d, "zb"))
+    try trust.make_dir(a, trust.DIR_MODE)
+    try sys.symlink(a, zb)
+    fix e = open_above_error(paths.join(zb, "t"), zb, Distrust.Owner(uid: 4242))
+    fix (code, what, help) = refusal(e)
+    assert_eq(code, "E1125")
+    assert(what.contains("another user (uid 4242)"), what)
+    assert(help.contains("use a path without the link"), help)
+}
+
+// It takes two users to get there, so this checks only the text.
+test "a level above of another user says what to do" {
+    fix e = open_above_error("/work/ann/p/target", "/work/ann", Distrust.Owner(uid: 1000))
+    fix (code, what, help) = refusal(e)
+    assert_eq(code, "E1125")
+    assert(what.contains("`/work/ann` above it"), what)
+    loop s in [
+        "a directory above target/ belongs to another user (for example root in a container building a project of another user)",
+        "build as the user who owns `/work/ann`",
+        "`ZEX_TARGET_DIR` to a directory of your own",
+    ] {
+        assert(help.contains(s), help)
+    }
 }

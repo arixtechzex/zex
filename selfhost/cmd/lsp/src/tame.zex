@@ -1,0 +1,234 @@
+// Turns someone else's `///` into Markdown that only displays text. Editors may
+// load images, interpret HTML, and have links that run commands.
+//
+// Editors don't agree on every detail of Markdown, so we don't try to parse it.
+// Anything that isn't clearly code isn't treated as code.
+
+import std.text.{StrBuilder}
+
+import compiler.chars
+
+import app.text
+import app.uri
+
+/// Longer than anyone would read next to the code.
+const MAX: int = 16 << 10
+
+/// No images, no HTML, and only `http` and `https` links.
+pub fc tame(of: str): str {
+    if of.len() > MAX {
+        fix b = of.to_bytes()
+        var end = MAX
+        loop !text.is_edge(of, end) { end -= 1 }
+        loop end > 0 && b[end - 1] != 10 { end -= 1 }
+        return tame(of.slice(0, (end - 1).max(0))) + "\n\n..."
+    }
+    var out = StrBuilder()
+    // What ends the code block that the line is in.
+    var fence = ""
+    // A lone `\r` ends a line too.
+    loop l in of.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        fix open = opens(l)
+        if fence != "" {
+            out.add(l)
+            if closes(l, fence) { fence = "" }
+        } else if open != none {
+            out.add(open)
+            // The name of a language.
+            var from = 0
+            loop count(l, from, 96) + count(l, from, 126) > 0 { from += 1 }
+            fix word = l.slice(from, l.len()).trim()
+            fix b = word.to_bytes()
+            var n = 0
+            loop n < b.len() && is_word(b[n].to_int()) { n += 1 }
+            out.add(word.slice(0, n))
+            fence = open
+        } else {
+            line(l, mut out)
+        }
+        out.add("\n")
+    }
+    out.add(fence)
+    text.trim_end(out.to_str())
+}
+
+fc is_word(c: int): bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+}
+
+fc is_punctuation(c: int): bool { c > 32 && c < 127 && (c == 95 || !is_word(c)) }
+
+/// How often the byte `c` is there from `from` on without a break.
+fc count(s: str, from: int, c: int): int {
+    fix b = s.to_bytes()
+    var i = from
+    loop i < b.len() && b[i].to_int() == c { i += 1 }
+    i - from
+}
+
+/// Only recognizes fences at the start of a line. In a list or quote, the code
+/// block ends where that does.
+fc opens(l: str): str? {
+    fix quotes = count(l, 0, 96)
+    if quotes >= 3 && !l.slice(quotes, l.len()).contains("`") { return "`".repeat(quotes) }
+    fix waves = count(l, 0, 126)
+    if waves >= 3 { "~".repeat(waves) } else { none }
+}
+
+fc closes(l: str, fence: str): bool {
+    fix blanks = count(l, 0, 32)
+    fix n = count(l, blanks, fence.to_bytes()[0].to_int())
+    blanks <= 3 && n >= fence.len() && l.slice(blanks + n, l.len()).trim().is_empty()
+}
+
+fc line(l: str, mut out: StrBuilder) {
+    // An editor would treat such a fence as code, but we don't.
+    if l.contains("~~~") {
+        line(l.replace("~~~", "~"), mut out)
+        return
+    }
+    fix b = l.to_bytes()
+    var i = 0
+    loop i < b.len() {
+        // The character after this one, which has only one byte if it means something.
+        fix next = if i + 1 < b.len() { b[i + 1].to_int() } else { -1 }
+        match b[i].to_int() {
+            // A backtick.
+            96 -> {
+                fix n = count(l, i, 96)
+                fix end = code(l, i, n)
+                if end != none {
+                    out.add(l.slice(i, end))
+                    i = end
+                } else {
+                    // It would be paired up with one on another line.
+                    out.add("\\`".repeat(n))
+                    i += n
+                }
+                continue
+            }
+            // A backslash.
+            92 -> {
+                // For some editors, the rest of them can still start code.
+                fix quotes = count(l, i + 1, 96)
+                if quotes > 0 {
+                    out.add("\\`".repeat(quotes))
+                    i += 1 + quotes
+                } else {
+                    fix n = if is_punctuation(next) { 2 } else { 1 }
+                    out.add(l.slice(i, i + n))
+                    i += n
+                }
+                continue
+            }
+            60 -> out.add("\\<")
+            // `![`
+            33 if next == 91 -> out.add("\\!")
+            // `](`
+            93 if next == 40 && !is_link(l.slice(i + 2, l.len())) -> {
+                out.add("]\\(")
+                i += 1
+            }
+            // `]:`, where the target of a named link goes.
+            93 if next == 58 && !is_link(chars.trim_start(l.slice(i + 2, l.len()))) -> {
+                out.add("]\\:")
+                i += 1
+            }
+            _ -> {
+                fix n = chars.width(chars.char_at(b, i))
+                out.add(l.slice(i, i + n))
+                i += n - 1
+            }
+        }
+        i += 1
+    }
+}
+
+fc is_link(s: str): bool {
+    fix start = fc(p: str): bool {
+        text.is_edge(s, p.len()) && uri.ascii_lower(s.slice(0, p.len())) == p
+    }
+    start("http://") || start("https://")
+}
+
+/// The end of the code that starts at `from` with `n` backticks.
+fc code(s: str, from: int, n: int): int? {
+    fix b = s.to_bytes()
+    var at = from + n
+    loop {
+        loop at < b.len() && b[at] != 96 { at += 1 }
+        if at == b.len() { return none }
+        fix m = count(s, at, 96)
+        if m == n { break }
+        at += m
+    }
+    // In a table, `|` ends the cell and any code in it.
+    fix inside = s.slice(from + n, at)
+    fix risky = inside.contains("<") || inside.contains("![") || inside.contains("](") ||
+        inside.contains("]:")
+    if inside.contains("|") && risky { none } else { at + n }
+}
+
+test "images_html_and_other_links_are_only_text" {
+    loop (from, to) in [
+        ("![x](https://a.b/c.png)", "\\![x](https://a.b/c.png)"),
+        ("[![x](https://a.b)](https://c.d)", "[\\![x](https://a.b)](https://c.d)"),
+        ("a <img src=x> b", "a \\<img src=x> b"),
+        ("<command:run>", "\\<command:run>"),
+        ("[x](command:run)", "[x]\\(command:run)"),
+        ("[x](&#99;ommand:run)", "[x]\\(&#99;ommand:run)"),
+        ("[x]( javascript:1)", "[x]\\( javascript:1)"),
+        ("[x](<file:///a>)", "[x]\\(\\<file:///a>)"),
+        ("[x](\ncommand:run)", "[x]\\(\ncommand:run)"),
+        ("[x]: command:run", "[x]\\: command:run"),
+        ("[x]:\n  command:run", "[x]\\:\n  command:run"),
+        ("[x](HTTPS://a.b) [y](http://c)", "[x](HTTPS://a.b) [y](http://c)"),
+        ("[x]: https://a.b", "[x]: https://a.b"),
+        ("xs[0], *a* **b** 1 > 2", "xs[0], *a* **b** 1 > 2"),
+        ("\\![x](http://a) \\\\![y](http://b)", "\\![x](http://a) \\\\\\![y](http://b)"),
+        ("\\<a> \\é \\", "\\<a> \\é \\"),
+    ] {
+        assert_eq(tame(from), to)
+    }
+}
+
+test "a_text_has_a_limit" {
+    fix t = tame("```\n" + "<a>\n".repeat(MAX))
+    assert(t.len() < MAX + 20 && t.ends_with("<a>\n```\n\n..."))
+    assert_eq(tame("é`".repeat(MAX)), "\n\n...")
+}
+
+test "code_stays" {
+    loop s in [
+        "a `List<int>` and ``x ` ![a](b)`` b",
+        "`a | b`",
+        "```zex\nfix a: [int] = xs\n![a](b)\n    ```\n```\nb",
+        "~~~\n<a>\n```\n<b>\n~~~",
+        "````\n```\n<a>\n````",
+    ] {
+        assert_eq(tame(s), s)
+    }
+}
+
+test "what_is_code_only_for_some_is_not" {
+    loop (from, to) in [
+        // Inline code can span lines, but not paragraphs.
+        ("a `\n<b> ` <c> `", "a \\`\n\\<b> ` <c> `"),
+        ("# `\n<a> `", "# \\`\n\\<a> \\`"),
+        // The `\` only applies to the first one.
+        ("\\`` <a> `", "\\`\\` \\<a> \\`"),
+        ("| ` | <a> | ` |", "| \\` | \\<a> | \\` |"),
+        // The list or quote ends before the fence does.
+        ("- ```\n<a>\n", "- \\`\\`\\`\n\\<a>"),
+        ("> ~~~\n<a>\n", "> ~\n\\<a>"),
+        (" ~~~\n```\n ~~~\n<a>", " ~\n```\n ~~~\n<a>\n```"),
+        // One that doesn't end, and one with more than a language name.
+        ("```\n<a>", "```\n<a>\n```"),
+        ("```a <b>\nc\n```", "```a\nc\n```"),
+        // For some editors a lone `\r` is a line end.
+        ("```\ra\r```\r<b>", "```\na\n```\n\\<b>"),
+        ("```\n<a>\n  ``` \n<b>", "```\n<a>\n  ``` \n\\<b>"),
+    ] {
+        assert_eq(tame(from), to)
+    }
+}

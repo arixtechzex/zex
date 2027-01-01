@@ -1,0 +1,1443 @@
+// Files as the compiler needs them, covering what the Rust compiler gets from its standard
+// library: file ownership, opening without following a link, locks that are shared or
+// don't wait, and errors with the system's text and number. The C functions are in
+// `c/zself.c`.
+//
+// Paths are strings. Names from the system that are not valid UTF-8 are encoded with marks
+// (`c/zself.c`), which the functions here decode again; `shown` is for messages.
+
+import core.ptr
+
+import std.c.{CString, c_char, c_int}
+import std.env
+import std.fs
+import std.io.{Reader}
+import std.mem
+import std.test
+
+/// Runs on a large stack.
+pub import app.deep
+pub import app.plain
+
+extern "C" {
+    fc zself_open(path: *c_char, how: i32, mode: u32): i32
+    fc zself_close(file: i32)
+    fc zself_read(file: i32, to: *u8, n: usize): isize
+    fc zself_write(file: i32, from: *u8, n: usize): i32
+    fc zself_look(path: *c_char, of_link: bool, to: *int): i32
+    fc zself_look_file(file: i32, to: *int): i32
+    fc zself_set_mode(file: i32, mode: u32): i32
+    fc zself_lock(file: i32, for_all: bool, wait: bool): i32
+    fc zself_make_dir(path: *c_char, mode: u32): i32
+    fc zself_remove_dir(path: *c_char): i32
+    fc zself_read_link(path: *c_char, to: *u8, n: usize): isize
+    fc zself_real(path: *c_char, to: *u8, n: usize): isize
+    fc zself_unmark(path: *c_char)
+    fc zself_shown(path: *c_char): *u8
+    fc zself_list(path: *c_char, code: *i32): *u8
+    fc zself_free(names: *u8)
+    fc zself_uid(): u32
+    fc zself_temp_dir(to: *u8, n: usize)
+    fc zself_random(to: *u8, n: usize): i32
+    fc zself_error_text(code: i32, to: *u8, n: usize): usize
+    fc zself_clock(since_1970: bool): int
+    fc zself_used_now(file: i32): i32
+    fc zself_cores(): i32
+    fc zself_marked(path: *u8, n: usize): *u8
+    fc zself_vars(): *u8
+    fc zself_sleep(ns: int)
+    fc zself_unlock(file: i32): i32
+    fc zself_link(from: *c_char, to: *c_char): i32
+    fc zself_symlink(target: *c_char, at: *c_char): i32
+    fc zself_make_fifo(path: *c_char, mode: u32): i32
+    fc zself_set_path_mode(path: *c_char, mode: u32): i32
+    fc zself_set_modified(path: *c_char, sec: i64, nsec: i64): i32
+    fc zself_umask(mask: u32): u32
+    fc zself_born(path: *c_char): int
+    fc zself_become(args: **c_char): i32
+    fc zself_exec(args: **c_char, env: **c_char): i32
+    fc zself_pid(): i32
+    fc zself_cwd(to: *u8, n: usize): isize
+    fc zself_exe(to: *u8, n: usize): isize
+    fc zself_started_as(to: *u8, n: usize): isize
+    fc zself_copy(from: *c_char, to: *c_char): i32
+    fc zself_swap(a: *c_char, b: *c_char): i32
+    fc zself_spawn_in(
+        args: **c_char,
+        env: **c_char,
+        dir: *c_char,
+        how: *c_int,
+        ends: *c_int,
+        group: i32,
+    ): i32
+    fc zself_end_of(pid: i32, wait: bool, signal_of: *i32): i32
+    fc zself_leaves_core(sig: i32): bool
+    fc zself_end_by(sig: i32)
+
+    // The functions behind `std.proc`, which cannot start a program without this process's
+    // environment.
+    fc zx_os_spawn(args: **c_char, env: **c_char, dir: *c_char, how: *c_int, ends: *c_int): c_int
+    fc zx_os_kill(pid: c_int): c_int
+    fc zx_os_ready(a: c_int, b: c_int): c_int
+    fc zx_os_write_pipe(file: c_int, from: *u8, n: usize): isize
+
+    // Behind `std.fs.File.sync`.
+    fc zx_os_sync(file: c_int): c_int
+
+    // `std.fs` has these, but it would take the marks literally in a name that is not UTF-8.
+    fc zx_os_remove(path: *c_char): c_int
+    fc zx_os_remove_all(path: *c_char): c_int
+    fc zx_os_rename(from: *c_char, to: *c_char): c_int
+}
+
+// ------------------------------------------------------------------ errors
+
+pub const NOT_FOUND: int = 2
+pub const EXISTS: int = 17
+pub const NOT_DIR: int = 20
+
+/// `std::io::Error`: a system error, or a sentence from the compiler.
+pub type IoError: Error, Copy {
+    /// The system's error number; 0 for a sentence.
+    pub code: int
+    text: str
+
+    /// In the same format as Rust: `No such file or directory (os error 2)`.
+    pub fc message(self): str {
+        if self.code == 0 { self.text } else { "{said(self.code)} (os error {self.code})" }
+    }
+
+    /// `ErrorKind::NotFound`
+    pub fc not_found(self): bool { self.code == NOT_FOUND }
+    /// `ErrorKind::AlreadyExists`
+    pub fc exists(self): bool { self.code == EXISTS }
+}
+
+/// `io::Error::other`
+pub fc other(text: str): IoError { IoError(code: 0, text: text) }
+
+pub fc of_code(code: int): IoError { IoError(code: code, text: "") }
+
+/// Converts an error of `read_all`, which is one from this module.
+fc of(own e: Error): IoError {
+    fix x = e as IoError else { return other(e.message()) }
+    x
+}
+
+fc said(code: int): str {
+    var room: [u8; 256] = [0; 256]
+    // SAFETY: there is room for that many bytes, and a zero stays behind them
+    unsafe {
+        fix at = ptr.of(mut room)
+        zself_error_text(code.to_i32(), at.cast<u8>(), 255)
+        str.from_cstr(at.cast<c_char>()) else "error {code}"
+    }
+}
+
+/// Fails if `r` is an error, else returns `r`.
+fc check(r: int): int ! IoError {
+    if r < 0 { fail of_code(-r) }
+    r
+}
+
+/// The path as a C string. A zero byte would cut it short.
+fc named(p: str): CString ! IoError {
+    if p.contains("\0") { fail other("file name contained an unexpected NUL byte") }
+    fix name = p.to_cstr()
+    // SAFETY: the copy belongs to this function alone, and does not get longer
+    unsafe { zself_unmark(name.ptr()) }
+    name
+}
+
+/// A path's bytes as the system has them: `as_encoded_bytes`.
+pub fc raw(p: str): bytes {
+    if !has_marks(p) { return p.to_bytes() }
+    fix name = named(p) else { return p.to_bytes() }
+    var out: [u8] = []
+    var i = 0
+    loop {
+        // SAFETY: the loop ends at the zero that terminates the name
+        fix c = unsafe { name.ptr().cast<u8>().offset(i.to_isize()).read() }
+        if c == 0 { break }
+        out.push(c)
+        i += 1
+    }
+    of_list(own out)
+}
+
+/// A path that came as bytes, for example from a C compiler's output or a file in `ZEX_HOME`. If it
+/// contains a zero byte it cannot exist, and is returned in its displayed form.
+pub fc path_of(b: bytes): str {
+    fix plain = b.to_str() else "\0"
+    if plain != "\0" && !has_marks(plain) { return plain }
+    loop i in 0..b.len() { if b[i] == 0 { return "\0" } }
+    fix view = b.view()
+    // SAFETY: there are that many bytes; the block is a zero-terminated string and is freed once,
+    // after it is copied
+    unsafe {
+        fix all = zself_marked(view.ptr(), b.len().to_usize())
+        if all.is_null() { panic("out of memory") }
+        fix text = str.from_cstr(all.cast<c_char>()) else "\0"
+        zself_free(all)
+        text
+    }
+}
+
+/// Compares two paths by their bytes, which is not the order of the strings if one has marks.
+pub fc order(a: str, b: str): int {
+    if !has_marks(a) && !has_marks(b) { return a.compare(b) }
+    fix (x, y) = (raw(a), raw(b))
+    loop i in 0..x.len().min(y.len()) {
+        if x[i] != y[i] { return if x[i] < y[i] { -1 } else { 1 } }
+    }
+    x.len() - y.len()
+}
+
+/// Whether a path has bytes that are not UTF-8.
+pub fc has_marks(p: str): bool { p.chars().any(fc(c) { c >= MARK }) }
+
+/// The first of the marks.
+const MARK: char = '\u{10ff80}'
+
+/// `to_string_lossy`: the path for display, with U+FFFD for anything that is not UTF-8.
+pub fc shown(p: str): str {
+    if !has_marks(p) { return p }
+    fix name = named(p) else { return p }
+    // SAFETY: the name outlives the call; the block is a zero-terminated string and is freed once,
+    // after it is copied
+    unsafe {
+        fix all = zself_shown(name.ptr())
+        if all.is_null() { panic("out of memory") }
+        fix text = str.from_cstr(all.cast<c_char>()) else p
+        zself_free(all)
+        text
+    }
+}
+
+/// The variables of this process. A value that isn't UTF-8 is kept, with marks: `std.env` leaves
+/// such a variable out, as if it weren't set. Nobody may change the environment meanwhile.
+pub fc vars(): {str: str} {
+    var out: {str: str} = {}
+    // SAFETY: the block has zero-terminated texts followed by an empty one, and is freed once,
+    // after they are copied
+    unsafe {
+        fix all = zself_vars()
+        if all.is_null() { panic("out of memory") }
+        var at = all
+        loop {
+            fix one = str.from_cstr(at.cast<c_char>())
+                else panic("a variable that is not UTF-8 has marks")
+            if one == "" { break }
+            at = at.offset((one.len() + 1).to_isize())
+            fix i = one.find("=") else { continue }
+            fix name = one.slice(0, i)
+            // The first one counts, as for `getenv`.
+            if name != "" && !out.contains(name) { out[name] = one.slice(i + 1, one.len()) }
+        }
+        zself_free(all)
+    }
+    out
+}
+
+/// `env::vars_os`: like `vars`, but in the order the system has them, with a variable that is there
+/// twice, and with a name that begins with `=`.
+pub fc every_variable(): [(str, str)] {
+    // SAFETY: the block is a list
+    fix all = unsafe {
+        fix all = zself_vars()
+        if all.is_null() { panic("out of memory") }
+        taken(all)
+    }
+    var out: [(str, str)] = []
+    loop one in all {
+        fix from = if one.starts_with("=") { 1 } else { 0 }
+        fix i = from + (one.slice(from, one.len()).find("=") else { continue })
+        out.push((one.slice(0, i), one.slice(i + 1, one.len())))
+    }
+    out
+}
+
+/// One of `vars`.
+pub fc variable(name: str): str? { vars().get(name) }
+
+// ------------------------------------------------------------- what is there
+
+pub type Kind: Copy {
+    | File
+    | Dir
+    | Link
+    | Other
+}
+
+/// `std::fs::Metadata`
+pub type Meta: Copy {
+    pub kind: Kind
+    /// All 12 bits.
+    pub mode: int
+    pub uid: int
+    pub dev: int
+    pub ino: int
+    pub size: int
+    /// Last modification of the contents: seconds since 1970, and the fraction.
+    pub sec: int
+    pub nsec: int
+    /// Last change of the inode, which nobody can set back.
+    pub inode_sec: int
+    pub inode_nsec: int
+    /// How many names it has.
+    pub links: int
+
+    pub fc is_file(self): bool { self.kind == Kind.File }
+    pub fc is_dir(self): bool { self.kind == Kind.Dir }
+    pub fc is_link(self): bool { self.kind == Kind.Link }
+}
+
+/// How many numbers `zself_look` returns.
+const LOOK: int = 11
+
+fc meta_of(n: [int; LOOK]): Meta {
+    fix kind = match n[0] {
+        0 -> Kind.File
+        1 -> Kind.Dir
+        2 -> Kind.Link
+        _ -> Kind.Other
+    }
+    Meta(
+        kind: kind,
+        mode: n[1],
+        uid: n[2],
+        dev: n[3],
+        ino: n[4],
+        size: n[5],
+        sec: n[6],
+        nsec: n[7],
+        inode_sec: n[8],
+        inode_nsec: n[9],
+        links: n[10],
+    )
+}
+
+fc look(p: str, of_link: bool): Meta ! IoError {
+    fix name = try named(p)
+    var to: [int; LOOK] = [0; LOOK]
+    // SAFETY: the name outlives the call, and there is room for them
+    fix r = unsafe { zself_look(name.ptr(), of_link, ptr.of(mut to).cast<int>()) }
+    try check(r.to_int())
+    meta_of(to)
+}
+
+/// `fs::metadata`: follows links.
+pub fc metadata(p: str): Meta ! IoError { try look(p, false) }
+
+/// `fs::symlink_metadata`
+pub fc link_metadata(p: str): Meta ! IoError { try look(p, true) }
+
+/// `Path::is_file`
+pub fc is_file(p: str): bool {
+    fix m = metadata(p) else { return false }
+    m.is_file()
+}
+
+/// `Path::is_dir`
+pub fc is_dir(p: str): bool {
+    fix m = metadata(p) else { return false }
+    m.is_dir()
+}
+
+/// `Path::exists`
+pub fc exists(p: str): bool {
+    metadata(p) else { return false }
+    true
+}
+
+/// `fs::read_dir`: the names in a directory, in byte order. An error after it was opened ends the
+/// list.
+pub fc list(p: str): [str] ! IoError { (try entries(p)).0 }
+
+/// `list`, but every error is reported.
+pub fc list_all(p: str): [str] ! IoError {
+    fix (names, stop) = try entries(p)
+    if stop != none { fail stop }
+    names
+}
+
+/// `list`, and the error that ended it early. Fails if the directory cannot be opened.
+pub fc entries(p: str): ([str], IoError?) ! IoError {
+    fix name = try named(p)
+    var code: i32 = 0
+    // SAFETY: the name outlives the call, and the block is a list
+    fix out = unsafe {
+        fix all = zself_list(name.ptr(), ptr.of(mut code))
+        if all.is_null() { fail of_code(-code.to_int()) }
+        taken(all)
+    }
+    fix stop: IoError? = if code < 0 { of_code(-code.to_int()) } else { none }
+    (own out, stop)
+}
+
+/// The strings in a block from C, each with a zero after it and an empty one at the end. Frees it.
+unsafe fc taken(all: *u8): [str] {
+    var out: [str] = []
+    var at = all
+    loop {
+        // SAFETY: the caller has such a block, and what was read so far is not its end
+        fix one = unsafe { str.from_cstr(at.cast<c_char>()) }
+            else panic("a name that is not UTF-8 has marks")
+        if one == "" { break }
+        at = unsafe { at.offset((one.len() + 1).to_isize()) }
+        out.push(one)
+    }
+    // SAFETY: nobody else frees it, and the strings are copies
+    unsafe { zself_free(all) }
+    out
+}
+
+/// The target of a link, as written in it.
+pub fc read_link(p: str): str ! IoError {
+    fix name = try named(p)
+    try path_from(fc(to: *u8, n: usize) {
+        // SAFETY: the name outlives the call, and `to` has room for `n` bytes
+        unsafe { zself_read_link(name.ptr(), to, n) }
+    })
+}
+
+/// `fs::canonicalize`: the absolute path without links.
+pub fc canonicalize(p: str): str ! IoError {
+    fix name = try named(p)
+    try path_from(fc(to: *u8, n: usize) {
+        // SAFETY: the name outlives the call, and `to` has room for `n` bytes
+        unsafe { zself_real(name.ptr(), to, n) }
+    })
+}
+
+const ROOM: int = 4096
+
+/// A path that the system writes.
+fc path_from(ask: fc(*u8, usize): isize): str ! IoError {
+    var room: [u8; ROOM] = [0; ROOM]
+    fix at = ptr.of(mut room)
+    fix n = try check(ask(at.cast<u8>(), ROOM.to_usize()).to_int())
+    if n >= ROOM { fail other("the path is too long") }
+    // SAFETY: a zero stays behind the `n` bytes
+    unsafe { str.from_cstr(at.cast<c_char>()) else { fail other("the path is not valid UTF-8") } }
+}
+
+// ------------------------------------------------------------------- files
+
+pub const READ: int = 1
+pub const WRITE: int = 2
+pub const APPEND: int = 4
+pub const CREATE: int = 8
+pub const TRUNCATE: int = 16
+/// It must not exist.
+pub const NEW: int = 32
+/// A link in its place is an error.
+pub const NO_LINK: int = 64
+
+/// An open file. Dropping it closes the file, which also releases its lock.
+pub type File: Reader, Drop {
+    number: i32
+    /// Not ours to close.
+    stays: bool = false
+
+    pub fc read(mut self, mut into: SliceMut<u8>): int! {
+        // SAFETY: the slice has that many elements
+        fix n = unsafe { zself_read(self.number, into.ptr(), into.len().to_usize()).to_int() }
+        try check(n)
+    }
+
+    /// `read_to_end`
+    pub fc read_to_end(mut self): bytes ! IoError { self.read_all() else { fail of(own err) } }
+
+    pub fc write_all(mut self, b: bytes) ! IoError {
+        // SAFETY: there are that many bytes
+        fix r = unsafe { zself_write(self.number, b.ptr(), b.len().to_usize()) }
+        try check(r.to_int())
+    }
+
+    pub fc metadata(self): Meta ! IoError {
+        var to: [int; LOOK] = [0; LOOK]
+        // SAFETY: there is room for them
+        try check(unsafe { zself_look_file(self.number, ptr.of(mut to).cast<int>()) }.to_int())
+        meta_of(to)
+    }
+
+    /// `fchmod`: exactly this mode.
+    pub fc set_mode(self, mode: int) ! IoError {
+        // SAFETY: the file is open
+        try check(unsafe { zself_set_mode(self.number, mode.to_u32()) }.to_int())
+    }
+
+    /// `sync_all`: returns once the data is on the disk, not only in its cache.
+    pub fc sync(self) ! IoError {
+        // SAFETY: the file is open
+        try check(unsafe { zx_os_sync(self.number) }.to_int())
+    }
+
+    /// Sets its time to now, to record that it was used.
+    pub fc used_now(self) ! IoError {
+        // SAFETY: the file is open
+        try check(unsafe { zself_used_now(self.number) }.to_int())
+    }
+
+    /// `lock` and `lock_shared`
+    pub fc lock(self, for_all: bool = false) ! IoError {
+        // SAFETY: the file is open
+        try check(unsafe { zself_lock(self.number, for_all, true) }.to_int())
+    }
+
+    /// `try_lock` and `try_lock_shared`: false if another process holds it.
+    pub fc try_lock(self, for_all: bool = false): bool ! IoError {
+        // SAFETY: the file is open
+        fix r = unsafe { zself_lock(self.number, for_all, false) }.to_int()
+        // `EWOULDBLOCK`
+        if r == -35 || r == -11 { return false }
+        try check(r)
+        true
+    }
+
+    /// `unlock`
+    pub fc unlock(self) ! IoError {
+        // SAFETY: the file is open
+        try check(unsafe { zself_unlock(self.number) }.to_int())
+    }
+
+    fc drop(mut self) {
+        if self.stays { return }
+        // SAFETY: the file is open, and nothing else closes it
+        unsafe { zself_close(self.number) }
+    }
+}
+
+/// Standard output, where a closed pipe is an error like any other. With `io.stdout()` it
+/// ends the program, even one that still has files to write. What is buffered there isn't
+/// written first.
+pub fc stdout(): File { File(number: 1, stays: true) }
+
+/// Standard error, on the same terms.
+pub fc stderr(): File { File(number: 2, stays: true) }
+
+/// Opens a file as `how` says, a sum of the constants above. A new file gets `mode` minus the
+/// umask.
+pub fc open(p: str, how: int, mode: int = 0o666): File ! IoError {
+    fix name = try named(p)
+    // SAFETY: the name outlives the call
+    fix n = try check(unsafe { zself_open(name.ptr(), how.to_i32(), mode.to_u32()) }.to_int())
+    File(number: n.to_i32())
+}
+
+/// `fs::read`
+pub fc read(p: str): bytes ! IoError {
+    var f = try open(p, READ)
+    try f.read_to_end()
+}
+
+/// `fs::write`
+pub fc write(p: str, b: bytes) ! IoError {
+    var f = try open(p, WRITE | CREATE | TRUNCATE)
+    try f.write_all(b)
+}
+
+/// `mkdir` with `mode` minus the umask.
+pub fc make_dir(p: str, mode: int) ! IoError {
+    fix name = try named(p)
+    // SAFETY: the name outlives the call
+    try check(unsafe { zself_make_dir(name.ptr(), mode.to_u32()) }.to_int())
+}
+
+/// `fs::remove_dir`: an empty directory, never a file or a link.
+pub fc remove_dir(p: str) ! IoError {
+    fix name = try named(p)
+    // SAFETY: the name outlives the call
+    try check(unsafe { zself_remove_dir(name.ptr()) }.to_int())
+}
+
+/// `fs::remove_file`, or `fs::remove_dir` for an empty directory. Never follows a link.
+pub fc remove(p: str) ! IoError {
+    fix name = try named(p)
+    // SAFETY: the name outlives the call
+    try check(unsafe { zx_os_remove(name.ptr()) }.to_int())
+}
+
+/// `fs::remove_dir_all`: removes something and everything inside it, without following links. If it
+/// doesn't exist, that is not an error.
+pub fc remove_all(p: str) ! IoError {
+    fix name = try named(p)
+    // SAFETY: the name outlives the call
+    try check(unsafe { zx_os_remove_all(name.ptr()) }.to_int())
+}
+
+/// `fs::copy`: a regular file with its mode, and on macOS with its times and attributes. Follows
+/// links.
+pub fc copy(from: str, to: str) ! IoError {
+    if !(try metadata(from)).is_file() {
+        fail other("the source path is neither a regular file nor a symlink to a regular file")
+    }
+    fix (a, b) = (try named(from), try named(to))
+    // SAFETY: the names outlive the call
+    try check(unsafe { zself_copy(a.ptr(), b.ptr()) }.to_int())
+}
+
+/// `fs::hard_link`: a link at `from` gets the new name itself.
+pub fc link(from: str, to: str) ! IoError {
+    fix (a, b) = (try named(from), try named(to))
+    // SAFETY: the names outlive the call
+    try check(unsafe { zself_link(a.ptr(), b.ptr()) }.to_int())
+}
+
+/// `std::os::unix::fs::symlink`: creates the link `at`, which holds `target` as written.
+pub fc symlink(target: str, at: str) ! IoError {
+    fix (a, b) = (try named(target), try named(at))
+    // SAFETY: the names outlive the call
+    try check(unsafe { zself_symlink(a.ptr(), b.ptr()) }.to_int())
+}
+
+/// Creates a named pipe.
+pub fc make_fifo(p: str, mode: int) ! IoError {
+    fix name = try named(p)
+    // SAFETY: the name outlives the call
+    try check(unsafe { zself_make_fifo(name.ptr(), mode.to_u32()) }.to_int())
+}
+
+/// `fs::set_permissions`: follows links. For an open file, `File.set_mode`.
+pub fc set_mode(p: str, mode: int) ! IoError {
+    fix name = try named(p)
+    // SAFETY: the name outlives the call
+    try check(unsafe { zself_set_path_mode(name.ptr(), mode.to_u32()) }.to_int())
+}
+
+/// `File::set_modified`, for a path: seconds since 1970, and the fraction in nanoseconds.
+pub fc set_modified(p: str, sec: int, nsec: int) ! IoError {
+    fix name = try named(p)
+    // SAFETY: the name outlives the call
+    try check(unsafe { zself_set_modified(name.ptr(), sec.to_i64(), nsec.to_i64()) }.to_int())
+}
+
+/// Sets the umask of the whole process and returns the previous one.
+pub fc umask(mask: int): int {
+    // SAFETY: it only exchanges a number
+    unsafe { zself_umask(mask.to_u32()).to_int() }
+}
+
+/// When a file was created, in nanoseconds since 1970, without following a link; `none` if the file
+/// system doesn't know.
+pub fc born(p: str): int? {
+    fix name = named(p) else { return none }
+    // SAFETY: the name outlives the call
+    fix at = unsafe { zself_born(name.ptr()) }
+    if at < 0 { none } else { at }
+}
+
+/// `fs::rename`
+pub fc rename(from: str, to: str) ! IoError {
+    fix (a, b) = (try named(from), try named(to))
+    // SAFETY: the names outlive the call
+    try check(unsafe { zx_os_rename(a.ptr(), b.ptr()) }.to_int())
+}
+
+/// Exchanges two files in one step, so that neither name is ever missing. Returns false if the
+/// system or the file system cannot do it.
+pub fc swap(a: str, b: str): bool ! IoError {
+    fix (x, y) = (try named(a), try named(b))
+    // SAFETY: the names outlive the call
+    fix r = unsafe { zself_swap(x.ptr(), y.ptr()) }.to_int()
+    if NO_SWAP.contains(-r) { return false }
+    try check(r)
+    true
+}
+
+/// EINVAL, ENOSYS (Linux), and ENOTSUP (macOS and Linux).
+const NO_SWAP: [int; 4] = [22, 38, 45, 95]
+
+// ---------------------------------------------------------- other programs
+
+/// `std::process::Output`
+pub type Ran {
+    /// The exit code, or 128 plus the number of the signal that ended it.
+    pub code: int
+    /// The signal that ended it, or 0.
+    pub signal: int = 0
+    /// Whether it dumped core.
+    pub core: bool = false
+    pub out: bytes
+    pub err: bytes
+
+    pub fc ok(self): bool { self.code == 0 }
+
+    /// Like `End.message`.
+    pub fc message(self): str {
+        End(code: self.code, signal: self.signal, core: self.core).message()
+    }
+}
+
+/// Starts `program`, looked up in the `PATH` of `env` if it has no `/`, in the directory `dir`, or
+/// the current one if that is empty. It sees only the variables in `env`, or exactly ours if that
+/// is `none`. It has no input, or ours if `input` is set. The arguments don't go through a shell and
+/// may be paths: marks in them, and in the variables, are turned back into the bytes they stand for.
+pub fc start(
+    program: str,
+    args: [str],
+    env: {str: str}?,
+    dir: str,
+    input: bool = false,
+): Running ! IoError {
+    // Its output is sent here.
+    fix (pid, ends) = try begin(program, args, env, dir, [if input { 0 } else { 1 }, 2, 2])
+    Running(pid: pid, out: File(number: ends[1]), err: File(number: ends[2]))
+}
+
+/// The pid and our ends of the pipes. `how`, for each stream: 0 for ours, 1 for none, 2 for a pipe.
+/// `group` is the one of `launch`.
+fc begin(
+    program: str,
+    args: [str],
+    env: {str: str}?,
+    dir: str,
+    how: [c_int; 3],
+    group: int? = none,
+): (c_int, [c_int; 3]) ! IoError {
+    // The search would find the first folder of the `PATH`.
+    if program == "" { fail of_code(NOT_FOUND) }
+    fix w = try words(program, args)
+    fix v = try variables(env)
+    fix at = try named(dir)
+    var streams = how
+    var ends: [c_int; 3] = [0; 3]
+    // SAFETY: the strings and the arrays of them outlive the call
+    fix pid = unsafe {
+        fix place = if dir == "" { ptr.null<c_char>() } else { at.ptr() }
+        fix how_at = ptr.of(mut streams).cast<c_int>()
+        fix ends_at = ptr.of(mut ends).cast<c_int>()
+        fix vars = if env == none { ptr.null<*c_char>() } else { v.row.ptr() }
+        if group == none {
+            zx_os_spawn(w.row.ptr(), vars, place, how_at, ends_at)
+        } else {
+            zself_spawn_in(w.row.ptr(), vars, place, how_at, ends_at, group.to_i32())
+        }
+    }
+    try check(pid.to_int())
+    (pid, ends)
+}
+
+/// Like `start`, for a caller that feeds its input, watches it or stops it. With `piped`, all three
+/// streams are pipes to this program, or only the two for output if it isn't `fed`; otherwise there
+/// is no input, and output goes where ours does. It is in our process group, or with `group` in
+/// that one, or in a new one for 0, whose number is its `id`.
+pub fc launch(
+    program: str,
+    args: [str],
+    env: {str: str},
+    dir: str,
+    piped: bool,
+    fed: bool = true,
+    group: int? = none,
+): Launched ! IoError {
+    fix how: [c_int; 3] = if !piped { [1, 0, 0] } else if fed { [2, 2, 2] } else { [1, 2, 2] }
+    fix (pid, ends) = try begin(program, args, env, dir, how, group)
+    fix file = fc(i: int): Pipe? {
+        if ends[i] < 0 { none } else { Pipe(file: File(number: ends[i])) }
+    }
+    Launched(pid: pid, input: file(0), out: file(1), err: file(2))
+}
+
+/// Our end of a pipe to another program. The system's end of it never blocks, so these wait.
+pub type Pipe: Reader {
+    file: File
+
+    /// 0 when nobody has the other end open any more.
+    pub fc read(mut self, mut into: SliceMut<u8>): int! {
+        // SAFETY: the pipe is open
+        try check(unsafe { zx_os_ready(self.file.number, -1) }.to_int())
+        try self.file.read(mut into)
+    }
+
+    /// `read_to_end`
+    pub fc read_to_end(mut self): bytes ! IoError { self.read_all() else { fail of(own err) } }
+
+    pub fc write_all(mut self, b: bytes) ! IoError {
+        var at = 0
+        loop at < b.len() {
+            // SAFETY: there are that many bytes from there on
+            fix n = unsafe {
+                zx_os_write_pipe(
+                    self.file.number,
+                    b.ptr().offset(at.to_isize()),
+                    (b.len() - at).to_usize(),
+                )
+            }
+            at += try check(n.to_int())
+        }
+    }
+}
+
+/// A program that runs beside this one. It keeps running if this is dropped, and nobody learns how
+/// it ended.
+pub type Launched {
+    pid: c_int
+    end: End? = none
+    /// Our ends of its pipes. `input = none` ends its input.
+    pub input: Pipe?
+    pub out: Pipe?
+    pub err: Pipe?
+
+    pub fc id(self): int { self.pid.to_int() }
+
+    /// How it ended, or `none` if it is still running.
+    pub fc ended(mut self): End? ! IoError {
+        if self.end == none { self.end = try end_of(self.pid, false) }
+        self.end
+    }
+
+    pub fc wait(mut self): End ! IoError {
+        self.input = none
+        fix e = self.end
+        if e != none { return e }
+        fix now = try end_of(self.pid, true)
+        self.end = now
+        now else End(code: 0, signal: 0, core: false)
+    }
+
+    /// `SIGKILL`. Does nothing if `ended` or `wait` has already seen its end: the pid may belong to
+    /// another process by now.
+    pub fc kill(self) {
+        if self.end != none { return }
+        // SAFETY: nobody waited for it yet, so the pid is still its own
+        unsafe { zx_os_kill(self.pid) }
+    }
+}
+
+fc end_of(pid: c_int, wait: bool): End? ! IoError {
+    var sig: i32 = 0
+    // SAFETY: `sig` has room for what is written
+    fix code = try check(unsafe { zself_end_of(pid, wait, ptr.of(mut sig)) }.to_int())
+    if sig < 0 { return none }
+    fix end: End? = End(code: code, signal: sig.to_int() & 0x7F, core: sig.to_int() >= 0x80)
+    end
+}
+
+/// How the program `pid`, which nobody else waits for, ended; `none` if it still runs, which it can
+/// only without `wait`.
+pub fc end_of_pid(pid: i32, wait: bool): End? ! IoError { try end_of(pid, wait) }
+
+/// A program that was started. Dropping this before `finish` waits for it to end, so no program
+/// outlives the purpose of its files. It also keeps reading the output, since a program that fills
+/// a pipe would never end.
+pub type Running: Drop {
+    pid: c_int
+    out: File
+    err: File
+    ended: bool = false
+
+    /// Reads its output until it ends.
+    pub fc finish(mut self): Ran ! IoError {
+        var out: [bytes] = []
+        var err_out: [bytes] = []
+        var (a, b) = (self.out.number, self.err.number)
+        loop a >= 0 || b >= 0 {
+            // SAFETY: both are open or below zero
+            fix ready = try check(unsafe { zx_os_ready(a, b) }.to_int())
+            if ready & 1 != 0 && !(try more(a, mut out)) { a = -1 }
+            if ready & 2 != 0 && !(try more(b, mut err_out)) { b = -1 }
+        }
+        fix end = try self.wait()
+        fix code = if end.signal == 0 { end.code } else { 128 + end.signal }
+        Ran(
+            code: code,
+            signal: end.signal,
+            core: end.core,
+            out: joined(own out),
+            err: joined(own err_out),
+        )
+    }
+
+    fc wait(mut self): End ! IoError {
+        self.ended = true
+        try Child(pid: self.pid).wait()
+    }
+
+    fc drop(mut self) {
+        if self.ended { return }
+        self.finish() else {
+            if !self.ended { fix _end = self.wait() else { return } }
+            return
+        }
+    }
+}
+
+/// The program `path` and its arguments, or variables, for C.
+type Words {
+    held: [CString]
+    /// Each of them, followed by a null.
+    row: [*c_char]
+}
+
+fc words(path: str, args: [str]): Words ! IoError {
+    var held: [CString] = [try named(path)]
+    loop a in args { held.push(try named(a)) }
+    in_a_row(own held)
+}
+
+/// `name=value` for each; none if `env` is `none`.
+fc variables(env: {str: str}?): Words ! IoError {
+    var held: [CString] = []
+    if env != none {
+        loop (k, v) in env {
+            if v.contains("\0") { fail other("a variable has a zero byte") }
+            held.push(try named("{k}={v}"))
+        }
+    }
+    in_a_row(own held)
+}
+
+fc in_a_row(own held: [CString]): Words {
+    var row: [*c_char] = []
+    loop i in 0..held.len() { row.push(held[i].ptr()) }
+    row.push(ptr.null<c_char>())
+    Words(held: own held, row: own row)
+}
+
+/// `exec`: replaces this process with the program at `path`, keeping its environment, streams and
+/// directory. Only returns if that fails, with the reason.
+pub fc become(path: str, args: [str]): IoError {
+    fix w = words(path, args) else { return err }
+    // SAFETY: the strings and the array of them outlive the call
+    of_code(-unsafe { zself_become(w.row.ptr()) }.to_int())
+}
+
+/// `Command::exec`: like `become`, but `program` is looked up in the `PATH` if it has no `/`, it
+/// gets the variables `env` if that is given, and `/bin/sh` runs a file of no known format.
+pub fc exec(program: str, args: [str], env: {str: str}? = none): IoError {
+    fix w = words(program, args) else { return err }
+    fix v = variables(env) else { return err }
+    // SAFETY: the strings and the arrays of them outlive the call
+    of_code(
+        -unsafe {
+            zself_exec(w.row.ptr(), if env == none { ptr.null<*c_char>() } else { v.row.ptr() })
+        }.to_int(),
+    )
+}
+
+/// How a program ended.
+pub type End: Copy {
+    pub code: int
+    /// The signal that ended it, or 0.
+    pub signal: int
+    /// Whether it dumped core.
+    pub core: bool
+
+    /// As Rust prints an `ExitStatus`: `exit status: 1`, `signal: 9 (SIGKILL)`.
+    pub fc message(self): str {
+        if self.signal == 0 { return "exit status: {self.code}" }
+        fix name = signal_name(self.signal)
+        fix known = if name == "" { "" } else { " (SIG{name})" }
+        "signal: {self.signal}{known}{if self.core { " (core dumped)" } else { "" }}"
+    }
+}
+
+fc signal_name(n: int): str {
+    const if build.os == "macos" { return nth(MACOS_SIGNALS, n) }
+    nth(LINUX_SIGNALS, n)
+}
+
+/// The names from signal 1 on, without `SIG`.
+const MACOS_SIGNALS: str = "HUP INT QUIT ILL TRAP ABRT EMT FPE KILL BUS SEGV SYS PIPE ALRM TERM URG STOP TSTP CONT CHLD TTIN TTOU IO XCPU XFSZ VTALRM PROF WINCH INFO USR1 USR2"
+const LINUX_SIGNALS: str = "HUP INT QUIT ILL TRAP ABRT BUS FPE KILL USR1 SEGV USR2 PIPE ALRM TERM STKFLT CHLD CONT STOP TSTP TTIN TTOU URG XCPU XFSZ VTALRM PROF WINCH IO PWR SYS"
+
+fc nth(names: str, n: int): str {
+    loop (i, name) in names.split(" ").enumerate() { if i + 1 == n { return name } }
+    ""
+}
+
+/// A program that shares this process's streams.
+pub type Child {
+    pid: c_int
+
+    /// Waits for it to end; call only once.
+    pub fc wait(self): End ! IoError {
+        (try end_of(self.pid, true)) else End(code: 0, signal: 0, core: false)
+    }
+
+    /// The same program, to be watched and stopped. Wait for only one of the two.
+    pub fc watched(self): Launched {
+        Launched(pid: self.pid, input: none, out: none, err: none)
+    }
+}
+
+/// Starts `path`, looked up in the `PATH` if it has no `/`, with this process's streams and
+/// directory, and its environment unless `env` is given.
+pub fc start_here(path: str, args: [str], env: {str: str}? = none): Child ! IoError {
+    if env != none {
+        fix (pid, _) = try begin(path, args, env, "", [0, 0, 0])
+        return Child(pid: pid)
+    }
+    fix w = try words(path, args)
+    var how: [c_int; 3] = [0; 3]
+    var ends: [c_int; 3] = [0; 3]
+    // SAFETY: the strings and the array of them outlive the call
+    fix pid = unsafe {
+        zx_os_spawn(
+            w.row.ptr(),
+            ptr.null<*c_char>(),
+            ptr.null<c_char>(),
+            ptr.of(mut how).cast<c_int>(),
+            ptr.of(mut ends).cast<c_int>(),
+        )
+    }
+    try check(pid.to_int())
+    Child(pid: pid)
+}
+
+/// Whether the signal makes the program it ends leave a core dump.
+pub fc leaves_core(signal: int): bool {
+    // SAFETY: it only compares a number
+    unsafe { zself_leaves_core(signal.to_i32()) }
+}
+
+/// Ends this process by the signal. If that doesn't end it, returns 128 plus the signal's number,
+/// like a shell.
+pub fc end_by_signal(signal: int): int {
+    // SAFETY: it ends the process or does nothing
+    unsafe { zself_end_by(signal.to_i32()) }
+    128 + signal
+}
+
+/// Reads what is in a pipe; false at its end.
+fc more(file: i32, mut to: [bytes]): bool ! IoError {
+    var once = Once(file: file)
+    fix b = once.read_all() else { fail of(own err) }
+    if b.is_empty() { return false }
+    to.push(b)
+    true
+}
+
+/// The result of a single read from a pipe.
+type Once: Reader {
+    file: i32
+    done: bool = false
+
+    pub fc read(mut self, mut into: SliceMut<u8>): int! {
+        if self.done { return 0 }
+        self.done = true
+        // SAFETY: the slice has that many elements
+        fix n = unsafe { zself_read(self.file, into.ptr(), into.len().to_usize()).to_int() }
+        try check(n)
+    }
+}
+
+/// The bytes of all parts, concatenated.
+pub fc joined(own parts: [bytes]): bytes {
+    if parts.len() == 1 { return parts[0] }
+    var all = Joined(parts: own parts)
+    all.read_all() else panic("bytes in memory can be read")
+}
+
+/// A list as `bytes`.
+pub fc of_list(own list: [u8]): bytes {
+    var all = Listed(list: own list)
+    all.read_all() else panic("bytes in memory can be read")
+}
+
+type Listed: Reader {
+    list: [u8]
+    at: int = 0
+
+    pub fc read(mut self, mut into: SliceMut<u8>): int! {
+        fix n = into.len().min(self.list.len() - self.at)
+        loop i in 0..n { into.set(i, self.list[self.at + i]) }
+        self.at += n
+        n
+    }
+}
+
+type Joined: Reader {
+    parts: [bytes]
+    /// The next part, and the next byte in it.
+    part: int = 0
+    at: int = 0
+
+    pub fc read(mut self, mut into: SliceMut<u8>): int! {
+        loop self.part < self.parts.len() && self.at == self.parts[self.part].len() {
+            self.part += 1
+            self.at = 0
+        }
+        if self.part == self.parts.len() { return 0 }
+        fix b = self.parts[self.part]
+        fix n = into.len().min(b.len() - self.at)
+        loop i in 0..n { into.set(i, b[self.at + i]) }
+        self.at += n
+        n
+    }
+}
+
+/// `available_parallelism`, ignoring cgroup limits on Linux.
+pub fc cores(): int {
+    // SAFETY: it only returns a number
+    unsafe { zself_cores().to_int() }
+}
+
+// ------------------------------------------------------------------ others
+
+/// Nanoseconds since some earlier moment, from a clock that never goes back.
+pub fc clock(): int {
+    // SAFETY: it only returns a number
+    unsafe { zself_clock(false) }
+}
+
+/// `thread::sleep`, for this many nanoseconds.
+pub fc sleep(ns: int) {
+    // SAFETY: it only waits
+    unsafe { zself_sleep(ns) }
+}
+
+/// `SystemTime::now`: nanoseconds since 1970.
+pub fc now(): int {
+    // SAFETY: it only returns a number
+    unsafe { zself_clock(true) }
+}
+
+/// `std::env::temp_dir`: `TMPDIR` as it is, even if empty; else the directory the system assigns to
+/// this user (macOS) or `/tmp`.
+pub fc temp_dir(): str {
+    fix d = env.get("TMPDIR")
+    if d != none { return d }
+    var room: [u8; ROOM] = [0; ROOM]
+    fix at = ptr.of(mut room)
+    // SAFETY: there is room for that many bytes, and a zero stays behind them
+    unsafe {
+        zself_temp_dir(at.cast<u8>(), ROOM.to_usize() - 1)
+        str.from_cstr(at.cast<c_char>()) else "/tmp"
+    }
+}
+
+/// `env::current_dir`. Unlike `std.env.cwd`, it has a path that is not UTF-8.
+pub fc cwd(): str ! IoError {
+    try path_from(fc(to: *u8, n: usize) {
+        // SAFETY: `to` has room for `n` bytes
+        unsafe { zself_cwd(to, n) }
+    })
+}
+
+/// `env::current_exe`: this program's file. On Linux links in it are followed, on macOS it is the
+/// path that the program was started by.
+pub fc exe(): str ! IoError {
+    try path_from(fc(to: *u8, n: usize) {
+        // SAFETY: `to` has room for `n` bytes
+        unsafe { zself_exe(to, n) }
+    })
+}
+
+/// The first of `std::env::args_os`: the name that this program was started under, which can be that
+/// of a link, or "".
+pub fc started_as(): str {
+    path_from(fc(to: *u8, n: usize) {
+        // SAFETY: `to` has room for `n` bytes
+        unsafe { zself_started_as(to, n) }
+    }) else ""
+}
+
+/// `process::id`
+pub fc pid(): int {
+    // SAFETY: it only returns a number
+    unsafe { zself_pid().to_int() }
+}
+
+/// Writes to stdout (1) or stderr (2) at once, past what `print` holds back. If nobody reads it any
+/// more, that is an error, where `print` would end the program.
+pub fc put(stream: int, b: bytes) ! IoError {
+    // SAFETY: there are that many bytes
+    fix r = unsafe { zself_write(stream.to_i32(), b.view().ptr(), b.len().to_usize()) }
+    try check(r.to_int())
+}
+
+/// The user this process acts for.
+pub fc uid(): int {
+    // SAFETY: it only returns a number
+    unsafe { zself_uid().to_int() }
+}
+
+/// 32 unpredictable bytes.
+pub fc random(): [u8; 32] {
+    var b: [u8; 32] = [0; 32]
+    // SAFETY: there is room for 32 bytes
+    fix r = unsafe { zself_random(ptr.of(mut b).cast<u8>(), 32) }
+    if r != 0 { panic("the system gives no random bytes") }
+    b
+}
+
+test "links, pipes, modes and times" {
+    with d = test.temp_dir() {
+        fix (f, l) = ("{d}/a file", "{d}/link")
+        try fs.write_str(f, "text")
+        try symlink("a file", l)
+        assert_eq(try read_link(l), "a file")
+        assert((try link_metadata(l)).is_link())
+        assert((try metadata(l)).is_file())
+        // Through the link, so it is the file that changes.
+        try set_mode(l, 0o640)
+        assert_eq((try metadata(f)).mode, 0o640)
+        try set_modified(l, 1_000_000_000, 5000)
+        fix m = try metadata(f)
+        assert_eq((m.sec, m.nsec), (1_000_000_000, 5000))
+        fix before = umask(0o077)
+        defer umask(before)
+        try make_fifo("{d}/pipe", 0o666)
+        fix p = try link_metadata("{d}/pipe")
+        assert_eq((p.kind == Kind.Other, p.mode), (true, 0o600))
+        symlink("a file", l) else {
+            assert(err.exists())
+            return
+        }
+        assert(false)
+    }
+}
+
+test "names, copies and links of links" {
+    with d = test.temp_dir() {
+        fix (f, l) = ("{d}/a", "{d}/link")
+        try fs.write_str(f, "text")
+        try set_mode(f, 0o640)
+        assert_eq((try metadata(f)).links, 1)
+        try link(f, "{d}/b")
+        assert_eq((try metadata(f)).links, 2)
+        try symlink("a", l)
+        try link(l, "{d}/same")
+        assert_eq(try read_link("{d}/same"), "a")
+        try copy(l, "{d}/c")
+        fix m = try link_metadata("{d}/c")
+        assert_eq((m.is_file(), m.mode, m.links), (true, 0o640, 1))
+        // Over a file that is there, which keeps its other name.
+        try fs.write_str("{d}/c", "longer than that")
+        try link("{d}/c", "{d}/e")
+        try copy(f, "{d}/c")
+        assert_eq(try fs.read_str("{d}/e"), "text")
+        copy(d, "{d}/g") else { return }
+        assert(false)
+    }
+}
+
+test "a program without a name" {
+    start("", [], {"PATH": "/usr/bin"}, "") else {
+        assert(err.not_found())
+        return
+    }
+    assert(false)
+}
+
+test "variables and arguments that are not UTF-8" {
+    fix bad = path_of(of_list([97, 255, 61, 128]))
+    fix given = {"B": bad, "A": "b"}
+    fix sh = fc(text: str, args: [str]): bytes {
+        var all = ["-c", text]
+        loop a in args { all.push(a) }
+        var r = start("/bin/sh", all, given, "") else panic("no sh")
+        (r.finish() else panic("no end")).out
+    }
+    assert(sh("printf %s \"$B$1\"", ["x", bad]) == raw(bad + bad))
+    assert(order(bad, "a\u{10ffff}") > 0 && order("a", bad) < 0 && order(bad, bad) == 0)
+    loop (k, v) in vars() { assert(every_variable().contains((k, v)), k) }
+    assert(exists(exe() else ""))
+    assert(pid() > 0)
+    assert_eq(try cwd(), env.cwd() else "")
+}
+
+test "how a program ended, in words" {
+    fix end = fc(code: int, signal: int, core: bool): str {
+        End(code: code, signal: signal, core: core).message()
+    }
+    assert_eq(end(0, 0, false), "exit status: 0")
+    assert_eq(end(1, 0, false), "exit status: 1")
+    assert_eq(end(0, 1, false), "signal: 1 (SIGHUP)")
+    assert_eq(end(0, 9, false), "signal: 9 (SIGKILL)")
+    assert_eq(end(0, 11, true), "signal: 11 (SIGSEGV) (core dumped)")
+    assert_eq(end(0, 15, false), "signal: 15 (SIGTERM)")
+    assert_eq(nth(MACOS_SIGNALS, 31), "USR2")
+    assert_eq(nth(LINUX_SIGNALS, 31), "SYS")
+    assert_eq(end(0, 64, false), "signal: 64")
+}
+
+test "a path from bytes, and back" {
+    // Each byte that is no character on its own, in a name with others.
+    loop x in 0x80..0x100 {
+        fix b = of_list([97, x.to_u8(), 46])
+        fix p = path_of(b)
+        assert_eq(p, "a{(0x10ff00 + x).to_char() else '?'}.")
+        assert(has_marks(p) && raw(p) == b)
+        assert_eq(shown(p), "a\u{fffd}.")
+    }
+    // The characters that marks look like are names too. Each has a mark for each of its
+    // bytes, so that nothing takes it for the byte a mark stands for.
+    loop x in 0x10ff80..0x110000 {
+        fix c = "a{x.to_char() else '?'}."
+        fix p = path_of(c.to_bytes())
+        assert(p != c && p.char_count() == 6)
+        assert(raw(p) == c.to_bytes())
+        assert_eq(shown(p), c)
+    }
+    // The last character before them, and a name with nothing special.
+    loop s in ["\u{10ff7f}", "é/a b.zex", ""] {
+        assert_eq(path_of(s.to_bytes()), s)
+        assert(raw(s) == s.to_bytes())
+    }
+    // A mark, a character and what is neither, side by side.
+    fix b = joined(["\u{10ffc3}\u{10ffa9}é".to_bytes(), of_list([0xc3]), "\u{10ff80}".to_bytes()])
+    assert(raw(path_of(b)) == b)
+    assert_eq(shown(path_of(b)), "\u{10ffc3}\u{10ffa9}é\u{fffd}\u{10ff80}")
+}
+
+test "a name with a character that looks like a mark" {
+    with d = test.temp_dir() {
+        // Taken as it is, the text would be the name `é`.
+        fix text = "\u{10ffc3}\u{10ffa9}"
+        fix p = "{d}/{path_of(text.to_bytes())}"
+        try make_dir(p, 0o700)
+        assert_eq((try list(d)).map(shown), [text])
+        assert(!is_dir("{d}/é") && is_dir(p))
+        fix real = try canonicalize(p)
+        assert(real.ends_with(path_of(text.to_bytes())) && shown(real).ends_with(text))
+    }
+}
+
+test "a variable that is not UTF-8" {
+    fix text = "test \"$A\" = \"$(printf 'a\\377')\""
+    fix c = start_here("/bin/sh", ["-c", text], {"A": "a\u{10ffff}"}) else panic("no sh")
+    assert_eq((c.wait() else panic("no end")).code, 0)
+    assert_eq(variable("PATH"), env.get("PATH"))
+    assert_eq(variable("no such variable"), none)
+}
+
+test "a program with another environment" {
+    fix ended = fc(env: {str: str}?): int {
+        fix c = start_here("/bin/sh", ["-c", "test \"$A\" = b"], env) else panic("no sh")
+        (c.wait() else panic("no end")).code
+    }
+    assert_eq(ended({"A": "b"}), 0)
+    assert_eq(ended({"B": "b"}), 1)
+    assert_eq(ended(none), 1)
+}
+
+test "a file that has to be on the disk" {
+    with d = test.temp_dir() {
+        fix f = "{d}/f"
+        var t = try open(f, WRITE + NEW, 0o200)
+        try t.write_all("text".to_bytes())
+        // Nobody may read it, so only the open file will do.
+        try t.sync()
+        try set_mode(f, 0o600)
+        assert_eq((try read(f)).to_str() else "", "text")
+    }
+}
+
+test "a closed pipe is an error" {
+    with d = test.temp_dir() {
+        fix f = "{d}/pipe"
+        try make_fifo(f, 0o600)
+        fix reader = try open(f, READ + WRITE)
+        var writer = try open(f, WRITE)
+        try writer.write_all("text".to_bytes())
+        mem.drop(own reader)
+        writer.write_all("text".to_bytes()) else {
+            // `EPIPE`, and no signal that ends the program.
+            assert_eq(err.code, 32)
+            return
+        }
+        panic("somebody reads it")
+    }
+}
+
+test "the standard streams stay open" {
+    loop _ in 0..2 {
+        try stdout().metadata()
+        try stderr().metadata()
+    }
+}
+
+test "a program that is fed, watched and stopped" {
+    fix env = {"PATH": "/usr/bin:/bin"}
+    var c = try launch("cat", [], env, "", true)
+    assert((try c.ended()) == none)
+    var input = mem.take(mut c.input) else panic("no pipe")
+    var out = mem.take(mut c.out) else panic("no pipe")
+    try input.write_all("a\nb\n".to_bytes())
+    fix gone = own fc(own _p: Pipe) {}
+    gone(own input)
+    assert(try out.read_to_end() == "a\nb\n".to_bytes())
+    assert_eq((try c.wait()).code, 0)
+    var s = try launch("sleep", ["60"], env, "", true)
+    s.kill()
+    fix end = try s.wait()
+    assert_eq((end.signal, end.core), (9, false))
+    assert((try s.ended()) != none)
+}
+
+/// What a shell prints that runs `script` in the group `group`, and its pid.
+fc said_in(group: int, script: str): (str, int) ! IoError {
+    var c = try launch("sh", ["-c", script], {"PATH": "/usr/bin:/bin"}, "", true, group: group)
+    var out = mem.take(mut c.out) else panic("no pipe")
+    fix all = try out.read_to_end()
+    fix _end = try c.wait()
+    ((all.to_str() else panic("not UTF-8")).trim(), c.id())
+}
+
+/// Prints the group of the shell.
+const GROUP: str = "ps -o pgid= -p $$"
+
+test "a program in a group of its own" {
+    fix (own_group, id) = try said_in(0, GROUP)
+    assert_eq(own_group, "{id}")
+    fix (below, id2) = try said_in(0, "sh -c '{GROUP}; :'")
+    assert_eq(below, "{id2}")
+}
+
+test "a program that joins a group" {
+    fix env = {"PATH": "/usr/bin:/bin"}
+    var first = try launch("cat", [], env, "", true, group: 0)
+    fix (group, id) = try said_in(first.id(), GROUP)
+    assert_eq(group, "{first.id()}")
+    assert(id != first.id(), "two programs")
+    assert_eq((try first.wait()).code, 0)
+    // Now nobody is in that group.
+    launch("cat", [], env, "", true, group: first.id()) else { return }
+    panic("there is no such group")
+}
+
+test "a program in a group that cannot be started" {
+    fix code = fc(program: str, path: str): int {
+        var c = launch(program, [], {"PATH": path}, "", true, group: 0) else { return err.code }
+        fix end = c.wait() else { return err.code }
+        -end.code
+    }
+    with d = test.temp_dir() {
+        try fs.write_str("{d}/plain", "exit 7")
+        assert_eq(code("no-such-program", "/usr/bin:/bin"), NOT_FOUND)
+        assert_eq(code("{d}/no-such-program", "/usr/bin:/bin"), NOT_FOUND)
+        assert_eq(code("", "/usr/bin:/bin"), NOT_FOUND)
+        // `EACCES`, also if the rest of the `PATH` doesn't have it.
+        assert_eq(code("{d}/plain", ""), 13)
+        assert_eq(code("plain", "{d}:/usr/bin"), 13)
+        // The shell runs a script that names no other.
+        try set_mode("{d}/plain", 0o755)
+        assert_eq(code("plain", "/no/such/dir:{d}"), -7)
+    }
+}
+
+extern "C" {
+    // The copy stays open on `exec`.
+    fc dup(file: c_int): c_int
+}
+
+test "what a program in a group starts with" {
+    with d = test.temp_dir() {
+        try fs.write_str("{d}/f", "text")
+        fix ours = try open("{d}/f", READ)
+        // SAFETY: the file is open, and `copy` alone closes the new number
+        fix copy = File(number: unsafe { dup(ours.number) })
+        assert(copy.number > 2, "a file")
+        loop n in [ours.number, copy.number] {
+            fix (open_there, _) = try said_in(0, "test -e /dev/fd/{n} && echo open || echo closed")
+            assert_eq(open_there, "closed")
+        }
+    }
+    // `SIGPIPE` is ignored here, but ends the program.
+    fix (alive, _) = try said_in(0, "kill -s PIPE $$; echo alive")
+    assert_eq(alive, "")
+}

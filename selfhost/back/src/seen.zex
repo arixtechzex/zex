@@ -1,0 +1,239 @@
+// For tests: records what the borrow check knows along the way, for comparison with the Rust
+// compiler (`borrow/seen.rs`), which writes the same lines. The check itself reports very little,
+// and most mistakes in it change what it knows long before they change what it reports. Only `back`
+// uses this, if `ZIR_STATES` is set: `text` writes everything out, anything else only a hash, since
+// a function may have thousands of steps with thousands of loans.
+
+import std.text.{StrBuilder}
+
+import app.asks.{Cx}
+import app.ir.{FuncId, LocalId, Place, Root}
+import app.loans.{At, Bits, Need, SeenAs, State, Sum, What}
+import app.print
+import app.rooms.{Rooms}
+import app.track.{Flow, sum_of}
+
+/// What was recorded for one function.
+pub type Seen {
+    how: SeenAs
+    h: u64 = 1
+    text: StrBuilder = StrBuilder()
+
+    pub fc new(how: SeenAs): Seen { Seen(how: how) }
+
+    fc done(self): str { "{self.h:016x}{self.text.to_str()}" }
+
+    fc put(mut self, x: int) {
+        fix y = (self.h ^ x.to_u64()).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        self.h = y ^ (y >> 29)
+    }
+
+    fc word(mut self, s: str) {
+        fix b = s.to_bytes()
+        self.put(b.len())
+        loop i in 0..b.len() { self.put(b[i].to_int()) }
+        if self.how == SeenAs.Text { self.text.add(" {s}") }
+    }
+
+    /// `n` is the index of `name` in the array `NAMES` of the Rust version.
+    fc list(mut self, n: int, name: str, of: int, xs: [int]) {
+        self.put(n)
+        self.put(of)
+        self.put(xs.len())
+        loop x in xs { self.put(x) }
+        if self.how == SeenAs.Text && !xs.is_empty() { self.text.add(" {name} {of} {xs}") }
+    }
+
+    fc line(mut self, name: str, a: int, b: int) {
+        self.put(a)
+        self.put(b)
+        if self.how == SeenAs.Text { self.text.add("\n  {name} {a} {b}") }
+    }
+
+    /// The state after a step, and the locals used later.
+    pub fc step(mut self, at: At, st: State, live: Bits) {
+        if self.how == SeenAs.Not { return }
+        self.line("step", at.0, at.1)
+        var held: [int] = []
+        loop (n, _ids) in st.held { held.push(n) }
+        held.sort()
+        loop n in held { self.list(0, "held", n, st.held[n].v) }
+        self.list(1, "begun", 0, st.begun.v)
+        self.list(2, "cells", 0, st.cells)
+        self.list(3, "unsure", 0, st.unsure.members())
+        self.list(4, "walked", 0, st.walked.v)
+        self.list(5, "live", 0, live.members())
+    }
+
+    /// What is known once all steps have been visited.
+    pub fc end(mut self, s: Flow) {
+        if self.how == SeenAs.Not { return }
+        self.line("locals", s.d.tracked.len(), 0)
+        self.list(9, "tracked", 0, s.d.tracked.map(fc(l) { l.n }))
+        loop (i, l) in s.d.loans.enumerate() {
+            self.line("loan", i, l.ty.n)
+            self.word(print.place(l.place))
+            self.word(match l.kind {
+                Read -> "read"
+                Mut -> "mut"
+                Bytes -> "bytes"
+            })
+            if l.still { self.word("still") }
+            if l.waits { self.word("waits") }
+            if l.apart { self.word("apart") }
+            var ways: [int] = []
+            loop w in l.ways.each() {
+                ways.push(match w {
+                    In -> 0
+                    Own -> 1
+                    Read -> 2
+                    Mut -> 3
+                    Raw -> 4
+                    Cell -> 5
+                })
+            }
+            self.list(6, "ways", 0, ways)
+            var guards: [int] = []
+            loop g in l.guards.each() { guards.push(g + 1) }
+            self.list(7, "guards", l.twin + 1, guards)
+            self.word("at {l.at.0}.{l.at.1}")
+        }
+        loop (i, x) in s.d.parts.items.enumerate() {
+            self.line("item", i, 0)
+            self.word("{print.place(x.place)} {said(x.what)}")
+        }
+        s.cx.k.ways.edit()[s.id] = self.done()
+    }
+
+    /// What the function tells the code around it.
+    fc sum(mut self, sum: shared Sum) {
+        var blocks: [int] = []
+        loop (b, _rs) in sum.runs { blocks.push(b) }
+        blocks.sort()
+        loop b in blocks {
+            fix rs = sum.runs[b]
+            self.line("runs", b, rs.len())
+            loop r in rs.each() {
+                self.list(
+                    8,
+                    "run",
+                    0,
+                    [r.body.n, r.env.n, one(r.count.once), one(r.count.sure), one(r.here)],
+                )
+            }
+        }
+        loop n in sum.needs { self.need(n) }
+        fix a = sum.again
+        if a != none {
+            self.line("again", a.at.0, a.at.1)
+            self.word(a.text)
+        }
+    }
+
+    fc need(mut self, n: Need) {
+        self.line("need", 0, 0)
+        fix p = Place(root: Root.Local(l: LocalId(n: n.outer)), proj: n.proj)
+        self.word("{print.place(p)} {said(n.what)} at {n.at.0}.{n.at.1} {n.name}")
+    }
+}
+
+/// What was known about each function, including what it tells the code around it.
+pub fc states(cx: Cx, k: Rooms): [str] {
+    var out: [str] = []
+    fix how = cx.k.how.get()
+    if how == SeenAs.Not { return out }
+    fix found = ways(k)
+    loop i in 0..cx.m.funcs.len() {
+        fix id = FuncId(n: i)
+        if !cx.k.sums.read().contains(id) { continue }
+        fix way = cx.k.ways.read().get(id)
+        if way != none { out.push("fn{i} way {way}") }
+        var s = Seen.new(how)
+        s.sum(sum_of(cx, id))
+        out.push("fn{i} sum {s.done()}")
+        var r = Seen.new(how)
+        var any = false
+        fix lines = found.get(i)
+        if lines != none {
+            loop l in lines {
+                r.line("room", 0, 0)
+                r.word(l)
+            }
+            any = true
+        }
+        if any { out.push("fn{i} rooms {r.done()}") }
+    }
+    out
+}
+
+fc one(b: bool): int { if b { 1 } else { 0 } }
+
+fc said(w: What): str {
+    match w {
+        Variant(v) -> "variant {v}"
+        Len -> "len"
+        Counted -> "counted"
+        Taken -> "taken"
+    }
+}
+
+/// What `rooms.zex` found out about each function, one finding per line, sorted.
+fc ways(k: Rooms): {int: [str]} {
+    var out: {int: [str]} = {}
+    loop (key, e) in k.ends {
+        var given: [int] = []
+        loop x in key.given.each() {
+            given.push(x.0.n)
+            given.push(x.1)
+        }
+        var s = StrBuilder()
+        s.add("ends {key.room.n()} {key.start} given{words(given)}")
+        loop x in e.returns {
+            s.add(" returns {x.room}{words(x.codes.each().to_list())} gives {x.code}")
+        }
+        loop x in e.panics { s.add(" panics {x.room}{words(x.codes.each().to_list())}") }
+        fix at = e.empty
+        if at != none { s.add(" empty {at.0}.{at.1}") }
+        if e.away { s.add(" away") }
+        add(mut out, key.id.n, s.to_str())
+    }
+    loop (id, rooms) in k.moved { add(mut out, id.n, "moved{words(rooms.v)}") }
+    loop (x, flags) in k.flags { add(mut out, x.0.n, "flags {x.1.n()}{words(flags.v)}") }
+    loop (id, c) in k.codes {
+        var num: [int] = []
+        loop (l, n) in c.num { num.push(l.n * PAIR + n) }
+        num.sort()
+        var from = c.from.map(fc(x) { x.0.n * PAIR + x.1.n })
+        from.sort()
+        var s = StrBuilder()
+        s.add("codes{pairs(num)} from{pairs(from)}")
+        loop l in c.live { s.add(" live{words(l.members())}") }
+        add(mut out, id.n, s.to_str())
+    }
+    loop i in out.keys().to_list() {
+        var lines = out[i].clone()
+        lines.sort()
+        out[i] = own lines
+    }
+    out
+}
+
+/// Packs two local numbers into one, for sorting.
+const PAIR: int = 4294967296
+
+fc add(mut out: {int: [str]}, id: int, line: str) {
+    if !out.contains(id) { out[id] = [] }
+    out[id].push(line)
+}
+
+fc words(xs: [int]): str {
+    var s = StrBuilder()
+    loop x in xs { s.add(" {x}") }
+    s.to_str()
+}
+
+fc pairs(xs: [int]): str {
+    var s = StrBuilder()
+    loop x in xs { s.add(" {x / PAIR} {x % PAIR}") }
+    s.to_str()
+}

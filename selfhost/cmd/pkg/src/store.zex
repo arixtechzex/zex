@@ -1,0 +1,197 @@
+// The cache of fetched packages. Each has a directory named after the hash of its
+// content, plus a note of where it came from.
+
+import base.lists
+import base.say
+import compiler.manifest.{Version, parse_version}
+import compiler.paths
+import compiler.sha256
+import compiler.trust
+import sys
+
+import app.address.{shown}
+import app.files.{FORMAT}
+pub import app.files.{MAX_TOML, is_hash, manifest_in, read_small}
+import app.git
+import app.git.{plus, times}
+import app.scan
+import app.tree
+import app.types.{Can, Fail, Options, failure}
+
+/// What one command keeps in mind about the packages it gets.
+pub type Store {
+    pub o: Options
+    /// Bytes fetched by this command, packed and unpacked.
+    came: int = 0
+    /// Things the user should know that aren't errors.
+    pub notes: [str] = []
+
+    /// Where the package with this hash is or would be. The caller has checked that it's a
+    /// valid hash.
+    pub fc place(self, hash: str): str ! Fail {
+        fix start = "sha256:"
+        fix hex = if hash.starts_with(start) { hash.slice(start.len(), hash.len()) } else { hash }
+        paths.join(try self.o.store("pkg"), hex)
+    }
+
+    /// The package at a commit of `url`, from the cache or fetched. With `want`, it must have
+    /// that hash. With `tag`, leaves a note if the tag now points to a different commit.
+    ///
+    /// A cached package only counts for the address and commit it came from. If the hash
+    /// were enough, someone could send you a `zex.lock` that refers to any package you ever
+    /// fetched.
+    ///
+    /// If it's larger than this command allows it's refused, as it would be when fetching
+    /// it. An earlier command may have had `--max-size`, but that doesn't apply to this one.
+    pub fc get(mut self, url: str, commit: str, want: str?, tag: str?): Got ! Fail {
+        fix note = paths.join(try self.o.store("from"), sha256.hex("{url}\n{commit}".to_bytes()))
+        fix kept = try self.noted(note)
+        if kept != none {
+            if want != none && want != kept.got.hash {
+                fail other(want, kept.got.hash, commit)
+            }
+            if kept.bytes > self.o.max_bytes {
+                fail too_large_here(kept.bytes, self.o.max_bytes)
+            }
+            return kept.got
+        }
+        try self.no_network("it is not in the cache")
+        if self.full() { fail too_much() }
+        fix repo = try git.open(self.o, url, commit)
+        if !(try repo.has(commit)) {
+            try repo.fetch(commit, self.o, mut self.came)
+            if tag != none { self.look_at_tag(url, tag, commit) }
+        }
+        fix at = try self.o.store("pkg")
+        fix new = try tree.unpack(repo, commit, at, self.o)
+        self.came = plus(self.came, new.bytes)
+        if self.full() { fail too_much() }
+        fix (hash, bytes) = (new.hash, new.bytes)
+        if want != none && want != hash { fail other(want, hash, commit) }
+        fix can = scan.scan(new.dir(), manifest_in(new.dir()))
+        fix dir = try self.place(hash)
+        try new.keep(dir)
+        // Write this last, so that whoever reads it will find the directory.
+        tree.write_whole(note, "{FORMAT}\n{hash}\n{words(can)}\n{bytes}\n") else {
+            fail failure("E1110", "cannot write {sys.shown(note)}: {err.message()}")
+        }
+        Got(dir: try real(dir), hash: hash, can: can)
+    }
+
+    /// The note about a commit that was fetched before, and the size of the package, if we
+    /// still have the package.
+    fc noted(self, note: str): Kept? ! Fail {
+        fix b = trust.read_trusted(note) else { return none }
+        fix lines = say.lossy(b).lines().to_list()
+        if (lines.get(0) else "") != FORMAT { return none }
+        fix hash = lines.get(1) else ""
+        fix can = can_of(lines.get(2) else "") else { return none }
+        fix bytes = git.size_of(lines.get(3) else "") else { return none }
+        if !is_hash(hash) { return none }
+        fix dir = try self.place(hash)
+        if !sys.is_dir(dir) { return none }
+        fix kept: Kept? = Kept(got: Got(dir: try real(dir), hash: hash, can: can), bytes: bytes)
+        kept
+    }
+
+    /// Whether this command has fetched more than ten packages' worth of data. Otherwise a
+    /// package that requests many others could fill up the disk.
+    pub fc full(self): bool { self.came > times(self.o.max_bytes, 10) }
+
+    pub fc no_network(self, why: str) ! Fail {
+        if self.o.offline {
+            fail failure("E1111", why).with_help("without `--offline` it is fetched")
+        }
+    }
+
+    /// We use the commit, not the tag. But a tag that has moved is a sign that someone took
+    /// over the repository, or that `zex.lock` was changed to a commit that was never
+    /// released.
+    fc look_at_tag(mut self, url: str, tag: str, commit: str) {
+        var now = "there is no such tag now"
+        fix c = git.commit_of_tag(self.o, url, tag) else {
+            if err.code != "E1117" { return }
+            ""
+        }
+        if c == commit { return }
+        if c != "" { now = "the tag is now for commit {c}" }
+        self.notes.push("`zex.lock` has commit {commit} for tag `{tag}` of {shown(url)}, but {now}")
+    }
+}
+
+pub fc new_store(o: Options): Store { Store(o: o) }
+
+/// A package in the cache.
+pub type Got: Copy {
+    pub dir: str
+    /// `sha256:...`
+    pub hash: str
+    pub can: Can
+}
+
+type Kept: Copy {
+    got: Got
+    bytes: int
+}
+
+/// For a package that's in the cache.
+fc too_large_here(bytes: int, most: int): Fail {
+    // Rounded up, so that the suggested size is enough.
+    fix mb = bytes / (1 << 20) + if bytes % (1 << 20) == 0 { 0 } else { 1 }
+    failure(
+        "E1109",
+        "it is in the cache, but its files have {bytes} bytes, and a package may have {most}",
+    ).with_help("`--max-size {mb}mb` allows it for this command")
+}
+
+fc too_much(): Fail {
+    var f = failure("E1109", "all that came is more than ten packages may have")
+    f.help = git.too_large("").help
+    f
+}
+
+/// The release tags at `url` with their commits, oldest version first.
+pub fc releases(o: Options, url: str): [(Version, str)] ! Fail {
+    fix start = "refs/tags/v"
+    fix peel = "^\{}"
+    var out: [(Version, str)] = []
+    loop (id, name) in try git.remote(o, url, ["refs/tags/v*"]) {
+        if !name.starts_with(start) { continue }
+        fix peeled = name.ends_with(peel) && name.len() >= start.len() + peel.len()
+        fix end = if peeled { name.len() - peel.len() } else { name.len() }
+        fix v = parse_version(name.slice(start.len(), end)) else { continue }
+        fix at = lists.position(out, fc(r) { r.0 == v })
+        if at == none {
+            out.push((v, id))
+        } else if peeled {
+            // The commit of an annotated tag.
+            out[at].1 = id
+        }
+    }
+    out.sort_by(fc(a, b) {
+        fix c = a.0.compare(b.0)
+        if c != 0 { c } else { a.1.compare(b.1) }
+    })
+    out
+}
+
+fc other(want: str, is: str, commit: str): Fail {
+    tree.changed(want, is).with_note("the files are those of commit {commit}")
+}
+
+fc real(dir: str): str ! Fail {
+    sys.canonicalize(dir) else {
+        fail failure("E1111", "cannot open {sys.shown(dir)}: {err.message()}")
+    }
+}
+
+fc words(c: Can): str {
+    fix one = fc(b: bool): str { if b { "1" } else { "0" } }
+    "{one(c.unsafe_code)}{one(c.extern_fns)}{one(c.c_code)}"
+}
+
+fc can_of(s: str): Can? {
+    fix b = s.chars().map(fc(c) { c == '1' }).to_list()
+    if b.len() != 3 { return none }
+    Can(unsafe_code: b[0], extern_fns: b[1], c_code: b[2])
+}

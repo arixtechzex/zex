@@ -1,0 +1,515 @@
+// `zex bundle`: turns a package with a `[bundle]` section into a macOS app.
+//
+// Builds the program in release mode with `-mmacosx-version-min=11.0`, lays out `<name>.app` with
+// its `Info.plist` and icon, signs it ad hoc and, if asked, wraps it in a `.dmg`. System tools are
+// always run by absolute path, with an argument list rather than a shell and with a minimal
+// environment of our own, so nothing in the user's `PATH` can stand in for one of them.
+//
+// Error codes: `E1400`–`E1449`.
+
+import std.text.{StrBuilder}
+
+import base.lists
+import base.say
+import compiler.build.{BuildCfg}
+import compiler.exe.{Exe}
+import compiler.kept
+import compiler.loader.{LoadMode}
+import compiler.manifest.{Manifest}
+import compiler.paths
+import compiler.said
+import compiler.said.{Ended}
+import compiler.trust
+import pkg.{Options}
+import sys
+import sys.{IoError}
+
+import app.files
+import app.front
+import app.native
+import app.usage.{take_bin, target_path, usage_error}
+
+const SIPS: str = "/usr/bin/sips"
+const ICONUTIL: str = "/usr/bin/iconutil"
+const CODESIGN: str = "/usr/bin/codesign"
+const HDIUTIL: str = "/usr/bin/hdiutil"
+const PLUTIL: str = "/usr/bin/plutil"
+const DITTO: str = "/usr/bin/ditto"
+
+/// Oldest macOS the app runs on. Enforced at compile time.
+const MIN_MACOS: str = "11.0"
+
+/// The errors of a system tool, or of a file it needs.
+const FAILED: str = "E1404"
+
+/// An error code and its message.
+type Wrong: Error {
+    code: str
+    text: str
+
+    pub fc message(self): str { self.text }
+}
+
+pub fc run(given: [str], pkgs: Options): int {
+    var rest = given.clone()
+    fix bin = take_bin(mut rest) else { return err.code }
+    var machine: str? = none
+    var dmg = true
+    var names: [str] = []
+    var i = 0
+    loop i < rest.len() {
+        fix a = rest[i]
+        match a {
+            "--target" -> {
+                i += 1
+                machine = rest.get(i) else {
+                    return usage_error("`--target` takes macos-arm64 or macos-x64")
+                }
+            }
+            "--no-dmg" -> { dmg = false }
+            _ if a.starts_with("-") -> return usage_error("unknown option `{a}` of `zex bundle`")
+            _ -> names.push(a)
+        }
+        i += 1
+    }
+    if names.len() > 1 { return usage_error("`zex bundle` takes at most one package directory") }
+    bundle(target_path(names), bin, machine, dmg, pkgs) else {
+        // Reported already.
+        fix e = err as Ended
+        if e != none { return e.code }
+        fix w = err as Wrong else { return 2 }
+        eprint("error[{w.code}]: {w.text}")
+        return 2
+    }
+    0
+}
+
+/// The validated strings from `[bundle]`.
+type Info {
+    id: str
+    name: str
+    version: str
+    icon: str?
+}
+
+fc bundle(path: str, bin: str?, machine: str?, dmg: bool, pkgs: Options) ! {
+    fix for_mac = machine == none || machine == "macos-arm64" || machine == "macos-x64"
+    if !kept.on_macos() || !for_mac {
+        fail Wrong(
+            code: "E1400",
+            text: "`zex bundle` makes apps of macOS, on macOS: `--target` is macos-arm64 or macos-x64",
+        )
+    }
+    fix t = try front.open(path, LoadMode.Run, pkgs)
+    fix p = t.package else {
+        fail Wrong(
+            code: "E1400",
+            text: "`zex bundle` needs a package with `[bundle]` in its `zex.toml`",
+        )
+    }
+    fix info = try info_of(p.dir, p.manifest)
+    fix (name, main) = try t.one(bin)
+    fix min = "-mmacosx-version-min={MIN_MACOS}"
+    var built = try native.build(
+        t,
+        name,
+        main,
+        LoadMode.Run,
+        BuildCfg(release: true),
+        machine,
+        more: [min],
+    )
+    // Goes next to the program in the cache. That's `target/<profile>/`, or the cache under
+    // `ZEX_HOME` when `target/` isn't safe to use: we read back what we pack.
+    fix up = paths.parent(built.exe.path) else {
+        fail Wrong(code: FAILED, text: "no directory for the app")
+    }
+    fix temp = built.exe.temp_dir()
+    pack(p.dir, paths.join(up, "bundle"), info, name, mut built.exe, dmg) else {
+        built.exe.done()
+        fail err
+    }
+    // With a temporary cache this directory holds the only copy of the app, so keep it from being
+    // swept and tell the user, like `zex build` does.
+    if temp != "" {
+        built.exe.keep()
+        eprint("note: the app is only in the temporary directory `{said.name(temp)}`, and zex does not remove that directory: remove it yourself once the app is not needed")
+    }
+}
+
+fc pack(dir: str, out: str, info: Info, name: str, mut exe: Exe, dmg: bool) ! Wrong {
+    try no_links(dir, out, exe.cache)
+    fix app = try make_app(out, info, name, mut exe)
+    eprint("    app: {sys.shown(app)}")
+    if dmg { eprint("    dmg: {sys.shown(try make_dmg(out, info, app))}") }
+}
+
+/// Makes sure we only delete and write inside the package: nothing from `target` down to `out`,
+/// `out` included, may be a symlink, since a package could ship one. (`target` itself is checked by
+/// the build.) Stops at `cache`: the build has already vetted the path above it and accepts links
+/// made by the user or root, such as `/var` above `TMPDIR` on macOS, or a `ZEX_HOME` that is itself
+/// a link.
+fc no_links(dir: str, out: str, cache: str) ! Wrong {
+    var at = out
+    loop !paths.same(at, dir) && !paths.same(at, cache) {
+        if (paths.file_name(at) else "target") == "target" { return }
+        try not_link(at)
+        at = paths.parent(at) else { return }
+    }
+}
+
+/// Refuses a symlink, so we never delete or write through one.
+fc not_link(p: str) ! Wrong {
+    fix m = sys.link_metadata(p) else { return }
+    if m.is_link() {
+        fail Wrong(
+            code: FAILED,
+            text: "`{sys.shown(p)}` is a symbolic link: the app is made only in the directory of the package",
+        )
+    }
+}
+
+fc info_of(dir: str, m: shared Manifest): Info ! Wrong {
+    if m.bundle.is_empty() {
+        fail Wrong(code: "E1400", text: "`zex bundle` needs `[bundle]` with an `id` in `zex.toml`")
+    }
+    loop k in ["file_types", "url_schemes"] {
+        if get(m, k) != none {
+            fail Wrong(
+                code: "E1406",
+                text: "`[bundle] {k}` is not made into the app in this version",
+            )
+        }
+    }
+    fix id = get(m, "id") else {
+        fail Wrong(code: "E1401", text: "`[bundle]` needs an `id`, such as `com.example.notes`")
+    }
+    if !id_ok(id) {
+        fail Wrong(
+            code: "E1401",
+            text: "`[bundle] id = \"{id}\"`: an id is two or more parts of `A-Z a-z 0-9 -` joined by `.`, such as `com.example.notes`",
+        )
+    }
+    fix name = get(m, "name") else m.name
+    if !name_ok(name) {
+        fail Wrong(
+            code: "E1402",
+            text: "`[bundle] name = {say.quoted(name)}`: a name has 1 to 64 characters, does not start with `.` or `-`, and has no `/`, `:`, `\\`, control character or mark of writing direction",
+        )
+    }
+    fix version = get(m, "version") else m.version.to_str()
+    if !version_ok(version) {
+        fail Wrong(
+            code: "E1402",
+            text: "`[bundle] version = \"{version}\"`: a version is one to three numbers joined by `.`",
+        )
+    }
+    fix rel = get(m, "icon")
+    fix icon: str? = if rel == none { none } else { try icon_file(dir, rel) }
+    Info(id: id, name: name, version: version, icon: icon)
+}
+
+fc get(m: shared Manifest, key: str): str? {
+    loop (k, v) in m.bundle { if k == key { return v.text } }
+    none
+}
+
+fc id_ok(id: str): bool {
+    if id.len() > 155 || !id.contains(".") { return false }
+    id
+        .split(".")
+        .all(fc(p) {
+            p != "" && p.chars().all(fc(c) { is_letter(c) || c.is_digit() || c == '-' })
+        })
+}
+
+fc is_letter(c: char): bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+fc name_ok(name: str): bool {
+    name != "" && name.char_count() <= 64 && !name.starts_with(".") && !name.starts_with("-") &&
+        !name
+            .chars()
+            .any(fc(c) { is_control(c) || is_bidi(c) || c == '/' || c == ':' || c == '\\' })
+}
+
+fc is_control(c: char): bool { c < ' ' || (c >= '\u{7f}' && c <= '\u{9f}') }
+
+/// Bidirectional control characters. They can make a name display as something else.
+fc is_bidi(c: char): bool {
+    c == '\u{200e}' || c == '\u{200f}' || c == '\u{61c}' || (c >= '\u{202a}' && c <= '\u{202e}') ||
+        (c >= '\u{2066}' && c <= '\u{2069}')
+}
+
+fc version_ok(v: str): bool {
+    v.split(".").count() <= 3 &&
+        v.split(".").all(fc(n) { n != "" && n.len() <= 9 && n.chars().all(fc(c) { c.is_digit() }) })
+}
+
+/// Path of the icon, a PNG inside the package. Symlinks are refused.
+fc icon_file(dir: str, rel: str): str ! Wrong {
+    fix all = paths.components(rel)
+    if rel == "" || lists.position(all, fc(c) { !paths.is_name(c) }) != none {
+        fail bad_icon("`[bundle] icon = \"{rel}\"` must be a file in the package: a relative path with no `.` or `..`")
+    }
+    var at = dir
+    var is_file = false
+    loop c in all {
+        at = paths.join(at, c)
+        fix m = sys.link_metadata(at) else {
+            fail bad_icon("`[bundle] icon`: cannot read `{sys.shown(at)}`: {err.message()}")
+        }
+        if m.is_link() {
+            fail bad_icon("`[bundle] icon`: `{sys.shown(at)}` is a symbolic link")
+        }
+        is_file = m.is_file()
+    }
+    if !is_file { fail bad_icon("`[bundle] icon`: `{sys.shown(at)}` is not a file") }
+    fix b = sys.read(at) else {
+        fail bad_icon("cannot read `{sys.shown(at)}`: {err.message()}")
+    }
+    if !is_png(b) || b.len() > 16 << 20 {
+        fail bad_icon("`[bundle] icon`: `{sys.shown(at)}` is not a PNG file of at most 16 MiB")
+    }
+    at
+}
+
+fc bad_icon(text: str): Wrong { Wrong(code: "E1403", text: text) }
+
+const PNG: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+
+fc is_png(b: bytes): bool {
+    if b.len() < PNG.len() { return false }
+    loop i in 0..PNG.len() { if b[i] != PNG[i] { return false } }
+    true
+}
+
+/// Runs a system tool by absolute path, without a shell. Its environment is just a fixed `PATH`,
+/// `HOME` and `TMPDIR`.
+fc tool(path: str, args: [str], what: str) ! Wrong {
+    var vars = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+    fix ours = sys.vars()
+    loop v in ["HOME", "TMPDIR"] {
+        fix x = ours.get(v)
+        if x != none { vars[v] = x }
+    }
+    var p = sys.start(path, args, vars, "") else { fail not_run(path, what, err) }
+    fix r = p.finish() else { fail not_run(path, what, err) }
+    if !r.ok() {
+        fix all = "{say.lossy(r.err)}{say.lossy(r.out)}".trim()
+        fail Wrong(code: FAILED, text: "`{path}` failed to {what}: {all}")
+    }
+}
+
+fc not_run(path: str, what: str, e: IoError): Wrong {
+    Wrong(code: FAILED, text: "cannot run `{path}` to {what}: {e.message()}")
+}
+
+fc io(what: str, p: str, e: IoError): Wrong {
+    Wrong(code: FAILED, text: "cannot {what} `{sys.shown(p)}`: {e.message()}")
+}
+
+fc make_dir(p: str, mode: int) ! Wrong {
+    sys.make_dir(p, mode) else { fail io("create", p, err) }
+}
+
+fc make_dirs(p: str) ! Wrong {
+    trust.make_dirs(p, 0o755) else { fail io("create", p, err) }
+}
+
+fc write(p: str, text: str) ! Wrong {
+    files.write(p, text) else { fail io("write", p, err) }
+}
+
+/// Escapes text for XML.
+fc xml(s: str): str {
+    var o = StrBuilder()
+    loop c in s.chars() {
+        match c {
+            '&' -> o.add("&amp;")
+            '<' -> o.add("&lt;")
+            '>' -> o.add("&gt;")
+            '"' -> o.add("&quot;")
+            '\'' -> o.add("&apos;")
+            _ -> o.add_char(c)
+        }
+    }
+    o.to_str()
+}
+
+const PLIST_HEAD: str = r"""
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+
+"""
+
+fc plist(info: Info, exe: str): str {
+    var keys = [
+        ("CFBundleDevelopmentRegion", "en"),
+        ("CFBundleExecutable", exe),
+        ("CFBundleIdentifier", info.id),
+        ("CFBundleInfoDictionaryVersion", "6.0"),
+        ("CFBundleName", info.name),
+        ("CFBundleDisplayName", info.name),
+        ("CFBundlePackageType", "APPL"),
+        ("CFBundleShortVersionString", info.version),
+        ("CFBundleVersion", info.version),
+        ("LSMinimumSystemVersion", MIN_MACOS),
+    ]
+    if info.icon != none { keys.push(("CFBundleIconFile", "AppIcon")) }
+    var s = StrBuilder()
+    s.add(PLIST_HEAD)
+    loop (k, v) in keys { s.add("\t<key>{k}</key>\n\t<string>{xml(v)}</string>\n") }
+    s.add("\t<key>NSHighResolutionCapable</key>\n\t<true/>\n</dict>\n</plist>\n")
+    s.to_str()
+}
+
+/// Builds `<out>/<name>.app`. An existing app is replaced only once the new one is complete and
+/// signed; on failure the staging directory is removed.
+fc make_app(out: str, info: Info, name: str, mut exe: Exe): str ! Wrong {
+    try make_dirs(out)
+    fix app = paths.join(out, "{info.name}.app")
+    // Unguessable, freshly created names, so we never reuse something that was already there.
+    fix tmp = paths.join(out, ".{info.name}.app.{trust.random_hex(12)}.tmp")
+    try make_dir(tmp, 0o755)
+    fill_app(tmp, app, out, info, name, mut exe) else {
+        // We just created this directory under a unique name, so it holds nothing else.
+        // `remove_all` deletes symlinks without following them.
+        sys.remove_all(tmp) else {}
+        fail err
+    }
+    app
+}
+
+/// Fills in `tmp`, signs it and renames it to `app`.
+fc fill_app(tmp: str, app: str, out: str, info: Info, name: str, mut exe: Exe) ! Wrong {
+    fix contents = paths.join(tmp, "Contents")
+    fix macos = paths.join(contents, "MacOS")
+    fix res = paths.join(contents, "Resources")
+    try make_dirs(macos)
+    try make_dirs(res)
+    fix to = paths.join(macos, name)
+    put_program(mut exe, to) else { fail io("copy the program to", to, err) }
+    fix plist_path = paths.join(contents, "Info.plist")
+    try write(plist_path, plist(info, name))
+    try write(paths.join(contents, "PkgInfo"), "APPL????")
+    tool(PLUTIL, ["-lint", trust.path_arg(plist_path)], "check Info.plist") else {
+        fail Wrong(code: "E1405", text: err.text)
+    }
+    fix icon = info.icon
+    if icon != none { try icns(icon, paths.join(res, "AppIcon.icns"), out) }
+    fix at = trust.path_arg(tmp)
+    try tool(
+        CODESIGN,
+        ["--force", "--sign", "-", "--options", "runtime", "--timestamp=none", at],
+        "sign the app",
+    )
+    try tool(CODESIGN, ["--verify", "--strict", at], "check the signature")
+    try not_link(app)
+    if sys.exists(app) { remove_old(app) else { fail io("remove", app, err) } }
+    sys.rename(tmp, app) else { fail io("move", app, err) }
+}
+
+/// Copies the program while its place is held.
+fc put_program(mut exe: Exe, to: str) ! IoError {
+    fix _held = try exe.put()
+    try files.copy(exe.path, to)
+}
+
+/// `fs::remove_dir_all`: refuses a file.
+fc remove_old(app: str) ! IoError {
+    if !(try sys.link_metadata(app)).is_dir() { fail sys.of_code(sys.NOT_DIR) }
+    try sys.remove_all(app)
+}
+
+/// Generates `AppIcon.icns` from the PNG, in every size macOS wants.
+fc icns(png: str, to: str, out: str) ! Wrong {
+    fix set = paths.join(out, ".AppIcon.{trust.random_hex(12)}.iconset")
+    try make_dir(set, 0o777)
+    defer sys.remove_all(set) else {}
+    loop n in [16, 32, 128, 256, 512] {
+        loop scale in 1..=2 {
+            fix px = "{n * scale}"
+            fix name = if scale == 1 { "icon_{n}x{n}.png" } else { "icon_{n}x{n}@2x.png" }
+            fix f = trust.path_arg(paths.join(set, name))
+            try tool(
+                SIPS,
+                ["-s", "format", "png", "-z", px, px, trust.path_arg(png), "--out", f],
+                "size the icon",
+            )
+        }
+    }
+    try tool(
+        ICONUTIL,
+        ["-c", "icns", trust.path_arg(set), "-o", trust.path_arg(to)],
+        "make the icon",
+    )
+}
+
+/// Builds `<out>/<name>.dmg`: the app plus a link to `/Applications`.
+fc make_dmg(out: str, info: Info, app: str): str ! Wrong {
+    fix stage = paths.join(out, ".dmg.{trust.random_hex(12)}")
+    fix tmp = paths.join(out, ".{info.name}.{trust.random_hex(12)}.tmp.dmg")
+    try make_dir(stage, 0o777)
+    defer sys.remove_all(stage) else {}
+    fill_dmg(stage, tmp, out, info, app) else {
+        sys.remove(tmp) else {}
+        fail err
+    }
+}
+
+fc fill_dmg(stage: str, tmp: str, out: str, info: Info, app: str): str ! Wrong {
+    fix inside = paths.join(stage, "{info.name}.app")
+    // `ditto` preserves the signature; it's the standard way to copy an app.
+    try tool(DITTO, [trust.path_arg(app), trust.path_arg(inside)], "copy the app")
+    fix link = paths.join(stage, "Applications")
+    sys.symlink("/Applications", link) else { fail io("link", link, err) }
+    fix dmg = paths.join(out, "{info.name}.dmg")
+    try tool(
+        HDIUTIL,
+        [
+            "create",
+            "-quiet",
+            "-volname",
+            info.name,
+            "-srcfolder",
+            trust.path_arg(stage),
+            "-fs",
+            "HFS+",
+            "-format",
+            "UDZO",
+            trust.path_arg(tmp),
+        ],
+        "make the disk image",
+    )
+    try not_link(dmg)
+    sys.rename(tmp, dmg) else { fail io("move", dmg, err) }
+    dmg
+}
+
+test "text in XML" { assert_eq(xml("a<b>&\"c'"), "a&lt;b&gt;&amp;&quot;c&apos;") }
+
+test "ids, names and versions" {
+    loop s in ["a.b", "com.example.my-app", "A.1"] { assert(id_ok(s), s) }
+    loop s in ["", "hello", "a..b", ".a", "a.", "a.b c", "a.é", "a.{"x".repeat(154)}"] {
+        assert(!id_ok(s), s)
+    }
+    loop s in ["a", "Hello <Zex> & co", "é".repeat(64)] { assert(name_ok(s), s) }
+    loop s in [
+        "",
+        "é".repeat(65),
+        ".a",
+        "-a",
+        "a/b",
+        "a:b",
+        "a\\b",
+        "a\nb",
+        "a\u{85}",
+        "\u{202e}a",
+    ] {
+        assert(!name_ok(s), s)
+    }
+    loop s in ["1", "1.2.3", "007", "123456789"] { assert(version_ok(s), s) }
+    loop s in ["", "1.2.3.4444", "1.", "1.x", "1234567890", "١"] { assert(!version_ok(s), s) }
+}

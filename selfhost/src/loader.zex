@@ -1,11 +1,11 @@
 // Finds the package root, reads and parses every module reachable from the entry file, and detects
 // circular imports (spec §13).
-//
-// Missing: `Parsed`, the modules a language server has already parsed.
 
-import std.env
+import std.mem
 
 import base.lists
+import sys
+import sys.{IoError}
 
 import app.ast.{Annotation, Import, ItemKind, Module}
 import app.build
@@ -22,8 +22,6 @@ import app.paths
 import app.program.{Imports, ModInfo, ModRef, Mods}
 import app.span
 import app.span.{FileId, SourceMap, Span}
-import app.sys
-import app.sys.{IoError}
 import app.tier
 import app.toml
 
@@ -31,7 +29,7 @@ import app.toml
 pub const STD_MODULES: [str; 6] = ["math", "io", "env", "time", "test", "mem"]
 
 /// Library modules that only other library modules import.
-const HIDDEN: [str; 10] = [
+pub const HIDDEN: [str; 18] = [
     "core.char",
     "core.count",
     "core.int",
@@ -42,6 +40,14 @@ const HIDDEN: [str; 10] = [
     "alloc.block",
     "alloc.shared",
     "alloc.text",
+    "std.rt.arm",
+    "std.rt.channel",
+    "std.rt.job",
+    "std.rt.local",
+    "std.rt.spread",
+    "std.rt.task",
+    "std.sync_map",
+    "std.time_calendar",
 ]
 
 /// Library modules included in every program, because they declare types that can be named without
@@ -56,6 +62,22 @@ const ALWAYS: [str; 8] = [
     "alloc.map",
     "alloc.shared",
 ]
+
+/// The library module with `Task` and what `spawn` calls. A program that uses either gets it
+/// without an import.
+pub const TASKS: str = "std.rt.task"
+
+/// The library module with `Channel`, `Sender`, `Receiver` and what a `select` calls. It is
+/// loaded together with `TASKS`.
+pub const CHANNELS: str = "std.rt.channel"
+
+const PROC: str = "std.proc"
+
+/// The modules to parse again with `build.tasks`, see `Loader.with_tasks`.
+const AGAIN: [str; 4] = ["alloc.block", "alloc.region", "std.test", PROC]
+
+/// Without these modules a program has one thread and no tasks.
+pub const STARTERS: [str; 2] = [TASKS, "std.thread"]
 
 /// Where the text of a file comes from: the disk, or in a language server the editor, if the file
 /// is open there.
@@ -256,8 +278,36 @@ fc read_within(files: Files, path: str, most: int): Within ! IoError {
     if text.len() > most { Within.Over(len: text.len()) } else { Within.Text(text: text) }
 }
 
+/// How the message ends when a directory isn't a package. Commands add their own help.
+pub const NOT_A_PACKAGE: str = "is not a package (no zex.toml and src/)"
+
 /// The package that `target` is, or belongs to.
 pub fc open_package(target: str): Package? ! Failed { try open_package_from(target, Disk()) }
+
+/// Why a file with this name can't be a C source. The C compiler gets the file where it really is, so
+/// ask about that path too when it's another one.
+pub fc not_c(p: str): str? {
+    // The C compiler passes the bare file name to its own front end, where a leading `@` makes it a
+    // response file. A `./` prefix doesn't help.
+    fix name = paths.file_name(p) else ""
+    if !name.ends_with(".c") {
+        "a C source ends in `.c`"
+    } else if name.starts_with("@") || name.starts_with("-") {
+        "the name of a C source cannot start with `@` or `-`: the C compiler would take it for a file of flags or a flag"
+    } else {
+        none
+    }
+}
+
+/// What is wrong with the C source `f` of the package in `dir`. A package is its directory.
+fc wrong_source(dir: str, f: str): str? {
+    fix why = not_c(f)
+    if why != none { return why }
+    fix p = paths.inside(dir, f) else { return "there is no such file in the package" }
+    if !sys.is_file(p) { return "there is no such file in the package" }
+    fix other = not_c(p) else { return none }
+    "it leads to `{shown_path(p, dir)}`: {other}"
+}
 
 pub fc open_package_from(target: str, files: Files): Package? ! Failed {
     fix dir = try package_dir(target, files)
@@ -284,22 +334,11 @@ pub fc open_package_from(target: str, files: Files): Package? ! Failed {
     fix file = sm.add(shown_path(toml_file, cwd()), toml.stars(text))
     fix m = manifest.read(text, file, mut diags)
     loop f in m.c_sources {
-        // The C compiler passes the bare file name to its own front end, where a leading `@` makes
-        // it a response file. A `./` prefix doesn't help.
-        fix name = paths.file_name(f.text) else ""
-        fix msg = if !f.text.ends_with(".c") {
-            "a C source ends in `.c`"
-        } else if name.starts_with("@") || name.starts_with("-") {
-            "the name of a C source cannot start with `@` or `-`: the C compiler would take it for a file of flags or a flag"
-        } else if !sys.is_file(paths.join(dir, f.text)) {
-            "there is no such file in the package"
-        } else {
-            continue
-        }
+        fix msg = wrong_source(dir, f.path()) else { continue }
         diags.error("E1003", f.span, msg)
     }
     loop f in m.c_include {
-        if !sys.is_dir(paths.join(dir, f.text)) {
+        if !sys.is_dir(paths.inside(dir, f.path()) else "") {
             diags.error("E1003", f.span, "there is no such directory in the package")
         }
     }
@@ -321,11 +360,11 @@ fc package_dir(target: str, files: Files): str ! Failed {
     fix full = canon(target)
     if sys.is_dir(target) {
         if !is_package(full) {
-            fail Failed.Msg(msg: "{target} is not a package (no zex.toml and src/)")
+            fail Failed.Msg(msg: "{sys.shown(target)} {NOT_A_PACKAGE}")
         }
         return full
     }
-    if !files.exists(target) { fail Failed.Msg(msg: "{target} does not exist") }
+    if !files.exists(target) { fail Failed.Msg(msg: "{sys.shown(target)} does not exist") }
     fix ups = paths.ancestors(full)
     loop i in 1..ups.len() {
         fix d = ups[i]
@@ -342,7 +381,7 @@ fc is_package(d: str): bool {
 }
 
 pub fc cwd(): str {
-    fix d = env.cwd() else { return "" }
+    fix d = sys.cwd() else { return "" }
     canon(d)
 }
 
@@ -355,9 +394,21 @@ fc canon(p: str): str { sys.canonicalize(p) else p }
 /// The text of a file on disk.
 pub fc text_of(p: str): str ! IoError { try Disk().read(p) }
 
+/// Previously parsed modules, for a language server. Most files haven't changed since the last
+/// check.
+pub interface Parsed {
+    /// The module parsed from exactly this text, as this file and for the same build, if there is
+    /// one. It had no errors and no warnings. `key` is the full path of the file, or `<...>` with
+    /// the name of a library module.
+    fc take(self, key: str, text: str, file: FileId): Module?
+    /// The first node id that none of these modules use.
+    fc next_id(self): int
+}
+
 /// What a program is loaded from.
 pub type Sources {
     pub files: Files = Disk()
+    pub parsed: Parsed? = none
     /// The packages of the build; if absent, just the one being built.
     pub graph: PackageGraph = PackageGraph()
 }
@@ -379,6 +430,7 @@ type Loader {
     /// Per module: its package.
     unit_of: [int] = []
     files: Files
+    parsed: Parsed?
     cwd: str
     /// The build for which `@if` and `const if` are evaluated (spec §25.3), for a file outside any
     /// package.
@@ -405,19 +457,68 @@ type Loader {
         fix src = embed.LIB[row].1
         fix shown = "<{name}>"
         fix file = self.sm.add_lib(shown, src)
-        var d = diag.no_diags()
+        fix ast = try self.parse_lib(name, src, file)
+        try self.add(own ast, name, shown, NONE, true)
+    }
+
+    /// The build for which a module of the library is parsed.
+    fc lib_cfg(self): BuildCfg {
         var cfg = self.cfg
         cfg.lib = true
         cfg.deny_unsafe = false
         cfg.strict = false
         cfg.features = none
+        cfg
+    }
+
+    fc parse_lib(mut self, name: str, src: str, file: FileId): Module ! Unloaded {
+        var d = diag.no_diags()
+        fix cfg = self.lib_cfg()
+        // An earlier one may have been parsed with the other value of `build.tasks`.
+        if !AGAIN.contains(name) {
+            fix before = self.before(self.sm.file(file).name, src, file)
+            if before != none { return before }
+        }
         fix ast = parser.parse_module_with(src, file, mut self.next_id, mut d, cfg)
         loop e in d.list {
             if e.is_error() {
                 fail unloaded("the library module {name} does not parse: {self.sm.location(e.span)}: {e.label}")
             }
         }
-        try self.add(own ast, name, shown, NONE, true)
+        ast
+    }
+
+    fc before(self, key: str, text: str, file: FileId): Module? {
+        match self.parsed {
+            none -> none
+            p -> p.take(key, text, file)
+        }
+    }
+
+    /// If the program has loaded something that starts tasks or threads, the modules in `AGAIN`
+    /// are parsed again with `build.tasks`. All other programs keep the version without tasks.
+    fc with_tasks(mut self) ! Unloaded {
+        // `proc.signals` runs a task. A program that only starts another one, or exits, must not
+        // pay for that, so `std.proc` has `signals` only with `build.tasks`.
+        if self.lib_by_name.contains(PROC) &&
+                self.modules.each().any(fc(m) { !m.is_lib && m.ast.signals }) {
+            try self.lib(TASKS)
+        }
+        var starts = false
+        loop m in STARTERS { if self.lib_by_name.contains(m) { starts = true } }
+        if !starts { return }
+        self.cfg.tasks = true
+        loop name in AGAIN {
+            fix i = self.lib_by_name.get(name) else { continue }
+            fix row = lib_row(name)
+            if row < 0 { continue }
+            // The text is the same, and a module has the same number as its file.
+            fix ast = try self.parse_lib(name, embed.LIB[row].1, FileId(n: i))
+            self.modules[i].ast = own ast
+            self.modules[i].cfg = self.lib_cfg()
+            self.imports[i] = []
+            try self.load_imports(i)
+        }
     }
 
     /// Adds a parsed module and loads its imports.
@@ -433,18 +534,30 @@ type Loader {
         if is_lib { self.lib_by_name[name] = idx }
         fix cfg = self.cfg_of(unit)
         fix only = only_tests(ast, cfg)
+        fix mine = unit != NONE && self.units[unit].prefix == ""
         self.modules.push(ModInfo(
             name: name,
+            shown: if is_lib || !mine || self.is_outside(key, unit) { name } else { "app.{name}" },
             ast: own ast,
             is_prelude: is_lib && name == "prelude",
             is_lib: is_lib,
             path: key,
             tier: if is_lib || self.is_outside(key, unit) { Tier.Std } else { cfg.tier },
             only_tests: own only,
+            cfg: if is_lib { self.lib_cfg() } else { self.cfg },
         ))
         self.unit_of.push(unit)
         self.imports.push([])
         if !is_lib { self.by_path[key] = idx }
+        try self.load_imports(idx)
+        if self.modules[idx].ast.tasks && !is_lib {
+            try self.lib(TASKS)
+            try self.lib(CHANNELS)
+        }
+        idx
+    }
+
+    fc load_imports(mut self, idx: int) ! Unloaded {
         self.on_stack.push(idx)
         loop i in 0..self.modules[idx].ast.items.len() {
             fix imp = match self.modules[idx].ast.items[i].kind {
@@ -455,7 +568,6 @@ type Loader {
             self.imports[idx].push((i, target))
         }
         self.on_stack.pop()
-        idx
     }
 
     /// E0215, at the start of a file that was not read.
@@ -491,7 +603,10 @@ type Loader {
         }
         fix file = self.sm.add(shown, text)
         fix cfg = self.cfg_of(unit)
-        var ast = parser.parse_module_with(text, file, mut self.next_id, mut self.diags, cfg)
+        var before = self.before(key, text, file)
+        var ast = mem.take(mut before) else {
+            parser.parse_module_with(text, file, mut self.next_id, mut self.diags, cfg)
+        }
         self.sm.set_code(file, ast.code)
         if unit > 0 {
             lists.keep(mut ast.items, fc(i) {
@@ -780,7 +895,11 @@ pub fc load_program(
     fix here = cwd()
     var c = cfg
     c.test_mode = mode == LoadMode.Test
-    fix Sources(files, graph) = own from
+    fix Sources(files: files, parsed: parsed, graph: graph) = own from
+    fix first = match parsed {
+        none -> 0
+        p -> p.next_id()
+    }
     var units: [Unit] = []
     if package != none {
         fix all = graph.packages
@@ -796,6 +915,8 @@ pub fc load_program(
         lib_by_name: {},
         units: own units,
         files: own files,
+        parsed: own parsed,
+        next_id: first,
         cwd: here,
         cfg: c,
     )
@@ -812,12 +933,13 @@ pub fc load_program(
         if l.files.exists(lib) {
             try l.load(lib, mine)
         } else if roots.is_empty() {
-            fail unloaded("{target} has no src/main.zex, src/lib.zex or src/bin/")
+            fail unloaded("{sys.shown(target)} has no src/main.zex, src/lib.zex or src/bin/")
         }
         if mode == LoadMode.Test {
             loop f in package.test_files() { test_modules.push(try l.load(f, mine)) }
         }
     }
+    try l.with_tasks()
     fix theirs = l.unit_of.map(fc(u) { u > 0 })
     fix os = c.os else build.host_os()
     fix arch = c.arch else build.host_arch()

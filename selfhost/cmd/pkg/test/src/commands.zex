@@ -1,0 +1,988 @@
+// Tests `zex add`, `zex remove`, `zex update`, `zex vendor` and `--locked`. They
+// need `git` and fail without it.
+
+import kit
+import pkg
+import pkg.{Add, Can, Options, Problem}
+import sys
+
+import app.common
+import app.common.{
+    Said,
+    commit,
+    count,
+    dir,
+    exists,
+    fails,
+    git_in,
+    graph,
+    names,
+    options,
+    package,
+    read,
+    refused,
+    remove,
+    rename,
+    resolve,
+    save,
+    size,
+    told,
+    url,
+    write,
+}
+
+/// A project and the repositories its packages come from.
+type World: Copy {
+    d: str
+    o: Options
+
+    fc at(self, n: str): str { "{self.d}/{n}" }
+
+    fc top(self): str { "{self.d}/top" }
+
+    /// `{ git = "...", tag = "v..." }`, plus anything in `more`.
+    fc dep_with(self, n: str, v: str, more: str): str {
+        "{n} = \{ git = \"{url(self.at(n))}\", tag = \"v{v}\"{more} }\n"
+    }
+
+    fc dep(self, n: str, v: str): str { self.dep_with(n, v, "") }
+
+    /// Makes a release of a package that depends on others.
+    fc release(self, n: str, v: str, deps: [(str, str)]): str {
+        fix all = deps.map(fc(x) { self.dep(x.0, x.1) }).join("")
+        self.release_with(n, v, "[dependencies]\n{all}")
+    }
+
+    fc release_with(self, n: str, v: str, more: str): str {
+        package(self.at(n), n, v, more)
+        commit(self.at(n), "v{v}")
+    }
+
+    fc run_add(self, a: Add): str ! Said {
+        try told(fc(out): void ! Problem { try pkg.add(self.top(), a, self.o, out) })
+    }
+
+    fc add_with(self, n: str, f: fc(mut Add)): str ! Said {
+        var a = Add(from: url(self.at(n)))
+        f(mut a)
+        try self.run_add(a)
+    }
+
+    fc add(self, n: str, tag: str?): str ! Said {
+        try self.run_add(Add(from: url(self.at(n)), tag: tag))
+    }
+
+    fc update(self, n: str?, allow: [str]): str ! Said {
+        try told(fc(out): void ! Problem { try pkg.update(self.top(), n, allow, self.o, out) })
+    }
+
+    fc remove(self, n: str): str ! Said { try self.remove_with(n, []) }
+
+    fc remove_with(self, n: str, allow: [str]): str ! Said {
+        try told(fc(out): void ! Problem { try pkg.remove(self.top(), n, allow, self.o, out) })
+    }
+
+    fc vendor(self, verify: bool): str ! Said {
+        try told(fc(out): void ! Problem { try pkg.vendor(self.top(), verify, self.o, out) })
+    }
+
+    fc lock(self): str { kit.read_text("{self.top()}/zex.lock") else "" }
+
+    fc toml(self): str { read("{self.top()}/zex.toml") }
+
+    fc set_toml(self, text: str) { write("{self.top()}/zex.toml", text) }
+
+    fc set_lock(self, text: str) { write("{self.top()}/zex.lock", text) }
+
+    /// The names and versions in `zex.lock`.
+    fc locked(self): [str] {
+        var out: [str] = []
+        loop l in self.lock().lines() {
+            if l.starts_with("[\"") {
+                out.push(l.slice(2, l.find(" ") else l.len()))
+            } else if l.starts_with("version = ") {
+                fix last = out.pop() else panic(l)
+                out.push("{last} {l.slice(11, l.len() - 1)}")
+            }
+        }
+        out
+    }
+
+    /// The same project with other options.
+    fc with_options(self, f: fc(mut Options)): World {
+        var w = self
+        f(mut w.o)
+        w
+    }
+
+    fc offline(self): World { self.with_options(fc(mut o) { o.offline = true }) }
+
+    fc most(self, bytes: int): World { self.with_options(fc(mut o) { o.max_bytes = bytes }) }
+
+    /// Resolves with `--locked` and offline, including the dev dependencies.
+    fc builds(self): [str] {
+        var o = self.o
+        o.offline = true
+        o.locked = true
+        fix r = resolve(self.top(), true, o) else panic(err.text)
+        graph(r)
+    }
+
+    fc exact(self): [str] ! Said {
+        var o = self.o
+        o.locked = true
+        graph(try resolve(self.top(), false, o))
+    }
+
+    fc not_exact(self, code: str, has: [str]) {
+        fails(fc(): void ! Said { fix _ = try self.exact() }, code, has)
+    }
+
+    fc not_built(self, code: str, has: [str]) { refused(self.top(), false, self.o, code, has) }
+
+    /// Asserts that a command fails and leaves both files unchanged.
+    fc refuses(self, r: fc(): str ! Said, code: str, has: [str]) {
+        fix (toml, lock) = (self.toml(), self.lock())
+        fails(fc(): void ! Said { fix _ = try r() }, code, has)
+        assert(toml == self.toml() && lock == self.lock(), "a file was changed")
+        assert(!names(self.top()).each().any(fc(n) { n.contains("tmp") }))
+    }
+}
+
+fc world(d: str): World {
+    package("{d}/top", "top", "1.0.0", "")
+    World(d: d, o: options(d))
+}
+
+/// The value of a line `k = ...`, with its quotes.
+fc value(text: str, k: str): str {
+    fix start = "{k} = "
+    loop l in text.lines() { if l.starts_with(start) { return l.slice(start.len(), l.len()) } }
+    panic("no {k} in {text}")
+}
+
+test "add_says_what_comes_in_and_writes_both_files" {
+    with d = dir() {
+        fix w = world(d)
+        w.release("html", "2.1.0", [])
+        write(w.at("html/src/c.zex"), "extern \"C\" fc f()\nfc g() \{ unsafe \{ f() } }\n")
+        w.release("html", "2.1.1", [])
+        w.release("markdown", "1.4.0", [("html", "2.1.1")])
+        w.release("markdown", "1.10.0", [("html", "2.1.0")])
+        commit(w.at("markdown"), "v1.11")
+        commit(w.at("markdown"), "v1.99.0-beta")
+        fix text = "# mine\n[package]\nname = \"top\" # name\nversion = \"1.0.0\"\n\n[dependencies]\n\n[runtime]\nworkers = 2\n"
+        w.set_toml(text)
+        fix said = try w.add("markdown", "v1.4.0")
+        fix (m, h) = (url(w.at("markdown")), url(w.at("html")))
+        assert_eq(
+            said,
+            "+ html      2.1.1  `unsafe`, `extern`  {h}\n+ markdown  1.4.0  only safe Zex       {m}\n",
+        )
+        fix line = w.dep("markdown", "1.4.0")
+        assert_eq(w.toml(), text.replace("[dependencies]\n", "[dependencies]\n{line}"))
+        assert_eq(w.locked(), ["html 2.1.1", "markdown 1.4.0"])
+        assert_eq(
+            w.builds(),
+            ["top 1.0.0[] -> markdown 1.4.0", "markdown 1.4.0[] -> html 2.1.1", "html 2.1.1[] -> "],
+        )
+        // Adding it again, and adding it to the other table.
+        w.refuses(
+            fc(): str ! Said { try w.add("markdown", none) },
+            "E1120",
+            ["in `[dependencies]` already"],
+        )
+        assert_eq(try w.remove("markdown"), "- html      2.1.1\n- markdown  1.4.0\n")
+        assert_eq(w.toml(), text)
+        assert_eq(w.lock(), "# Written by zex. Do not edit.\nlock = 1\n")
+        // Without a tag we get the newest version, not the last one alphabetically.
+        try w.add("markdown", none)
+        assert(w.toml().contains("tag = \"v1.10.0\""))
+        assert_eq(w.locked(), ["html 2.1.0", "markdown 1.10.0"])
+        w.builds()
+    }
+}
+
+test "add_of_other_kinds" {
+    with d = dir() {
+        fix w = world(d)
+        fix c = w.release_with("a", "0.2.0", "[features]\nx = []\n")
+        try w.add_with("a", fc(mut a) {
+            a.rev = c
+            a.features = ["x"]
+            a.dev = true
+        })
+        fix line = "[dev-dependencies]\na = \{ git = \"{url(w.at("a"))}\", rev = \"{c}\", features = [\"x\"] }\n"
+        assert(w.toml().ends_with(line), w.toml())
+        assert_eq(w.builds()[1], "a 0.2.0[x] -> ")
+        package(w.at("libs/b"), "b", "3.0.0", "")
+        try w.run_add(Add(from: w.at("libs/../libs/b"), is_path: true))
+        assert(w.toml().contains("b = \{ path = \"../libs/b\" }\n"))
+        fix entry = "[\"b 3\"]\nversion = \"3.0.0\"\npath = \"../libs/b\"\ndependencies = []\nfeatures = []\n"
+        assert(w.lock().contains(entry), w.lock())
+        w.builds()
+    }
+}
+
+test "add_that_is_refused_changes_nothing" {
+    with d = dir() {
+        fix w = world(d)
+        fix no = fc(n: str, tag: str?, code: str, has: [str]) {
+            w.refuses(fc(): str ! Said { try w.add(n, tag) }, code, has)
+        }
+        w.release("a", "1.0.0", [])
+        try w.add("a", none)
+        // Another package, which wants `a` from a different URL.
+        w.release("a2", "1.0.0", [])
+        package(w.at("a2"), "a", "1.2.0", "")
+        commit(w.at("a2"), "v1.2.0")
+        w.release_with(
+            "b",
+            "1.0.0",
+            "[dependencies]\na = \{ git = \"{url(w.at("a2"))}\", tag = \"v1.2.0\" }\n",
+        )
+        no("b", none, "E1103", ["version 1 of `a`", "b-1.0.0/zex.toml:5:5"])
+        no("b", "v2.0.0", "E1117", ["no tag `v2.0.0`"])
+        no("b", "stable", "E1104", [])
+        no("b", "--x", "E1129", [])
+        no("none", none, "E1110", ["cannot ask https://example.com/"])
+        loop bad in ["http://example.com/a", "file:///x", "ext::sh -c x", "--upload-pack=x", "a"] {
+            w.refuses(fc(): str ! Said { try w.run_add(Add(from: bad)) }, "E1129", [])
+        }
+        fix said = fails(
+            fc(): void ! Said {
+                fix _ = try w.run_add(Add(from: "https://me:hunter2@example.com/a"))
+            },
+            "E1129",
+            [],
+        )
+        assert(!said.contains("hunter2"), said)
+        // The name and the tag must match those in the package.
+        package(w.at("c"), "c", "1.0.1", "")
+        commit(w.at("c"), "v1.0.0")
+        no("c", none, "E1104", ["is 1.0.1, not 1.0.0"])
+        write(w.at("d/readme"), "")
+        commit(w.at("d"), "v1.0.0")
+        no("d", none, "E1116", [])
+        w.release("e", "1.0.0", [])
+        w.refuses(
+            fc(): str ! Said { try w.add_with("e", fc(mut a) { a.features = ["y"] }) },
+            "E1118",
+            ["no feature `y`"],
+        )
+        // A name other than the package's own, and a feature it doesn't have.
+        fix git = "git = \"{url(w.at("e"))}\""
+        loop (line, code, has) in [
+            ("x = \{ {git}, tag = \"v1.0.0\" }\n", "E1130", "is `e`, not `x`"),
+            ("e = \{ {git}, tag = \"v1.0.0\", features = [\"y\"] }\n", "E1118", "no feature `y`"),
+            ("e = \{ {git}, tag = \"v1.7.0\" }\n", "E1117", "no tag `v1.7.0`"),
+        ] {
+            fix was = w.toml()
+            w.set_toml("{was}{line}")
+            w.refuses(fc(): str ! Said { try w.update(none, []) }, code, [has])
+            w.set_toml(was)
+        }
+        // Two packages that depend on each other, through a tag that is added later.
+        w.release("f", "1.0.0", [("g", "1.0.0")])
+        w.release("g", "1.0.0", [("f", "1.0.0")])
+        no("f", none, "E1115", ["needs"])
+        fix off = w.offline()
+        w.refuses(fc(): str ! Said { try off.add("e", none) }, "E1111", [])
+        w.refuses(fc(): str ! Said { try off.update(none, []) }, "E1111", [])
+    }
+}
+
+test "a_hash_for_who_does_not_trust_the_first_time" {
+    with d = dir() {
+        fix w = world(d)
+        w.release("a", "1.0.0", [])
+        fix wrong = "sha256:{"0".repeat(64)}"
+        w.refuses(
+            fc(): str ! Said { try w.add_with("a", fc(mut a) { a.hash = wrong }) },
+            "E1105",
+            [wrong],
+        )
+        try w.add("a", none)
+        fix lock = w.lock()
+        fix quoted = value(lock, "hash")
+        try w.remove("a")
+        try w.add_with("a", fc(mut a) { a.hash = quoted.slice(1, quoted.len() - 1) })
+        assert_eq(w.lock(), lock)
+    }
+}
+
+/// The highest version anyone asks for wins, no matter in which order they ask.
+test "the_version_is_the_highest_one_asked_for" {
+    with d = dir() {
+        fix w = world(d)
+        loop v in ["1.0.0", "1.1.0", "1.2.0", "1.9.0", "2.0.0"] { w.release("d", v, []) }
+        // `b` 1.0 asks for more than `b` 1.1, which is the version chosen in the end. Its request
+        // still counts, or versions could go up and down forever.
+        w.release("b", "1.0.0", [("d", "1.2.0")])
+        w.release("b", "1.1.0", [("d", "1.0.0")])
+        w.release("c", "1.0.0", [("b", "1.1.0"), ("d", "2.0.0")])
+        var locks: [str] = []
+        loop order in [["b", "c", "d"], ["d", "c", "b"], ["c", "d", "b"]] {
+            fix all = order
+                .map(fc(n) { w.dep(n, if n == "d" { "1.1.0" } else { "1.0.0" }) })
+                .join("")
+            package(w.top(), "top", "1.0.0", "[dependencies]\n{all}")
+            if exists("{w.top()}/zex.lock") { remove("{w.top()}/zex.lock") }
+            try w.update(none, [])
+            locks.push(w.lock())
+        }
+        assert(locks[1] == locks[0] && locks[2] == locks[0])
+        assert_eq(w.locked(), ["b 1.1.0", "c 1.0.0", "d 1.2.0", "d 2.0.0"])
+        fix all = w.builds()
+        assert(all.contains("c 1.0.0[] -> b 1.1.0, d 2.0.0"), all.join("\n"))
+        assert(all.contains("b 1.1.0[] -> d 1.2.0"), all.join("\n"))
+    }
+}
+
+/// The same bytes from two directories with separate caches.
+test "the_lock_is_the_same_everywhere" {
+    with d = dir() {
+        fix w = world(d)
+        w.release("z", "1.0.0", [])
+        w.release("a", "1.0.0", [("z", "1.0.0")])
+        package(w.at("p"), "p", "1.0.0", "[dependencies]\n{w.dep("z", "1.0.0")}")
+        package(
+            w.top(),
+            "top",
+            "1.0.0",
+            "[dependencies]\np = \{ path = \"../p\" }\n{w.dep("a", "1.0.0")}",
+        )
+        try w.update(none, [])
+        fix first = w.lock()
+        assert_eq(w.locked(), ["a 1.0.0", "p 1.0.0", "z 1.0.0"])
+        assert(!first.contains(d))
+        kit.make_dirs(w.at("deep"))
+        rename(w.at("p"), w.at("deep/p"))
+        rename(w.top(), w.at("deep/top"))
+        remove(w.at("deep/top/zex.lock"))
+        var o = w.o
+        o.home = w.at("home2")
+        fix _ = try told(fc(out): void ! Problem {
+            try pkg.update(w.at("deep/top"), none, [], o, out)
+        })
+        assert_eq(read(w.at("deep/top/zex.lock")), first)
+    }
+}
+
+test "update_takes_the_newest_with_the_same_large_number" {
+    with d = dir() {
+        fix w = world(d)
+        w.release("b", "1.0.0", [])
+        w.release("a", "1.0.0", [("b", "1.0.0")])
+        w.release("c", "0.1.0", [])
+        try w.add("a", none)
+        try w.add("c", none)
+        fix toml = w.toml()
+        assert_eq(try w.update(none, []), "nothing is newer\n")
+        loop v in ["1.2.0", "1.10.0", "2.0.0"] {
+            w.release("a", v, [("b", "1.0.0")])
+            w.release("b", v, [])
+        }
+        w.release("c", "0.2.0", [])
+        fix said = try w.update("b", [])
+        assert(said.starts_with("  b  1.0.0 -> 1.10.0  only safe Zex"), said)
+        assert_eq(w.locked(), ["a 1.0.0", "b 1.10.0", "c 0.1.0"])
+        try w.update(none, [])
+        assert_eq(w.locked(), ["a 1.10.0", "b 1.10.0", "c 0.2.0"])
+        assert_eq(w.toml(), toml)
+        w.builds()
+        // Adding another package doesn't change what the lock already has.
+        w.release("e", "1.0.0", [("b", "1.2.0")])
+        w.release("b", "1.11.0", [])
+        try w.add("e", none)
+        assert_eq(w.locked(), ["a 1.10.0", "b 1.10.0", "c 0.2.0", "e 1.0.0"])
+        w.refuses(fc(): str ! Said { try w.update("x", []) }, "E1116", ["no package `x`"])
+    }
+}
+
+/// After a manual edit of `zex.toml`, a build reports the mismatch and
+/// `zex update` resolves it.
+test "update_brings_the_lock_in_line" {
+    with d = dir() {
+        fix w = world(d)
+        loop v in ["1.0.0", "1.1.0", "1.2.0"] {
+            w.release("a", v, [])
+            w.release("b", v, [])
+        }
+        try w.add("a", "v1.0.0")
+        fix with_b = "{w.toml()}{w.dep("b", "1.1.0")}"
+        w.set_toml(with_b)
+        w.not_built("E1106", ["no `b`", "run `zex update`"])
+        try w.update("b", [])
+        assert_eq(w.locked(), ["a 1.0.0", "b 1.1.0"])
+        w.set_toml(with_b.replace("v1.0.0", "v1.1.0"))
+        w.not_built("E1106", ["has `a` 1.0.0"])
+        try w.update("a", [])
+        assert_eq(w.locked(), ["a 1.1.0", "b 1.1.0"])
+        w.builds()
+        // Running it again keeps both in line.
+        try w.update(none, [])
+        assert_eq(w.locked(), ["a 1.2.0", "b 1.2.0"])
+    }
+}
+
+test "update_stops_when_a_package_can_do_more" {
+    with d = dir() {
+        fix w = world(d)
+        fix no = fc(n: str?, allow: [str], has: [str]) {
+            w.refuses(fc(): str ! Said { try w.update(n, allow) }, "E1113", has)
+        }
+        w.release("a", "1.0.0", [])
+        w.release("b", "1.0.0", [])
+        try w.add("a", none)
+        try w.add("b", none)
+        write(w.at("a/src/x.zex"), "fc f() \{ unsafe \{ g() } }\n")
+        w.release("a", "1.1.0", [])
+        fix has = ["a 1.1.0 has `unsafe`, and 1.0.0 has not", "zex update --allow a"]
+        no(none, [], has)
+        no("a", ["b"], has)
+        // A new package with C code that another package brings in.
+        write(w.at("evil/c/x.c"), "int x;\n")
+        w.release_with("evil", "1.0.0", "[link]\nc_sources = [\"c/x.c\"]\n")
+        w.release("b", "1.1.0", [("evil", "1.0.0")])
+        no(none, [], ["evil 1.0.0 is new and has C code", "--allow a --allow evil"])
+        try w.update(none, ["a", "evil"])
+        assert_eq(w.locked(), ["a 1.1.0", "b 1.1.0", "evil 1.0.0"])
+        // A package that already has `unsafe` needs no new permission.
+        w.release("a", "1.2.0", [])
+        try w.update(none, [])
+        assert_eq(w.locked(), ["a 1.2.0", "b 1.1.0", "evil 1.0.0"])
+        w.builds()
+    }
+}
+
+/// The same check in commands that are about another package.
+test "add_and_remove_stop_when_a_package_can_do_more" {
+    with d = dir() {
+        fix w = world(d)
+        w.release("a", "1.0.0", [])
+        w.release("b", "1.0.0", [])
+        try w.add("a", none)
+        try w.add("b", none)
+        write(w.at("a/c/x.c"), "int x;\n")
+        w.release_with("a", "1.0.1", "[link]\nc_sources = [\"c/x.c\"]\n")
+        w.release("nice", "1.0.0", [("a", "1.0.1")])
+        fix has = ["a 1.0.1 has C code, and 1.0.0 has not", "the same again with `--allow a`"]
+        w.refuses(fc(): str ! Said { try w.add("nice", none) }, "E1113", has)
+        fix (toml, lock) = (w.toml(), w.lock())
+        try w.add_with("nice", fc(mut a) { a.allow = ["a"] })
+        assert_eq(w.locked(), ["a 1.0.1", "b 1.0.0", "nice 1.0.0"])
+        // After a manual edit of `zex.toml`, removing `b` also brings in the newer `a`.
+        w.set_toml(toml.replace("a\", tag = \"v1.0.0", "a\", tag = \"v1.0.1"))
+        w.set_lock(lock)
+        w.refuses(fc(): str ! Said { try w.remove("b") }, "E1113", has)
+        try w.remove_with("b", ["a"])
+        assert_eq(w.locked(), ["a 1.0.1"])
+        // With `add`, new packages are expected: they are listed and accepted.
+        write(w.at("evil/c/x.c"), "int x;\n")
+        w.release_with("evil", "1.0.0", "[link]\nc_sources = [\"c/x.c\"]\n")
+        w.release("c", "1.0.0", [("evil", "1.0.0")])
+        assert((try w.add("c", none)).contains("+ evil  1.0.0  C code"))
+    }
+}
+
+/// `zex vendor` keeps the file permissions of `zex.lock`, just like `zex add`.
+test "vendor_keeps_the_modes_of_the_lock" {
+    with d = dir() {
+        fix w = world(d)
+        w.release("a", "1.0.0", [])
+        try w.add("a", none)
+        loop m in [0o640, 0o600] {
+            kit.mode("{w.top()}/zex.lock", m)
+            try w.vendor(false)
+            assert(w.lock().contains("vendor = true"))
+            assert_eq(kit.mode_of("{w.top()}/zex.lock"), m)
+        }
+    }
+}
+
+/// Somebody submits a change to `vendor/` together with a matching `zex.lock`.
+test "vendor_and_the_lock_changed_together" {
+    with d = dir() {
+        fix w = world(d)
+        w.release("a", "1.0.0", [])
+        try w.add("a", none)
+        try w.vendor(false)
+        fix _ = try w.exact()
+        fix at = "{w.top()}/vendor/a-1.0.0"
+        write("{at}/c/x.c", "int x;\n")
+        write("{at}/zex.toml", "{read("{at}/zex.toml")}[link]\nc_sources = [\"c/x.c\"]\n")
+        fix said = refused(w.top(), false, w.o, "E1105", ["the hash is"])
+        fix from = (said.find("the hash is ") else panic(said)) + 12
+        fix is = said.slice(from, from + 71)
+        w.set_lock(w.lock().replace(value(w.lock(), "hash"), "\"{is}\""))
+        // Every time, not just the first.
+        fix has = ["says only safe Zex", "say C code", "vendor/a-1.0.0"]
+        loop _ in 0..2 {
+            w.not_built("E1105", has)
+            w.not_exact("E1105", has)
+        }
+        // Now the project is consistent, and the diff reveals what the package can do.
+        fix all = w.lock().replace("c = false", "c = true")
+        w.set_lock(all)
+        fix _ = try w.exact()
+        // The earlier lock with the current files, even though those were accepted before.
+        w.set_lock(all.replace("c = true", "c = false"))
+        w.not_built("E1105", has)
+        w.set_lock(all)
+        assert((try w.offline().vendor(true)).contains("the sources were not asked"))
+        // The files at the source are different.
+        fails(fc(): void ! Said { try w.vendor(true) }, "E1105", ["at the source", is])
+        fails(fc(): void ! Said { try w.vendor(false) }, "E1105", [is])
+    }
+}
+
+/// A commit that exists at the URL and has the right hash, but isn't a release.
+test "a_commit_that_is_no_release" {
+    with d = dir() {
+        fix w = world(d)
+        w.release("a", "1.0.0", [])
+        try w.add("a", none)
+        var lock = w.lock()
+        write(w.at("a/src/lib.zex"), "pub fc f(): int \{ 666 }\n")
+        fix theirs = commit(w.at("a"), none)
+        with d2 = dir() {
+            var other = world(d2)
+            other.o.home = w.at("home2")
+            try other.run_add(Add(from: url(w.at("a")), rev: theirs))
+            loop k in ["hash", "commit"] {
+                lock = lock.replace(value(lock, k), value(other.lock(), k))
+            }
+        }
+        w.set_lock(lock)
+        fix r = try resolve(w.top(), false, w.o)
+        assert(r.notes[0].contains(theirs), r.notes.join("\n"))
+        fails(
+            fc(): void ! Said { try w.vendor(true) },
+            "E1105",
+            ["`v1.0.0` of `a` was moved", theirs, "at the source"],
+        )
+    }
+}
+
+/// `n` bytes that don't compress.
+fc noise(mut r: u64, n: int): bytes {
+    var out: [u8] = []
+    loop _ in 0..n {
+        r = r.wrapping_mul(6364136223846793005).wrapping_add(1)
+        out.push((r >> 33 & 255).to_u8())
+    }
+    sys.of_list(own out)
+}
+
+/// A large file with many names is downloaded once but written once per name. The
+/// limit applies to the size on disk.
+test "a_file_counts_once_for_each_of_its_names" {
+    with d = dir() {
+        fix w = world(d)
+        kit.make_dirs(w.at("a"))
+        var r: u64 = 1
+        save(w.at("a/blob0"), noise(mut r, 90_000))
+        loop i in 1..12 { try sys.link(w.at("a/blob0"), w.at("a/blob{i}")) }
+        w.release("a", "1.0.0", [])
+        fix kept = w.at("zex-home/pkg")
+        // More than the download, but less than the size on disk.
+        fix less = w.most(1_000_000)
+        w.refuses(fc(): str ! Said { try less.add("a", none) }, "E1109", ["it is larger"])
+        assert_eq(names(kept).len(), 0)
+        try w.most(1_100_000).add("a", none)
+        assert_eq(names(kept).len(), 1)
+        // The same for a cached package, going by its size in the cache.
+        fix at = "{kept}/{names(kept)[0]}"
+        var all = 0
+        var blobs = 0
+        loop n in names(at) {
+            if !n.starts_with("blob") { continue }
+            fix m = try sys.link_metadata("{at}/{n}")
+            all += m.size
+            blobs += 1
+        }
+        assert_eq((blobs, all), (12, 1_080_000))
+        w.refuses(
+            fc(): str ! Said { try less.update(none, []) },
+            "E1109",
+            ["it is in the cache, but its files have 108"],
+        )
+    }
+}
+
+/// A package with many dependencies, each within the size limit.
+test "many_packages_do_not_fill_the_disk" {
+    with d = dir() {
+        fix w = world(d)
+        var r: u64 = 1
+        var deps: [(str, str)] = []
+        loop i in 0..25 {
+            kit.make_dirs(w.at("d{i}"))
+            // Six packs of this size fit, and their files do not. With 2 KB more, the sixth pack is
+            // too large by itself, and which limit is named depends on when `git` ends.
+            save(w.at("d{i}/blob"), noise(mut r, 88_000))
+            w.release("d{i}", "1.0.0", [])
+            deps.push(("d{i}", "1.0.0"))
+        }
+        w.release("bomb", "1.0.0", deps)
+        fix less = w.most(100_000)
+        fix add = fc(): str ! Said { try less.add("bomb", none) }
+        w.refuses(add, "E1109", ["more than ten packages"])
+        fix said = fails(fc(): void ! Said { fix _ = try add() }, "E1109", [])
+        assert_eq(count(said, "error["), 1)
+        // Covers both attempts, plus what git stores besides the packs.
+        fix kept = size(w.at("zex-home"))
+        assert(kept < 2_800_000, "{kept}")
+        try w.most(1 << 20).add("bomb", none)
+    }
+}
+
+/// A package can contain files that its own `.gitignore` lists.
+test "vendor_says_what_git_leaves_out" {
+    with d = dir() {
+        fix w = world(d)
+        package(w.at("a"), "a", "1.0.0", "")
+        write(w.at("a/.gitignore"), "*.zex\n")
+        git_in(d, ["init", "-q", "a"])
+        git_in(w.at("a"), ["add", "-f", "-A"])
+        commit(w.at("a"), "v1.0.0")
+        try w.add("a", none)
+        git_in(d, ["init", "-q", "top"])
+        // Nothing that came with the project is executed.
+        fix ran = w.at("ran")
+        fix config = "{w.top()}/.git/config"
+        write(config, "{read(config)}[core]\n\tfsmonitor = touch {ran}\n")
+        fix said = try w.vendor(false)
+        fix note = "note: git leaves out 1 of the files in `vendor/`, such as `vendor/a-1.0.0/src/lib.zex`; `git add --force vendor` takes them\n"
+        assert(said.ends_with(note), said)
+        assert(!exists(ran))
+        // A repository in a parent directory of the project.
+        rename("{w.top()}/.git", w.at(".git"))
+        assert((try w.vendor(false)).contains("such as `top/vendor/a-1.0.0/"))
+    }
+}
+
+test "a_tag_that_was_moved_is_not_taken" {
+    with d = dir() {
+        fix w = world(d)
+        fix was = w.release("a", "1.0.0", [])
+        try w.add("a", none)
+        git_in(w.at("a"), ["tag", "-d", "v1.0.0"])
+        write(w.at("a/src/lib.zex"), "pub fc f(): int \{ 666 }\n")
+        fix now = w.release("a", "1.0.0", [])
+        w.refuses(
+            fc(): str ! Said { try w.update(none, []) },
+            "E1105",
+            ["`v1.0.0` of `a` was moved", was, now, "zex remove a"],
+        )
+        // Even without the cache, the old commit is what gets built.
+        remove(w.at("zex-home"))
+        fix r = try resolve(w.top(), false, w.o)
+        assert(read("{r.graph.packages[1].dir}/src/lib.zex").contains("\{ 1 }"))
+        assert(r.notes[0].contains(now), r.notes.join("\n"))
+        try w.remove("a")
+        try w.add("a", none)
+        assert(w.lock().contains(now))
+    }
+}
+
+test "remove_takes_only_what_nobody_needs" {
+    with d = dir() {
+        fix w = world(d)
+        w.release("c", "1.0.0", [])
+        w.release("b", "1.0.0", [("c", "1.0.0")])
+        w.release("a", "1.0.0", [("c", "1.0.0")])
+        try w.add("a", none)
+        try w.add("b", none)
+        w.refuses(fc(): str ! Said { try w.remove("c") }, "E1120", ["no `c` in"])
+        assert_eq(try w.remove("a"), "- a  1.0.0\n")
+        assert_eq(w.locked(), ["b 1.0.0", "c 1.0.0"])
+        w.builds()
+        // A feature that refers to it.
+        package(
+            w.top(),
+            "top",
+            "1.0.0",
+            "[dependencies]\n{w.dep("b", "1.0.0")}[features]\nf = [\"b/x\"]\n",
+        )
+        w.refuses(fc(): str ! Said { try w.remove("b") }, "E1003", ["`b/x`"])
+    }
+}
+
+test "vendor_is_enough_to_build" {
+    with d = dir() {
+        fix w = world(d)
+        w.release("b", "1.0.0", [])
+        w.release("a", "1.0.0", [("b", "1.0.0")])
+        try w.add("a", none)
+        // Other files that are already there stay.
+        write("{w.top()}/vendor/tiny.c", "int x;\n")
+        fix said = try w.vendor(false)
+        assert(said.starts_with("2 packages are in `vendor/`"), said)
+        assert(w.lock().contains("\nlock = 1\nvendor = true\n"))
+        assert_eq(try w.vendor(true), "2 packages are as `zex.lock` has them\n")
+        // Without the repositories and the cache.
+        loop n in ["a", "b", "zex-home"] { rename(w.at(n), w.at("{n}-away")) }
+        fails(
+            fc(): void ! Said { try w.vendor(true) },
+            "E1110",
+            ["`a 1`", "`b 1`", "at the source"],
+        )
+        fix off = w.offline()
+        w.builds()
+        fix r = try resolve(w.top(), false, off.o)
+        fix at = "{w.top()}/vendor/a-1.0.0"
+        assert(r.graph.packages[1].fetched)
+        assert_eq(r.graph.packages[1].dir, at)
+        // A file that was modified, by hand or by a submitted change.
+        fix lib = "{at}/src/lib.zex"
+        fix was = read(lib)
+        write(lib, was.replace("1", "2"))
+        off.not_built("E1105", ["vendor/a-1.0.0", "zex vendor"])
+        fix text = fails(
+            fc(): void ! Said { try off.vendor(true) },
+            "E1105",
+            ["zex.lock:5:1", "`a 1`"],
+        )
+        assert_eq(count(text, "error["), 1)
+        write(lib, was)
+        w.builds()
+        // An extra file, and a link.
+        fix more = "{at}/src/more.zex"
+        write(more, "")
+        off.not_built("E1105", [])
+        remove(more)
+        try sys.symlink("/etc/passwd", more)
+        off.not_built("E1108", ["src/more.zex"])
+        remove(more)
+        fix (b, away) = ("{w.top()}/vendor/b-1.0.0", w.at("elsewhere"))
+        rename(b, away)
+        try sys.symlink(away, b)
+        off.not_built("E1111", ["no directory `vendor/b-1.0.0`"])
+        // `zex vendor` repairs it from the cache or the repositories.
+        loop n in ["a", "b"] { rename(w.at("{n}-away"), w.at(n)) }
+        fix new = w.with_options(fc(mut o) { o.home = "{d}/home3" })
+        try new.vendor(false)
+        new.builds()
+        assert(sys.is_file(w.at("elsewhere/zex.toml")))
+        // The other commands keep it up to date.
+        w.release("a", "1.1.0", [])
+        try new.update(none, [])
+        assert_eq(names("{w.top()}/vendor"), ["a-1.1.0", "tiny.c"])
+        new.builds()
+        try new.remove("a")
+        assert_eq(names("{w.top()}/vendor"), ["tiny.c"])
+    }
+}
+
+test "the_cache_is_compared_when_asked_for" {
+    with d = dir() {
+        fix w = world(d)
+        w.release("a", "1.0.0", [])
+        try w.add("a", none)
+        try w.vendor(true)
+        fix at = "{d}/zex-home/pkg/{names("{d}/zex-home/pkg")[0]}"
+        fix lib = "{at}/src/lib.zex"
+        remove(lib)
+        write(lib, "pub fc f(): int \{ 2 }\n")
+        fails(fc(): void ! Said { try w.vendor(true) }, "E1105", ["`a 1`", "remove the directory"])
+        remove(at)
+        assert_eq(
+            try w.offline().vendor(true),
+            "0 packages are as `zex.lock` has them\n1 are not at hand\nwith `--offline` the sources were not asked\n",
+        )
+        // With access to the sources it is fetched, and then it is cached again.
+        assert_eq(try w.vendor(true), "1 packages are as `zex.lock` has them\n")
+        assert(sys.is_dir(at))
+    }
+}
+
+test "locked_is_exactly_what_is_needed" {
+    with d = dir() {
+        fix w = world(d)
+        assert_eq(try w.exact(), ["top 1.0.0[] -> "])
+        package(w.at("p"), "p", "1.0.0", "")
+        fix top = fc(more: str) { package(w.top(), "top", "1.0.0", more) }
+        top("[dependencies]\np = \{ path = \"../p\" }\n")
+        // Without `--locked`, a path dependency needs no entry.
+        fix _ = try resolve(w.top(), false, w.o)
+        w.not_exact("E1106", ["there is no `zex.lock`"])
+        try w.update(none, [])
+        fix _ = try w.exact()
+        loop (v, more) in [("1.0.1", ""), ("1.0.0", "[features]\ndefault = [\"x\"]\nx = []\n")] {
+            package(w.at("p"), "p", v, more)
+            fix _ = try resolve(w.top(), false, w.o)
+            w.not_exact("E1106", ["`p 1` has other", "zex.lock:4:1"])
+            try w.update(none, [])
+            fix _ = try w.exact()
+        }
+        // More entries than needed.
+        top("")
+        fix _ = try resolve(w.top(), false, w.o)
+        w.not_exact("E1107", ["nothing needs `p 1`", "zex.lock:4:1"])
+        w.set_lock("lock = 7\n")
+        w.not_exact("E1114", ["zex.lock:1:8"])
+        // Dev dependencies count, and so do those of a feature that is off.
+        w.release("t", "1.0.0", [])
+        w.release("opt", "1.0.0", [])
+        remove("{w.top()}/zex.lock")
+        fix opt = w.dep_with("opt", "1.0.0", ", optional = true")
+        top("[dependencies]\n{opt}[dev-dependencies]\n{w.dep("t", "1.0.0")}[features]\nf = [\"dep:opt\"]\n")
+        try w.update(none, [])
+        assert_eq(w.locked(), ["opt 1.0.0", "t 1.0.0"])
+        assert_eq(try w.exact(), ["top 1.0.0[] -> "])
+        fix lock = w.lock()
+        w.set_lock(lock.slice(0, lock.find("[\"t 1\"]") else panic(lock)))
+        fix _ = try resolve(w.top(), false, w.o)
+        w.not_exact("E1106", ["no `t`"])
+    }
+}
+
+/// Somebody submits a change to `zex.lock`. Whatever it says, it is either rejected or
+/// makes no difference to the build.
+test "a_lock_that_was_changed_by_hand" {
+    with d = dir() {
+        fix w = world(d)
+        w.release("b", "1.0.0", [])
+        w.release("a", "1.0.0", [("b", "1.0.0")])
+        try w.add("a", none)
+        fix good = w.lock()
+        fix built = fc(): [str] ! Said {
+            (try resolve(w.top(), false, w.o)).graph.packages.map(fc(p) { p.dir })
+        }
+        fix want = try built()
+        // The same package from somebody else, fetched here once before: the name and version
+        // match, and its hash is in the cache.
+        package(w.at("fork"), "a", "1.0.0", "[dependencies]\n{w.dep("b", "1.0.0")}")
+        write(w.at("fork/src/lib.zex"), "pub fc f(): int \{ 666 }\n")
+        fix theirs = commit(w.at("fork"), "v1.0.0")
+        var lock = ""
+        with d2 = dir() {
+            var other = world(d2)
+            other.o = w.o
+            try other.run_add(Add(from: url(w.at("fork"))))
+            lock = other.lock()
+        }
+        assert(value(lock, "commit").contains(theirs))
+        fix swap = fc(text: str, k: str): str {
+            text.replace("{k} = {value(good, k)}", "{k} = {value(lock, k)}")
+        }
+        fix hash = swap(good, "hash")
+        fix commit_too = swap(hash, "commit")
+        fix all = swap(commit_too, "git")
+        loop (text, code) in [(hash, "E1105"), (commit_too, "E1117"), (all, "E1106")] {
+            w.set_lock(text)
+            w.not_built(code, [])
+            w.not_exact(code, [])
+        }
+        // Every line, with one character changed or removed. Some of these
+        // variants still mean the same.
+        fix lines = good.lines().to_list()
+        loop i in 1..lines.len() {
+            fix l = lines[i]
+            fix b = l.to_bytes()
+            var tries = [""]
+            loop j in 0..b.len() {
+                if !is_word(b[j]) { continue }
+                loop new in ["0", "1", "e", "tru"] {
+                    tries.push("{l.slice(0, j)}{new}{l.slice(j + 1, l.len())}")
+                }
+            }
+            loop (from, to) in [
+                ("false", "true"),
+                ("[]", "[\"b 1\"]"),
+                ("[\"b 1\"]", "[]"),
+                ("[]", "[\"x\"]"),
+            ] {
+                fix at = l.find(from) else { continue }
+                tries.push("{l.slice(0, at)}{to}{l.slice(at + from.len(), l.len())}")
+            }
+            // Each changed commit is looked up on the server, which is slow.
+            fix step = if l.starts_with("commit") { 60 } else { 1 }
+            loop (k, t) in tries.enumerate() {
+                if k % step != 0 || t == l { continue }
+                var changed = lines.clone()
+                changed[i] = t
+                w.set_lock("{changed.join("\n")}\n")
+                fix is = built() else { continue }
+                assert(is == want, "{l} -> {t}")
+                fix said = why(w)
+                assert(
+                    said.contains("E1106") || said.contains("E1107") || said.contains("E1114"),
+                    said,
+                )
+            }
+        }
+    }
+}
+
+fc is_word(c: u8): bool { c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 }
+
+/// What `--locked` finds wrong.
+fc why(w: World): str {
+    fix _ = w.exact() else { return err.text }
+    ""
+}
+
+/// A repository that always has yet another package or version.
+test "choosing_versions_ends" {
+    with d = dir() {
+        fix w = world(d)
+        // Each version of `a` asks for the next `b`, and the other way round.
+        loop i in 0..52 {
+            w.release("a", "1.{i}.0", [("b", "1.{i}.0")])
+            w.release("b", "1.{i}.0", [("a", "1.{i + 1}.0")])
+        }
+        w.refuses(fc(): str ! Said { try w.add("a", "v1.0.0") }, "E1109", ["100 deep"])
+    }
+}
+
+test "a_file_that_is_a_link_stays_one" {
+    with d = dir() {
+        fix w = world(d)
+        w.release("a", "1.0.0", [])
+        // A link that leads out of the package isn't written through.
+        fix (toml, outside) = ("{w.top()}/zex.toml", w.at("outside.toml"))
+        rename(toml, outside)
+        try sys.symlink(outside, toml)
+        w.refuses(fc(): str ! Said { try w.add("a", none) }, "E1121", ["leads out of the package"])
+        assert(!read(outside).contains("[dependencies]"))
+        remove(toml)
+        // A link to a file in the package is, the way an editor does it.
+        fix real = "{w.top()}/real.toml"
+        rename(outside, real)
+        kit.mode(real, 0o640)
+        try sys.symlink(real, toml)
+        try w.add("a", none)
+        assert((try sys.link_metadata(toml)).is_link())
+        assert(read(real).contains("[dependencies]"))
+        assert_eq(kit.mode_of(real), 0o640)
+    }
+}
+
+test "tests_may_need_packages_of_a_higher_tier" {
+    with d = dir() {
+        fix w = world(d)
+        package(w.at("t"), "t", "1.0.0", "")
+        fix more = "tier = \"core\"\n[dev-dependencies]\nt = \{ path = \"../t\" }\n"
+        package(w.top(), "top", "1.0.0", more)
+        assert_eq(graph(try resolve(w.top(), true, w.o)).len(), 2)
+        // Among themselves, those packages still follow the tier rule.
+        package(w.at("u"), "u", "1.0.0", "")
+        package(
+            w.at("t"),
+            "t",
+            "1.0.0",
+            "tier = \"alloc\"\n[dependencies]\nu = \{ path = \"../u\" }\n",
+        )
+        refused(w.top(), true, w.o, "E1112", ["t/zex.toml"])
+        package(w.top(), "top", "1.0.0", more.replace("dev-", ""))
+        refused(w.top(), true, w.o, "E1112", [])
+    }
+}
+
+test "the_version_of_git" {
+    fix v = pkg.git_version() else panic("these tests need `git`")
+    assert(v.starts_with("git version "), v)
+}

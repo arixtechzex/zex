@@ -1,0 +1,156 @@
+// The step budget of a phase. Work on a program costs steps, and a phase that has none left stops
+// with E0439. There is one count for the whole compiler, as in `limits.rs`: the lowering asks for
+// types and walks the syntax tree like the checks before it, and that comes out of its own budget.
+
+import std.env
+import std.test
+
+import app.held
+import app.switches
+
+/// The steps of a phase: `base`, plus `per_byte` for each token byte in files outside the library
+/// (`SourceMap.code`).
+pub type Budget: Copy {
+    pub base: int
+    pub per_byte: int
+}
+
+/// What exceeded the budget, and what to do about it.
+pub type What: Copy {
+    pub what: str
+    pub help: str
+}
+
+pub const MEMORY: What = What(
+    what: "the compiler needs more memory here than it may use (ZEX_MEM_MB)",
+    help: "split the program into smaller functions and modules, or set ZEX_MEM_MB higher",
+)
+
+/// A place in the source: the number of the file, and the bytes from `lo` to `hi`.
+pub type Place: Copy {
+    pub file: int = 0
+    pub lo: int = 0
+    pub hi: int = 0
+}
+
+/// Where a phase stopped, and why.
+pub type Stopped: Copy {
+    pub at: Place
+    pub why: What
+}
+
+const NOWHERE: Place = Place()
+const ENDLESS: int = 9223372036854775807
+const DONE: str = "phase: done"
+const STOPPED: str = "phase: too much"
+
+@thread_local static var LEFT: int = ENDLESS
+/// Whether a phase is running, so that `stop` has somewhere to go.
+@thread_local static var IN: bool = false
+@thread_local static var AT: Place = NOWHERE
+@thread_local static var WHY: What = MEMORY
+
+/// Runs a phase with `budget` for a program of `bytes` bytes. Returns `none` if it completed. The
+/// phase leaves its results in what it was given.
+pub fc within(budget: Budget, bytes: int, f: fc()): Stopped? {
+    fix steps = (budget.base + budget.per_byte * bytes).min(switches.now().most_steps)
+    // SAFETY: these variables are thread-local
+    fix (saved, was_in) = unsafe { (LEFT, IN) }
+    // SAFETY: thread-local
+    unsafe {
+        LEFT = steps
+        IN = true
+    }
+    fix end = test.expect_panic(fc() {
+        f()
+        panic(DONE)
+    })
+    // SAFETY: thread-local
+    fix left = unsafe { LEFT }
+    if env.get("ZEX_WORK") != none { eprint("work: {steps - left.min(steps)} of {steps}") }
+    // SAFETY: thread-local
+    unsafe {
+        LEFT = saved
+        IN = was_in
+    }
+    if end == DONE { return none }
+    // Any other panic is a bug in the compiler.
+    if end != STOPPED { panic(end) }
+    // SAFETY: thread-local
+    unsafe {
+        fix stopped = Stopped(at: AT, why: WHY)
+        // A message that was made for this program would stay when the thread ends.
+        WHY = MEMORY
+        stopped
+    }
+}
+
+/// Sets the place being processed, which is where an exceeded budget is reported. Returns the
+/// previous one.
+pub fc at(place: Place): Place {
+    // SAFETY: thread-local
+    fix was = unsafe { AT }
+    // SAFETY: thread-local
+    unsafe { AT = place }
+    was
+}
+
+/// The place being processed.
+pub fc here(): Place {
+    // SAFETY: thread-local
+    unsafe { AT }
+}
+
+/// Pays for `steps` steps, and stops the phase if none are left.
+pub fc work(steps: int, what: What) {
+    // SAFETY: thread-local
+    if unsafe { IN } && held.over() { stop(MEMORY) }
+    // SAFETY: thread-local
+    fix left = unsafe { LEFT }
+    if left < steps { stop(what) }
+    // SAFETY: thread-local
+    unsafe { LEFT = left - steps }
+}
+
+/// Runs `f` without its steps counting: for work that was paid for before and is only done again to
+/// save memory. Whoever does that has to bound how often.
+pub fc paid_before(f: fc()) {
+    // SAFETY: thread-local
+    fix left = unsafe { LEFT }
+    // SAFETY: thread-local
+    unsafe { LEFT = ENDLESS }
+    f()
+    // SAFETY: thread-local. If `f` doesn't come back, the phase is over.
+    unsafe { LEFT = left }
+}
+
+/// Stops the phase with E0439 at the place being processed.
+pub fc stop(why: What): never {
+    // SAFETY: these variables are thread-local
+    unsafe {
+        LEFT = 0
+        WHY = why
+    }
+    panic(STOPPED)
+}
+
+/// With `ZEX_WORK` set, prints how many steps remain after `part` of the current phase, to see where
+/// the budget goes.
+pub fc say_left(part: str) {
+    // SAFETY: thread-local
+    if env.get("ZEX_WORK") != none { eprint("work: {unsafe { LEFT }} left after {part}") }
+}
+
+test "one budget for all that pays" {
+    fix why = What(what: "w", help: "h")
+    assert(within(Budget(base: 10, per_byte: 2), 3, fc() { work(16, why) }) == none)
+    fix end = within(Budget(base: 10, per_byte: 2), 3, fc() {
+        at(Place(file: 1, lo: 2, hi: 3))
+        work(9, why)
+        work(8, why)
+    })
+    fix over = end else panic("17 steps of 16")
+    assert_eq((over.at.file, over.at.lo, over.at.hi, over.why.what), (1, 2, 3, "w"))
+    // Without a phase there is no end to the steps.
+    work(1_000_000_000, why)
+}

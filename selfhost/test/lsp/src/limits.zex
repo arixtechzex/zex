@@ -1,0 +1,230 @@
+// Large, deep and slow programs, and files that belong to others.
+
+import std.path
+import std.text.{StrBuilder}
+
+import kit.{tree, write}
+import lsp.json.{Value, map}
+import lsp.uri
+import sys
+
+import app.editor.{Editor, QUIET, doc, int_at, is, list, list_at, n, pos, range, read, s, text_at}
+import app.found.{published}
+
+/// The deepest nesting that the parser accepts, and more errors than anyone would read.
+test "deep_and_many" {
+    // Each on its own line, then all on a single line.
+    fix more = "    print(q)\n".repeat(3_000)
+    fix one = "[{"q, ".repeat(2_999)}q]"
+    with dir = tree([
+        ("deep.zex", "fc main() \{\n    fix a = 1{" + 1".repeat(9_900)}\n    print(a)\n}\n"),
+        ("many.zex", "fc main() \{ print(q) }\nfc f() \{\n{more}    print({one})\n}\n"),
+        (
+            "wide.zex",
+            "fc main() \{\n    fix x = 1\n    if x == 1 \{}{"; if x == 1 \{}".repeat(90_000)}\n}\n"
+        ),
+    ]) {
+        fix deep = "{dir}/deep.zex"
+        var e = Editor.start(dir)
+        e.initialize(dir)
+        e.open(deep)
+        assert_eq(published(e.must()).1, [])
+        loop (i, m) in [
+            "hover",
+            "definition",
+            "references",
+            "inlayHint",
+            "documentSymbol",
+            "formatting",
+            "signatureHelp",
+            "completion",
+            "rename",
+        ].enumerate() {
+            fix p = map([
+                ("textDocument", doc(deep)),
+                ("position", pos(2, 10)),
+                ("range", range(pos(0, 0), pos(9, 0))),
+                ("newName", s("b")),
+            ])
+            e.request(n(i + 2), "textDocument/{m}", own p)
+            fix m = e.must()
+            match m {
+                Map(of) -> assert(of.contains("result"), m.to_str())
+                _ -> panic(m.to_str())
+            }
+        }
+        // Many positions on one long line.
+        fix wide = "{dir}/wide.zex"
+        e.open(wide)
+        e.must()
+        fix p = map([("textDocument", doc(wide)), ("position", pos(1, 8))])
+        e.request(n(0), "textDocument/references", own p)
+        fix found = list_at(e.must(), ["result"]) else []
+        assert_eq(found.len(), 90_001)
+
+        e.open("{dir}/many.zex")
+        fix list = list_at(e.must(), ["params", "diagnostics"]) else []
+        assert_eq(list.len(), 1000)
+        fix last = text_at(list[999], ["message"]) else ""
+        assert(last.ends_with("\nand 5001 more in this file"), last)
+        e.stopped()
+    }
+}
+
+/// A program as deep as the limits allow, or deeper, gets an answer, and the server goes on. If it
+/// died, the editor would lose everything it knows about the other files too.
+test "no_depth_ends_the_server" {
+    fix around = fc(a: str, b: str, c: str, n: int): str {
+        "fc main() \{\n    fix a = {a.repeat(n)}{b}{c.repeat(n)}\n}\n"
+    }
+    fix sum = fc(n: int): str { "fc main() \{\n    fix a = 1{" + 1".repeat(n)}\n    print(a)\n}\n" }
+    fix ifs = fc(n: int): str { "fc main() \{\n{"if true \{ ".repeat(n)}{"}".repeat(n)}\n}\n" }
+    // With `true` it has to have an error; with `false` it can't have one.
+    fix all: [(str, str, bool?)] = [
+        ("sum", sum(3_000), false),
+        ("long_sum", sum(12_000), true),
+        ("round", around("(", "1", ")", 2_400), none),
+        ("more_round", around("(", "1", ")", 20_000), true),
+        ("lists", around("[", "1", "]", 100), none),
+        ("more_lists", around("[", "1", "]", 2_400), true),
+        ("minus", around("- ", "1", "", 2_400), none),
+        ("more_minus", around("- ", "1", "", 20_000), true),
+        ("closures", around("fc() \{ ", "1", " }", 100), none),
+        ("more_closures", around("fc() \{ ", "1", " }", 5_000), true),
+        ("ifs", ifs(2_400), none),
+        ("more_ifs", ifs(20_000), true),
+        ("open", "fc main() \{\n    fix a = {"(".repeat(20_000)}", true),
+    ]
+    with dir = tree(all.map(fc(t) { ("{t.0}.zex", t.1) })) {
+        var e = Editor.start(dir)
+        e.initialize(dir)
+        loop (i, t) in all.enumerate() {
+            fix (name, _, wrong) = t
+            fix file = "{dir}/{name}.zex"
+            e.open(file)
+            fix said = e.next() else panic("{name}: {err.message()}")
+            fix errors = published(said).1.filter(fc(d) { d.starts_with("error") })
+            if wrong != none { assert(errors.is_empty() != wrong, "{name}: {errors.len()} errors") }
+            // It is still there, and knows the file.
+            e.request(n(i + 2), "textDocument/documentSymbol", map([("textDocument", doc(file))]))
+            fix answer = e.next() else panic("{name}: {err.message()}")
+            assert(int_at(answer, ["id"]) == i + 2, "{name}: {answer.to_str()}")
+        }
+        e.stopped()
+    }
+}
+
+/// A check can't be interrupted, but the process still exits when the editor asks.
+test "the_process_ends_while_a_check_does_not" {
+    // Everything about a program is limited in size, but this one takes long enough to check.
+    var text = StrBuilder()
+    loop i in 0..60_000 {
+        text.add("fc g{i}(a: int): int \{\n    fix b = a + {i}\n    b * 2\n}\n")
+    }
+    text.add("fc main() \{ print(g1(1)) }\n")
+    with dir = tree([("a.zex", text.to_str())]) {
+        loop polite in [true, false] {
+            var e = Editor.start(dir)
+            e.initialize(dir)
+            e.open("{dir}/a.zex")
+            try e.quiet(1s)
+            // The second time it is as if the editor had crashed.
+            if polite { e.stopped() } else { assert_eq(try e.end(), 1) }
+        }
+    }
+}
+
+/// The messages of the diagnostics that come next, which must be for `file`.
+fc said(e: Editor, file: str): [str] {
+    fix m = e.must()
+    assert_eq(text_at(m, ["params", "uri"]) else "", uri.of_path(file))
+    fix list = list_at(m, ["params", "diagnostics"]) else panic(m.to_str())
+    list.map(fc(d) { text_at(d, ["message"]) else panic(d.to_str()) })
+}
+
+fc change(mut e: Editor, file: str, version: int, own what: Value) {
+    fix doc = map([("uri", s(uri.of_path(file))), ("version", n(version))])
+    e.note(
+        "textDocument/didChange",
+        map([("textDocument", own doc), ("contentChanges", list([own what]))]),
+    )
+}
+
+/// A file of the maximum size still fits in a message. For a larger one, the server only reports
+/// that, in the file itself, no matter which file imports it.
+test "a_file_has_a_limit" {
+    // Each takes six bytes in the message.
+    fix fits = "pub fc f() \{}\n//{"\u{1}".repeat((4 << 20) - 17)}\n"
+    assert_eq(fits.len(), 4 << 20)
+    with dir = tree([
+        ("zex.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"),
+        ("src/main.zex", "import app.big\n\nfc main() \{ big.f() }\n"),
+        ("src/big.zex", "{fits}\n"),
+    ]) {
+        fix (main, big) = ("{dir}/src/main.zex", "{dir}/src/big.zex")
+        var e = Editor.start(dir)
+        e.initialize(dir)
+        // On disk, while other files are open.
+        e.open(main)
+        // The E0215 error from `zex check`.
+        fix of_disk = said(e, big)
+        assert(of_disk.len() == 1 && of_disk[0].starts_with("source file too large: "), "{of_disk}")
+        assert_eq(said(e, main), [])
+        // Opening it unchanged gives nothing new.
+        e.open(big)
+        try e.quiet(500ms)
+        // An edit to a text that the server didn't keep.
+        fix x = map([("range", range(pos(0, 0), pos(0, 0))), ("text", s("\n"))])
+        change(mut e, big, 2, x.clone())
+        try e.quiet(500ms)
+        change(mut e, big, 3, map([("text", s(fits))]))
+        assert_eq(said(e, big), [])
+        change(mut e, big, 4, own x)
+        assert_eq(
+            said(e, big),
+            ["the file is larger than 4 MiB, so `zex lsp` checks nothing that needs it"],
+        )
+        e.stopped()
+    }
+}
+
+/// A file that is in the package only through a link belongs to something else.
+test "a_rename_stays_in_the_package" {
+    fix load = "pub fc load(): int \{ 1 }\n"
+    with dir = tree([
+        ("out/c.zex", load),
+        ("in/src/real.zex", load),
+        ("in/zex.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"),
+        (
+            "in/src/main.zex",
+            "import app.c\nimport app.d\n\nfc main() \{ print(c.load() + d.load()) }\n"
+        ),
+    ]) {
+        fix (inside, outside) = ("{dir}/in", "{dir}/out")
+        try sys.symlink("{outside}/c.zex", "{inside}/src/c.zex")
+        try sys.symlink("{inside}/src/real.zex", "{inside}/src/d.zex")
+        fix main = "{inside}/src/main.zex"
+        var e = Editor.start(inside)
+        e.initialize(inside)
+        e.open(main)
+        assert_eq(published(e.must()).1, [])
+        fix ask = fc(column: int): Value {
+            map([("textDocument", doc(main)), ("position", pos(3, column)), ("newName", s("read"))])
+        }
+        e.request(n(1), "textDocument/rename", ask(20))
+        fix refused = e.must()
+        fix why = text_at(refused, ["error", "message"]) else panic(refused.to_str())
+        assert(why.contains("`c.zex` of another directory"), why)
+        e.request(n(2), "textDocument/rename", ask(31))
+        fix m = e.must()
+        match m.at(["result", "changes"]) else Value.Null {
+            Map(of) -> assert(
+                of.len() == 2 && of.contains(uri.of_path("{inside}/src/real.zex")),
+                m.to_str(),
+            )
+            _ -> panic(m.to_str())
+        }
+        assert_eq(read("{outside}/c.zex"), load)
+        e.stopped()
+    }
+}

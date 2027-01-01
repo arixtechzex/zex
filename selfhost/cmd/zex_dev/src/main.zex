@@ -1,0 +1,132 @@
+// `zex_dev <command> ...` is `zex <command> ...`, and has commands that print the output of a part of
+// the compiler. It is for comparing two compilers and is never shipped: it also has the switches for
+// tests (`base.switches`). The compiler in Rust has the same commands, with the same output, when it is
+// built with the feature `internal-switches`:
+//
+//   zex_dev dump-syntax [--lib] [--test] [--release] [--strict] [--interp]
+//       [--deny-unsafe] <file>...      the tokens, the tree and the diagnostics
+//   zex_dev dump-manifest <zex.toml>...        the contents of each
+//   zex_dev dump-modules [--test | --run] <file or package>...
+//                                      the modules, their numbers and imports
+//   zex_dev dump-collect [--test | --run] <file or package>...
+//                                      the declarations: types, signatures
+//   zex_dev dump-check [--errors] [--test | --run] <file or package>...
+//                                      all results of the checker; with `--errors`
+//                                      only the output of `zex check`
+//   zex_dev dump-own [--errors] [--test | --run] <file or package>...
+//                                      all results of the ownership check; with
+//                                      `--errors` the output of `zex check` up to there
+//   zex_dev dump-lower [--c] [--test | --run] <file or package>...
+//                                      the ZIR created by the lowering, before any pass;
+//                                      with `--c` the C of a debug and a release build
+//   zex_dev dump-build <input>        what a build would pass to the C compiler and the
+//                                      linker; `zex dump-build --c` writes the input
+
+import std.io
+import std.proc
+
+import base.lists
+import compiler.build.{BuildCfg}
+import compiler.loader.{LoadMode}
+import compiler.times
+import sys.deep
+import zex.cli
+
+import app.dump_build
+import app.dump_check
+import app.dump_load
+import app.dump_lower
+import app.dump_syntax
+
+fc main() {
+    // Both report the reason.
+    cli.text_args() else { proc.exit(err.code) }
+    cli.ceiling_from_env() else { proc.exit(err.code) }
+    // If there is no such stack, run on the current one.
+    deep.run(run) else { command() }
+}
+
+extern "C" fc run() { command() }
+
+/// The whole compiler.
+fc command() {
+    // Here and not in `main`, because each thread has its own.
+    times.start()
+    var args = cli.args()
+    if args.is_empty() { proc.exit(cli.run_cli(args)) }
+    fix command = args.remove(0)
+    match command {
+        "dump-syntax" -> syntax(args)
+        "dump-manifest" -> show(args, fc(a) { dump_load.of_manifest(a) })
+        "dump-modules" -> loaded(args, command, fc(t, mode) {
+            dump_load.of_modules(t, mode, BuildCfg())
+        })
+        "dump-collect" -> loaded(args, command, fc(t, mode) { dump_check.of_program(t, mode) })
+        "dump-check" | "dump-own" -> {
+            fix all = args.len()
+            lists.keep(mut args, fc(a) { a != "--errors" })
+            fix errors = args.len() < all
+            fix is_own = command == "dump-own"
+            loaded(args, command, fc(t, mode) {
+                if is_own {
+                    dump_check.of_owned(t, mode, errors)
+                } else {
+                    dump_check.of_checked(t, mode, errors)
+                }
+            })
+        }
+        "dump-lower" -> {
+            fix all = args.len()
+            lists.keep(mut args, fc(a) { a != "--c" })
+            fix c = args.len() < all
+            loaded(args, command, fc(t, mode) { dump_lower.of_lowered(t, mode, c) })
+        }
+        "dump-build" -> show(args, fc(a) { dump_build.of_input(a) })
+        _ -> proc.exit(cli.run_cli(cli.args()))
+    }
+}
+
+/// Prints the result of `f` for each of them in turn.
+fc show(xs: [str], f: fc(str): str) {
+    var out = io.BufWriter(io.stdout())
+    loop x in xs { out.write_str(f(x)) else proc.exit(1) }
+    out.flush() else proc.exit(1)
+}
+
+fc unknown(option: str, command: str): never {
+    eprint("error: unknown option `{option}` of `{command}`")
+    proc.exit(2)
+}
+
+fc syntax(args: [str]) {
+    var cfg = BuildCfg()
+    var files: [str] = []
+    loop a in args {
+        match a {
+            "--lib" -> { cfg.lib = true }
+            "--test" -> { cfg.test_mode = true }
+            "--release" -> { cfg.release = true }
+            "--strict" -> { cfg.strict = true }
+            "--interp" -> { cfg.interp = true }
+            "--deny-unsafe" -> { cfg.deny_unsafe = true }
+            _ if a.starts_with("-") -> unknown(a, "dump-syntax")
+            _ -> files.push(a)
+        }
+    }
+    show(files, fc(f) { dump_syntax.dump(f, cfg) })
+}
+
+/// Prints the result of `f` for each program or package.
+fc loaded(args: [str], command: str, f: fc(str, LoadMode): str) {
+    var mode = LoadMode.Check
+    var targets: [str] = []
+    loop a in args {
+        match a {
+            "--test" -> { mode = LoadMode.Test }
+            "--run" -> { mode = LoadMode.Run }
+            _ if a.starts_with("-") -> unknown(a, command)
+            _ -> targets.push(a)
+        }
+    }
+    show(targets, fc(t) { f(t, mode) })
+}

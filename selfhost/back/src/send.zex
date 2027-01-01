@@ -1,0 +1,304 @@
+// Checks on the program's concrete types that everything passed to another task or thread is `Send`
+// (spec §31.1). Port of `send.rs`.
+//
+// Every task and thread starts from a function value, passed to `task.spawn`, `task.spawn_in`,
+// `task.loose`, `thread.spawn` or `rt.blocking` in `lib/`. Whatever the value contains goes to the
+// other side, and what its code returns comes back. The only other way across is a `static`.
+// Channels, `Mutex` and `Atomic` are accessed through a handle that got there by one of these
+// routes, so the handle's type tells what they carry.
+//
+// The checker reports the same thing earlier, for types as written and in terms of the source
+// (E0850). This pass does not rely on that, but looks at the actual environment of the code after
+// generics are expanded, and rejects everything it does not know.
+//
+// Two things are taken on trust. For a `type T: unsafe Send`, in `lib/` or in a program, only its
+// type arguments are checked. And the code in `lib/` behind the functions above is trusted.
+
+import app.inline.{code_of}
+import app.ir.{AdtId, Func, FuncId, FuncKind, IfaceId, LocalId, Module, Operand, Place, TyId}
+import app.limits.{pay}
+import app.places.{block_locals}
+
+/// The functions that pass a function value to a task or a thread (`Lower`).
+pub type Starts {
+    /// The functions above.
+    pub all: Set<FuncId>
+    /// Those of `std.par`, which run the function values they receive in several tasks at
+    /// once.
+    pub side: Set<FuncId>
+    /// Those in `all` that wait for the function value to finish, so it may borrow.
+    pub blocking: Set<FuncId>
+    /// The types declared `unsafe Send`, with their type arguments.
+    pub promised: {AdtId: [TyId]} = {}
+
+    pub fc new(): Starts { Starts(all: Set(), side: Set(), blocking: Set()) }
+}
+
+/// Returns one line per violation.
+pub fc check(m: Module, starts: Starts): [str] {
+    var errs: [str] = []
+    if starts.all.is_empty() { return errs }
+    var made: {IfaceId: [TyId]} = {}
+    loop v in m.vtables {
+        if !made.contains(v.iface) { made[v.iface] = [] }
+        made[v.iface].push(v.ty)
+    }
+    fix s = Asks(m: m, promised: starts.promised, made: made)
+    loop (i, f) in m.funcs.enumerate() {
+        m.at(i)
+        pay(f.blocks.len())
+        loop b in f.blocks {
+            fix c = match b.term {
+                Call(c) -> c
+                _ -> continue
+            }
+            fix to = match c.callee {
+                Func(g) -> g
+                _ -> continue
+            }
+            fix what = m.funcs[to.n].name
+            if starts.side.contains(to) {
+                loop a in c.args.each() {
+                    if !s.is_code(f, a) { continue }
+                    fix g = code(f, a) else {
+                        errs.push("{f.name}: what a function value for `{what}` holds is not known")
+                        continue
+                    }
+                    fix bad = s.refuses_side(g)
+                    if bad != none { errs.push("{f.name}: `{what}` gets {bad}") }
+                }
+                continue
+            }
+            if !starts.all.contains(to) { continue }
+            // One of the arguments, not always the first.
+            var fns: [Operand] = []
+            loop a in c.args.each() { if s.is_code(f, a) { fns.push(a) } }
+            fix g = if fns.len() == 1 { code(f, fns[0]) } else { none }
+            if g != none {
+                fix lent = m.funcs[to.n].grouped || starts.blocking.contains(to)
+                fix bad = s.refuses(g, lent)
+                if bad != none { errs.push("{f.name}: `{what}` gets {bad}") }
+            } else {
+                errs.push("{f.name}: what the function value for `{what}` holds is not known")
+            }
+        }
+    }
+    loop g in m.globals {
+        if g.per_thread || g.ctx != none || g.lib || g.mutable { continue }
+        fix bad = s.refused(g.ty, false)
+        if bad != none { errs.push("static {g.name}: {m.ty_name(bad)} is not `Send`") }
+    }
+    errs
+}
+
+fc place(a: Operand): Place? {
+    match a {
+        Copy(p) | Move(p) -> p
+        Const(..) -> none
+    }
+}
+
+/// The code of the function value `a`, provided that all values it could be were created in `f`
+/// from the same code.
+fc code(f: Func, a: Operand): FuncId? {
+    var found = -1
+    fix first = place(a) else { return none }
+    var todo = [first]
+    var seen: Set<LocalId> = Set()
+    loop {
+        fix p = todo.pop() else { break }
+        fix l = p.as_local() else { return none }
+        if l.n <= f.params && l.n > 0 { return none }
+        if seen.contains(l) { continue }
+        seen.add(l)
+        pay(f.blocks.len())
+        var defs = 0
+        loop b in f.blocks {
+            loop s in b.stmts {
+                fix (to, r) = match s {
+                    Assign(to, r) -> (to, r)
+                    _ -> continue
+                }
+                if to.root != p.root {
+                    // With a `mut` borrow, what gets stored there would go unseen.
+                    match r {
+                        Ref(q, true) -> { if q.root == p.root { return none } }
+                        _ -> {}
+                    }
+                    continue
+                }
+                if !to.proj.is_empty() { return none }
+                defs += 1
+                match r {
+                    Use(o) -> {
+                        fix q = place(o) else { return none }
+                        todo.push(q)
+                    }
+                    // Borrowed, as for `std.par`.
+                    Ref(q, false) -> todo.push(q)
+                    MakeFn(o, _, _) -> {
+                        fix g = code_of(o)
+                        if g < 0 || found >= 0 && found != g { return none }
+                        found = g
+                    }
+                    _ -> return none
+                }
+            }
+            match b.term {
+                Call(c) -> { if c.dest.root == p.root { return none } }
+                _ -> {}
+            }
+        }
+        if defs == 0 { return none }
+    }
+    if found >= 0 { FuncId(n: found) } else { none }
+}
+
+/// What the code of a function value has access to.
+type Env: Copy {
+    /// An environment of this type.
+    | Of(t: TyId)
+    /// Nothing: a named function.
+    | Nothing
+    /// Not a function value that is known here.
+    | Unknown
+}
+
+view type Asks {
+    m: Module
+    promised: {AdtId: [TyId]}
+    /// The types that an interface value may contain.
+    made: {IfaceId: [TyId]}
+
+    /// What the code `g` of a function value has access to: the type of its environment, passed as
+    /// `&` or `&mut` in the first parameter, or `Nothing` for a named function. The code of the
+    /// latter is generated by the compiler (`Lower.thunk`) and receives an address, but as verified
+    /// here, the body never mentions it. So whatever is at that address, if anything, a task cannot
+    /// get to it. `Unknown` means that `g` is neither of these, or has no body to verify.
+    fc env(self, g: FuncId): Env {
+        with f = self.m.func(g) {
+            if f.params < 1 { return Env.Unknown }
+            fix l = f.locals.get(1) else { return Env.Unknown }
+            match self.m.ty(l.ty) {
+                Ptr(env, _) -> Env.Of(t: env)
+                Raw(_) if f.kind == FuncKind.Glue -> {
+                    pay(f.weight())
+                    fix named = f.blocks
+                        .each()
+                        .any(fc(b) {
+                            block_locals(b).contains(LocalId(n: 1))
+                        })
+                    if !f.blocks.is_empty() && !named { Env.Nothing } else { Env.Unknown }
+                }
+                _ -> Env.Unknown
+            }
+        }
+    }
+
+    fc no(self, t: TyId): str { "{self.m.ty_name(t)}, which is not `Send`" }
+
+    fc no_closure(self, g: FuncId): str { "`{self.m.funcs[g.n].name}`, which is not a closure" }
+
+    fc bad_result(self, g: FuncId): str? {
+        fix bad = self.refused(self.m.funcs[g.n].ret_ty(), false) else { return none }
+        "a result of {self.no(bad)}"
+    }
+
+    /// Why `g` cannot run in another task, if so. Tasks of a `group` may borrow.
+    fc refuses(self, g: FuncId, group: bool): str? {
+        fix env = self.env(g)
+        if env == Env.Unknown || self.m.funcs[g.n].params != 1 { return self.no_closure(g) }
+        match env {
+            Of(t) -> {
+                fix bad = self.refused(t, group)
+                if bad != none { return self.no(bad) }
+            }
+            _ -> {}
+        }
+        self.bad_result(g)
+    }
+
+    /// Whether `a` is a function value or a borrow of one.
+    fc is_code(self, f: Func, a: Operand): bool {
+        fix p = place(a) else { return false }
+        fix l = p.as_local() else { return false }
+        fix t = match self.m.ty(f.locals[l.n].ty) {
+            Ptr(t, _) -> t
+            _ -> f.locals[l.n].ty
+        }
+        match self.m.ty(t) {
+            Fn(..) -> true
+            _ -> false
+        }
+    }
+
+    /// Why `g` cannot run in several tasks at once, if so. It may borrow, but must not modify what
+    /// it borrows.
+    fc refuses_side(self, g: FuncId): str? {
+        match self.env(g) {
+            Unknown -> return self.no_closure(g)
+            Nothing -> {}
+            Of(t) -> {
+                match self.m.ty(t) {
+                    Tuple(ts) -> {
+                        loop x in ts.each() {
+                            match self.m.ty(x) {
+                                Ptr(_, true) -> {
+                                    return "{self.m.ty_name(x)}, which it can change"
+                                }
+                                _ -> {}
+                            }
+                        }
+                    }
+                    _ -> {}
+                }
+                fix bad = self.refused(t, true)
+                if bad != none { return self.no(bad) }
+            }
+        }
+        self.bad_result(g)
+    }
+
+    /// Finds a part of `t` that is not `Send`. With `lent`, borrows of `Send` values are fine.
+    fc refused(self, t: TyId, lent: bool): TyId? {
+        var seen: Set<TyId> = Set()
+        self.not_send(t, lent, mut seen)
+    }
+
+    fc not_send(self, t: TyId, lent: bool, mut seen: Set<TyId>): TyId? {
+        pay(1)
+        if seen.contains(t) { return none }
+        seen.add(t)
+        var parts: [TyId] = []
+        match self.m.ty(t) {
+            // `FnPtr` and `CFn` are just code, with no data attached.
+            Void | Never | Bool | Char | Int(_) | F32 | F64 | Str | Bytes | Duration | Size |
+                    FnPtr(..) | CFn(..) -> {}
+            Cell(_) | Raw(_) | Fn(..) | Seq(..) -> return t
+            Ptr(a, _) -> {
+                if !lent { return t }
+                parts.push(a)
+            }
+            Opt(a) | List(a) | Set(a) | Range(a) | Array(a, _) | Shared(a) | Weak(a) | Box(a) -> {
+                parts.push(a)
+            }
+            Res(a, b) | Map(a, b) -> {
+                parts.push(a)
+                parts.push(b)
+            }
+            Tuple(ts) -> { loop x in ts.each() { parts.push(x) } }
+            Dyn(i) -> { if self.made.contains(i) { parts = self.made[i].clone() } }
+            Adt(a) -> if self.promised.contains(a) {
+                parts = self.promised[a].clone()
+            } else {
+                if self.m.adts[a.n].view && !lent { return t }
+                parts = self.m.adts[a.n].kind.parts()
+            }
+        }
+        loop p in parts {
+            fix bad = self.not_send(p, lent, mut seen)
+            if bad != none { return bad }
+        }
+        none
+    }
+}

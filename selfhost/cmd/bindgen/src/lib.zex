@@ -1,0 +1,339 @@
+// `zex bindgen` (spec §23): generates declarations for a C library from its header. The
+// machine's C compiler expands the header and checks the result. Nothing from the library
+// ever runs.
+//
+// The header is untrusted input. None of its text ends up in the output except names that
+// are valid Zex identifiers, and single-line comments.
+
+import std.text.{StrBuilder}
+
+import compiler.build.{BuildCfg}
+import compiler.chars
+import compiler.check
+import compiler.diag.{Diags}
+import compiler.kept
+import compiler.loader
+import compiler.loader.{Files, LoadMode, Loaded, Sources}
+import compiler.paths
+import compiler.program
+import compiler.program.{Task}
+import compiler.sha256
+import compiler.span.{FileId, SourceFile}
+import fmt
+import sys
+import sys.{IoError}
+
+import app.cc
+pub import app.cc.{memory_limit}
+import app.cc.{Expanded, Failed}
+import app.files
+import app.lex
+import app.lex.{Reader}
+import app.limits
+import app.macros
+pub import app.options.{Options, Problem, problem}
+import app.options.{shown}
+import app.parse
+import app.parse.{Unit}
+import app.write
+import app.write.{Made}
+
+pub type Output {
+    /// The generated Zex source, formatted.
+    pub text: str
+    /// Lists what was translated and what wasn't, with reasons. Goes to stderr.
+    pub summary: str
+}
+
+/// Needs the large stack of `sys.deep`: the caller has to be on it already.
+pub fc run(o: Options): Output ! Problem {
+    fix path = try quotable(o.header)
+    fix hash = try hash(o.header)
+    fix x = cc.expand(o, path) else { fail refused(o, [], own err) }
+    var r = lex.reader(x.text)
+    var limit = ""
+    fix read = read_all(mut r, mut limit)
+    // Do this first, because compiler messages can quote the files.
+    try files.check_all(o, x.search, x.text, x.refused != none)
+    fix Expanded(make: make, text: text, search: search, refused: said) = own x
+    match own said {
+        none -> {}
+        s -> fail refused(o, search, Failed.Refused(said: own s))
+    }
+    var unit = own read else { fail problem("E1202", limit) }
+    fix wanted = try wanted(o, r)
+    fix list = macros.candidates(r, wanted, fc(n) { write.keep(o, n) })
+    var names: [str] = []
+    loop c in list { if c.why == none { names.push(c.name) } }
+    var texts: [bytes?] = []
+    if !names.is_empty() {
+        fix mark = "zex_{sha256.hex(text)}"
+        texts = cc.constants(o, path, names, mark, search) else { fail refused(o, search, own err) }
+    }
+    fix values = macros.values(mut unit, list, texts)
+    var made = write.write(unit, values, wanted, o) else { fail problem("E1204", err.text) }
+    if made.fns_done + made.types_done + made.consts_done == 0 && made.lost.is_empty() {
+        fail problem(
+            "E1204",
+            "`{path}` itself declares nothing that is asked for",
+            "`--include <pattern>` takes the declarations of other files too, such as `_string.h` for `string.h`; `--allow` and `--block` leave names out",
+        )
+    }
+    // Each of these takes a line.
+    var lines = 0
+    loop l in made.text.lines() { if !chars.trim_start(l).starts_with("//") { lines += 1 } }
+    if lines > limits.RESULT {
+        fail problem(
+            "E1202",
+            "more than {limits.RESULT} declarations and fields come of it",
+            "`--allow <prefix>` and `--block <prefix>` leave names out",
+        )
+    }
+    if o.verify {
+        fix c = without_macros(r, text)
+        fix header = Checked(make: make, search: search.clone(), c: c, prefix: unit.prefix)
+        fix others = try verify(o, header, made)
+        if !others.is_empty() {
+            loop n in others { unit.other_name(n) }
+            made = write.write(unit, values, wanted, o) else { fail problem("E1204", err.text) }
+            fix again = try verify(o, header, made)
+            if !again.is_empty() {
+                fail problem("E1203", "the names for the linker are not the same every time")
+            }
+        }
+    }
+    fix name = paths.file_name(o.header) else ""
+    fix by = "// Made by zex {shown(o.version, 40)}: {shown(o.command, 1000)}"
+    fix from = "// From {shown(sys.shown(name), 200)}, sha256 {hash}. Do not change it: run the command again."
+    fix source = try laid_out("{by}\n{from}\n\n{made.text}")
+    try zex_takes(source)
+    var summary = StrBuilder()
+    fix f = count(made.fns_done, "function")
+    fix t = count(made.types_done, "type")
+    fix c = count(made.consts_done, "constant")
+    summary.add("{path}: {f}, {t} and {c}; {made.lost.len()} not translated\n")
+    loop (n, why) in made.lost { summary.add("    {n}: {why}\n") }
+    Output(text: source, summary: summary.to_str())
+}
+
+fc count(n: int, what: str): str { if n == 1 { "1 {what}" } else { "{n} {what}s" } }
+
+/// `parse.read`, with the error in `limit`.
+fc read_all(mut r: Reader, mut limit: str): Unit? {
+    fix u = parse.read(mut r) else {
+        limit = err.text
+        return none
+    }
+    fix out: Unit? = own u
+    out
+}
+
+/// The files whose declarations get translated.
+fc wanted(o: Options, r: Reader): Set<int> ! Problem {
+    var out = Set<int>()
+    // No main file means that the header is empty.
+    out.add(r.main else -1)
+    loop p in o.include {
+        fix before = out.len()
+        loop i in 0..r.files.len() {
+            fix f = r.files[i].to_str() else { continue }
+            if files.matches(p, f) && r.entered.contains(i) { out.add(i) }
+        }
+        if out.len() == before {
+            fail problem("E1204", "no other file that is included is like `{shown(p, 200)}`")
+        }
+    }
+    out
+}
+
+/// The header's path, if it can be written inside `#include "..."`.
+pub fc quotable(p: str): str ! Problem { try quotable_on(p, kept.on_windows()) }
+
+pub fc quotable_on(p: str, windows: bool): str ! Problem {
+    fix text = paths.shown_on(p, windows)
+    if p == "" || sys.raw(p) != sys.shown(p).to_bytes() || text.contains("\"") ||
+            text.contains("\\") || text.chars().any(fc(c) { chars.is_control(c) }) {
+        fail problem(
+            "E1201",
+            "a path with `\"`, `\\`, control characters or bytes that are not UTF-8 has no place in an `#include`",
+        )
+    }
+    text
+}
+
+/// SHA-256 of the file. It must be a regular file, since others may never end.
+fc hash(p: str): str ! Problem {
+    fix name = shown(sys.shown(p), 1000)
+    fix no = fc(e: str): Problem { problem("E1201", "cannot read `{name}`: {e}") }
+    fix m = sys.metadata(p) else { fail no(err.message()) }
+    if !m.is_file() { fail problem("E1201", "`{name}` is not a file") }
+    fix f = sys.open(p, sys.READ) else { fail no(err.message()) }
+    fix all = cc.at_most(own f, limits.BYTES + 1) else { fail no(err.message()) }
+    if all.len() > limits.BYTES {
+        fail problem("E1202", "it has more than {limits.BYTES} bytes")
+    }
+    sha256.hex(all)
+}
+
+/// The C compiler rejected the header itself.
+fc refused(o: Options, search: [str], own f: Failed): Problem {
+    fix help = "`-I <directory>` says where other headers are, `-D <name>` sets a macro"
+    says(o, search, own f, "E1201", help)
+}
+
+/// Turns the compiler's output into an error. The output can quote files, so each file it
+/// mentions has to be one that a header may read.
+fc says(o: Options, search: [str], own f: Failed, code: str, help: str): Problem {
+    match own f {
+        Other(p) -> p
+        Refused(said) -> {
+            // Empty if the message is about no file, such as one about an argument.
+            files.check(o, search, said.blamed) else { return err }
+            problem(code, "`{o.cc}` says:\n{said.lines}", help)
+        }
+    }
+}
+
+/// Uses the text we already read, not the files again. The macro lines were only there for
+/// the reader.
+pub fc without_macros(r: Reader, text: bytes): bytes {
+    fix line = "\n".to_bytes()
+    var c: [bytes] = []
+    var from = 0
+    loop (a, b) in r.defines {
+        if from <= a && a <= text.len() { c.push(text.slice(from, a)) }
+        c.push(line)
+        from = b
+    }
+    if from <= text.len() { c.push(text.slice(from, text.len())) }
+    c.push(line)
+    sys.joined(own c)
+}
+
+/// What the C compiler compares our reading with: the header as C without macros, and what
+/// `expand` found out.
+pub type Checked {
+    pub make: cc.Make
+    pub search: [str]
+    pub c: bytes
+    pub prefix: str
+}
+
+/// Has the C compiler compare our reading of the header with what the header really says.
+/// Returns the functions that have a different name in the library: there are several ways
+/// to rename one, and all of them show in the assembly.
+pub fc verify(o: Options, x: Checked, made: Made): [str] ! Problem {
+    // The header can contain `asm` of its own, but it can't know this name.
+    fix table = "zex_{sha256.hex(x.c)}"
+    fix n = made.fns.len()
+    var all = [x.c, made.check.to_bytes()]
+    if n > 0 {
+        fix list = made.fns.map(fc(n) { "(void *)&{n}" }).join(",\n")
+        all.push("\nvoid *const {table}[] = \{\n{list}\n};\n".to_bytes())
+    }
+    fix asm = cc.check(o, x.make, sys.joined(own all)) else {
+        fix first = own err
+        fix rejected = match first {
+            Refused(_) -> true
+            Other(_) -> false
+        }
+        if rejected {
+            // Maybe the header itself is broken.
+            fix _ = cc.check(o, x.make, x.c) else { fail refused(o, x.search, own err) }
+        }
+        fail says(o, x.search, own first, "E1203", "`--block <prefix>` leaves declarations out")
+    }
+    fix names = cc.symbols(asm, x.prefix + table, n)
+    if names.len() != n {
+        fail problem(
+            "E1203",
+            "cannot find the names for the linker in what `{o.cc}` made",
+            "`--no-verify` does without them",
+        )
+    }
+    var others: [str] = []
+    loop i in 0..n {
+        if names[i] != (x.prefix + made.fns[i]).to_bytes() { others.push(made.fns[i]) }
+    }
+    others
+}
+
+pub fc laid_out(source: str): str ! Problem {
+    if source.len() > fmt.MAX_BYTES {
+        fail problem(
+            "E1202",
+            "the result is too large for one file of Zex",
+            "`--allow <prefix>` takes a part of it",
+        )
+    }
+    fmt.format("bindgen.zex", source) else {
+        match own err {
+            Internal(why) -> fail own_fault(why)
+            Syntax(sm, d) -> fail own_fault(said(fc(f) { sm.file(f) }, d))
+        }
+    }
+}
+
+/// The result as the only file there is.
+type One: Files {
+    text: str
+
+    pub fc read(self, _path: str): str ! IoError { self.text }
+    pub fc exists(self, _path: str): bool { true }
+    pub fc size(self, _path: str): int { self.text.len() }
+}
+
+/// Zex has to accept the result too. If it wouldn't, something went wrong in here.
+pub fc zex_takes(source: str) ! Problem {
+    fix mode = LoadMode.Check
+    var from = loader.from_disk()
+    from.files = One(text: source)
+    fix (loaded, diags) = loader.load_program(
+        "bindgen.zex",
+        none,
+        own from,
+        mode,
+        BuildCfg(),
+    ) else { fail problem("E1203", err.msg) }
+    if diags.has_errors() { fail own_fault(said(fc(f) { loaded.sm.file(f) }, diags)) }
+    fix Loaded(
+        sm: sm,
+        modules: modules,
+        roots: roots,
+        next_id: next_id,
+        imports: imports,
+        test_modules: test_modules,
+        theirs: theirs,
+        c_char_unsigned: c_char_unsigned,
+    ) = own loaded
+    fix all = program.Loaded(
+        sm: shared own sm,
+        modules: modules,
+        roots: own roots,
+        next_id: next_id,
+        imports: imports,
+        test_modules: own test_modules,
+        theirs: own theirs,
+        c_char_unsigned: c_char_unsigned,
+    )
+    fix (p, d) = check.check(all, Task.Check)
+    match p {
+        none -> fail own_fault(said(fc(f) { all.sm.file(f) }, d))
+        _ -> {}
+    }
+}
+
+fc said(file: fc(FileId): shared SourceFile, d: Diags): str {
+    var out = ""
+    loop i in 0..d.list.len().min(3) { out = out + d.list[i].render_at(file(d.list[i].span.file)) }
+    out
+}
+
+/// Never output anything that Zex rejects.
+fc own_fault(said: str): Problem {
+    problem(
+        "E1203",
+        "zex does not take its own result:\n{said}",
+        "this is a bug in `zex`; `--block <prefix>` leaves declarations out",
+    )
+}

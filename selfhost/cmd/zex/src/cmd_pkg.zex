@@ -1,0 +1,192 @@
+// `zex add`, `zex remove`, `zex update` and `zex vendor` (spec §38.3).
+
+import compiler.codes
+import compiler.said
+import pkg
+import pkg.{Add, Problem}
+import pkg.address.{scrub}
+import pkg.files.{is_hash}
+import sys
+
+import app.order.{sort_diags}
+import app.usage.{usage_error}
+
+/// Whether the option `x` of `zex <cmd>` takes a value.
+fc valued(cmd: str, x: str): bool {
+    match x {
+        "--max-size" -> true
+        "--allow" -> cmd == "add" || cmd == "update" || cmd == "remove"
+        "--tag" | "--rev" | "--hash" | "--features" -> cmd == "add"
+        _ -> false
+    }
+}
+
+pub fc run(cmd: str, args: [str]): int {
+    var o = pkg.options_from_env()
+    var a = Add()
+    var verify = false
+    var names: [str] = []
+    var i = 0
+    loop i < args.len() {
+        fix x = args[i]
+        i += 1
+        if valued(cmd, x) {
+            fix v = args.get(i) else { return usage_error("`{x}` takes a value") }
+            i += 1
+            match x {
+                "--tag" -> { a.tag = v }
+                "--rev" -> { a.rev = v }
+                "--hash" -> {
+                    if !is_hash(v) {
+                        return usage_error("`--hash` takes `sha256:` and 64 digits from `0` to `f`")
+                    }
+                    a.hash = v
+                }
+                "--features" -> {
+                    loop f in v.split(",") {
+                        if f.trim() != "" { a.features.push(f.trim()) }
+                    }
+                }
+                "--allow" -> a.allow.push(v)
+                _ -> {
+                    o.max_bytes = size(v) else {
+                        return usage_error("`--max-size` takes a size such as `500mb`")
+                    }
+                }
+            }
+            continue
+        }
+        if x == "--offline" {
+            o.offline = true
+        } else if cmd == "add" && x == "--dev" {
+            a.dev = true
+        } else if cmd == "add" && x == "--path" {
+            a.is_path = true
+        } else if cmd == "vendor" && x == "--verify" {
+            verify = true
+        } else if x.starts_with("-") {
+            return usage_error("unknown option `{scrub(x)}` of `zex {cmd}`")
+        } else {
+            names.push(x)
+        }
+    }
+    if a.tag != none && a.rev != none {
+        return usage_error("`zex add` takes `--tag` or `--rev`, not both")
+    }
+    if a.is_path && (a.tag != none || a.rev != none || a.hash != none) {
+        return usage_error("with `--path` there is no `--tag`, `--rev` or `--hash`")
+    }
+    if !sys.is_file("zex.toml") {
+        said.put_err("error: there is no package here: no zex.toml\n")
+        return 2
+    }
+    match cmd {
+        "add" -> {
+            if names.len() != 1 {
+                return usage_error("`zex add` takes the address of one package, or `--path <dir>`")
+            }
+            a.from = names[0]
+            pkg.add(".", a, o, put) else { return failed(own err) }
+        }
+        "remove" -> {
+            if names.len() != 1 {
+                return usage_error("`zex remove` takes the name of one package")
+            }
+            pkg.remove(".", names[0], a.allow, o, put) else { return failed(own err) }
+        }
+        "update" -> {
+            if names.len() > 1 { return usage_error("`zex update` takes at most one name") }
+            pkg.update(".", names.get(0), a.allow, o, put) else { return failed(own err) }
+        }
+        _ -> {
+            if !names.is_empty() { return usage_error("`zex vendor` takes no names") }
+            pkg.vendor(".", verify, o, put) else { return failed(own err) }
+        }
+    }
+    0
+}
+
+/// Prints what a command says, even if nobody reads it any more: the files still have to be
+/// written then. With `io.stdout()` a closed pipe would end the program first.
+fc put(text: str) {
+    var out = sys.stdout()
+    out.write_all(text.to_bytes()) else {}
+}
+
+fc failed(own p: Problem): int {
+    said.put_err(text_of(own p))
+    2
+}
+
+/// Formats a problem for display (`said`).
+pub fc text_of(own p: Problem): str {
+    match own p {
+        Problem.At(sm: sm, diags: found) -> {
+            var diags = own found
+            sort_diags(mut diags)
+            diags.list.map(fc(d) { d.render(sm) }).join("")
+        }
+        Problem.Plain(code: code, msg: msg, help: none) -> plain(code, msg, none)
+        Problem.Plain(code: code, msg: msg, help: help) -> plain(code, msg, help)
+    }
+}
+
+pub fc plain(code: str, message: str, help: str?): str {
+    fix s = "error[{code}]: {codes.title(code)}\n   = note: {message}\n"
+    if help != none { "{s}   = help: {help}\n" } else { s }
+}
+
+/// Parses a size like `500mb` into bytes. One that is too large for an `int` is the largest.
+pub fc size(s: str): int? {
+    fix b = s.to_bytes()
+    var n = b.len()
+    loop n > 0 && (b[n - 1] | 0x20 >= 97 && b[n - 1] | 0x20 <= 122) { n -= 1 }
+    fix shift = match s.slice(n, s.len()) {
+        "" | "b" -> 0
+        "kb" -> 10
+        "mb" -> 20
+        "gb" -> 30
+        _ -> return none
+    }
+    fix start = if n > 1 && b[0] == 43 { 1 } else { 0 }
+    if start == n { return none }
+    var all: u64 = 0
+    loop i in start..n {
+        if b[i] < 48 || b[i] > 57 { return none }
+        all = all.checked_mul(10) else { return none }
+        all = all.checked_add((b[i] - 48).to_u64()) else { return none }
+    }
+    all = all.checked_mul((1 << shift).to_u64()) else { return none }
+    if all > LARGEST { LARGEST.to_int() } else { all.to_int() }
+}
+
+const LARGEST: u64 = 0x7FFF_FFFF_FFFF_FFFF
+
+test "sizes" {
+    loop (s, n) in [
+        ("5", 5),
+        ("+5b", 5),
+        ("3kb", 3072),
+        ("500mb", 500 << 20),
+        ("2gb", 2 << 30),
+        ("18446744073709551615", 0x7FFF_FFFF_FFFF_FFFF),
+    ] {
+        assert((size(s) else -1) == n, s)
+    }
+    loop s in [
+        "",
+        "+",
+        "mb",
+        "-1",
+        "5MB",
+        "5 mb",
+        "1.5mb",
+        "5kbmb",
+        "5[",
+        "5@",
+        "18446744073709551616",
+    ] {
+        assert(size(s) == none, s)
+    }
+    assert(size("18014398509481984kb") == none)
+}

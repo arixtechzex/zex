@@ -1,0 +1,175 @@
+// The test suite's way to run a program: to its end, with limits, and with what it wrote.
+//
+// A package of its own because it uses threads: importing it turns on task support, and `zex`
+// does without.
+
+import std.fs
+import std.io.{Reader}
+import std.mem
+import std.test
+import std.thread
+import std.thread.{Thread}
+
+import guard.child
+import guard.child.{BUILD, Limits, RUN}
+import sys
+import sys.{End, IoError, Launched, Pipe, Ran}
+
+/// Runs `program` with `limits`, as `sys.start` does, and collects its output; `input`, if any,
+/// goes to stdin.
+pub fc output(
+    program: str,
+    args: [str],
+    env: {str: str},
+    dir: str,
+    input: bytes?,
+    limits: Limits,
+): Ran ! IoError {
+    var (c, feed, out, err_out) = try start(program, args, env, dir, input)
+    // A killed child may leave behind a process of its own that keeps the pipes open (`cc`
+    // under `zex build`), so in that case don't wait for the readers.
+    fix (end, _) = try child.wait(mut c, limits)
+    fix stdout = out.join() else "".to_bytes()
+    fix stderr = err_out.join() else "".to_bytes()
+    feed.join() else {}
+    fix code = if end.signal == 0 { end.code } else { 128 + end.signal }
+    Ran(code: code, signal: end.signal, out: stdout, err: stderr)
+}
+
+/// Starts `program`. Three threads feed its input and read what it writes to stdout and stderr.
+fc start(
+    program: str,
+    args: [str],
+    env: {str: str},
+    dir: str,
+    input: bytes?,
+): (Launched, Thread<void>, Thread<bytes>, Thread<bytes>) ! IoError {
+    var c = try sys.launch(program, args, env, dir, true, input != none)
+    fix to = mem.take(mut c.input)
+    fix feed = thread.spawn(own fc() {
+        var to = own to else { return }
+        // Ignore errors: a program that doesn't read its input may have exited.
+        to.write_all(input else "".to_bytes()) else {}
+    })
+    fix out = drain(mem.take(mut c.out))
+    fix err_out = drain(mem.take(mut c.err))
+    (own c, own feed, own out, own err_out)
+}
+
+/// Everything from `p`, as far as it can be read.
+fc drain(own p: Pipe?): Thread<bytes> {
+    thread.spawn(own fc(): bytes {
+        var from = Readable(p: own p else { return "".to_bytes() })
+        from.read_all() else "".to_bytes()
+    })
+}
+
+/// A pipe that ends where reading it fails.
+type Readable: Reader {
+    p: Pipe
+
+    pub fc read(mut self, mut into: SliceMut<u8>): int! { self.p.read(mut into) else 0 }
+}
+
+/// Limits for running `program`: build limits for the compiler and the tools the suite calls,
+/// 60 seconds for a program we built.
+pub fc limits_for(program: str): Limits {
+    match file_name(program) {
+        "zex" | "cc" | "clang" | "gcc" | "sh" | "leaks" | "nm" | "otool" -> BUILD
+        _ -> RUN
+    }
+}
+
+/// The test suite's `output`, with the limits for `program`.
+pub fc guarded(
+    program: str,
+    args: [str],
+    env: {str: str},
+    dir: str,
+    input: bytes? = none,
+): Ran ! IoError {
+    var vars = env.clone()
+    // `zex test` runs the program it built by itself, so give it limits to pass on.
+    if file_name(program) == "zex" { vars["ZEX_CHILD_LIMITS"] = RUN.env_value() }
+    output(program, args, vars, dir, input, limits_for(program))
+}
+
+/// The last part of a path, past any `/` and `/.` after it; empty if that is `..`.
+// `std.path.name` gives `.` for `zex/.`.
+fc file_name(p: str): str {
+    var last = ""
+    loop part in p.split("/") { if part != "" && part != "." { last = part } }
+    if last == ".." { "" } else { last }
+}
+
+const SHORT: Limits = Limits(secs: 20, mb: 2048)
+
+fc sh(text: str, input: bytes?, limits: Limits = SHORT): Ran ! IoError {
+    output("/bin/sh", ["-c", text], {"PATH": "/usr/bin:/bin"}, "", input, limits)
+}
+
+test "what a program writes, and its input" {
+    fix input = "line\n".repeat(100_000).to_bytes()
+    fix r = try sh("cat; echo wrong >&2; exit 3", input)
+    assert_eq((r.code, r.signal), (3, 0))
+    assert(r.out == input)
+    assert(r.err == "wrong\n".to_bytes())
+    // It may end without reading its input, and has none if we don't give it any.
+    assert_eq((try sh("exit 0", input)).code, 0)
+    assert_eq((try sh("cat", none)).out.len(), 0)
+    assert_eq((try sh("test -p /dev/stdin", none)).code, 1)
+    assert_eq((try sh("test -p /dev/stdin", input)).code, 0)
+    fix killed = try sh("echo a; kill -9 $$", none)
+    assert_eq((killed.code, killed.signal), (137, 9))
+}
+
+/// Why a shell that runs `text` was stopped. Waits for the readers, whose memory would count as
+/// left behind by the test.
+fc stopped(text: str, limits: Limits): str ! IoError {
+    var (c, feed, out, err_out) = try start(
+        "/bin/sh",
+        ["-c", text],
+        {"PATH": "/usr/bin:/bin"},
+        "",
+        none,
+    )
+    var why = "it was not stopped"
+    fix _end = child.wait(mut c, limits) else {
+        why = err.message()
+        (End(code: 0, signal: 0, core: false), 0)
+    }
+    feed.join() else {}
+    fix _out = out.join() else "".to_bytes()
+    fix _err = err_out.join() else "".to_bytes()
+    why
+}
+
+test "a program that runs too long is killed" {
+    // The child of the shell keeps the pipes open for a while.
+    fix why = try stopped("sleep 1 & sleep 20", Limits(secs: 0, mb: 2048))
+    assert_eq(why, "stopped: it ran longer than 0 seconds")
+}
+
+test "a program that takes too much memory is killed" {
+    // About 100 MB, and then it waits.
+    fix text = "exec /usr/bin/perl -e '$x = \"a\" x (100 << 20); sleep 20'"
+    fix why = try stopped(text, Limits(secs: 20, mb: 50))
+    assert(why.starts_with("stopped: it used "), why)
+    assert(why.ends_with(" MB, over the ceiling of 50 MB"), why)
+}
+
+test "limits by the name of the program" {
+    loop p in ["zex", "/a/zex", "zex/.", "a//cc", "sh"] {
+        assert_eq(limits_for(p).secs, BUILD.secs)
+    }
+    loop p in ["", "/", "..", "cc/..", "./x", "zex.exe"] { assert_eq(limits_for(p).secs, RUN.secs) }
+}
+
+test "`zex` gets limits to pass on" {
+    with d = test.temp_dir() {
+        fix zex = "{d}/zex"
+        try fs.write_str(zex, "#!/bin/sh\nprintf %s \"$ZEX_CHILD_LIMITS\"\n")
+        try sys.set_mode(zex, 0o755)
+        assert((try guarded(zex, [], {}, "")).out == "60,2048".to_bytes())
+    }
+}

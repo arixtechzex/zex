@@ -1,0 +1,252 @@
+// User-visible text from `zex` must not mention how the work on Zex is planned. "Not supported in M2"
+// means something only to the people who wrote it. This checks every string in the sources of the
+// compiler and its tools, the library, and the runtime, which prints messages when a program stops.
+
+import std.text.{StrBuilder}
+
+import kit.{root, sorted_entries, stderr_has, tree, write, zex}
+import sys
+
+import app.common.{code_is, ext_of, name_of}
+
+/// The sources in a folder and below it.
+fc sources(dir: str, mut out: [str]) {
+    loop p in sorted_entries(dir) {
+        if sys.is_dir(p) {
+            sources(p, mut out)
+        } else if ["rs", "zex", "c", "h"].contains(ext_of(p)) {
+            out.push(p)
+        }
+    }
+}
+
+/// The characters of a source.
+type Source {
+    c: [char]
+
+    fc at(self, i: int): char { if i < self.c.len() { self.c[i] } else { '\0' } }
+
+    /// Where the comment, the literal or the single character ends that starts at `i`, and whether it is a
+    /// string. With `rust`, `r#"..."#` counts as a string.
+    fc end_of(self, from: int, rust: bool): (int, bool) {
+        fix n = self.c.len()
+        fix (a, b) = (self.at(from), self.at(from + 1))
+        var i = from
+        if a == '/' && b == '/' {
+            loop i < n && self.c[i] != '\n' { i += 1 }
+            return (i, false)
+        }
+        if a == '/' && b == '*' {
+            var deep = 0
+            loop i < n {
+                fix (x, y) = (self.at(i), self.at(i + 1))
+                if x == '/' && y == '*' {
+                    deep += 1
+                    i += 2
+                } else if x == '*' && y == '/' {
+                    deep -= 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+                if deep == 0 { break }
+            }
+            return (i, false)
+        }
+        // A character literal rather than a lifetime.
+        if a == '\'' && b == '\\' {
+            i += 3
+            loop i < n && self.c[i] != '\'' { i += 1 }
+            return (i + 1, false)
+        }
+        if a == '\'' && self.at(from + 2) == '\'' { return (from + 3, false) }
+        if a == 'r' && rust && (b == '"' || b == '#') {
+            var marks = 0
+            loop self.at(from + 1 + marks) == '#' { marks += 1 }
+            if self.at(from + 1 + marks) != '"' { return (from + 1, false) }
+            i += marks + 2
+            loop i < n && !(self.c[i] == '"' && self.has_marks(i + 1, marks)) { i += 1 }
+            return (i + 1 + marks, true)
+        }
+        if a == '"' {
+            i += 1
+            loop i < n && self.c[i] != '"' { i += if self.c[i] == '\\' { 2 } else { 1 } }
+            return (i + 1, true)
+        }
+        (from + 1, false)
+    }
+
+    fc has_marks(self, from: int, n: int): bool {
+        loop k in 0..n { if self.at(from + k) != '#' { return false } }
+        true
+    }
+}
+
+/// The string literals and the line each starts on. Comments are skipped, since only readers of the source
+/// see them.
+fc texts(s: str, rust: bool): [(int, str)] {
+    fix all = Source(c: s.chars().to_list())
+    var out: [(int, str)] = []
+    var (i, line) = (0, 1)
+    loop i < all.c.len() {
+        fix (end, is_text) = all.end_of(i, rust)
+        fix to = end.min(all.c.len())
+        if is_text {
+            var t = StrBuilder()
+            loop k in i..to { t.add_char(all.c[k]) }
+            out.push((line, t.to_str()))
+        }
+        loop k in i..to { if all.c[k] == '\n' { line += 1 } }
+        i = to
+    }
+    out
+}
+
+/// The first planning term in `text`: `M` with a number from 1 to 13 as a separate word, "milestone" or its
+/// Vietnamese equivalents, or a number after "stage".
+fc part_of_the_plan(text: str): str? {
+    var before = ""
+    var from = 0
+    var at = 0
+    // The blank ends the last word.
+    loop c in "{text} ".chars() {
+        fix n = c.to_int()
+        fix size = if n < 0x80 { 1 } else if n < 0x800 { 2 } else if n < 0x1_0000 { 3 } else { 4 }
+        if !(c.is_alpha() || c.is_digit() || c == '_') {
+            fix w = text.slice(from, at)
+            if is_of_the_plan(w, before) { return w }
+            before = w
+            from = at + size
+        }
+        at += size
+    }
+    none
+}
+
+fc is_of_the_plan(w: str, before: str): bool {
+    if w.starts_with("M") {
+        fix n = int.parse(w.slice(1, w.len())) else 0
+        if n >= 1 && n <= 13 { return true }
+    }
+    if ["milestone", "milestones", "mốc", "chặng"].contains(w.to_lower()) { return true }
+    fix digits = w.chars().take(1).any(fc(c) { c.is_digit() })
+    digits && (before == "stage" || before == "Stage")
+}
+
+test "no message names a part of the plan" {
+    fix top = root()
+    var files: [str] = []
+    loop p in sorted_entries("{top}/compiler") { sources("{p}/src", mut files) }
+    loop other in ["lib", "runtime"] { sources("{top}/{other}", mut files) }
+    loop p in sorted_entries("{top}/selfhost") {
+        // The tests name such words themselves.
+        // What a build leaves in `target` is no source, and nothing of it is shipped. The C of `zex` has the
+        // library as one text there, comments too, and one of them quotes the time zone rule `M3.2.0`.
+        if sys.is_dir(p) && !["test", "target"].contains(name_of(p)) { sources(p, mut files) }
+    }
+    var seen = 0
+    var bad: [str] = []
+    loop f in files {
+        // It only repeats files that are checked where they are.
+        if name_of(f) == "embed.zex" { continue }
+        fix s = (try sys.read(f)).to_str() else panic("{f}: {err.message()}")
+        loop (line, t) in texts(s, ext_of(f) == "rs") {
+            seen += 1
+            fix w = part_of_the_plan(t) else { continue }
+            bad.push("{f}:{line}: `{w}` in {t}")
+        }
+    }
+    // Guards against passing only because no strings are found any more.
+    assert(files.len() > 50 && seen > 5000, "{files.len()} {seen}")
+    assert(bad.is_empty(), bad.join("\n"))
+}
+
+const RUST: str = r"""
+// M2 here
+/* M2 /* M3 */ */ let q = '"'; let n = '\'';
+f("not in M2", r#"a "stage 0" b"#, 'M', "\" M7");
+g::<'a>("M14 AM2 M2x", "a later milestone")
+"""
+
+/// Checks that the search above finds what it should.
+test "the search finds such names" {
+    fix found = fc(s: str, rust: bool): [(int, str)] {
+        var out: [(int, str)] = []
+        loop (line, t) in texts(s, rust) {
+            fix w = part_of_the_plan(t) else { continue }
+            out.push((line, w))
+        }
+        out
+    }
+    assert_eq(found(RUST, true), [(3, "M2"), (3, "0"), (3, "M7"), (4, "milestone")])
+    assert_eq(found("// M2\n/// \"M3\"\npanic(\"mốc\")", false), [(3, "mốc")])
+}
+
+const OWNED: str = r"""
+interface Count { fc count(self): int }
+
+view type Part<T>: Count {
+    all: [T]
+    fc count(self): int { self.all.len() }
+}
+
+fc keep(own c: Count): int { c.count() }
+
+fc main() {
+    fix all = [[1], [2]]
+    print(keep(own Part(all: all)))
+}
+"""
+
+const OVER_PAUSE: str = r"""
+import std.rt
+
+type Late: Drop {
+    n: int
+    fc drop(mut self) { rt.yield_now() }
+}
+
+type Num { n: int }
+view type Peek { n: Num }
+
+@thread_local static N: Num = Num(n: 7)
+
+fc work() {
+    var p: Peek? = none
+    {
+        fix late = [Late(n: 1)]
+        p = Peek(n: N)
+        print(late.len())
+    }
+    fix q = p
+    if q != none { print(q.n.n) }
+}
+
+fc main() {
+    group { spawn work() }
+}
+"""
+
+/// Errors reported after type checking also have to write types the way the program does, not the way ZIR
+/// does (`List<int>`). The type checker already rejects the first program; what the check on ZIR alone says
+/// about it is tested with tests/zir_borrow/views/d07_with_a_list.zex.
+test "what lowering refuses is written in zex" {
+    with d = tree([]) {
+        loop (name, text, want) in [
+            ("owned.zex", OWNED, "an interface value cannot own a view (Part<[int]>)"),
+            (
+                "pause.zex",
+                OVER_PAUSE,
+                "while the end of a value of type `[Late]` may pause the task"
+            ),
+        ] {
+            write("{d}/{name}", "{text}\n")
+            var c = zex(["build", "--emit", "zir", name])
+            c.dir(d)
+            c.env("ZEX_HOME", "{d}/home")
+            fix r = c.run()
+            code_is(r, 2)
+            stderr_has(r, want)
+        }
+    }
+}

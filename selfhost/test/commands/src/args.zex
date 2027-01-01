@@ -1,0 +1,107 @@
+// `zex` reads its arguments as text. One that isn't valid UTF-8 is an error with exit code 2, not a
+// panic (101).
+
+import kit.{Ran, ok, program, read_text, stderr_has, tree, write, zex}
+import sys
+
+import app.common.{byte, code_is, on_macos}
+
+test "an argument that is not utf8" {
+    with d = tree([]) {
+        loop args in [
+            ["check", "{byte(0xff)}bad.zex"],
+            ["run", "--interp", "p.zex", "--", byte(0xc3)],
+            [byte(0xff)],
+            ["fmt", "ok.zex", "{byte(0x80)}{byte(0x81)}"],
+        ] {
+            var c = zex(args)
+            c.dir(d)
+            c.env("ZEX_HOME", "{d}/home")
+            fix r = c.run()
+            code_is(r, 2)
+            fix err = r.err_str()
+            assert(err.starts_with("error: argument "), err)
+            assert(err.contains(") is not UTF-8"), err)
+            assert(!err.contains("panicked"), err)
+        }
+    }
+}
+
+/// `sys` takes U+10FF80 to U+10FFFF in a path for bytes that are no text. In an argument they are the
+/// characters themselves, for `zex`, for the programs that it becomes and for the one that it runs.
+test "an argument with a character that sys uses as a mark" {
+    // macOS takes no file name with U+10FFFF.
+    fix last = if on_macos() { "\u{10fffd}" } else { "\u{10ffff}" }
+    fix odd = "a\u{10ff80}{last}"
+    fix at = sys.path_of("{odd}.zex".to_bytes())
+    with d = tree([
+        (at, "fc  main() \{ print(env.args()) }\nimport std.env\n"),
+        (sys.path_of("bad{odd}.zex".to_bytes()), "fc main() \{ gone() }\n"),
+    ]) {
+        fix told = fc(args: [str], code: int): Ran {
+            var c = zex(args.map(fc(a) { sys.path_of(a.to_bytes()) }))
+            c.dir(d)
+            c.env("ZEX_HOME", "{d}/home")
+            c.env("ZEX_TARGET_DIR", "{d}/target")
+            fix r = c.run()
+            code_is(r, code)
+            r
+        }
+        told(["check", "{odd}.zex"], 0)
+        assert_eq(told(["run", "{odd}.zex", "--", odd], 0).out_str(), "[\"{odd}\"]\n")
+        told(["fmt", "{odd}.zex"], 0)
+        assert((read_text("{d}/{at}") else "").contains("fc main()"))
+        stderr_has(told([odd], 2), "unknown command `{odd}`")
+        // Messages have the name as it was given.
+        stderr_has(told(["check", "no{odd}.zex"], 2), "no{odd}.zex does not exist")
+        stderr_has(told(["fmt", "no{odd}.zex"], 2), "no{odd}.zex")
+        stderr_has(told(["check", "bad{odd}.zex"], 2), "bad{odd}.zex:1:13")
+    }
+}
+
+const PRINTS_ARGS: str = r"""
+import std.env
+
+fc main() {
+    loop b in env.args_raw() {
+        var s = ""
+        loop i in 0..b.len() { s = "{s} {b[i]}" }
+        print("[{s}]")
+    }
+    print(env.get("ZX_ODD") else "none")
+    print(env.require("ZX_ODD") else { err.message() })
+    print(env.args())
+}
+"""
+
+/// In a built program, `env.args` stops with the argument's number and how it begins, with terminal
+/// control characters removed. `env.args_raw` returns every byte. A variable that isn't UTF-8 is
+/// `none`, or an error from `env.require`.
+test "a program with an argument that is not utf8" {
+    with d = tree([("p.zex", PRINTS_ARGS)]) {
+        var build = zex(["build", "{d}/p.zex"])
+        build.env("ZEX_TARGET_DIR", "{d}/target")
+        fix exe = ok(build).trim()
+        // `env` sets the variable: `Cmd.env` takes only text.
+        fix run = fc(args: [str]) {
+            var c = program("/usr/bin/env", ["ZX_ODD={byte(0xff)}{byte(0xfe)}", exe])
+            c.args(args)
+            c.run()
+        }
+        fix said = "none\nthe environment variable \"ZX_ODD\" is not valid UTF-8\n"
+
+        fix r = run(["", "é"])
+        assert_eq((r.code, r.err_str()), (0, ""))
+        assert_eq(r.out_str(), "[]\n[ 195 169]\n{said}[\"\", \"é\"]\n")
+
+        fix odd = run(["ok", "{byte(0xff)}\u{1b}[2J\u{202e}x"])
+        code_is(odd, 101)
+        assert_eq(odd.out_str(), "[ 111 107]\n[ 255 27 91 50 74 226 128 174 120]\n{said}")
+        fix want = "panic: argument 2 (\"\u{fffd}\\u\{1b}[2J\\u\{202e}x\") is not valid UTF-8\n"
+        assert(odd.err_str().starts_with(want), odd.err_str())
+
+        fix long = run(["{byte(0xc3)}{"a".repeat(5000)}"])
+        code_is(long, 101)
+        stderr_has(long, "(\"\u{fffd}{"a".repeat(63)}...\") is not valid")
+    }
+}

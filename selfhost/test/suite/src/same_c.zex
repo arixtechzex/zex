@@ -1,0 +1,102 @@
+// The C of every program of tests/run and bench/zex is the one recorded in tests/generated-c.txt,
+// as a hash of it, so that a change to the compiler that should not change its output is known not
+// to. `ZEX_UPDATE_C=1` writes the file again.
+
+import std.path
+import std.text.{StrBuilder}
+
+import kit.{Work, in_shard, of_shard, parallel, read_text, rewrites, root, shard, sorted_entries}
+import kit.{write, zex}
+
+type Job: Clone {
+    /// `debug` or `release`, and the path.
+    name: str
+    path: str
+}
+
+/// The line of the list for a program; empty if it is refused.
+type Lines: Work<Job, str> {
+    fc one(self, _n: int, j: Job): str {
+        var c = zex(["build", "--emit", "c", "--target", "linux-arm64"])
+        if j.name.starts_with("release") { c.arg("--release") }
+        c.arg(j.path)
+        c.dir(root())
+        fix r = c.run()
+        if r.code != 0 {
+            if r.out.len() != 0 { panic("{j.name}: exit {r.code}, but it wrote C") }
+            return ""
+        }
+        "{hash(without_places(r.out_str())):016x} {j.name}"
+    }
+}
+
+/// The C without positions inside `lib/`, such as `"<alloc.block>:202:5"` and `#line 202
+/// "<alloc.block>"`: an extra line there doesn't change the program.
+fc without_places(text: str): str {
+    var out = StrBuilder.with_capacity(text.len())
+    loop l in text.lines() {
+        if l.starts_with("#line ") && l.contains("\"<") { continue }
+        var is_first = true
+        loop part in l.split(">:") {
+            if is_first {
+                is_first = false
+                out.add(part)
+                continue
+            }
+            fix b = part.to_bytes()
+            var i = 0
+            // Digits and `:`, which follows `9`.
+            loop i < b.len() && b[i].to_int() >= 48 && b[i].to_int() <= 58 { i += 1 }
+            out.add(">")
+            out.add(part.slice(i, part.len()))
+        }
+        out.add("\n")
+    }
+    out.to_str()
+}
+
+/// FNV-1a is enough: we only need to notice a change.
+fc hash(s: str): u64 {
+    fix b = s.to_bytes()
+    var h: u64 = 0xcbf2_9ce4_8422_2325
+    loop i in 0..b.len() { h = (h ^ b[i].to_u64()).wrapping_mul(0x100_0000_01b3) }
+    h
+}
+
+/// Whether all are the same.
+pub fc check(): bool {
+    var all: [Job] = []
+    loop dir in ["tests/run", "bench/zex"] {
+        loop p in sorted_entries(path.join(root(), dir)) {
+            if !p.ends_with(".zex") { continue }
+            fix short = "{dir}/{path.name(p) else ""}"
+            loop mode in ["debug", "release"] { all.push(Job(name: "{mode} {short}", path: short)) }
+        }
+    }
+    fix jobs = of_shard("generated-c", all, fc(j) { j.name })
+    fix now = parallel<Job, str, Lines>(jobs, Lines()).filter(fc(l) { l != "" })
+    fix list = "{root()}/tests/generated-c.txt"
+    if rewrites("ZEX_UPDATE_C") {
+        if jobs.len() != all.len() { panic("ZEX_UPDATE_C needs all programs") }
+        if now.len() < 700 { panic("only {now.len()} programs") }
+        write(list, "{now.join("\n")}\n")
+        return true
+    }
+    // Each line is a hash and a name. Keep the ones recorded for this shard.
+    fix recorded = (read_text(list) else "").lines().to_list()
+    if recorded.len() < 700 { panic("{list} has only {recorded.len()} programs") }
+    fix part = shard()
+    fix was = recorded.filter(fc(l) { in_shard(l.slice(l.find(" ") else 0, l.len()).trim(), part) })
+    var is: Set<str> = Set()
+    loop l in now { is.add(l) }
+    fix changed = was.filter(fc(l) { !is.contains(l) })
+    print("generated-c: {was.len()} recorded, {now.len()} now, {changed.len()} changed")
+    loop l in changed { print(l) }
+    changed.is_empty() && was.len() == now.len()
+}
+
+test "places inside the library don't count" {
+    fix a = "#line 202 \"<alloc.block>\"\nx(\"<alloc.block>:202:5\", \"a.zex:1:2\");\n"
+    assert_eq(without_places(a), "x(\"<alloc.block>\", \"a.zex:1:2\");\n")
+    assert_eq(hash("a"), 0xaf63_dc4c_8601_ec8c)
+}

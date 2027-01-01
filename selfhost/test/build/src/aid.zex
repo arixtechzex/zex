@@ -1,0 +1,214 @@
+// What several of these tests need.
+
+import std.env
+import std.path
+
+import kit
+import kit.{Cmd, Ran, after, program, read_text, script, sorted_entries, stderr_has, write, zex}
+import sys
+import sys.{End}
+
+// ------------------------------------------------------------------- `zex`
+
+/// `zex` started in the folder `d`, without the variables that change a build. `ZEX_HOME` is the
+/// folder `home` next to `d`, so `d` may not be the top of a `tree`.
+pub fc zex_home(d: str, args: [str], vars: [(str, str)] = []): Cmd {
+    var c = zex(args)
+    c.dir(d)
+    loop v in ["ZEX_TARGET_DIR", "ZEX_CFLAGS", "ZEX_LDFLAGS"] { c.env_remove(v) }
+    c.env("ZEX_HOME", path.join(path.parent(d) else "/", "home"))
+    loop (name, value) in vars { c.env(name, value) }
+    c
+}
+
+/// Variables that weaken a check in a `zex` built with the feature `internal-switches`.
+const SWITCHES: [str; 4] = [
+    "ZEX_ZIR_BORROW",
+    "ZEX_ZIR_BORROW_AT",
+    "ZEX_OWN_PASS",
+    "ZEX_LIB_IMPORTS",
+]
+
+/// `zex` started in the folder `d`, building into `d/out`, without any of `SWITCHES`.
+pub fc zex_out(d: str, args: [str], vars: [(str, str)] = []): Cmd {
+    var c = zex(args)
+    c.dir(d)
+    c.env("ZEX_TARGET_DIR", "{d}/out")
+    loop v in SWITCHES { c.env_remove(v) }
+    loop (name, value) in vars { c.env(name, value) }
+    c
+}
+
+/// `zex` started in the folder `d`, building into the `target` of each package.
+pub fc zex_in(d: str, args: [str]): Cmd {
+    var c = zex(args)
+    c.dir(d)
+    c.env_remove("ZEX_TARGET_DIR")
+    c
+}
+
+/// Runs it, and fails unless it exits with 2 and says each of `said` on stderr.
+pub fc refused(c: Cmd, said: [str]) {
+    fix r = c.run()
+    assert(r.code == 2, "{ending(r)}\n{r.err_str()}")
+    loop s in said { stderr_has(r, s) }
+}
+
+/// How a program ended, for a message.
+pub fc ending(r: Ran): str { End(code: r.code, signal: r.signal, core: false).message() }
+
+/// `kit.check_output`, which also tells how many sockets the machine has if a program got no port or
+/// address.
+pub fc check_output(r: Ran, expected: str, code: int) ! {
+    kit.check_output(r, expected, code, none) else {
+        fix why = err.message()
+        // EADDRNOTAVAIL as macOS and Linux word it, and EADDRINUSE.
+        fix of_ports = why.contains("assign requested address") ||
+            why.contains("ddress already in use")
+        fail error(if of_ports { "{why}\n{sockets_now()}" } else { why })
+    }
+}
+
+/// How many TCP sockets the machine has right now. If a test got no port or address, another program
+/// may have used them all up: macOS has 16,384 client ports, and each stays taken for 30 seconds
+/// after its connection ends (`TIME_WAIT`).
+fc sockets_now(): str {
+    var (all, ended) = (0, 0)
+    if is_linux() {
+        loop p in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            loop l in (read_text(p) else "").lines().skip(1) {
+                all += 1
+                fix words = l.split(" ").filter(fc(w) { w != "" }).to_list()
+                if words.len() > 3 && words[3] == "06" { ended += 1 }
+            }
+        }
+    } else {
+        fix r = program("netstat", ["-an", "-p", "tcp"]).try_run() else {
+            return "the sockets of the machine are not known: no `netstat`"
+        }
+        loop l in r.out_str().lines() {
+            if !l.starts_with("tcp") { continue }
+            all += 1
+            if l.contains("TIME_WAIT") { ended += 1 }
+        }
+    }
+    "the machine has {all} sockets of TCP just now, {ended} of them in TIME_WAIT"
+}
+
+/// The program that a `zex build` in the folder `d` reports.
+pub fc exe_of(d: str, built: Ran): str { path.join(d, built.out_str().trim()) }
+
+/// Fails if there is anything in `bad`.
+pub fc none_of(bad: [str]) { if !bad.is_empty() { panic(bad.join("\n\n")) } }
+
+/// The first line of `text` that begins with `start`.
+pub fc line_with(text: str, start: str): str? {
+    loop l in text.lines() { if l.starts_with(start) { return l } }
+    none
+}
+
+// --------------------------------------------------------- the C compiler
+
+/// The C compiler to use inside wrapper scripts.
+pub fc cc(): str { env.get("CC") else "cc" }
+
+/// A wrapper `cc.sh` that logs what it compiles and adds arguments. It leaves out `frame<size>.c`,
+/// which zex compiles once to check that the compiler adds stack probes. Returns its path and that
+/// of the log.
+pub fc counted(d: str, more: str = ""): (str, str) {
+    fix (sh, log) = ("{d}/cc.sh", "{d}/log")
+    fix each = "for a; do case $a in */frame*.c) ;; *.c) echo \"$(basename \"$a\")\" >> '{log}';; esac; done"
+    script(sh, "#!/bin/sh\n{each}\nexec {cc()} {more} \"$@\"\n")
+    (sh, log)
+}
+
+/// The files compiled since the last call, sorted.
+pub fc compiled(log: str): [str] {
+    fix text = read_text(log) else ""
+    gone(log)
+    var all = text.lines().to_list()
+    all.sort()
+    all
+}
+
+pub fc is_macos(): bool { const if build.os == "macos" { true } else { false } }
+pub fc is_linux(): bool { const if build.os == "linux" { true } else { false } }
+
+// ------------------------------------------------------------------- files
+
+/// Removes a file, or a folder with everything in it. Nothing if there is none.
+pub fc gone(p: str) {
+    fix m = sys.link_metadata(p) else {
+        if err.not_found() { return }
+        panic("{p}: {err.message()}")
+    }
+    if m.is_dir() {
+        sys.remove_all(p) else panic("{p}: {err.message()}")
+    } else {
+        sys.remove(p) else panic("{p}: {err.message()}")
+    }
+}
+
+/// The names in a folder, sorted. Fails if it can't be read.
+pub fc names(dir: str): [str] {
+    var all = sys.list_all(dir) else panic("{dir}: {err.message()}")
+    all.sort()
+    all
+}
+
+pub fc bytes_of(p: str): bytes { sys.read(p) else panic("{p}: {err.message()}") }
+pub fc text_of(p: str): str { read_text(p) else panic("{p} cannot be read") }
+
+pub fc write_bytes(p: str, b: bytes) {
+    fix how = sys.WRITE + sys.CREATE + sys.TRUNCATE
+    var f = sys.open(p, how) else panic("{p}: {err.message()}")
+    f.write_all(b) else panic("{p}: {err.message()}")
+}
+
+pub fc link_to(target: str, at: str) {
+    sys.symlink(target, at) else panic("{at}: {err.message()}")
+}
+
+/// Whether the text is anywhere in these bytes.
+pub fc has(b: bytes, text: str): bool {
+    fix want = text.to_bytes()
+    fix n = want.len()
+    fix first = want[0]
+    loop i in 0..b.len() - n + 1 {
+        if b[i] == first && b.slice(i, i + n) == want { return true }
+    }
+    false
+}
+
+/// The folder with the C for an executable: in `gen.c`, named after the program plus a suffix that
+/// tells programs of the same name apart.
+pub fc c_dir(exe: str): str {
+    fix name = "{path.name(exe) else ""}."
+    fix all = sorted_entries("{path.parent(exe) else "/"}/gen.c").filter(fc(p) {
+        fix rest = after(path.name(p) else "", name) else ""
+        rest.len() == 16 && sys.is_dir(p)
+    })
+    if all.len() != 1 { panic("{exe}: {all.len()} folders with its C: {all}") }
+    all[0]
+}
+
+/// A folder with a program in it, which is quick to build and uses the library. It prints
+/// `3 ["b", "a", "c"]`.
+pub fc project(d: str, name: str): str {
+    write("{d}/{name}/a.zex", PROGRAM)
+    "{d}/{name}"
+}
+
+const PROGRAM: str = r"""
+    fc main() {
+        fix words = "b a c".split(" ").to_list()
+        print("{words.len()} {words}")
+    }
+
+    """
+
+test "bytes in bytes" {
+    fix b = "abcabd".to_bytes()
+    assert(has(b, "abd") && has(b, "abcabd") && has(b, "a"))
+    assert(!has(b, "abe") && !has(b, "abcabda") && !has("".to_bytes(), "a"))
+}

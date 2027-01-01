@@ -1,0 +1,83 @@
+// The package commands of the program `zex`: `ZEX_TEST_ZEX` says which one.
+
+import kit
+import sys
+
+import app.common.{commit, dir, names, package, read, server, url}
+import app.server.{gone}
+
+/// Rust programs ignore `SIGPIPE`, and so do these commands: both files are written, even if
+/// nobody reads what they print.
+test "nobody_has_to_read_the_list" {
+    with d = dir() {
+        fix (a, top) = ("{d}/a", "{d}/top")
+        package(top, "top", "1.0.0", "")
+        fix release = fc(v: str) {
+            package(a, "a", v, "")
+            commit(a, "v{v}")
+        }
+        // The reader has ended when the command starts.
+        fix unread = fc(args: [str]) {
+            fix script = "\{ sleep 0.3; \"$@\"; echo $? >../code; } | true"
+            var c = kit.program("/bin/sh", ["-c", script, "sh", kit.zex_path()])
+            c.args(args)
+            c.dir(top)
+            c.env("ZEX_HOME", "{d}/zex-home")
+            fix r = c.run()
+            assert(read("{d}/code") == "0\n", "{args}: {r.text()}")
+        }
+        fix has = fc(file: str, what: str): bool { read("{top}/{file}").contains(what) }
+        release("1.0.0")
+        unread(["add", url(a)])
+        assert(has("zex.toml", "a = \{ git") && has("zex.lock", "version = \"1.0.0\""))
+        release("1.1.0")
+        unread(["update"])
+        assert(has("zex.lock", "version = \"1.1.0\""))
+        unread(["vendor"])
+        assert_eq(names("{top}/vendor"), ["a-1.1.0"])
+        unread(["remove", "a"])
+        assert(!has("zex.toml", "a = \{ git") && !has("zex.lock", "1.1.0"))
+    }
+}
+
+/// `git` starts other processes, which write what a server sends. They must end together with
+/// `zex`, however it ends.
+test "nothing_goes_on_without_zex" {
+    with d = dir() {
+        package("{d}/shop", "shop", "1.0.0", "")
+        var c = kit.zex(["add", "ssh://example.com/endless", "--rev", "1".repeat(40)])
+        c.dir("{d}/shop")
+        c.env("ZEX_HOME", "{d}/zex-home")
+        c.env("GIT_SSH_COMMAND", server(d))
+        c.env("GIT_SSH_VARIANT", "simple")
+        var zex = try c.start()
+        fix end = sys.clock() + 20 * SECOND
+        loop packs(d) <= 2 << 20 {
+            assert(sys.clock() < end, "nothing comes")
+            sys.sleep(20_000_000)
+        }
+        zex.kill()
+        loop !(try zex.is_done()) { sys.sleep(1_000_000) }
+        gone(d, "endless")
+        sys.sleep(200_000_000)
+        fix now = packs(d)
+        sys.sleep(300_000_000)
+        assert_eq(packs(d), now)
+    }
+}
+
+const SECOND: int = 1_000_000_000
+
+/// The size of the packs that were fetched so far.
+fc packs(d: str): int {
+    var all = 0
+    fix home = "{d}/zex-home/git"
+    loop n in sys.list(home) else [] {
+        fix at = "{home}/{n}/objects/pack"
+        loop f in sys.list(at) else [] {
+            fix m = sys.link_metadata("{at}/{f}") else { continue }
+            all += m.size
+        }
+    }
+    all
+}

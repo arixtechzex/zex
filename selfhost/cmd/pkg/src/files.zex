@@ -1,0 +1,98 @@
+// What more than one part of this package needs of the disk: temporary directories, files
+// of a limited size, and the `zex.toml` of a tree.
+
+import compiler.diag
+import compiler.manifest
+import compiler.manifest.{Manifest}
+import compiler.paths
+import compiler.span.{FileId}
+import compiler.trust
+import sys
+import sys.{IoError}
+
+import app.address.{is_hex}
+import app.types.{Fail, failure}
+
+/// Nobody writes a longer `zex.toml` by hand.
+pub const MAX_TOML: int = 64 << 10
+
+/// Which files we accept and how we check them can change. Anything written with
+/// another format counts as missing.
+pub const FORMAT: str = "3"
+
+/// A directory that's deleted at the end, unless it got its real name.
+pub type Temp: Drop {
+    pub at: str
+
+    fc drop(mut self) { sys.remove_all(self.at) else {} }
+}
+
+/// In one of the user's own directories, with modes from the umask.
+pub fc new_temp(inside: str): Temp ! Fail {
+    // An unguessable name, created new, so never something that was there before.
+    fix dir = paths.join(inside, ".tmp-{trust.random_hex(16)}")
+    sys.make_dir(dir, 0o777) else { fail cannot_write(dir, err) }
+    Temp(at: dir)
+}
+
+/// In the package cache. Only this user can access it, whatever the umask is.
+pub fc cache_temp(inside: str): Temp ! Fail {
+    fix dir = paths.join(inside, ".tmp-{trust.random_hex(16)}")
+    trust.make_dir(dir, trust.DIR_MODE) else { fail cannot_write(dir, err) }
+    Temp(at: dir)
+}
+
+pub fc cannot_write(p: str, e: IoError): Fail {
+    failure("E1110", "cannot write {sys.shown(p)}: {e.message()}")
+}
+
+/// `fs::create_dir_all`: with modes from the umask, like any directory of the user.
+pub fc create_dir_all(p: str) ! IoError {
+    if p == "" { return }
+    sys.make_dir(p, 0o777) else {
+        if sys.is_dir(p) { return }
+        if !err.not_found() { fail err }
+        fix above = paths.parent(p) else { fail err }
+        try create_dir_all(above)
+        // Somebody else may have made it in between.
+        sys.make_dir(p, 0o777) else { if !sys.is_dir(p) { fail err } }
+    }
+}
+
+/// `rel` below `dir`, where `rel` is text and no path from the system, like a name in a
+/// repository or in `zex.toml`. As a path it could stand for another one (`sys.path_of`),
+/// which nobody checked.
+pub fc below(dir: str, rel: str): str { paths.join(dir, sys.path_of(rel.to_bytes())) }
+
+/// The `zex.toml` of a tree, to see what it links. Errors in it are reported by
+/// whoever uses the package.
+pub fc manifest_in(dir: str): Manifest {
+    fix t = match read_small(paths.join(dir, "zex.toml"), MAX_TOML) {
+        Text(t) -> t
+        _ -> return manifest.no_manifest()
+    }
+    var diags = diag.no_diags()
+    manifest.read(t, FileId(n: 0), mut diags)
+}
+
+pub fc is_hash(s: str): bool {
+    s.starts_with("sha256:") && is_hex(s.slice("sha256:".len(), s.len()), 64)
+}
+
+pub type Small {
+    | Text(t: str)
+    | Nothing
+    /// What's wrong with it.
+    | Bad(why: str)
+}
+
+/// The text of a file with at most `most` bytes, if the file exists.
+pub fc read_small(p: str, most: int): Small {
+    fix m = sys.metadata(p) else { return Small.Nothing }
+    // A pipe would never end.
+    if !m.is_file() { return Small.Bad(why: "is not a file") }
+    if m.size > most { return Small.Bad(why: "is longer than {most} bytes") }
+    fix b = sys.read(p) else { return Small.Bad(why: "cannot be read: {err.message()}") }
+    fix t = b.to_str() else { return Small.Bad(why: "is not UTF-8") }
+    Small.Text(t: t)
+}

@@ -1,0 +1,465 @@
+// What these tests share: projects, `zex` started in them, and what is in a folder afterwards.
+
+import std.env
+import std.mem
+import std.path
+
+import guard.child.{RUN}
+import kit
+import kit.{Cmd, Ran, Running, gate_env, mode, program, read_text, sorted_entries, write, zex_path}
+import sys
+
+// ------------------------------------------------------------ `zex` and others
+
+/// These change what `zex` builds or where.
+pub const REMOVED: [str; 9] = [
+    "ZEX_TARGET_DIR",
+    "ZEX_CFLAGS",
+    "ZEX_LDFLAGS",
+    "ZEX_LIB_DIRS",
+    "CPATH",
+    "C_INCLUDE_PATH",
+    "SDKROOT",
+    "MACOSX_DEPLOYMENT_TARGET",
+    "DEVELOPER_DIR",
+]
+
+/// `ZEX_HOME` for a project in `p`: next to it.
+pub fc home_of(p: str): str { "{path.parent(p) else "/"}/home" }
+
+fc set_up(mut c: Cmd, p: str) {
+    c.dir(p)
+    loop v in REMOVED { c.env_remove(v) }
+    c.env("ZEX_HOME", home_of(p))
+}
+
+/// `zex` run in `p`, with `ZEX_HOME` next to it.
+pub fc zex(p: str, args: [str]): Cmd {
+    var c = kit.zex(args)
+    set_up(mut c, p)
+    c
+}
+
+/// `zex`, started by a shell after `first`. The shell becomes `zex`, so they have the same pid.
+fc by_shell(p: str, first: str, more: str, args: [str]): Cmd {
+    gate_env()
+    var c = program("/bin/sh", ["-c", "{first}exec \"$0\" \"$@\"{more}", zex_path()])
+    c.args(args)
+    c.env("ZEX_CHILD_LIMITS", RUN.env_value())
+    set_up(mut c, p)
+    c
+}
+
+/// `zex` under this umask.
+pub fc umasked(p: str, umask: str, args: [str]): Cmd { by_shell(p, "umask {umask}; ", "", args) }
+
+/// `zex` with its stderr in the file `said`, to look at while it runs.
+pub fc saying(p: str, args: [str], said: str): Cmd { by_shell(p, "", " 2> '{said}'", args) }
+
+/// Runs it, and fails unless it exits with 0.
+pub fc good(c: Cmd): Ran {
+    fix r = c.run()
+    if r.code != 0 { panic("exit {r.code}, signal {r.signal}\n{r.text()}") }
+    r
+}
+
+/// Fails unless the output of `PROGRAM` is there.
+pub fc printed(r: Ran, what: str = "") {
+    assert(r.out_str().starts_with("3 "), "{what}: {r.text()}")
+}
+
+/// Runs it, and fails unless it exits with 2 and reports this error. Returns its stderr.
+pub fc refused(c: Cmd, code: str): str {
+    fix r = c.run()
+    fix err = r.err_str()
+    assert(r.code == 2, "exit {r.code}, signal {r.signal}\n{err}")
+    has(err, "error[{code}]")
+    err
+}
+
+/// Fails if `text` doesn't contain `part`.
+pub fc has(text: str, part: str) { assert(text.contains(part), "no `{part}` in\n{text}") }
+
+/// Fails if `text` contains `part`.
+pub fc lacks(text: str, part: str) { assert(!text.contains(part), "`{part}` in\n{text}") }
+
+pub fc count(text: str, part: str): int { text.split(part).to_list().len() - 1 }
+
+/// The first line that begins with `start`, or an empty text.
+pub fc line_of(text: str, start: str): str {
+    loop l in text.lines() { if l.starts_with(start) { return l } }
+    ""
+}
+
+/// What a program that was started did. The kit takes one that was killed before it said anything
+/// for one that never ran; here a test may have killed it.
+pub fc ended(mut r: Running): Ran {
+    r.finish() else {
+        fix why = err.message()
+        if !why.starts_with("killed by signal 9") { panic(why) }
+        return Ran(code: -1, signal: 9, out: "".to_bytes(), err: "".to_bytes())
+    }
+}
+
+/// A program that is stopped when the test ends, even by a failed assert. First it creates the file
+/// `stop`, if there is one, for a script that looks for it.
+pub type Helper: Drop {
+    r: Running?
+    stop: str
+
+    pub fc is_done(mut self): bool {
+        match mut self.r {
+            none -> true
+            r -> r.is_done() else panic(err.message())
+        }
+    }
+
+    pub fc kill(self) {
+        match self.r {
+            none -> {}
+            r -> r.kill()
+        }
+    }
+
+    /// Waits for it, and leaves nothing to stop.
+    pub fc finish(mut self): Ran {
+        var r = mem.take(mut self.r) else panic("it was already waited for")
+        ended(mut r)
+    }
+
+    fc drop(mut self) {
+        var r = mem.take(mut self.r) else { return }
+        if self.stop != "" { write(self.stop, "") }
+        if !(r.is_done() else true) { sys.sleep(100 * MS) }
+        r.kill()
+        r.finish() else { return }
+    }
+}
+
+/// Starts it.
+pub fc helper(c: Cmd, stop: str = ""): Helper {
+    fix r = c.start() else panic(err.message())
+    Helper(r: own r, stop: stop)
+}
+
+/// In nanoseconds.
+pub const MS: int = 1_000_000
+pub const SEC: int = 1_000_000_000
+
+/// Waits until `there` is true, for at most two minutes.
+pub fc until(what: str, there: fc(): bool) {
+    fix start = sys.clock()
+    loop !there() {
+        assert(sys.clock() - start < 120 * SEC, "not after 120 s: {what}")
+        sys.sleep(10 * MS)
+    }
+}
+
+/// Whether the `zex` under test was built with the switches for tests. Prints a line if not: then
+/// the test has nothing to do.
+pub fc no_switches(test_: str): bool {
+    if kit.zex(["--version"]).run().out_str().contains("internal-switches") { return false }
+    kit.note("{test_}: not tested, this `zex` has no switches")
+    true
+}
+
+/// Whether this is macOS. Prints a line if not: then the test has nothing to do.
+pub fc for_macos(test_: str): bool {
+    fix mac = const if build.os == "macos" { true } else { false }
+    if !mac { kit.note("{test_}: not tested, it is about macOS") }
+    mac
+}
+
+// ---------------------------------------------------------------- C compilers
+
+pub fc cc(): str { env.get("CC") else "cc" }
+
+/// A program for `/bin/sh`.
+pub fc sh(p: str, text: str) { kit.script(p, "#!/bin/sh\n{text}\n") }
+
+/// A C compiler that logs the names of the files it compiles. Returns its path and that of the log.
+pub fc counted(d: str): (str, str) {
+    fix (at, log) = ("{d}/cc.sh", "{d}/log")
+    fix line = "for a; do case $a in *.c) echo \"$(basename \"$a\")\" >> '{log}';; esac; done"
+    sh(at, "{line}\nexec {cc()} \"$@\"")
+    (at, log)
+}
+
+/// How many files of the library were compiled since the last call.
+pub fc library_compiled(log: str): int {
+    fix t = read_text(log) else ""
+    sys.remove(log) else {}
+    t.lines().filter(fc(f) { f.starts_with("m__") || f == "zex_rt.c" }).count()
+}
+
+/// A C compiler that logs each call but those for its version, with `more` arguments of its own.
+pub fc logged(d: str, more: str = ""): (str, str) {
+    fix (at, log) = ("{d}/calls.sh", "{d}/calls")
+    fix line = "case \"$*\" in *--version*) ;; *) echo \"$*\" >> '{log}';; esac"
+    sh(at, "{line}\nexec {cc()}{more} \"$@\"")
+    (at, log)
+}
+
+/// How often it was called since the last time.
+pub fc calls(log: str): int {
+    fix t = read_text(log) else ""
+    sys.remove(log) else {}
+    t.lines().count()
+}
+
+/// Compiles `from` to `to`.
+pub fc compile(from: str, to: str, flags: [str] = []) {
+    var c = program(cc(), flags)
+    c.args(["-c", "-o", to, from])
+    good(c)
+}
+
+// ------------------------------------------------------------------- projects
+
+pub const PROGRAM: str = r"""
+    fc main() {
+        fix words = "b a c".split(" ").to_list()
+        print("{words.len()} {words}")
+    }
+
+    """
+
+/// A folder in `d` with `PROGRAM` as `a.zex`.
+pub fc project(d: str, name: str): str {
+    write("{d}/{name}/a.zex", PROGRAM)
+    "{d}/{name}"
+}
+
+/// `zex.toml` for a package, with `more` after its first part.
+pub fc manifest(name: str, more: str = "", version: str = "0.1.0"): str {
+    "[package]\nname = \"{name}\"\nversion = \"{version}\"\nzex = \"0.2\"\n{more}"
+}
+
+/// Prints 4, or more with the header of `sqrt_header`.
+pub const ROOT_OF_16: str = r"""
+    fc main() {
+        fix x: f64 = 16.0
+        print(x.sqrt().to_int())
+    }
+
+    """
+
+/// A `math.h` whose `sqrt` gives `n` too much.
+pub fc sqrt_header(n: int): str {
+    "#include_next <math.h>\n#undef sqrt\n#define sqrt(x) (sqrt(x) + {n}.0)\n"
+}
+
+/// A package with C code of its own (`c/x.c`), whose `main` prints `c_val() + add`.
+pub fc c_package(p: str, add: int) {
+    write("{p}/zex.toml", manifest("pc", "\n[link]\nc_sources = [\"c/x.c\"]\n"))
+    if !sys.exists("{p}/c/x.c") { write("{p}/c/x.c", "int c_val(void) \{ return 1; }\n") }
+    fix main = "fc main() \{ print(unsafe \{ c_val() } + {add}) }\n"
+    fix one = "test \"one\" \{\n    assert(unsafe \{ c_val() } == 1)\n}\n"
+    write("{p}/src/main.zex", "{C_VAL}{main}{one}")
+}
+
+pub const C_VAL: str = "extern \"C\" fc c_val(): i32\n"
+pub const CALLS_C: str = "{C_VAL}fc main() \{ print(unsafe \{ c_val() }) }\n"
+
+/// Runs `git` in `at` without the user's own configuration.
+fc git_in(at: str, args: [str]) {
+    var c = program("git", ["-c", "user.name=t", "-c", "user.email=t@example.com"])
+    c.args(["-c", "init.defaultBranch=main"])
+    c.args(args)
+    c.dir(at)
+    c.env("GIT_CONFIG_GLOBAL", "/dev/null")
+    c.env("GIT_CONFIG_NOSYSTEM", "1")
+    good(c)
+}
+
+/// Tags the release 0.1.0 of the package `gp` at `https://example.com/gp`, which `with_git`
+/// redirects to `d/repos/gp`. Its `seven()` returns 7.
+pub fc git_release(d: str) {
+    fix r = "{d}/repos/gp"
+    write("{r}/zex.toml", manifest("gp"))
+    write("{r}/src/lib.zex", "pub fc seven(): i32 \{ 7 }\n")
+    if !sys.exists("{r}/.git") { git_in(r, ["init", "-q", "."]) }
+    git_in(r, ["add", "-A"])
+    git_in(r, ["commit", "-qm", "0.1.0"])
+    git_in(r, ["tag", "v0.1.0"])
+    fix from = "[url \"file://{d}/repos/\"]\n\tinsteadOf = https://example.com/\n"
+    write("{d}/gitconfig", from)
+}
+
+/// Redirects `https://example.com/` to `d/repos/` for this command.
+pub fc with_git(mut c: Cmd, d: str) {
+    c.env("GIT_CONFIG_GLOBAL", "{d}/gitconfig")
+    c.env("GIT_CONFIG_NOSYSTEM", "1")
+}
+
+/// The arguments that add the package of `git_release`.
+pub fc add_gp(): [str] { ["add", "https://example.com/gp", "--tag", "v0.1.0"] }
+
+/// A program in `d` that prints `gp.seven()`.
+pub fc git_app(d: str, name: str): str {
+    fix p = "{d}/{name}"
+    write("{p}/zex.toml", manifest("pu"))
+    write("{p}/src/main.zex", "import gp\nfc main() \{ print(gp.seven()) }\n")
+    p
+}
+
+// -------------------------------------------------------------------- folders
+
+/// A new folder with this mode, whatever the umask is.
+pub fc folder(p: str, to: int = 0o755): str {
+    kit.make_dirs(p)
+    mode(p, to)
+    p
+}
+
+/// The names in a folder that has to be there.
+pub fc names(p: str): [str] { sys.list_all(p) else panic("{p}: {err.message()}") }
+
+/// The text of a file that has to be there.
+pub fc text_of(p: str): str { read_text(p) else panic("{p} cannot be read") }
+
+pub fc bytes_of(p: str): bytes { sys.read(p) else panic("{p}: {err.message()}") }
+
+pub fc write_bytes(p: str, b: bytes) {
+    var f = sys.open(p, sys.WRITE + sys.CREATE + sys.TRUNCATE) else panic("{p}: {err.message()}")
+    f.write_all(b) else panic("{p}: {err.message()}")
+}
+
+/// The lower 9 bits, without following a link.
+pub fc mode_of(p: str): int { kit.mode_of(p) & 0o777 }
+
+pub fc is_link(p: str): bool {
+    fix m = sys.link_metadata(p) else { return false }
+    m.is_link()
+}
+
+/// Whether there is a file here, and not a link to one.
+pub fc is_plain_file(p: str): bool {
+    fix m = sys.link_metadata(p) else { return false }
+    m.is_file()
+}
+
+/// Whether there is anything here, even a link that leads nowhere.
+pub fc is_there(p: str): bool {
+    sys.link_metadata(p) else { return false }
+    true
+}
+
+pub fc link(to: str, at: str) { sys.symlink(to, at) else panic("{at}: {err.message()}") }
+pub fc fifo(p: str) { sys.make_fifo(p, 0o666) else panic("{p}: {err.message()}") }
+pub fc remove(p: str) { sys.remove(p) else panic("{p}: {err.message()}") }
+pub fc remove_all(p: str) { sys.remove_all(p) else panic("{p}: {err.message()}") }
+pub fc rename(from: str, to: str) { sys.rename(from, to) else panic("{from}: {err.message()}") }
+
+/// Copies a folder. Links stay links.
+pub fc copy_dir(from: str, to: str) { good(program("/bin/cp", ["-R", from, to])) }
+
+/// Every file under `d` with its contents; for a link, where it leads.
+pub fc contents(d: str): [(str, bytes)] {
+    var all: [(str, bytes)] = []
+    var todo = [d]
+    loop {
+        fix at = todo.pop() else { break }
+        loop name in names(at) {
+            fix p = "{at}/{name}"
+            fix m = sys.link_metadata(p) else panic("{p}: {err.message()}")
+            if m.is_dir() {
+                todo.push(p)
+            } else if m.is_link() {
+                fix to = sys.read_link(p) else panic("{p}: {err.message()}")
+                all.push((p, "-> {to}".to_bytes()))
+            } else {
+                all.push((p, bytes_of(p)))
+            }
+        }
+    }
+    all
+}
+
+/// The files under `d`, sorted.
+pub fc files(d: str): [str] {
+    var all = contents(d).map(fc(x) { x.0 })
+    all.sort()
+    all
+}
+
+/// Fails unless `d` holds the same as before, apart from the file `but`.
+pub fc unchanged(d: str, before: [(str, bytes)], what: str = "", but: str = "") {
+    fix was = before.filter(fc(x) { x.0 != but })
+    fix now = contents(d).filter(fc(x) { x.0 != but })
+    assert_eq(now.map(fc(x) { x.0 }), was.map(fc(x) { x.0 }))
+    loop i in 0..now.len() { assert(now[i].1 == was[i].1, "{what}: {now[i].0} has changed") }
+}
+
+/// Somebody else's files at the paths that `zex` uses for its own: `gen.c`, `gen.o` and `pgo` in
+/// both profiles, and an exact copy of the tag that `zex` puts into `target/`.
+pub fc precious(d: str): str {
+    fix made = "# This directory was made by zex and holds only what it builds.\n"
+    write("{d}/CACHEDIR.TAG", "{SIGNATURE}\n{made}")
+    loop p in ["debug", "release"] {
+        loop m in ["gen.c", "gen.o", "pgo"] { write("{d}/{p}/{m}/notes.txt", "precious\n") }
+    }
+    d
+}
+
+/// The first line of every `CACHEDIR.TAG`.
+pub const SIGNATURE: str = "Signature: 8a477f597d28d172789f06886806bc55"
+
+/// The folder with the C of the only program in `target`, which is in `debug/gen.c`.
+pub fc c_folder(target: str): str {
+    loop p in sorted_entries("{target}/debug/gen.c") {
+        if sys.is_dir(p) && !is_link(p) { return p }
+    }
+    panic("no folder in {target}/debug/gen.c")
+}
+
+/// The caches of projects in `ZEX_HOME/cache`, sorted.
+pub fc caches(home: str): [str] {
+    sorted_entries("{home}/cache").filter(fc(p) { sys.is_dir(p) })
+}
+
+/// The only one of them.
+pub fc only_cache(home: str): str {
+    fix all = caches(home)
+    assert_eq(all.len(), 1)
+    all[0]
+}
+
+/// A name of 32 times this character, as `zex` gives its objects.
+pub fc hex_name(c: str): str { c.repeat(32) }
+
+/// Links to `to`, one for each of the next `n` process ids.
+pub fc links_for_next_pids(at: fc(int): str, to: str, n: int) {
+    // SAFETY: it only returns a number
+    fix me = unsafe { getpid() }.to_int()
+    loop pid in me..me + n { sys.symlink(to, at(pid)) else {} }
+}
+
+extern "C" fc getpid(): i32
+
+/// Entries under `top` whose mode isn't the one that `zex` sets: 0700 for folders, 0600 for files,
+/// and 0755 for the programs in `exes`.
+pub fc other_modes(top: str, exes: [str]): [str] {
+    var wrong: [str] = []
+    var todo = [top]
+    loop {
+        fix p = todo.pop() else { break }
+        fix m = sys.link_metadata(p) else panic("{p}: {err.message()}")
+        fix want = if m.is_dir() {
+            0o700
+        } else if m.is_file() {
+            if exes.contains(path.name(p) else "") { 0o755 } else { 0o600 }
+        } else {
+            0
+        }
+        if m.mode != want { wrong.push("{m.mode:o} {p}") }
+        if m.is_dir() { loop n in names(p) { todo.push("{p}/{n}") } }
+    }
+    wrong
+}
+
+/// `other_modes` for `ZEX_HOME`. The files of packages in `pkg/` are 0400, because they are never
+/// written again.
+pub fc home_modes(home: str): [str] {
+    other_modes(home, []).filter(fc(w) { !(w.starts_with("400 ") && w.contains("{home}/pkg/")) })
+}

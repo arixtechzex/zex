@@ -1,0 +1,958 @@
+// The store itself, and the program that stands in for `cc`.
+
+import std.mem
+
+import base.lists
+import compiler.kept
+import compiler.paths
+import compiler.said
+import compiler.sha256
+import compiler.sha256.{Sha256}
+import compiler.trust
+import sys
+import sys.{IoError, Ran}
+
+/// What `set-up` wrote next to `cc`. `zex` passes few variables on to the C
+/// compiler, so none of this comes from the environment.
+pub type Config {
+    /// The folder that has `bin/`, `programs/` and `log`.
+    dir: str
+    /// The folder of `cc` and `config`.
+    bin: str
+    real: str
+    /// Its size and mtime, so that we notice right away if it's been replaced.
+    stat: str
+    sdk: str
+    /// Hash of the C compiler, the linker and the SDK.
+    tools: str
+
+    pub fc read(bin: str): Config? {
+        fix l = lines_of(paths.join(bin, "config")) else { return none }
+        if l.len() != 4 { return none }
+        fix dir = paths.parent(bin) else { return none }
+        Config(dir: dir, bin: bin, real: path(l[0]), stat: l[1], sdk: path(l[2]), tools: l[3])
+    }
+
+    pub fc cc(self, args: [str]): int {
+        trusted(self.dir, self.bin) else {
+            eprint("cc-store: {err.message()}")
+            // `config` names the C compiler, and is in there too.
+            if only_ours(paths.join(self.bin, "config")) { return self.instead(args) }
+            return 2
+        }
+        if !is_link(args) { return self.instead(args) }
+        fix link = self.link(args)
+        if link != none {
+            fix open = open_to_others(args, link)
+            if open != none {
+                fix name = trust.name(sys.shown(open))
+                eprint("cc-store: linked without the store: others can write to `{name}`")
+                return self.instead(args, true)
+            }
+            fix hit = self.take(link) else {
+                self.log("damaged", link.key)
+                remove_program(self.place(link.key)) else {}
+                false
+            }
+            if hit {
+                self.log("hit", link.key)
+                return 0
+            }
+            if self.make(args, link) { return 0 }
+            // Again as asked, so that messages and leftovers are the compiler's.
+            return self.instead(args, true)
+        }
+        unshare(args) else {
+            eprint("cc-store: {err.message()}")
+            return 2
+        }
+        fix out = run(self.real, args, env_for(self.sdk), true) else {
+            eprint("cc-store: {sys.shown(self.real)}: {err.message()}")
+            return 127
+        }
+        fix rest = say(out.out)
+        sys.put(2, out.err) else {}
+        self.log("other", "")
+        ended(out, rest)
+    }
+
+    /// Links in a new folder inside the store, and keeps the program from there. Next to the output
+    /// another build, or another user, may put a program of theirs at any time. False if the output
+    /// is as it was.
+    fc make(self, args: [str], l: Link): bool {
+        if !is_replaceable(l.out) { return false }
+        // A second time, because another build may have removed the empty level above it.
+        fix dir = self.new_folder(l.key) else { self.new_folder(l.key) else { return false } }
+        fix made = self.make_in(dir, args, l) else false
+        sys.remove_all(dir) else {}
+        // If nothing was kept, these may be empty. Another build then finds one gone at worst, and
+        // links without us.
+        fix above = paths.parent(dir) else { return made }
+        sys.remove_dir(above) else { return made }
+        sys.remove_dir(paths.parent(above) else { return made }) else {}
+        made
+    }
+
+    /// A folder for one link. If we get killed, `clean` finds it by its name.
+    fc new_folder(self, key: str): str ! IoError {
+        fix above = paths.parent(self.place(key)) else self.dir
+        fix dir = paths.join(above, "tmp-{trust.random_hex(12)}")
+        try trust.make_levels(above, trust.DIR_MODE)
+        try sys.make_dir(dir, trust.DIR_MODE)
+        dir
+    }
+
+    fc make_in(self, dir: str, args: [str], l: Link): bool ! IoError {
+        if !same_disk(dir, l.out) { return false }
+        // The same name, because the linker signs with it.
+        fix made = paths.join(dir, paths.file_name(l.out) else { return false })
+        var there = args.clone()
+        there[l.at] = made
+        fix ran = try run(self.real, there, env_for(self.sdk), false)
+        fix folder = paths.file_name(dir) else dir
+        if !ran.ok() || names(ran.out, folder) || names(ran.err, folder) { return false }
+        // A warning wouldn't be printed again on a hit.
+        fix quiet = ran.out.is_empty() && ran.err.is_empty()
+        fix still = quiet && self.is_still(args, l)
+        // Once it has a name next to the output, others may reach it.
+        fix m = try sys.link_metadata(made)
+        if !m.is_file() { return false }
+        try sys.set_mode(made, m.mode & ~BY_OTHERS)
+        fix new = beside(l.out)
+        try sys.link(made, new)
+        var kept = still
+        if still { self.keep(l.key, made) else { kept = false } }
+        sys.rename(new, l.out) else {
+            fix e = err
+            sys.remove(new) else {}
+            fail e
+        }
+        fix rest = say(ran.out)
+        sys.put(2, ran.err) else {}
+        sys.put(1, rest) else {}
+        self.log(if kept { "new" } else { "other" }, if still { l.key } else { "" })
+        true
+    }
+
+    /// The C compiler in our place, without the store. `logged` if it is for a link.
+    fc instead(self, args: [str], logged: bool = false): int {
+        unshare(args) else {
+            eprint("cc-store: {err.message()}")
+            return 2
+        }
+        if logged { self.log("other", "") }
+        fix e = sys.exec(self.real, args, env_for(self.sdk))
+        eprint("cc-store: {sys.shown(self.real)}: {e.message()}")
+        127
+    }
+
+    /// Whether the link has the same key after it. The linker read the objects later than we did,
+    /// so it may have seen others.
+    fc is_still(self, args: [str], l: Link): bool {
+        fix now = self.link(args) else { return false }
+        now.key == l.key
+    }
+
+    /// The key of a link. `none` if we don't recognize an argument or a variable, since
+    /// it could name a file whose contents aren't in the key.
+    fc link(self, args: [str]): Link? {
+        fix same = fc(k: str, v: str): bool {
+            fix x = env_var(k)
+            x == "" || x == v
+        }
+        if !same("SDKROOT", self.sdk) || !same("DEVELOPER_DIR", "") { return none }
+        fix now = stat(self.real) else { return none }
+        if now != self.stat { return none }
+        // The C compiler puts what is in the file there, even after `-o`.
+        loop a in args { if a.starts_with("@") { return none } }
+        var h = key()
+        h.add("cc-store 1".to_bytes())
+        h.add(self.tools.to_bytes())
+        loop (k, v) in sorted_env(["TMPDIR", "HOME", "SDKROOT", "DEVELOPER_DIR"]) {
+            h.add(sys.raw(k))
+            h.add(sys.raw(v))
+        }
+        h.add("arguments".to_bytes())
+        var out: str? = none
+        var at = 0
+        var objects = 0
+        var i = 0
+        loop i < args.len() {
+            fix word = args[i]
+            i += 1
+            if !is_text(word) { return none }
+            if word == "-o" {
+                out = args.get(i)
+                if out == none { return none }
+                at = i
+                i += 1
+                h.add("-o".to_bytes())
+            } else if word == "-arch" {
+                fix of = args.get(i) else { return none }
+                i += 1
+                if !is_arch(of) { return none }
+                h.add(word.to_bytes())
+                h.add(of.to_bytes())
+            } else if word == "-Xlinker" {
+                // Only the name the program gets signed with.
+                fix name = args.get(i + 2) else { return none }
+                if args[i] != "-final_output" || args[i + 1] != "-Xlinker" { return none }
+                i += 3
+                h.add("-final_output".to_bytes())
+                h.add(sys.raw(name))
+            } else if word.starts_with("-") {
+                if word != FLAG { return none }
+                h.add(word.to_bytes())
+            } else {
+                fix m = sys.link_metadata(word) else { return none }
+                if (paths.extension(word) else "") != "o" || !m.is_file() { return none }
+                h.add("object".to_bytes())
+                h.add(sys.read(word) else { return none })
+                objects += 1
+            }
+        }
+        fix made = out else { return none }
+        if objects == 0 { return none }
+        // Without `-final_output`, the linker signs with this name.
+        h.add(sys.raw(paths.file_name(made) else { return none }))
+        Link(out: made, at: at, key: h.done())
+    }
+
+    fc place(self, key: str): str {
+        paths.join(paths.join(paths.join(self.dir, "programs"), key.slice(0, 2)), key)
+    }
+
+    /// Installs the cached program if there is one. An error means it was modified.
+    fc take(self, l: Link): bool ! IoError {
+        fix at = self.place(l.key)
+        fix intact = whole(at) else { return false }
+        if !intact { fail sys.other("damaged") }
+        // Replace what's there atomically, or not at all. That goes for a link too, which the linker
+        // would follow.
+        fix new = beside(l.out)
+        var done = true
+        link_over(paths.join(at, "program"), new, l.out) else { done = false }
+        // Left over after an error, or if both were already the same file.
+        sys.remove(new) else {}
+        if !done { return false }
+        // Last use, for `clean`. Not on the program itself, since `zex` checks its mtime.
+        used_now(paths.join(at, "sum")) else {}
+        true
+    }
+
+    /// Caches the program `made` that we just linked, under a temporary name first so that nobody
+    /// sees half of it. If someone else got there before us, theirs stays.
+    fc keep(self, key: str, made: str) ! IoError {
+        fix tmp = try self.new_folder(key)
+        fill(tmp, made, self.place(key)) else {
+            fix e = err
+            sys.remove_all(tmp) else {}
+            fail e
+        }
+    }
+
+    fc log(self, what: str, key: str) {
+        var f = sys.open(paths.join(self.dir, "log"), sys.APPEND | sys.CREATE) else { return }
+        f.write_all("{what} {key}\n".to_bytes()) else {}
+    }
+}
+
+/// The folders of a store.
+const FOLDERS: [str; 3] = ["bin", "programs", "plan"]
+
+/// Fails if someone else could have put something in the store `dir` or its folder `inner`, by
+/// zex's own rule.
+pub fc trusted(dir: str, inner: str = "") ! IoError {
+    var all = [dir]
+    loop name in FOLDERS { all.push(paths.join(dir, name)) }
+    if inner != "" { all.push(inner) }
+    loop p in all {
+        if p != dir && is_gone(p) { continue }
+        trust.chain_first(p) else {
+            fix why = "the store is not used: {err.why.of(sys.shown(err.at))}"
+            if !err.why.is_security() || is_gone(dir) { fail sys.other(why) }
+            if !is_store(dir) { fail sys.other("{why}; choose another folder") }
+            fix name = trust.name(sys.shown(dir))
+            fail sys.other(
+                "{why}; choose another folder, or delete `{name}` if it is only a store, since others " +
+                    "may have put something in it",
+            )
+        }
+    }
+}
+
+/// Whether the folder looks like a store, and not like one that somebody named by mistake.
+fc is_store(dir: str): bool {
+    !is_gone(paths.join(dir, "bin/config")) || sys.is_dir(paths.join(dir, "programs")) ||
+        sys.is_dir(paths.join(dir, "plan"))
+}
+
+/// Whether nobody but this user and root can have written the file `p`. That is enough to
+/// believe what it says, but not for a store, which has to be this user's.
+fc only_ours(p: str): bool {
+    fix above = paths.parent(p) else { return false }
+    fix m = sys.link_metadata(p) else { return false }
+    // Something inside the folder, so that the folder counts as one on the way.
+    trust.judge(m, false, fc(u: int): bool { u == 0 || trust.is_me(u) }) == none &&
+        trust.chain(paths.join(above, "new")).is_empty()
+}
+
+/// A link we can cache.
+type Link: Copy {
+    out: str
+    /// Which argument `out` is.
+    at: int
+    key: str
+}
+
+/// Whether a new file in the place of `p` is what the linker would leave there: not if it would
+/// follow a link, or refuse to write, as it does to `x/`.
+fc is_replaceable(p: str): bool {
+    if !p.ends_with(paths.file_name(p) else "/") || p.ends_with("/") { return false }
+    fix m = sys.link_metadata(p) else { return err.not_found() }
+    m.is_file() && m.mode & 0o200 != 0
+}
+
+/// The permissions for others and the group to write.
+const BY_OTHERS: int = 0o022
+
+/// Whether `out` can be another name of a file in `dir`.
+fc same_disk(dir: str, out: str): bool {
+    fix a = sys.metadata(dir) else { return false }
+    fix above = paths.parent(out) else { return false }
+    fix b = sys.metadata(if above == "" { "." } else { above }) else { return false }
+    a.dev == b.dev
+}
+
+/// The first object that somebody else can write to or replace, or the folder of the output.
+fc open_to_others(args: [str], l: Link): str? {
+    loop i in 0..args.len() {
+        // Not the name that the program is signed with.
+        if i == l.at || i > 0 && args[i - 1] == "-Xlinker" { continue }
+        if (paths.extension(args[i]) else "") == "o" && !only_ours(args[i]) { return args[i] }
+    }
+    fix above = paths.parent(l.out) else { return none }
+    fix folder = if above == "" { "." } else { above }
+    if sys.is_dir(folder) && !trust.chain(paths.join(folder, "new")).is_empty() { return folder }
+    none
+}
+
+/// A second name for `program`, which then becomes `out`.
+fc link_over(program: str, new: str, out: str) ! IoError {
+    try sys.link(program, new)
+    try sys.rename(new, out)
+}
+
+/// Whether a message has the name of our folder in it, which the caller didn't ask for.
+fc names(said: bytes, folder: str): bool { sys.path_of(said).contains(folder) }
+
+/// Fails if we may not write to the file.
+fc used_now(p: str) ! IoError {
+    fix _open = try sys.open(p, sys.WRITE)
+    fix now = sys.now()
+    try sys.set_modified(p, now / 1_000_000_000, now % 1_000_000_000)
+}
+
+/// Puts the program and its record into `tmp`, which then becomes `at`.
+fc fill(tmp: str, made: str, at: str) ! IoError {
+    fix program = paths.join(tmp, "program")
+    try sys.link(made, program)
+    if !is_program(program) { fail sys.other("not a program") }
+    try sys.write(paths.join(tmp, "sum"), (try sum(program)).to_bytes())
+    sys.rename(tmp, at) else {
+        fix e = err
+        // `clean` leaves a folder that has something else in it, such as a `.DS_Store`. Someone
+        // who got killed right here leaves a `program`.
+        if !(try is_folder(at)) || !is_gone(paths.join(at, "sum")) { fail e }
+        // Without `sum` it is not taken, so that comes last.
+        loop name in PARTS { try sys.rename(paths.join(tmp, name), paths.join(at, name)) }
+        try sys.remove_dir(tmp)
+    }
+}
+
+/// Whether it is a file itself that its owner can run and nobody else can write to.
+fc is_program(p: str): bool {
+    fix m = sys.link_metadata(p) else { return false }
+    m.is_file() && m.mode & 0o100 != 0 && m.mode & BY_OTHERS == 0
+}
+
+/// Each piece is prefixed with its length, so different lists never hash the same bytes.
+pub type Key {
+    h: Sha256
+
+    pub fc add(mut self, b: bytes) {
+        var len: [u8] = []
+        loop x in b.len().to_u64().to_le_bytes() { len.push(x) }
+        self.h.update(sys.of_list(own len))
+        self.h.update(b)
+    }
+
+    pub fc done(own self): str {
+        var k = own self
+        sha256.to_hex(mem.replace(mut k.h, sha256.sha256()).finish())
+    }
+}
+
+pub fc key(): Key { Key(h: sha256.sha256()) }
+
+/// Whether an argument is UTF-8.
+pub fc is_text(a: str): bool {
+    if !sys.has_marks(a) { return true }
+    sys.raw(a).to_str() else { return false }
+    true
+}
+
+/// A path that we read from a text.
+pub fc path(s: str): str { sys.path_of(s.to_bytes()) }
+
+/// The lines of a file; `none` if it can't be read or isn't UTF-8.
+pub fc lines_of(p: str): [str]? {
+    fix b = sys.read(p) else { return none }
+    fix text = b.to_str() else { return none }
+    text.lines().to_list()
+}
+
+/// A variable, or empty if it isn't set.
+fc env_var(name: str): str { sys.variable(name) else "" }
+
+/// The variables except those in `but`, in the order of their bytes.
+pub fc sorted_env(but: [str]): [(str, str)] {
+    var env = sys.every_variable().filter(fc(e) { !but.contains(e.0) })
+    env.sort_by(fc(a, b) {
+        fix by_name = sys.order(a.0, b.0)
+        if by_name != 0 { by_name } else { sys.order(a.1, b.1) }
+    })
+    env
+}
+
+/// The variables for the C compiler: ours and `SDKROOT`, in order. `none` if we have that one, and
+/// ours go to it as they are.
+pub fc env_for(sdk: str): {str: str}? {
+    if env_var("SDKROOT") != "" { return none }
+    var env: {str: str} = {}
+    var all = sys.every_variable().filter(fc(e) { e.0 != "SDKROOT" })
+    all.push(("SDKROOT", sdk))
+    // Stable: of two with one name, the later one stays the later one, and wins.
+    all.sort_by(fc(a, b) { sys.order(a.0, b.0) })
+    loop (k, v) in all { env[k] = v }
+    env
+}
+
+/// Runs a program to its end and collects what it writes. It has our input if `input` is set, else
+/// none.
+pub fc run(program: str, args: [str], env: {str: str}?, input: bool): Ran ! IoError {
+    var r = try sys.start(program, args, env, "", input)
+    try r.finish()
+}
+
+/// A name in the same folder as `p` that nobody can guess.
+fc beside(p: str): str { paths.with_file_name(p, ".cc-store-{trust.random_hex(12)}") }
+
+/// Questions that the C compiler answers without writing a file.
+fc asks(a: str): bool { a.starts_with("-print") || a.starts_with("--print") }
+
+/// Options of the linker with a file that it writes in the next word.
+const WRITTEN: [str; 4] = ["-o", "-map", "-dependency_info", "-object_path_lto"]
+
+/// The files that the C compiler and the linker will write if they succeed, as far as the arguments
+/// name them.
+fc writes(given: [str]): [str] {
+    var all: [str] = []
+    fix args = expanded(given)
+    fix nothing = ["-###", "--version", "-dumpversion"]
+    var before = ""
+    loop a in args {
+        // The linker has options of the same names, and links all the same.
+        if before != "-Xlinker" && (nothing.contains(a) || asks(a)) { return all }
+        before = a
+    }
+    var to: str? = none
+    var linker: [str] = []
+    var i = 0
+    loop i < args.len() {
+        fix a = args[i]
+        i += 1
+        if a == "-MJ" || a == "--serialize-diagnostics" || a == "-serialize-diagnostics" {
+            all.push(args.get(i) else { return [] })
+            i += 1
+        } else if a.starts_with("-MJ") {
+            all.push(a.slice(3, a.len()))
+        } else if a.starts_with("-Wp,-MD,") || a.starts_with("-Wp,-MMD,") {
+            all.push(a.split(",").to_list()[2])
+        } else if a == "-o" || a == "--output" {
+            to = args.get(i)
+            if to == none { return [] }
+            i += 1
+        } else if a == "-MF" || a == "-Xlinker" {
+            fix next = args.get(i) else { return [] }
+            i += 1
+            if a == "-MF" { all.push(next) } else { linker.push(next) }
+        } else if a.starts_with("-MF") {
+            all.push(a.slice(3, a.len()))
+        } else if a.starts_with("-Wl,") {
+            loop word in a.slice(4, a.len()).split(",") { linker.push(word) }
+        } else if a.starts_with("--output=") {
+            to = a.slice(9, a.len())
+        } else if a.starts_with("-o") {
+            to = a.slice(2, a.len())
+        }
+    }
+    fix last = expanded(linker)
+    loop i in 1..last.len() { if WRITTEN.contains(last[i - 1]) { all.push(last[i]) } }
+    if args.contains("-fsyntax-only") { return all }
+    // Without `-MF`, the list of what was read is named after the output, or after the source.
+    fix named_list = lists.position(args, fc(a) { a.starts_with("-MF") })
+    if named_list == none && (args.contains("-MD") || args.contains("-MMD")) {
+        fix output = to
+        if output != none {
+            all.push(paths.with_extension(output, "d"))
+        } else {
+            loop a in args {
+                if a.starts_with("-") { continue }
+                all.push(paths.with_extension(paths.file_name(a) else { continue }, "d"))
+            }
+        }
+    }
+    fix named = to
+    if named != none {
+        all.push(named)
+        return all
+    }
+    fix no_link = ["-c", "-S", "-E", "-M", "-MM", "-v"]
+    var input = false
+    loop a in args {
+        if no_link.contains(a) { return all }
+        if !a.starts_with("-") { input = true }
+    }
+    if input { all.push("a.out") }
+    all
+}
+
+/// How many `@file` we read, since one can name itself.
+const FILES: int = 256
+
+/// The arguments with the words of each `@file` in its place, as the C compiler takes them. One
+/// that isn't a file, such as a pipe, can't be read twice and stays.
+fc expanded(args: [str]): [str] {
+    var all: [str] = []
+    var todo = args.clone()
+    todo.reverse()
+    var files = 0
+    loop {
+        fix a = todo.pop() else { break }
+        fix p = if a.starts_with("@") { a.slice(1, a.len()) } else { "" }
+        if p == "" || files == FILES || !sys.is_file(p) {
+            all.push(a)
+            continue
+        }
+        fix b = sys.read(p) else {
+            all.push(a)
+            continue
+        }
+        files += 1
+        var words = words_of(b)
+        words.reverse()
+        loop w in words { todo.push(w) }
+    }
+    all
+}
+
+/// The words of an `@file`: between spaces, with quotes of both kinds, and `\` before a character
+/// that stands for itself, in quotes too.
+fc words_of(b: bytes): [str] {
+    var all: [str] = []
+    var word: [u8] = []
+    var quote: u8 = 0
+    var i = 0
+    loop i < b.len() {
+        fix c = b[i]
+        i += 1
+        if c == 92 && i < b.len() {
+            word.push(b[i])
+            i += 1
+        } else if quote != 0 {
+            if c == quote { quote = 0 } else { word.push(c) }
+        } else if c == 34 || c == 39 {
+            quote = c
+        } else if c == 32 || (c >= 9 && c <= 13) {
+            if !word.is_empty() { all.push(sys.path_of(sys.of_list(mem.replace(mut word, [])))) }
+        } else {
+            word.push(c)
+        }
+    }
+    if !word.is_empty() { all.push(sys.path_of(sys.of_list(own word))) }
+    all
+}
+
+/// The linker writes into an existing file, which may be a cached one. So this comes before the C
+/// compiler, which must not start if it fails.
+fc unshare(args: [str]) ! IoError { loop p in writes(args) { try make_own(p) } }
+
+/// Replaces a file with more than one name by a separate copy with the same contents. Whoever
+/// writes to `p` then finds what they would have without the store. A link is followed, as they
+/// will follow it.
+pub fc make_own(p: str) ! IoError {
+    // Who can't look at it can't open it either.
+    fix m = sys.metadata(p) else { return }
+    if !m.is_file() || m.links <= 1 { return }
+    own_copy(p) else {
+        fail sys.other("{sys.shown(p)} has other names, and copying it failed: {err.message()}")
+    }
+}
+
+fc own_copy(p: str) ! IoError {
+    fix at = if (try sys.link_metadata(p)).is_link() { try sys.canonicalize(p) } else { p }
+    // In a new folder of ours, because `sys.copy` would write through a link in its way.
+    fix tmp = beside(at)
+    try sys.make_dir(tmp, 0o700)
+    copy_over(at, paths.join(tmp, "copy")) else {
+        fix e = err
+        sys.remove_all(tmp) else {}
+        fail e
+    }
+    sys.remove(tmp) else {}
+}
+
+/// Replaces `p` by a copy of itself, made as `new`.
+fc copy_over(p: str, new: str) ! IoError {
+    try sys.copy(p, new)
+    try sys.rename(new, p)
+}
+
+/// An unfinished last line that is shorter than this waits until we exit.
+const LINE: int = 1024
+
+/// Passes on what the C compiler wrote to stdout, and returns what has to wait. Nobody may be
+/// reading it, and that must not change how we end.
+fc say(b: bytes): bytes {
+    var n = b.len()
+    loop n > 0 && b[n - 1] != 10 { n -= 1 }
+    if b.len() - n >= LINE { n = b.len() }
+    sys.put(1, b.slice(0, n)) else {}
+    b.slice(n, b.len())
+}
+
+/// Exits the way the C compiler did, even by the same signal, because `zex` distinguishes
+/// a compiler that was killed from one that rejected the C. We exec a shell that sends the
+/// signal to itself: `sys.end_by_signal` doesn't do it for `SIGPIPE`. `rest` is then lost.
+fc ended(out: Ran, rest: bytes): int {
+    if out.signal == 0 {
+        sys.put(1, rest) else {}
+        return out.code
+    }
+    fix e = sys.exec("/bin/sh", ["-c", "kill -\"$0\" $$; exit 1", "{out.signal}"])
+    eprint("cc-store: /bin/sh: {e.message()}")
+    out.code
+}
+
+/// Whether the C compiler is asked for a program, as opposed to an object, text or an answer.
+fc is_link(args: [str]): bool {
+    fix not_a_link = [
+        "-c",
+        "-S",
+        "-E",
+        "-M",
+        "-MM",
+        "-fsyntax-only",
+        "-v",
+        "-###",
+        "--version",
+        "-dumpversion",
+    ]
+    loop a in args { if not_a_link.contains(a) || asks(a) { return false } }
+    args.contains("-o")
+}
+
+/// What `zex` passes to a link on macOS besides the objects, the name and
+/// `-Xlinker`: the stack check flag, and `-arch` with one of these. With any other
+/// flag, such as one from `ZEX_CFLAGS`, the C compiler links and nothing is cached,
+/// because the flag could pull in a library that isn't in the key.
+const FLAG: str = "-fstack-check"
+
+pub fc is_arch(a: str): bool { a == "arm64" || a == "x86_64" }
+
+/// The record for a program.
+fc sum(p: str): str ! IoError {
+    fix b = try sys.read(p)
+    "{b.len()} {sha256.hex(b)}\n"
+}
+
+/// Whether a cached program is unmodified; `none` if there is none.
+fc whole(at: str): bool? {
+    fix b = sys.read(paths.join(at, "sum")) else { return none }
+    fix said = b.to_str() else { return none }
+    fix program = paths.join(at, "program")
+    if !is_program(program) { return false }
+    fix now = sum(program) else { return false }
+    now == said
+}
+
+pub fc stat(p: str): str? {
+    fix m = sys.metadata(p) else { return none }
+    "{m.size} {m.sec}.{m.nsec}"
+}
+
+fc says(cc: str, args: [str]): str ! IoError {
+    fix out = try run(cc, args, none, false)
+    if !out.ok() { fail sys.other("{sys.shown(cc)} {args.join(" ")}: {out.message()}") }
+    kept.lossy(out.out).trim()
+}
+
+/// Finds the C compiler and the SDK and hashes both together with the linker. This
+/// is what goes in `config` and `plan`.
+pub fc tools(cc: str?): (str, str) ! IoError {
+    if !kept.on_macos() {
+        fail sys.other("only for macOS: another system does not look at new programs")
+    }
+    fix xcrun = "/usr/bin/xcrun"
+    fix real = try sys.canonicalize(cc else path(try says(xcrun, ["-f", "clang"])))
+    fix sdk = path(try says(xcrun, ["--show-sdk-path"]))
+    loop p in [real, sdk] {
+        // It goes into a text.
+        if !is_text(p) { fail sys.other("{sys.shown(p)}: the path is not UTF-8") }
+    }
+    var h = key()
+    h.add(sys.raw(real))
+    h.add(try sys.read(real))
+    h.add((try says(real, ["--version"])).to_bytes())
+    fix ld = path(try says(real, ["-print-prog-name=ld"]))
+    h.add(sys.raw(ld))
+    h.add(try sys.read(ld))
+    h.add(sys.raw(sdk))
+    h.add(try sys.read(paths.join(sdk, "SDKSettings.json")))
+    fix runtime = paths.join(path(try says(real, ["-print-resource-dir"])), "lib/darwin")
+    loop d in [paths.join(sdk, "usr/lib"), runtime] {
+        fix names = try sys.list(d)
+        if names.is_empty() { fail sys.other("{sys.shown(d)}: there are no files") }
+        loop name in names {
+            fix p = paths.join(d, name)
+            h.add(sys.raw(p))
+            // Empty for a link that leads nowhere.
+            h.add((stat(p) else "").to_bytes())
+        }
+    }
+    fix at = stat(real) else ""
+    (real, "{sys.shown(real)}\n{at}\n{sys.shown(sdk)}\n{h.done()}\n")
+}
+
+/// Writes a file atomically.
+pub fc put_all(p: str, b: bytes) ! IoError { try trust.put_mode(p, b, 0o755) }
+
+/// Makes the store `dir` with the folder `inner`. One that is there is checked before we write to
+/// it and shut it to others: what they put in it before would stay.
+pub fc make_store(dir: str, inner: str) ! IoError {
+    try trusted(dir)
+    try trust.make_levels(dir, trust.DIR_MODE)
+    try sys.set_mode(dir, trust.DIR_MODE)
+    try trust.make_levels(inner, trust.DIR_MODE)
+    loop name in FOLDERS {
+        fix p = paths.join(dir, name)
+        if sys.is_dir(p) { try sys.set_mode(p, trust.DIR_MODE) }
+    }
+}
+
+/// Prints the path of a `cc` for a script to use, so with the bytes it has.
+pub fc tell(p: str) ! IoError { try sys.put(1, sys.joined([sys.raw(p), "\n".to_bytes()])) }
+
+/// Doesn't rewrite unchanged files: `zex` would query a C compiler that looks new to it.
+pub fc put_new(bin: str, files: [(str, bytes)]) ! IoError {
+    loop (name, new) in files {
+        fix p = paths.join(bin, name)
+        if !has(p, new) { try put_all(p, new) }
+    }
+}
+
+/// Whether the file is there with these contents.
+fc has(p: str, b: bytes): bool {
+    fix old = sys.read(p) else { return false }
+    old == b
+}
+
+pub fc set_up(me: str, dir: str, cc: str?): bool ! IoError {
+    fix (_, config) = try tools(cc)
+    fix bin = paths.join(dir, "bin")
+    try make_store(dir, bin)
+    try put_new(bin, [("cc", try sys.read(me)), ("config", config.to_bytes())])
+    try tell(paths.join(bin, "cc"))
+    true
+}
+
+/// What a program's folder has.
+const PARTS: [str; 2] = ["program", "sum"]
+
+/// Removes a program. Anything else in its folder isn't ours and stays, and so does the folder then.
+fc remove_program(at: str) ! IoError {
+    if !(try is_folder(at)) { fail sys.of_code(sys.NOT_DIR) }
+    loop name in PARTS { try sys.remove_all(paths.join(at, name)) }
+    sys.remove_dir(at) else {
+        fix e = err
+        if (sys.list(at) else []).is_empty() { fail e }
+    }
+}
+
+/// Whether it is a folder itself, not a link to one.
+fc is_folder(p: str): bool ! IoError { (try sys.link_metadata(p)).is_dir() }
+
+/// Whether the folder has any part of a program.
+fc has_part(at: str): bool {
+    loop name in PARTS { if !is_gone(paths.join(at, name)) { return true } }
+    false
+}
+
+fc is_gone(p: str): bool {
+    sys.link_metadata(p) else { return err.not_found() }
+    false
+}
+
+/// Whether it is `n` digits, as `sha256.to_hex` writes them.
+fc is_hex(s: str, n: int): bool {
+    s.len() == n && s.chars().all(fc(c) { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') })
+}
+
+/// Whether we made up this name for a program that isn't complete: with random digits, or with a
+/// process id, as before.
+fc is_unfinished(name: str): bool {
+    if !name.starts_with("tmp-") { return false }
+    fix rest = name.slice(4, name.len())
+    is_hex(rest, 24) || (rest != "" && rest.chars().all(fc(c) { c >= '0' && c <= '9' }))
+}
+
+/// The programs' folders. Deletes leftovers of processes that got killed. Whatever we don't make
+/// there, such as the `.DS_Store` of the Finder, is passed over.
+fc all(dir: str): [str] ! IoError {
+    var found: [str] = []
+    fix top = paths.join(dir, "programs")
+    fix (some, stop) = sys.entries(top) else {
+        // A store that has kept nothing yet.
+        if is_gone(top) && sys.is_dir(dir) { return found }
+        fail sys.other("{trust.name(sys.shown(top))}: {err.message()}")
+    }
+    if stop != none { fail stop }
+    loop d in some {
+        fix folder = paths.join(top, d)
+        if !is_hex(d, 2) || !(try is_folder(folder)) { continue }
+        loop name in try sys.list_all(folder) {
+            fix p = paths.join(folder, name)
+            fix unfinished = is_unfinished(name)
+            fix ours = unfinished || (is_hex(name, 64) && name.starts_with(d))
+            if !ours || !(try is_folder(p)) { continue }
+            if unfinished { try sys.remove_all(p) } else if has_part(p) { found.push(p) }
+        }
+    }
+    found
+}
+
+/// Don't run this during a test.
+pub fc check(dir: str): bool ! IoError {
+    try trusted(dir)
+    var size: u64 = 0
+    var bad = 0
+    fix programs = try all(dir)
+    loop p in programs {
+        if whole(p) else false {
+            size += (try sys.metadata(paths.join(p, "program"))).size.to_u64()
+        } else {
+            bad += 1
+            said.put("damaged: {sys.shown(p)}\n")
+        }
+    }
+    said.put("{programs.len()} programs, {size >> 20} MB, {bad} damaged\n")
+    bad == 0
+}
+
+/// A cached program, for `clean`.
+type Used: Copy {
+    /// The last use: seconds since 1970, and the fraction.
+    sec: int = 0
+    nsec: int = 0
+    p: str
+    len: u64 = 0
+}
+
+/// By last use, then by path.
+fc older(a: Used, b: Used): int {
+    if a.sec != b.sec { return a.sec.compare(b.sec) }
+    if a.nsec != b.nsec { return a.nsec.compare(b.nsec) }
+    fix (x, y) = (paths.components(a.p), paths.components(b.p))
+    loop i in 0..x.len().min(y.len()) {
+        fix c = sys.order(x[i], y[i])
+        if c != 0 { return c }
+    }
+    x.len() - y.len()
+}
+
+fc size_of(p: str): u64 {
+    fix m = sys.metadata(p) else { return 0 }
+    m.size.to_u64()
+}
+
+fc used(p: str): Used {
+    fix len = size_of(paths.join(p, "program"))
+    fix sum = sys.metadata(paths.join(p, "sum")) else { return Used(p: p, len: len) }
+    Used(sec: sum.sec, nsec: sum.nsec, p: p, len: len)
+}
+
+/// Don't run this during a test.
+pub fc clean(dir: str, most: u64): bool ! IoError {
+    try trusted(dir)
+    var found = (try all(dir)).map(used)
+    found.sort_by(older)
+    var size: u64 = 0
+    loop u in found { size += u.len }
+    var gone = 0
+    loop u in found {
+        if size <= most { break }
+        try remove_program(u.p)
+        size -= u.len
+        gone += 1
+    }
+    said.put("{gone} of {found.len()} programs removed, {size >> 20} MB left\n")
+    true
+}
+
+test "the files that a call writes" {
+    loop (args, want) in [
+        (["a.o", "-o", "x"], ["x"]),
+        (["a.o", "-ox", "-o", "y"], ["y"]),
+        (["a.o", "--output=x"], ["x"]),
+        (["a.o", "--output", "x"], ["x"]),
+        (["a.o"], ["a.out"]),
+        (["-c", "a.c", "-MD", "-MF", "e"], ["e"]),
+        (["-c", "a.c", "-MD", "-MFe", "-o", "x.o"], ["e", "x.o"]),
+        (["-c", "a.c", "-MD", "-o", "x.o"], ["x.d", "x.o"]),
+        (["-c", "s/a.c", "-MMD"], ["a.d"]),
+        (["-c", "a.c", "-Wp,-MD,e", "-MJ", "j", "-MJk", "-o", "x"], ["e", "j", "k", "x"]),
+        (["-c", "a.c", "--serialize-diagnostics", "s", "-o", "x"], ["s", "x"]),
+        (["a.o", "-o", "x", "-Xlinker", "-print_statistics"], ["x"]),
+        (["-print-search-dirs", "a.o", "-o", "x"], []),
+        (["a.o", "-o", "x", "-Wl,-map,m"], ["m", "x"]),
+        (["a.o", "-o", "x", "-Wl,-o,y,-dead_strip"], ["y", "x"]),
+        (["a.o", "-o", "x", "-Xlinker", "-map", "-Xlinker", "m"], ["m", "x"]),
+        (["a.o", "-o", "x", "-Wl,-force_load,l.a"], ["x"]),
+        (["-fsyntax-only", "a.c", "-o", "x"], []),
+        (["--version", "-o", "x"], []),
+        (["a.o", "-o"], []),
+        (["a.o", "-o", "@none"], ["@none"]),
+    ] {
+        assert(writes(args) == want, "{args}: {writes(args)}")
+    }
+}
+
+test "the words of a file of arguments" {
+    fix text = " -o  'a b'\t\"c'd\"e\\ f\n-Wl,-map,m \"\\\"\" g\\"
+    assert_eq(words_of(text.to_bytes()), ["-o", "a b", "c'de f", "-Wl,-map,m", "\"", "g\\"])
+    assert(words_of("".to_bytes()).is_empty())
+}
+
+test "another disk" {
+    assert(same_disk("/", "/x") && !same_disk("/", "/dev/null") && !same_disk("/", "/none/x"))
+}
+
+test "a name that we made up" {
+    loop good in ["tmp-1", "tmp-80412", "tmp-0123456789abcdef01234567"] {
+        assert(is_unfinished(good), good)
+    }
+    loop bad in ["tmp-", "tmp-notes", "tmp-0123456789abcdef0123456", "tmp-1a", "tmp", "1"] {
+        assert(!is_unfinished(bad), bad)
+    }
+}

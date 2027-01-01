@@ -1,0 +1,217 @@
+// Every code in `zex explain` comes with a wrong program and a corrected one. Both are checked here:
+// the first must give that code, the second must give no error.
+
+import std.path
+import std.text.{StrBuilder}
+
+import kit.{after, ok, root, sorted_entries, tree, zex}
+
+import app.aid.{none_of, split_once, zex_in}
+
+/// Codes without a program to check: too many brackets or too large a file to print, an internal
+/// compiler error, and a problem with the machine's C compiler (stack.zex tests E1101). `zex check`
+/// runs the checks on ZIR just like a build, so E0737 is tested here as well.
+fc not_checked(): [str] { ["E0210", "E0215", "E0441", "E1101"] }
+
+/// Some examples are shell commands. Those codes have tests of their own (E0805 and E1102, and those
+/// of packages and of `zex bindgen`).
+fc is_command(example: str): bool { example.starts_with("$ ") }
+
+fc declarations(): [str] {
+    [
+        "fc ",
+        // The example for E0216 uses the old spelling.
+        "fn ",
+        "type ",
+        "annotation ",
+        "import ",
+        "test ",
+        "const ",
+        "extern ",
+        "static ",
+        "@",
+        "interface ",
+        "unsafe interface ",
+        "pub ",
+        "unsafe fc",
+    ]
+}
+
+/// The codes with their explanations, as `zex explain --markdown` prints them.
+fc codes(): [(str, str)] {
+    var out: [(str, str)] = []
+    loop section in "\n{ok(zex(["explain", "--markdown"]))}".split("\n## ").skip(1) {
+        fix (code, text) = split_once(section, ": ") else panic("no code in `{section}`")
+        out.push((code, text))
+    }
+    assert(out.len() > 50, "{out.len()} codes")
+    out
+}
+
+/// The section of the text after `head`, without its indentation.
+fc section(text: str, head: str): str? {
+    fix (_, rest) = split_once(text, "\n\n{head}:\n") else { return none }
+    var lines: [str] = []
+    loop l in rest.lines() {
+        fix inner = after(l, "    ")
+        if inner == none && l != "" { break }
+        lines.push(inner else "")
+    }
+    loop lines.len() > 0 && lines[lines.len() - 1] == "" { lines.pop() }
+    lines.join("\n")
+}
+
+/// The file that a line such as `// src/main.zex` or `# zex.toml` starts.
+fc file_of(l: str): str? {
+    fix n = after(l, "// ") else after(l, "# ") else { return none }
+    if !n.contains(" ") && (n.ends_with(".zex") || n == "zex.toml") { n } else { none }
+}
+
+/// The files of an example.
+fc files(example: str): [(str, str)] {
+    if example.starts_with("// src/") || example.starts_with("# zex.toml") {
+        return package(example)
+    }
+    [("example.zex", program(example))]
+}
+
+fc package(example: str): [(str, str)] {
+    var out: [(str, str)] = []
+    var name = ""
+    var text = StrBuilder()
+    loop l in example.lines() {
+        fix next = file_of(l) else {
+            text.add("{l}\n")
+            continue
+        }
+        if name != "" { out.push((name, text.to_str())) }
+        name = next
+        text = StrBuilder()
+    }
+    out.push((name, text.to_str()))
+    if !out.each().any(fc(f) { f.0 == "zex.toml" }) {
+        out.push(("zex.toml", "[package]\nname = \"shop\"\nversion = \"0.1.0\"\n"))
+    }
+    fix has_main = out.each().any(fc(f) { f.0 == "src/main.zex" })
+    if !has_main && !example.contains("// src/lib.zex") {
+        out.push(("src/main.zex", "fc main() \{ }\n"))
+    }
+    out
+}
+
+/// An example in one file. Its statements belong to `main`.
+fc program(example: str): str {
+    // An unindented line decides whether this is a declaration, and the lines after it belong to it.
+    var (top, body, comments) = (StrBuilder(), StrBuilder(), StrBuilder())
+    fix starts = declarations()
+    var (is_first, in_top) = (true, false)
+    loop l in example.lines() {
+        if l.starts_with("//") {
+            comments.add("{l}\n")
+            continue
+        }
+        fix goes_on = l == "" || [" ", "}", ")", "|"].each().any(fc(s) { l.starts_with(s) })
+        if is_first || !goes_on { in_top = starts.each().any(fc(s) { l.starts_with(s) }) }
+        is_first = false
+        fix line = "{comments.to_str()}{l}\n"
+        comments = StrBuilder()
+        if in_top { top.add(line) } else { body.add(line) }
+    }
+    fix (decls, code) = (top.to_str(), body.to_str())
+    if code == "" && decls.contains("fc main") { return decls }
+    "{decls}\nfc main() \{\n{code}}\n"
+}
+
+/// What `zex check` says about the example, and whether it succeeded.
+fc check(example: str, strict: bool): (bool, str) {
+    fix all = files(example)
+    with d = tree(all) {
+        var c = zex_in(d, ["check"])
+        if strict { c.arg("--strict") }
+        if all.len() == 1 { c.arg(all[0].0) }
+        fix r = c.run()
+        return (r.code == 0, r.err_str())
+    }
+}
+
+test "every example and its correction" {
+    var bad: [str] = []
+    loop (code, text) in codes() {
+        fix wrong = section(text, "Example")
+        fix right = section(text, "Corrected")
+        if wrong == none || right == none {
+            bad.push("{code}: needs `Example:` and `Corrected:`")
+            continue
+        }
+        if not_checked().contains(code) { continue }
+        fix strict = code == "W0004"
+        if !is_command(wrong) {
+            fix (_, said) = check(wrong, strict)
+            if !said.contains("[{code}]") {
+                bad.push("{code}: the example does not give it\n{wrong}\n{said}")
+            }
+        }
+        if !is_command(right) {
+            fix (fine, said) = check(right, strict)
+            if !fine || said.contains("[{code}]") {
+                bad.push("{code}: the correction is wrong\n{right}\n{said}")
+            }
+        }
+    }
+    none_of(bad)
+}
+
+/// The names in a text that start with `core.` or `std.`.
+fc modules_in(text: str): [str] {
+    var out: [str] = []
+    var word = StrBuilder()
+    loop c in "{text} ".chars() {
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' {
+            word.add("{c}")
+            continue
+        }
+        var w = word.to_str()
+        word = StrBuilder()
+        loop w.ends_with(".") { w = w.slice(0, w.len() - 1) }
+        if w.starts_with("core.") || w.starts_with("std.") { out.push(w) }
+    }
+    out
+}
+
+/// The explanation of E0906 lists the modules a program can import. It must name every one of them
+/// and no other module from `lib/core` or `lib/std`. New users rely on this list, and it is easy to
+/// forget when the library grows.
+test "the modules named by e0906 are those that can be imported" {
+    fix all_codes = codes()
+    fix e0906 = all_codes.filter(fc(c) { c.0 == "E0906" })
+    fix (text, _) = split_once(e0906[0].1, "\n\nExample:") else panic("E0906 has no example")
+    fix named = modules_in(text)
+    assert(named.len() >= 5, "{named}")
+    var all = named.clone()
+    loop part in ["core", "std"] {
+        loop p in sorted_entries("{root()}/lib/{part}") {
+            fix m = "{part}.{path.stem(p) else ""}"
+            if p.ends_with(".zex") && !all.contains(m) { all.push(m) }
+        }
+    }
+    var bad: [str] = []
+    loop m in all {
+        fix (fine, said) = check("// main.zex\nimport {m}\n\nfc main() \{ }", false)
+        fix is_named = named.contains(m)
+        if is_named && !fine { bad.push("{m} is named but cannot be imported: {said}") }
+        if !is_named && fine { bad.push("{m} can be imported but is not named") }
+        if !is_named && !fine && !said.contains("[E0906]") {
+            bad.push("{m}: refused with another code: {said}")
+        }
+    }
+    none_of(bad)
+}
+
+test "the files of an example" {
+    assert_eq(
+        files("fc f() \{\n}\n// Why\nf()\n"),
+        [("example.zex", "fc f() \{\n}\n\nfc main() \{\n// Why\nf()\n}\n")],
+    )
+    fix names = files("// src/shop.zex\npub fc f() \{}").map(fc(f) { f.0 })
+    assert_eq(names, ["src/shop.zex", "zex.toml", "src/main.zex"])
+}

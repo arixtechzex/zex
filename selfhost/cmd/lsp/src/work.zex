@@ -1,0 +1,387 @@
+// The checking threads. There are two of the same kind: one checks whole programs
+// and answers the requests that need them, the other handles what can't wait for
+// that. A check can't be interrupted, so the session itself runs in neither of them.
+
+import std.collections.{Deque, SortedMap}
+import std.mem
+import std.sync.{Condition, Mutex}
+import std.test
+import std.thread
+import std.thread.{Thread}
+import std.time.{Instant}
+
+import base.lists
+import compiler.paths
+import compiler.span.{FileId, Span}
+import guard.mem as counts
+import sys
+
+import app.ask
+import app.ask.{Places, View}
+import app.check
+import app.check.{Checked, Docs, Said, Target, look}
+import app.complete
+import app.env.{Env}
+import app.json.{Value, map}
+import app.quick.{Base, Bases, Place}
+import app.rename
+import app.rpc.{Fault, INVALID_PARAMS, Queue, REQUEST_FAILED}
+import app.text.{Pos, Ruler}
+import app.uri
+
+/// The open directories, with links resolved and as the editor writes them.
+pub type Roots = shared [(str, str)]
+
+/// A request that needs to know what the names mean in the current text.
+pub type Asked {
+    pub id: Value
+    pub method: str
+    pub params: Value
+    pub path: str
+}
+
+pub type Job {
+    /// Check the whole program.
+    | Check(t: Target, docs: shared Docs, epoch: int)
+    /// Answer a question about names from a finished check.
+    | Names(t: Target, asked: Asked, docs: shared Docs, roots: Roots)
+    /// Check what an edit changed, if a base is enough for that.
+    | Quick(t: Target, docs: shared Docs, epoch: int)
+    /// Completion, or the signature of a call.
+    | Typing(t: Target, path: str, asked: complete.Asked, call: bool, docs: shared Docs)
+    /// There's no message when these two are done.
+    | Base(t: Target, b: Base)
+    /// The existing programs. Forget all others.
+    | Keep(all: [Target])
+}
+
+pub type Done {
+    | Checked(seen: Seen)
+    | Base(t: Target, b: Base, epoch: int)
+    | Quick(files: Files?)
+    | Answer(r: Value ! Fault)
+    /// A job is done.
+    | Over(panicked: bool)
+}
+
+pub type Files = SortedMap<ask.Path, Said>
+
+/// What the session needs to know about a program.
+pub type Seen {
+    pub files: Files
+    pub asked: check.Asked
+    pub whole: bool
+}
+
+/// What a thread has to do. A channel would make the session wait when a thread that never
+/// finishes has too much to do.
+pub type Jobs {
+    all: Mutex<Waiting>
+    changed: Condition
+
+    pub fc new(): Jobs { Jobs(all: Mutex(Waiting(list: Deque())), changed: Condition()) }
+
+    pub fc send(self, own j: Job) {
+        with w = self.all.lock() { w.list.push_back(own j) }
+        self.changed.notify_all()
+    }
+
+    /// There won't be any more.
+    pub fc close(self) {
+        with w = self.all.lock() { w.closed = true }
+        self.changed.notify_all()
+    }
+
+    fc next(self): Job? {
+        with w = self.changed.wait(self.all, fc(w) { w.closed || !w.list.is_empty() }) {
+            w.list.pop_front()
+        }
+    }
+}
+
+type Waiting {
+    list: Deque<Job>
+    closed: bool = false
+}
+
+const DONE: str = "it is done"
+
+/// Whether a bug ended `f`. What the panic says can contain parts of the user's source, so we
+/// don't print it.
+pub fc panics(f: fc()): bool {
+    fix end = test.expect_panic(fc() {
+        f()
+        panic(DONE)
+    })
+    if end == DONE { return false }
+    eprint("zex lsp: internal error")
+    true
+}
+
+/// Bytes of stack for a thread that looks at a program: it recurses as deep as the limits of the
+/// compiler allow, for which the usual 8 MiB aren't enough. Only what is used takes memory.
+pub const STACK: int = 512 << 20
+
+pub const NO_THREAD: str = "error: `zex lsp` cannot start a thread"
+
+/// The threads of the sessions that a test started. Nobody waits for them in `zex lsp`.
+static THREADS: Mutex<[Thread<void>]> = Mutex([])
+
+/// Lets `t` run on its own. A test can wait for it with `all_ended`.
+pub fc leave(own t: Thread<void>) {
+    const if build.test {
+        with all = THREADS.lock() { all.push(own t) }
+    }
+}
+
+/// For tests: waits until every thread of a session has ended, so that memory it still holds is a
+/// leak. A test first has to free the threads that it blocked.
+pub fc all_ended() {
+    var left: [Thread<void>] = []
+    with all = THREADS.lock() { left = mem.replace(mut all, []) }
+    fix from = Instant.now()
+    loop t in own left {
+        loop !t.is_done() {
+            if from.elapsed() > 60s { panic("a thread of the session does not end") }
+            thread.sleep(1ms)
+        }
+        t.join() else panic(err.message())
+    }
+}
+
+/// Whether the system doesn't give the thread that `f` starts.
+pub fc is_refused(f: fc()): bool {
+    test.expect_panic(fc() {
+        f()
+        panic(DONE)
+    }) != DONE
+}
+
+/// Does the jobs until there are no more.
+pub fc work(id: int, jobs: shared Jobs, queue: shared Queue<Done>, env: shared Env) {
+    var w = Worker(
+        env: env,
+        checked: SortedMap(),
+        bases: SortedMap(),
+        tell: To(id: id, queue: queue),
+    )
+    loop {
+        fix job = jobs.next() else { return }
+        match own job {
+            Base(t, b) -> {
+                if !w.bases.contains(t) { w.bases.set(t, Bases.new()) }
+                w.bases[t].add(own b)
+            }
+            Keep(all) -> w.keep(all)
+            job -> {
+                // Last line of defense against bugs. The session goes on, and the exit
+                // code tells about it.
+                var left: Job? = own job
+                fix bad = panics(fc() { w.run(mut left) })
+                // The next job may be far off, and the other threads share the limit.
+                counts.release_if_much()
+                w.tell.done(Done.Over(panicked: bad))
+            }
+        }
+    }
+}
+
+type To {
+    id: int
+    queue: shared Queue<Done>
+
+    fc done(self, own d: Done) { self.queue.done(self.id, own d) }
+}
+
+type Worker {
+    env: shared Env
+    checked: SortedMap<Target, Checked>
+    bases: SortedMap<Target, Bases>
+    tell: To
+
+    fc keep(mut self, all: [Target]) {
+        loop t in self.checked.keys().to_list() {
+            if !all.contains(t) { self.checked.remove(t) }
+        }
+        loop t in self.bases.keys().to_list() { if !all.contains(t) { self.bases.remove(t) } }
+    }
+
+    fc run(mut self, mut job: Job?) {
+        fix start = sys.clock()
+        fix j = mem.take(mut job) else { return }
+        match own j {
+            Check(t, docs, epoch) -> {
+                fix last = self.checked.remove(t)
+                var c = check.check(t, docs, own last, self.env)
+                self.tell.done(Done.Checked(seen: Seen(
+                    files: mem.replace(mut c.files, SortedMap()),
+                    asked: mem.replace(mut c.asked, SortedMap()),
+                    whole: c.whole,
+                )))
+                fix base = Base.of(c, epoch)
+                self.checked.set(t, own c)
+                if base != none { self.tell.done(Done.Base(t: t, b: own base, epoch: epoch)) }
+            }
+            Quick(t, docs, epoch) -> {
+                fix r = if self.bases.contains(t) {
+                    self.bases[t].check(t, docs, epoch)
+                } else {
+                    none
+                }
+                self.time(if r != none { "quick" } else { "not quick" }, start)
+                fix c = own r else {
+                    self.tell.done(Done.Quick(files: none))
+                    return
+                }
+                fix Checked(files: files, ..) = own c
+                self.tell.done(Done.Quick(files: own files))
+            }
+            Typing(t, path, a, call, docs) -> {
+                fix place = Place(path: path, text: a.text, at: a.at)
+                fix r = if self.bases.contains(t) {
+                    self.bases[t].look(t, place, docs, fc(p, imports, m): Value {
+                        if call {
+                            complete.signature(p, imports, m, a)
+                        } else {
+                            complete.items(p, imports, m, a.name, path)
+                        }
+                    })
+                } else {
+                    none
+                }
+                self.time("while typing", start)
+                fix v = own r else nothing(call)
+                self.tell.done(Done.Answer(r: own v))
+            }
+            Names(t, asked, docs, roots) -> {
+                self.tell.done(Done.Answer(r: self.names(t, asked, docs, roots)))
+            }
+            Base(..) | Keep(_) -> {}
+        }
+    }
+
+    fc time(self, what: str, start: int) {
+        if self.env.times { eprint("{what} {(sys.clock() - start).to_f64() / 1e6:.1}ms") }
+    }
+
+    fc names(mut self, t: Target, a: Asked, docs: shared Docs, roots: Roots): Value ! Fault {
+        if !self.checked.contains(t) { return Value.Null }
+        fix paths = self.checked[t].paths
+        fix (p, imports) = self.checked[t].tables(t.mode()) else { return Value.Null }
+        fix v = View.new(p, imports, paths, a.path) else { return Value.Null }
+        fix to_uri = fc(p: str): str { uri_of(p, docs, roots) }
+        fix text = v.text(FileId(n: v.module))
+        fix at = fc(given: Value?): int ! Fault {
+            fix p = pos(given) else { fail Fault(code: INVALID_PARAMS, msg: "a bad position") }
+            text.offset(p)
+        }
+        if a.method == "textDocument/inlayHint" {
+            fix start = try at(a.params.at(["range", "start"]))
+            return ask.hints(v, start, try at(a.params.at(["range", "end"])))
+        }
+        fix here = try at(a.params.get("position"))
+        match a.method {
+            "textDocument/definition" -> ask.definition(v, here, to_uri)
+            "textDocument/hover" -> ask.hover(v, here)
+            "textDocument/references" -> {
+                fix (u, _) = v.names.at(v.module, here)
+                if u == none { return Value.Null }
+                var all: Places = SortedMap()
+                ask.references(v, u.sym, mut all)
+                fix key = ask.key(v, u.sym)
+                if key != none {
+                    loop t in others(t, a.path) {
+                        fix l = look(t, docs, shared SortedMap(), self.env) else { continue }
+                        fix v = View.new(l.program, l.imports, l.paths, key.path) else {
+                            continue
+                        }
+                        fix s = ask.of_key(v, key) else { continue }
+                        ask.references(v, s, mut all)
+                    }
+                }
+                ask.locations(all, is_true(a.params.at(["context", "includeDeclaration"])), to_uri)
+            }
+            "textDocument/prepareRename" | "textDocument/rename" -> {
+                fix theirs = self.checked[t].theirs.clone()
+                fix (u, key, old) = rename.prepare(v, theirs, here) else {
+                    fail Fault(code: REQUEST_FAILED, msg: err.message())
+                }
+                if a.method == "textDocument/prepareRename" {
+                    fix range = ask.range(text, u.span)
+                    return map([("range", own range), ("placeholder", Value.Str(s: old))])
+                }
+                fix new = a.params.get("newName")?.str() else {
+                    fail Fault(code: INVALID_PARAMS, msg: "no `newName`")
+                }
+                var builds = [t]
+                lists.append(mut builds, others(t, a.path))
+                fix r = rename.rename(builds, docs, self.env, key, old, new) else {
+                    fail Fault(code: REQUEST_FAILED, msg: err.message())
+                }
+                var changes: [(str, Value)] = []
+                loop (p, e) in r {
+                    var ruler = Ruler.new(e.text)
+                    var edits: [Value] = []
+                    loop x in e.spans {
+                        fix s = Span(file: FileId(n: 0), lo: x.lo, hi: x.hi)
+                        fix range = ask.range_of(mut ruler, s)
+                        edits.push(map([("range", own range), ("newText", Value.Str(s: new))]))
+                    }
+                    changes.push((to_uri(p.s), Value.List(xs: own edits)))
+                }
+                map([("changes", map(own changes))])
+            }
+            _ -> Value.Null
+        }
+    }
+}
+
+pub fc is_true(v: Value?): bool {
+    match v {
+        none -> false
+        v -> match v {
+            Bool(b) -> b
+            _ -> false
+        }
+    }
+}
+
+/// The answer to a request during typing if we know nothing.
+pub fc nothing(call: bool): Value { if call { Value.Null } else { Value.List(xs: []) } }
+
+/// The other builds that may use what's in the file, since a package is also
+/// built for its tests.
+fc others(t: Target, path: str): [Target] {
+    loop d in paths.ancestors(path) {
+        if !sys.is_file(paths.join(d, "zex.toml")) { continue }
+        if !sys.is_dir(paths.join(d, "src")) { return [] }
+        fix all = [false, true].map(fc(x) { Target(is_file: false, tests: x, path: d) })
+        return all.filter(fc(x) { x.compare(t) != 0 })
+    }
+    []
+}
+
+/// As the editor writes it, so that it recognizes the file.
+pub fc uri_of(path: str, docs: shared Docs, roots: Roots): str {
+    fix d = docs.get(ask.Path(s: path))
+    if d != none { return d.uri }
+    loop (real, given) in roots.each() {
+        fix rest = paths.strip_prefix(path, real) else { continue }
+        return uri.of_path(paths.join(given, rest))
+    }
+    uri.of_path(path)
+}
+
+/// A position in the protocol's format.
+pub fc pos(v: Value?): Pos? {
+    match v {
+        none -> none
+        v -> {
+            fix (line, col) = (v.get("line")?.int() else -1, v.get("character")?.int() else -1)
+            if line < 0 || line > MAX_U32 || col < 0 || col > MAX_U32 { return none }
+            Pos(line: line, col: col)
+        }
+    }
+}
+
+const MAX_U32: int = 0xFFFF_FFFF

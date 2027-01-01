@@ -1,0 +1,493 @@
+// Packages that depend on others: which names are visible, tiers, two major versions of one package
+// in the same build, C code, and what isn't rebuilt. Getting packages is tested in `packages`.
+
+import std.path
+
+import kit
+import kit.{Cmd, Ran, fails, ok, passed, program, sorted_entries, tree, zex}
+import sys
+
+import app.world.{read, remove}
+
+/// The start of a `zex.toml`, with the language version.
+fc toml(name: str, version: str, more: str): str {
+    "[package]\nname = \"{name}\"\nversion = \"{version}\"\nzex = \"0.2\"\n{more}"
+}
+
+/// `zex` started in the folder `d`.
+fc zex_in(d: str, args: [str]): Cmd {
+    var c = zex(args)
+    c.dir(d)
+    c.env_remove("ZEX_TARGET_DIR")
+    c.env("ZEX_HOME", "{d}/home")
+    c
+}
+
+/// What it says, on both.
+fc said(d: str, args: [str]): str { zex_in(d, args).run().text() }
+
+/// How messages name something in a package of this major version.
+fc item(package: str, major: int, name: str): str { "{package}@{major}.{name}" }
+
+const MODELS_LIB: str = r"""
+    pub import app.user
+    import app.secret
+
+    pub type Money { pub cents: int }
+
+    pub fc euros(n: int): Money { Money(cents: n * 100 + secret.extra()) }
+
+    fc inner(): int { 1 }
+
+    test "its own matter" { assert(false) }
+
+    """
+
+const MODELS_USER: str = r"""
+    pub type User { pub name: str }
+
+    pub fc guest(): User { User(name: "guest") }
+
+    """
+
+const MODELS_SECRET: str = r"""
+    pub fc extra(): int {
+        fix unused = 5
+        0
+    }
+
+    """
+
+const ON_MODELS: str = "[dependencies]\nmodels = \{ path = \"../models\" }\n"
+
+/// `shop`, which depends on `models` in the folder next to it. The loan is the folder of `shop`.
+fc shop(main: str): Lend<str> {
+    with d = tree([
+        ("shop/zex.toml", toml("shop", "0.1.0", ON_MODELS)),
+        ("shop/src/main.zex", main),
+        ("models/zex.toml", toml("models", "1.2.3", "")),
+        ("models/src/lib.zex", MODELS_LIB),
+        ("models/src/user.zex", MODELS_USER),
+        ("models/src/secret.zex", MODELS_SECRET),
+    ]) { yield "{d}/shop" }
+}
+
+/// Writes the `src/main.zex` of the package in `d`.
+fc main_of(d: str, text: str) { kit.write("{d}/src/main.zex", text) }
+
+test "a_path_package_is_used" {
+    with d = shop(r"""
+        import models
+        import models.user
+        import models.{Money}
+
+        fc cents(m: Money): int { m.cents }
+
+        fc main() {
+            print(cents(models.euros(3)))
+            print(user.guest().name)
+        }
+
+        test "of the shop" { assert_eq(cents(models.euros(1)), 100) }
+
+        """) {
+        assert_eq(ok(zex_in(d, ["run"])), "300\nguest\n")
+        assert_eq(ok(zex_in(d, ["run", "--interp"])), "300\nguest\n")
+        // The tests in `models` don't run, and warnings about it aren't shown.
+        passed(zex_in(d, ["test"]), 1)
+        assert_eq(said(d, ["check", "--strict"]), "")
+    }
+}
+
+test "only_what_is_published_is_seen" {
+    with d = shop("import models.secret\nfc main() \{}\n") {
+        fails(zex_in(d, ["check"]), ["[E0306]", "src/main.zex:1:8", "pub import app.secret"])
+        main_of(d, "import models\nfc main() \{ print(models.inner()) }\n")
+        fails(zex_in(d, ["check"]), ["[E0306]"])
+        main_of(d, "import models.nothing\nfc main() \{}\n")
+        fails(zex_in(d, ["check"]), ["src/main.zex:1:8"])
+    }
+}
+
+test "only_what_is_asked_for_is_seen" {
+    with d = shop("import other\nfc main() \{}\n") {
+        fails(zex_in(d, ["check"]), ["[E1119]", "src/main.zex:1:8", "zex add"])
+        // `shop` can't see the dependencies of `models`, and `app` means each package's own modules.
+        fix all = path.parent(d) else "/"
+        loop (file, text) in [
+            (
+                "models/zex.toml",
+                toml("models", "1.2.3", "[dependencies]\nbase = \{ path = \"../base\" }\n")
+            ),
+            (
+                "models/src/lib.zex",
+                "import base\nimport app.user\npub fc f(): int \{ base.one() + user.two() }\n"
+            ),
+            ("models/src/user.zex", "pub fc two(): int \{ 2 }\n"),
+            ("base/zex.toml", toml("base", "0.3.0", "")),
+            ("base/src/lib.zex", "pub fc one(): int \{ 1 }\n"),
+            ("shop/src/user.zex", "pub fc two(): int \{ 20 }\n"),
+            (
+                "shop/src/main.zex",
+                "import models\nimport app.user\nfc main() \{ print(models.f() + user.two()) }\n"
+            ),
+        ] { kit.write("{all}/{file}", text) }
+        assert_eq(ok(zex_in(d, ["run"])), "23\n")
+        main_of(d, "import base\nfc main() \{}\n")
+        fails(zex_in(d, ["check"]), ["[E1119]"])
+    }
+}
+
+test "modules_of_the_same_name_stay_apart" {
+    // The type `Money`, the module `models` and the function `euros` exist in both packages.
+    with d = shop(r"""
+        import models
+        import app.models as mine
+
+        fc main() {
+            print("{models.euros(1).cents} {mine.euros(1).cents}")
+        }
+
+        """) {
+        kit.write(
+            "{d}/src/models.zex",
+            "pub type Money \{ pub cents: int }\npub fc euros(n: int): Money \{ Money(cents: n) }\n",
+        )
+        assert_eq(ok(zex_in(d, ["run"])), "100 1\n")
+        main_of(d, r"""
+            import models
+            import app.models as mine
+            fc f(m: mine.Money) {}
+            fc main() { f(models.euros(1)) }
+
+            """)
+        fails(
+            zex_in(d, ["check"]),
+            [
+                "[E0401]",
+                "src/main.zex:4:15",
+                "expected app.models.Money, found {item("models", 1, "Money")}",
+            ],
+        )
+        // Other messages use the same names for the modules.
+        main_of(d, r"""
+            import models
+            import app.models as mine
+            import std.collections as many
+            fc main() { print(models.gone(), mine.gone(), many.gone()) }
+
+            """)
+        fails(
+            zex_in(d, ["check"]),
+            ["models@1", "app.models", "std.collections"].map(fc(m) {
+                "module `{m}` has no item `gone`"
+            }),
+        )
+    }
+}
+
+test "two_large_numbers_are_two_packages" {
+    with all = tree([
+        (
+            "shop/zex.toml",
+            toml(
+                "shop",
+                "0.1.0",
+                "[dependencies]\nunit = \{ path = \"../unit1\" }\nvia = \{ path = \"../via\" }\n",
+            )
+        ),
+        (
+            "shop/src/main.zex",
+            r"""
+                import unit
+                import via
+
+                fc main() {
+                    fix a = unit.make()
+                    fix b = via.make()
+                    print("{a.old} {via.read(b)}")
+                    print("{unit.count()} {unit.count()} {via.count()}")
+                }
+
+                """
+        ),
+        ("via/zex.toml", toml("via", "0.1.0", "[dependencies]\nunit = \{ path = \"../unit2\" }\n")),
+        (
+            "via/src/lib.zex",
+            r"""
+                import unit
+                pub fc make(): unit.Thing { unit.make() }
+                pub fc read(t: unit.Thing): str { t.new }
+                pub fc count(): int { unit.count() }
+
+                """
+        ),
+        ("unit1/zex.toml", toml("unit", "1.0.0", "")),
+        (
+            "unit1/src/lib.zex",
+            r"""
+                pub type Thing { pub old: int }
+                pub fc make(): Thing { Thing(old: 1) }
+                pub fc count(): int { 10 }
+
+                """
+        ),
+        ("unit2/zex.toml", toml("unit", "2.0.0", "")),
+        (
+            "unit2/src/lib.zex",
+            r"""
+                pub type Thing { pub new: str }
+                pub fc make(): Thing { Thing(new: "two") }
+                pub fc count(): int { 20 }
+
+                """
+        ),
+    ]) {
+        fix d = "{all}/shop"
+        fix want = "1 two\n10 10 20\n"
+        assert_eq(ok(zex_in(d, ["run"])), want)
+        assert_eq(ok(zex_in(d, ["run", "--interp"])), want)
+        fix exe = ok(zex_in(d, ["build", "--release"])).trim()
+        assert_eq(program("{d}/{exe}", []).run().text(), want)
+        main_of(d, r"""
+            import unit
+            import via
+            fc main() { print(via.read(unit.make())) }
+
+            """)
+        fails(
+            zex_in(d, ["check"]),
+            [
+                "[E0401]",
+                "src/main.zex:3:28",
+                "expected {item("unit", 2, "Thing")}, found {item("unit", 1, "Thing")}",
+            ],
+        )
+    }
+}
+
+test "a_package_is_of_no_higher_tier" {
+    with d = shop("import models\nfc main() \{}\n") {
+        kit.write("{d}/zex.toml", toml("shop", "0.1.0", "tier = \"alloc\"\n{ON_MODELS}"))
+        fails(zex_in(d, ["check"]), ["[E1112]", "zex.toml:7:10"])
+        kit.write("{d}/../models/zex.toml", toml("models", "1.2.3", "tier = \"alloc\"\n"))
+        ok(zex_in(d, ["check"]))
+        // What `models` may use depends on its own tier.
+        kit.write("{d}/../models/src/secret.zex", "import std.fs\npub fc extra(): int \{ 0 }\n")
+        fails(zex_in(d, ["check"]), ["[E0750]", "secret.zex:1:8"])
+    }
+}
+
+test "each_package_has_its_own_rules" {
+    with d = shop("import models\nfc main() \{ print(models.f()) }\n") {
+        fix big = "[dependencies]\nmodels = \{ path = \"../models\", features = [\"big\"] }\n"
+        kit.write("{d}/zex.toml", toml("shop", "0.1.0", "unsafe = \"deny\"\n{big}"))
+        kit.write(
+            "{d}/../models/zex.toml",
+            toml("models", "1.0.0", "[features]\nbig = []\nsmall = []\n"),
+        )
+        kit.write("{d}/../models/src/lib.zex", r"""
+            import core.ptr
+            pub fc f(): int {
+                var x = 5
+                // SAFETY: a pointer to a variable that is still there
+                fix p = ptr.of(mut x)
+                unsafe { p.write(6) }
+                x + g() + h()
+            }
+            @if(build.feature("big"))
+            fc g(): int { 100 }
+            @if(!build.feature("big"))
+            fc g(): int { 200 }
+            @if(build.feature("small"))
+            fc h(): int { 1000 }
+            @if(!build.feature("small"))
+            fc h(): int { 2000 }
+
+            """)
+        assert_eq(ok(zex_in(d, ["run"])), "2106\n")
+        // `zex check --strict` lists the packages that contain `unsafe`.
+        assert_eq(said(d, ["check", "--strict"]), "models 1.0.0 has `unsafe`\n")
+    }
+}
+
+test "packages_for_tests" {
+    with d = shop("fc main() \{}\n") {
+        kit.write(
+            "{d}/zex.toml",
+            toml("shop", "0.1.0", "[dev-dependencies]\nmodels = \{ path = \"../models\" }\n"),
+        )
+        kit.write(
+            "{d}/tests/all.zex",
+            "import models\ntest \"b\" \{ assert_eq(models.euros(2).cents, 200) }\n",
+        )
+        passed(zex_in(d, ["test"]), 1)
+        passed(zex_in(d, ["test", "tests/all.zex"]), 1)
+        ok(zex_in(d, ["run"]))
+        main_of(d, "import models\nfc main() \{}\n")
+        fails(zex_in(d, ["check"]), ["[E1119]", "dev-dependencies"])
+        fails(zex_in(d, ["test"]), ["[E1119]", "dev-dependencies"])
+    }
+}
+
+const C_LIB: str = r"""
+    extern "C" { fc NAME_c(x: i32): i32 }
+    pub fc run(x: int): int {
+        // SAFETY: the C function only computes with numbers
+        unsafe { NAME_c(x.to_i32()).to_int() }
+    }
+
+    """
+
+/// A package with a C file that includes a header of its own.
+fc with_c(name: str, header: str, n: int): [(str, str)] {
+    fix link = "[link]\nc_sources = [\"c/code.c\"]\nc_include = [\"c/include\"]\n"
+    fix code = "#include <{header}>\nint {name}_c(int x) \{ return x * {name}_N; }\n"
+    [
+        ("{name}/zex.toml", toml(name, "1.0.0", link)),
+        ("{name}/src/lib.zex", C_LIB.replace("NAME", name)),
+        ("{name}/c/code.c", code),
+        ("{name}/c/include/{header}", "#define {name}_N {n}\n"),
+    ]
+}
+
+/// `shop` with two such packages; `second` is the name of the header of the other one.
+fc both(second: str): Lend<str> {
+    var files = with_c("aa", "aa.h", 2)
+    loop f in with_c("bb", second, 3) { files.push(f) }
+    files.push((
+        "shop/zex.toml",
+        toml(
+            "shop",
+            "0.1.0",
+            "[dependencies]\naa = \{ path = \"../aa\" }\nbb = \{ path = \"../bb\" }\n",
+        )
+    ))
+    files.push((
+        "shop/src/main.zex",
+        "import aa\nimport bb\nfc main() \{ print(\"\{aa.run(5)} \{bb.run(5)}\") }\n"
+    ))
+    with d = tree(files) { yield "{d}/shop" }
+}
+
+test "c_code_of_packages_is_built_in" {
+    with d = both("bb.h") {
+        assert_eq(ok(zex_in(d, ["run"])), "10 15\n")
+        // A change to its C code is noticed.
+        kit.write("{d}/../bb/c/include/bb.h", "#define bb_N 4\n")
+        assert_eq(ok(zex_in(d, ["run"])), "10 20\n")
+    }
+    // Each C file sees its own package's headers, whatever the other packages contain.
+    loop h in ["aa.h", "Aa.h", "stdlib.h", "SYS/x.h"] {
+        with d = both(h) { assert_eq((h, ok(zex_in(d, ["run"]))), (h, "10 15\n")) }
+    }
+    with d = both("bb.h") {
+        kit.write("{d}/../bb/c/code.c", "#include <aa.h>\nint bb_c(int x) \{ return x * aa_N; }\n")
+        fails(zex_in(d, ["build"]), ["aa.h", "code.c"])
+    }
+}
+
+/// Building someone else's project writes nothing outside it.
+test "links_in_target" {
+    with d = shop("fc main() \{ print(1) }\n") {
+        fix all = path.parent(d) else "/"
+        fix (out, t) = ("{all}/out", "{d}/target")
+        kit.write("{out}/mine", "x")
+        loop at in ["target", "target/debug", "target/debug/gen.c", "target/debug/gen.o"] {
+            remove(t)
+            kit.make_dirs(path.parent("{d}/{at}") else "/")
+            try sys.symlink(out, "{d}/{at}")
+            // This user has no stamp there yet, so it is E1123.
+            fails(zex_in(d, ["build"]), ["E1123", "`{at}` is a link to"])
+            assert_eq((at, (try sys.list_all(out)).len()), (at, 1))
+            try sys.remove("{d}/{at}")
+        }
+        ok(zex_in(d, ["build"]))
+        // A file that is going to be written.
+        fix dirs = sorted_entries("{t}/debug/gen.c").filter(fc(p) { sys.is_dir(p) })
+        fix c = sorted_entries(dirs[0]).filter(fc(p) { p.ends_with(".c") })[0]
+        try sys.remove(c)
+        try sys.symlink("{out}/mine", c)
+        main_of(d, "fc main() \{ print(2) }\n")
+        fails(zex_in(d, ["build"]), ["is a link that zex did not make"])
+        assert_eq(read("{out}/mine"), "x")
+        // A legitimate use: `target` on another disk. The first time the user has to name it
+        // explicitly; after that their stamp is there.
+        try sys.remove_all(t)
+        try sys.remove("{out}/mine")
+        try sys.symlink(out, t)
+        fails(zex_in(d, ["run"]), ["E1123"])
+        var named = zex_in(d, ["run"])
+        named.env("ZEX_TARGET_DIR", out)
+        ok(named)
+        assert_eq(ok(zex_in(d, ["run"])), "2\n")
+        assert_eq(ok(zex_in(d, ["run"])), "2\n")
+    }
+}
+
+/// Text from a file can't move the cursor when it is quoted in a message, and a URL in the wrong
+/// place doesn't reveal its password.
+test "what_messages_show" {
+    with d = shop("fc main() \{ nothing(\"\u{1b}[2K\u{202e}\u{7}\") }\n") {
+        fix t = said(d, ["check"])
+        assert(t.contains("error[E"), t)
+        loop c in ["\u{1b}", "\u{202e}", "\u{7}"] { assert(!t.contains(c)) }
+        loop dep in [
+            "a = \{ git = me:s3cret@example.com:a, tag = \"v1.0.0\" }",
+            "\"https://me:s3cret@example.com/x\" = \{ path = \"../models\" }",
+            "\"https://me:s3cret@example.com/x\" = 3",
+            "a = \{ \"https://me:s3cret@example.com/x\" = 3 }",
+            "a = \{ git = \"me:s3cret@example.com:a\" } # as https://example.com/~me@x",
+            "a = me:s3cret",
+        ] {
+            kit.write("{d}/zex.toml", toml("shop", "0.1.0", "[dependencies]\n{dep}\n"))
+            fix t = said(d, ["check"])
+            assert(t.contains("error[E") && !t.contains("s3cret@"), "{dep}: {t}")
+        }
+        // File names, in output for people and for programs.
+        kit.write("{d}/zex.toml", toml("shop", "0.1.0", ""))
+        main_of(d, "fc main() \{ }\n")
+        kit.write("{d}/src/bin/\u{1b}[31m\u{202e}a.zex", "fc main()  \{ nothing() }\n")
+        kit.write("{d}/src/bin/b\nerror: c.zex", "fc main() \{ nothing() }\n")
+        loop args in [["fmt", "--check"], ["check"], ["build"], ["run"]] {
+            fix t = said(d, args)
+            assert(!t.contains("\u{1b}") && !t.contains("\u{202e}"), "{args}")
+            assert(!t.contains("\nerror: c.zex"), "{args}: {t}")
+        }
+        fix json = said(d, ["check", "--format", "json"])
+        assert(json.contains("\\u001b[31m\\u202ea.zex"), json)
+        assert(!json.contains("\u{1b}") && !json.contains("\u{202e}"))
+        try sys.remove_all("{d}/src/bin")
+        // Even with a huge number of errors on one line, the command finishes.
+        main_of(d, "fc main() \{ {"a(b, c); ".repeat(50_000)} }\n")
+        fix many = said(d, ["check"])
+        assert(many.contains("more are not shown") && many.len() < 3_000_000, "{many.len()}")
+    }
+}
+
+test "what_is_built_is_built_again_only_after_a_change" {
+    with d = shop("import models\nfc main() \{ print(models.euros(3).cents) }\n") {
+        ok(zex_in(d, ["build"]))
+        fix exe = "{d}/target/debug/shop"
+        fix first = try sys.metadata(exe)
+        ok(zex_in(d, ["build"]))
+        fix second = try sys.metadata(exe)
+        assert_eq((second.sec, second.nsec, second.ino), (first.sec, first.nsec, first.ino))
+        kit.write("{d}/../models/src/secret.zex", "pub fc extra(): int \{ 7 }\n")
+        assert_eq(ok(zex_in(d, ["run"])), "307\n")
+        // A change to its `zex.toml` counts too, even if no source changes.
+        kit.write("{d}/../models/zex.toml", toml("models", "1.2.3", "tier = \"nothing\"\n"))
+        fails(zex_in(d, ["run"]), ["[E1003]"])
+    }
+}
+
+test "a_panic_names_the_file_of_the_package" {
+    with d = shop("import models\nfc main() \{ models.stop() }\n") {
+        kit.write("{d}/../models/src/lib.zex", "pub fc stop() \{\n    panic(\"here\")\n}\n")
+        loop how in [["run"], ["run", "--interp"]] {
+            fix r = zex_in(d, how).run()
+            assert(r.code == 101, r.text())
+            assert(r.text().contains("../models/src/lib.zex:2:5"), r.text())
+        }
+    }
+}

@@ -1,0 +1,78 @@
+// How much memory this program holds, and how much it may. The allocator `guard.mem.Counting`
+// keeps the count, and the phases of the compiler ask `over` with every step they pay for. Without
+// that allocator the count stays 0 and nothing is ever over.
+
+import core.atomic.{Atomic, Order}
+
+/// No limit.
+pub const ENDLESS: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+static USED: Atomic<u64> = Atomic(0)
+static CEILING: Atomic<u64> = Atomic(ENDLESS)
+static SOFT: Atomic<u64> = Atomic(ENDLESS)
+
+/// Counts `n` more bytes. False if they go over the limit.
+pub fc take(n: u64): bool {
+    USED.add(n).saturating_add(n) <= CEILING.load_with(Order.Relaxed)
+}
+
+/// Counts `n` bytes less.
+pub fc give(n: u64) { fix _before = USED.sub(n) }
+
+/// Sets the limit, in bytes.
+pub fc set_limit(bytes: u64) {
+    CEILING.store(bytes)
+    SOFT.store(if bytes == ENDLESS { ENDLESS } else { bytes / 8 * 7 })
+}
+
+/// The limit, in bytes.
+pub fc limit(): u64 { CEILING.load() }
+
+/// Whether we're past 7/8 of the limit and should stop. Memory that is only kept for later is given
+/// back first.
+pub fc over(): bool {
+    if !past() { return false }
+    release()
+    past()
+}
+
+fc past(): bool { USED.load_with(Order.Relaxed) > SOFT.load_with(Order.Relaxed) }
+
+/// Whether `n` more bytes can be allocated before `over` returns true.
+pub fc fits(n: u64): bool {
+    if n <= room() { return true }
+    // No use in looking for free memory if that much could never be free.
+    if n > SOFT.load() { return false }
+    release()
+    n <= room()
+}
+
+/// How many threads are in `release`. Almost always 0, which is cheaper to find out than `HERE`.
+static RELEASING: Atomic<int> = Atomic(0)
+@thread_local static var HERE: bool = false
+
+/// Lets the allocator of this thread give back what it keeps for later.
+// Only the allocator knows what that is, and only when it is called is it locked. So it is asked for
+// a block here, and instead of giving one it does the other thing (`is_release`).
+@cold
+pub fc release() {
+    fix _before = RELEASING.add(1)
+    // SAFETY: thread-local
+    unsafe { HERE = true }
+    if true { fix _no_block = List<u8>.try_with_capacity(4096) else [] }
+    // SAFETY: thread-local
+    unsafe { HERE = false }
+    fix _after = RELEASING.sub(1)
+}
+
+/// For the allocator: whether a large block is not wanted, but for it to give back what it can.
+pub fc is_release(): bool {
+    // SAFETY: thread-local
+    RELEASING.load_with(Order.Relaxed) != 0 && unsafe { HERE }
+}
+
+/// How many more bytes can be allocated before `over` returns true.
+pub fc room(): u64 { SOFT.load().saturating_sub(USED.load()) }
+
+/// Bytes that are counted now.
+pub fc used(): u64 { USED.load() }

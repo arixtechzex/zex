@@ -1,0 +1,109 @@
+// Caches the programs the tests link, so that the same program isn't linked twice.
+//
+// macOS scans each new program on first launch, one at a time. That takes longer
+// than building it, and the tests build over twenty thousand. It recognizes a file
+// it has seen under any of its names, but not a copy, so a cached program is
+// handed out as a hard link.
+//
+//   cc-store set-up <folder> [<C compiler>]   creates <folder>/bin/cc, to use as `CC`
+//   cc-store plan <folder> [<C compiler>]     creates <folder>/plan/<hash>/cc, which compiles nothing (plan.zex)
+//   cc-store check <folder>                   checks that every program is intact; exits 1 if not
+//   cc-store clean <folder> <MB>              deletes the least recently used programs
+//   cc-store ways <folder>...                 checks whether zex would use what's in each; exits 1 if not
+//
+// `<folder>/bin/cc` passes everything on to the C compiler, except when it's asked to link
+// objects and knows every argument. The key is a SHA-256 of the objects' contents (and so of
+// all the C, the headers and the compile flags), the other arguments in order, the environment,
+// and the C compiler, linker and SDK. What a program did or printed is never stored. A cached
+// program is used only while its size and SHA-256 match what was recorded next to it.
+//
+// What it protects against: mistakes and crashes of our own builds. Against other accounts on the
+// machine it only refuses. The store has to belong to this user, and neither its folders nor the
+// objects nor the folder of the output may be writable by others (`trust.chain`). Where that does
+// not hold, the build runs without the store and says so in one line; if others can write to
+// `<folder>/bin`, which names the C compiler, `cc` stops with 2 instead. So it does if the output
+// is a kept program that cannot be copied first; `plan/<hash>/cc`, which builds nothing, stops with
+// 1. It is no defence against a program that runs as the same user.
+//
+// All names of a cached program are the same file, so anything that writes to its
+// own program changes the others' too. `check` detects that.
+//
+// A program is linked inside the store and moves to its output when it is done. If that link
+// fails, or says something with the name of our folder in it, the C compiler runs a second time,
+// as asked: messages and leftovers are then its own. So a link that fails takes twice as long.
+//
+// That second run writes straight to the output. If another build puts a cached program there in
+// the meantime, the linker may write into it, and it changes under all its names. `check` finds
+// that, and it is not handed out again. zex never meets this: each of its links has a new folder
+// with a random name, so no two of them have the same output.
+//
+// Apple's linker puts another UUID in a program for `-o x` than for `-o ./x` or any other path with
+// a `/`. The store always links with such a path, so for `-o x` the bytes differ from those of a
+// direct link. That does not concern zex: it links in a folder of its own and always names a path.
+//
+// With `-g`, a cached program refers to the objects of its first link, which may
+// no longer exist. A test in which a debugger, `dsymutil` or `atos` looks up C
+// source must run without the store.
+//
+// `<folder>/log` has a line for each link: `new`, `hit` or `damaged` with the key,
+// or `other` for one that isn't cached.
+//
+// Arguments, paths and variables that are not UTF-8 are strings with marks, as in `sys`.
+
+import std.env
+import std.proc
+
+import compiler.paths
+import sys
+import sys.{IoError}
+
+import app.plan
+import app.plan.{Plan}
+import app.store
+import app.store.{Config}
+import app.ways
+
+fc main() {
+    fix args = env.args_raw().map(sys.path_of)
+    fix here = sys.exe() else ""
+    fix bin = folder(here)
+    if bin != none {
+        fix c = Config.read(bin)
+        if c != none { proc.exit(c.cc(args)) }
+        fix p = Plan.read(bin)
+        if p != none { proc.exit(p.cc(args)) }
+    }
+    fix good = done(here, args) else {
+        eprint("cc-store: {err.message()}")
+        proc.exit(2)
+    }
+    proc.exit(if good { 0 } else { 1 })
+}
+
+/// The folder of this program, without links: whoever can change the levels above the real one can
+/// change what is in it.
+fc folder(here: str): str? {
+    fix real = sys.canonicalize(paths.parent(here) else { return none }) else { return none }
+    real
+}
+
+fc done(here: str, args: [str]): bool ! IoError {
+    fix n = args.len()
+    match args.get(0) else "" {
+        "set-up" if n == 2 || n == 3 -> try store.set_up(here, args[1], args.get(2))
+        "plan" if n == 2 || n == 3 -> try plan.set_up_plan(here, args[1], args.get(2))
+        "check" if n == 2 -> try store.check(args[1])
+        "ways" if n >= 2 -> try ways.look(args.slice(1, n))
+        "clean" if n == 3 -> {
+            fix most = u64.parse(args[2]) else { usage() }
+            // Without its upper bits it could be 0, and everything would go.
+            try store.clean(args[1], most.checked_mul(1 << 20) else { usage() })
+        }
+        _ -> usage()
+    }
+}
+
+fc usage(): never {
+    eprint("cc-store set-up <folder> [<C compiler>] | plan <folder> [<C compiler>] | check <folder> | clean <folder> <MB> | ways <folder>...")
+    proc.exit(2)
+}

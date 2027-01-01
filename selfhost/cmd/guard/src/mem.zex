@@ -1,0 +1,318 @@
+// Counts the memory `zex` allocates.
+//
+// The compiler's memory limit is an actual count, not an estimate. `zex` runs inside
+// `mem.counted`, whose allocator adds up what it takes from the process. Above 7/8 of
+// the limit, `over` returns true. The compiler's phases and the interpreter check it often and
+// stop with an error (E0439) or a Zex panic, which frees what they hold. An allocation that
+// would exceed the limit itself is never made: the process prints why and exits (2 when
+// compiling, 101 when running a program), and never aborts. Programs built by `zex build`
+// aren't counted here, they have their own allocator.
+//
+// A new task or thread starts with process memory: each has to call `counted` itself.
+
+import core.atomic.{Atomic}
+import core.ptr
+
+import std.env
+import std.mem
+import std.mem.{Allocator}
+import std.proc
+
+import base.held
+pub import base.held.{fits, limit, over, release, room, used}
+import sys
+
+import app.pool
+import app.pool.{Pool}
+
+extern "C" fc write(file: i32, from: *u8, n: usize): isize
+
+/// Limit used if `ZEX_MEM_MB` isn't set.
+pub const DEFAULT_MB: u64 = 2048
+
+/// Set while the interpreter runs a program: report a panic, not E0439.
+static RUNNING: Atomic<bool> = Atomic(false)
+/// Set once we're exiting because of the limit. From then on every request is granted.
+static ENDING: Atomic<bool> = Atomic(false)
+/// See `tell_with`. Only used by the thread that runs the program.
+static var TELL: (extern fc(*u8))? = none
+static TELL_OF: Atomic<usize> = Atomic(0)
+
+/// Runs `f` with counted memory, for a program or a thread that ends with the process: if there is
+/// a limit, this never returns.
+// The runtime keeps the record of `Counting` in the frame of the `with`, and every block points to
+// it. A `shared` value or a message that another thread still has would be freed through a dead
+// frame, so the frame stays. Without a limit there is nothing to count and `f` runs as it is.
+pub fc counted(f: fc()) {
+    if held.limit() == held.ENDLESS {
+        f()
+        return
+    }
+    with allocator(Counting.new()) {
+        f()
+        release_if_much()
+        loop { sys.sleep(1_000_000_000_000) }
+    }
+}
+
+/// For a thread that is about to wait: what it has freed is of use to others if more than half of
+/// what there may be is taken.
+pub fc release_if_much() { if room() < used() { release() } }
+
+/// Keeps `v` until the process ends, without ever dropping it.
+pub fc keep<T>(own v: T) {
+    fix p = mem.heap().alloc(mem.size_of<T>(), mem.align_of<T>()).cast<T>()
+    // SAFETY: it's new and has the size and alignment of a `T`
+    if !p.is_null() { unsafe { p.write(own v) } }
+}
+
+/// Process memory, with counting. Small blocks come from a pool, which costs a fraction of the time
+/// that the process takes. They are counted by the chunk, since a chunk stays when its blocks are
+/// freed, until memory gets short (`held.release`).
+//
+// Between two calls, what a `Counting` has added to the count is exactly the bytes of its large blocks
+// that are in use, and `pool.CHUNK` for every chunk of its pool.
+//
+// The record of `with allocator` has a lock, which is held during each of the three calls, and a
+// `Counting` is never copied or used for a second `with`. So only one call at a time uses `pool`.
+pub type Counting: unsafe Allocator, Drop {
+    pool: *Pool
+
+    pub fc new(): Counting {
+        fix p = mem.heap().alloc(mem.size_of<Pool>(), 16).cast<Pool>()
+        if p.is_null() {
+            end()
+            // Another thread is ending the process already.
+            proc.exit(2)
+        }
+        // SAFETY: it's new, and large enough
+        unsafe { p.write(Pool.new()) }
+        Counting(pool: p)
+    }
+
+    pub fc alloc(self, size: usize, align: usize): *u8 {
+        fix small = pool.small(size, align)
+        if !small && held.is_release() {
+            // SAFETY: nobody else uses the pool, see above
+            held.give(unsafe { self.pool.deref().sweep() })
+            return ptr.null<u8>()
+        }
+        // SAFETY: nobody else uses the pool, see above
+        fix more = if !small {
+            size.to_u64()
+        } else if unsafe { self.pool.deref().is_out_of(size) } {
+            pool.CHUNK.to_u64()
+        } else {
+            0
+        }
+        if more > 0 { take(more) }
+        // SAFETY: as above
+        fix p = if small {
+            unsafe { self.pool.deref().alloc(size) }
+        } else {
+            mem.heap().alloc(size, align)
+        }
+        if more > 0 && p.is_null() { held.give(more) }
+        p
+    }
+
+    /// Shrinks in place, like process memory, as long as it's known from the size where a block came
+    /// from.
+    pub unsafe fc resize(self, _ptr: *u8, old: usize, new: usize, align: usize): bool {
+        if pool.small(old, align) { return pool.small(new, align) && pool.same_kind(old, new) }
+        if new > old || pool.small(new, align) { return false }
+        held.give((old - new).to_u64())
+        true
+    }
+
+    pub unsafe fc free(self, ptr: *u8, size: usize, align: usize) {
+        if pool.small(size, align) {
+            self.pool.deref().free(ptr, size)
+        } else {
+            mem.heap().free(ptr, size, align)
+            held.give(size.to_u64())
+        }
+    }
+
+    fc drop(mut self) {
+        // SAFETY: `with allocator` is over, and it panics if a block is still there
+        unsafe {
+            held.give(self.pool.deref().end())
+            mem.heap().free(self.pool.cast<u8>(), mem.size_of<Pool>(), 16)
+        }
+    }
+}
+
+fc take(n: u64) { if !held.take(n) { end() } }
+
+/// Prints the reason and exits. Must not allocate: the text is fixed and the number is
+/// formatted into an array.
+@cold
+fc end() {
+    if ENDING.swap(true) { return }
+    var digits: [u8; 20] = [0; 20]
+    var i = digits.len()
+    var mb = held.limit() >> 20
+    loop {
+        i -= 1
+        digits[i] = 48 + (mb % 10).to_u8()
+        mb = mb / 10
+        if mb == 0 { break }
+    }
+    fix mb_at = ptr.of(mut digits).cast<u8>().offset(i.to_isize())
+    fix running = RUNNING.load()
+    fix (before, after) = if running {
+        (
+            "panic: out of memory: the program and the interpreter need more than ",
+            " MB (ZEX_MEM_MB)\n"
+        )
+    } else {
+        (
+            "error[E0439]: too much work at compile time\n  = note: the compiler needs more memory than it may use, ",
+            " MB (ZEX_MEM_MB)\n  = help: split the program into smaller functions and modules, or set ZEX_MEM_MB higher\n"
+        )
+    }
+    // SAFETY: all three have that many bytes
+    unsafe {
+        say(before.to_bytes().ptr(), before.len())
+        say(mb_at, digits.len() - i)
+        say(after.to_bytes().ptr(), after.len())
+    }
+    if running { tell() }
+    proc.exit(if running { 101 } else { 2 })
+}
+
+/// Calls the hook of `tell_with`. `ENDING` is set, so it may allocate and can't come back here.
+///
+/// Only in a program that starts no threads. With threads an allocator is locked while it is used, and
+/// the hook would wait for its own thread for ever: the interpreter in one program with the language
+/// server did that.
+fc tell() {
+    // SAFETY: `of` is valid for as long as the hook is set, which is what `tell_with` asks for
+    unsafe {
+        fix f = TELL else { return }
+        f(ptr.from_addr<u8>(TELL_OF.load()))
+    }
+}
+
+/// Writes `n` bytes to stderr, past every buffer.
+unsafe fc say(p: *u8, n: int) {
+    var at = 0
+    loop at < n {
+        fix done = write(2, p.offset(at.to_isize()), (n - at).to_usize())
+        if done <= 0 { return }
+        at += done.to_int()
+    }
+}
+
+/// Sets the limit to `mb` megabytes.
+pub fc set_ceiling(mb: u64) { held.set_limit(mb.saturating_mul(1 << 20)) }
+
+/// The limit `ZEX_MEM_MB` asks for, or what's wrong with its value.
+pub fc ceiling_from_env(): u64! {
+    fix v = env.get("ZEX_MEM_MB") else { return DEFAULT_MB }
+    fix n = u64.parse(v.trim()) else 0
+    if n == 0 { fail error("ZEX_MEM_MB must be a number of megabytes above 0, not `{v}`") }
+    n
+}
+
+/// Whether exceeding the limit is a panic in an interpreted program (exit 101) rather than a
+/// compiler error (exit 2).
+pub fc running(on: bool) { RUNNING.store(on) }
+
+/// While a program runs, `f(of)` is called after the message about the limit, to say where the
+/// program is. `of` has to stay valid until `tell_nothing`, and no other thread may exceed the limit
+/// meanwhile.
+pub unsafe fc tell_with(f: extern fc(*u8), of: *u8) {
+    TELL_OF.store(of.addr())
+    TELL = f
+}
+
+/// Removes the hook.
+pub fc tell_nothing() {
+    // SAFETY: only the thread that runs the program uses it
+    unsafe { TELL = none }
+}
+
+test "the count goes up and down with the blocks" {
+    with allocator(Counting.new()) {
+        // The pool has its first chunk, and doesn't need another one here.
+        var list = ["number {used()}"]
+        list = []
+        fix before = used()
+        loop i in 0..100 { list.push("number {i}") }
+        assert(used() > before + 800)
+        list = []
+        assert_eq(used(), before)
+        // Growing, shrinking and moving a block keep the count right.
+        var s = "0123456789".repeat(10_000)
+        assert(used() >= before + 100_000)
+        s = s.slice(0, 5).clone()
+        list.push(s)
+        list = []
+        s = ""
+        assert_eq(used(), before)
+    }
+}
+
+test "7/8 of the ceiling is enough to stop" {
+    with allocator(Counting.new()) {
+        defer held.set_limit(held.ENDLESS)
+        assert(!over())
+        set_ceiling(8)
+        assert(!over() && room() <= 7 << 20)
+        fix s = "0123456789abcdef".repeat(7 << 16)
+        assert(over() && room() == 0, "{s.len()}")
+        // So large a number of megabytes is no limit.
+        set_ceiling(held.ENDLESS)
+        assert(!over())
+    }
+}
+
+test "small blocks that were freed don't count for ever" {
+    with allocator(Counting.new()) {
+        defer held.set_limit(held.ENDLESS)
+        // Large enough for the lists, which would else double at the limit.
+        set_ceiling((used() >> 20) + 32)
+        loop round in 0..3 {
+            // Of another size each time, so that the old free blocks are no help.
+            fix piece = "0123456789abcdef".repeat(6 + round * 4)
+            var list = List<str>.try_with_capacity(250_000) else { panic("no room") }
+            loop !over() { list.push("{piece}{list.len()}") }
+            assert(list.len() > 10_000 && room() == 0, "round {round}: {list.len()}")
+            list = []
+            assert(!over(), "round {round}: {used()} of {limit()}")
+            assert(fits(16 << 20), "round {round}: {used()} of {limit()}")
+        }
+    }
+}
+
+test "a few blocks that had kept every chunk" {
+    with allocator(Counting.new()) {
+        defer held.set_limit(held.ENDLESS)
+        // Large enough for the lists, which would else double at the limit.
+        set_ceiling((used() >> 20) + 32)
+        fix piece = "0123456789abcdef".repeat(4)
+        var kept: [str] = []
+        if true {
+            var all: [str] = []
+            loop i in 0..60_000 { all.push("{piece}{i}") }
+            loop i in 0..all.len() { if i % 50 == 0 { kept.push(all[i]) } }
+        }
+        // Blocks of another size, so that nothing that is free is of use.
+        var list = List<str>.try_with_capacity(250_000) else { panic("no room") }
+        loop !over() { list.push("{piece}{piece}{list.len()}") }
+        fix full = used()
+        assert(!fits(3 << 20), "{used()} of {limit()}")
+        // Few bytes, but they were all over the chunks.
+        kept = []
+        assert(!over() && fits(3 << 20), "{used()} of {full}, {list.len()}")
+    }
+}
+
+test "without a limit nothing is counted" {
+    fix before = used()
+    var kept: [str] = []
+    counted(fc() { kept.push("0123456789".repeat(100)) })
+    assert_eq((kept[0].len(), used()), (1000, before))
+}

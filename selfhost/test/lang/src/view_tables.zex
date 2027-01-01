@@ -1,0 +1,72 @@
+// A view used as an interface value, in a program that moves interface values to other memory. Such a
+// program must be accepted even though a task exists somewhere in it. In the generated C, the view's
+// table has `zx_view_moved` in the slot where other types have their move function.
+
+import kit.{ok, tree, write}
+
+import app.aid.{part, split_once, zex_in}
+
+/// Parts that make the program able to move closures or interface values to other memory.
+const MOVERS: [(str, str); 4] = [
+    ("task", "task"),
+    ("thread", "thread"),
+    ("arena", "out_of_arena"),
+    ("rehome", "rehome"),
+]
+
+/// A program from parts of cases/view_tables.zexs, with `calls` in `main`.
+fc program(names: [str], calls: str): str {
+    // Keep each import only once.
+    var lines: [str] = []
+    loop name in names {
+        loop l in part("view_tables.zexs", name).lines() {
+            if !(l.starts_with("import ") && lines.contains(l)) { lines.push(l) }
+        }
+    }
+    "{lines.join("\n")}\nfc main() \{ {calls} }\n"
+}
+
+/// The `.move` entry of every table in the C whose name contains `ty`.
+fc moves(c: str, ty: str): [str] {
+    var out: [str] = []
+    loop part in c.split("const struct ").skip(1) {
+        fix (head, rest) = split_once(part, " = \{\n    .zm_base = \{.free = ") else { continue }
+        if !head.contains(ty) { continue }
+        fix (_, m) = split_once(rest, ".move = ") else panic("no `.move` in {rest}")
+        out.push(m.slice(0, m.find("}") else m.len()))
+    }
+    out
+}
+
+test "a view as an interface value beside what moves" {
+    with d = tree([]) {
+        // `view` is a view as an interface value, and an owned value of the same interface. `fixed`
+        // is the same with a view from the library that is an allocator.
+        loop v in ["view", "fixed"] {
+            write("{d}/{v}.zex", program([v], "peek()"))
+            ok(zex_in(d, ["check", "{d}/{v}.zex"]))
+            loop (m, mover) in MOVERS {
+                write("{d}/{v}_{m}.zex", program([v, mover], "peek(); work()"))
+                ok(zex_in(d, ["check", "{d}/{v}_{m}.zex"]))
+            }
+            // Two programs in one package form a single ZIR module.
+            fix p = "{d}/{v}_package"
+            write("{p}/zex.toml", "[package]\nname = \"two\"\nversion = \"0.1.0\"\n")
+            write("{p}/src/bin/a.zex", program([v], "peek()"))
+            write("{p}/src/bin/b.zex", program(["task"], "work()"))
+            ok(zex_in(d, ["check", p]))
+        }
+
+        // Nothing moves, so the tables have no move functions.
+        fix c = ok(zex_in(d, ["build", "--emit", "c", "{d}/view.zex"]))
+        assert_eq(moves(c, "Peek"), ["NULL"])
+        assert_eq(moves(c, "Dog"), ["NULL"])
+        loop (m, _) in MOVERS {
+            fix c = ok(zex_in(d, ["build", "--emit", "c", "{d}/view_{m}.zex"]))
+            fix peek = moves(c, "Peek")
+            assert(peek == ["zx_view_moved"], "{m}: {peek}")
+            fix dog = moves(c, "Dog")
+            assert(dog.len() == 1 && dog[0] != "NULL" && dog[0] != "zx_view_moved", "{m}: {dog}")
+        }
+    }
+}

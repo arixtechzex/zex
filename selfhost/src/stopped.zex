@@ -1,0 +1,570 @@
+// Recognizes a C compiler that did not finish (E1131): a signal killed it, it ran out of memory, or
+// it could not start a program it needs. That says nothing about the C it was given, so it is kept
+// apart from a compiler that rejects the C. Port of zex_build's `stopped.rs`.
+//
+// `cc` starts other programs (`cc1`, `ld`) and survives when one of them is killed. It then exits
+// with an ordinary code and says what happened on a line of its own.
+//
+// Two cases are not recognized and count as a rejection: a compiler whose messages are not in
+// English (`zex` passes on `LANG` and `LC_*`), and a wrapper that only exits with 128 plus the
+// number of the signal.
+
+import sys.{End, Ran}
+
+import app.kept
+
+/// What happened to the compiler.
+type How: Copy, Eq {
+    /// The name of the signal, or whatever is known of it.
+    | Signal(name: str)
+    /// It could not start a program, for this reason.
+    | NotStarted(why: str)
+    /// It failed to allocate memory and exited on its own, as gcc does.
+    | NoMemory
+}
+
+/// What the C compiler says about itself: which program was stopped, if it is one that `cc`
+/// started, and what happened to it.
+type Told: Copy, Eq {
+    program: str?
+    how: How
+}
+
+pub type Stopped: Copy {
+    /// What it was doing, as in "while it linked the program".
+    pub doing: str
+    /// Its messages for the user.
+    pub output: str
+    cc: str
+    told: Told
+    /// The memory limit in bytes set by whoever started `cc`, and who that was.
+    limit: (int, str)? = none
+
+    /// The same, for one that was `doing` something else.
+    pub fc instead(self, doing: str): Stopped {
+        var s = self
+        s.doing = doing
+        s
+    }
+
+    /// `who` limited the C compiler to `most` bytes of memory. It cannot get more, so the limit is
+    /// the first suspect when it crashes.
+    pub fc limited(self, most: int, who: str): Stopped {
+        var s = self
+        s.limit = (most, who)
+        s
+    }
+
+    fc crashed(self): bool {
+        match self.told.how {
+            Signal(s) -> CRASHES.contains(s)
+            _ -> false
+        }
+    }
+
+    /// What happened, as a sentence.
+    pub fc note(self): str {
+        fix p = self.told.program
+        fix who = if p == none { "`{self.cc}`" } else { "{p}, which `{self.cc}` started," }
+        fix doing = self.doing
+        match self.told.how {
+            Signal(s) if self.crashed() -> "{who} crashed with {s} {doing}"
+            Signal(s) -> "{who} was stopped by {s} {doing}"
+            NotStarted(why) -> "{who} could not start a program that it needs {doing}: {why}"
+            NoMemory -> "{who} got no more memory {doing}"
+        }
+    }
+
+    /// What can be done about it.
+    pub fc help(self): str {
+        fix short = match self.told.how {
+            Signal(_) -> self.crashed()
+            NotStarted(why) -> no_room(why)
+            NoMemory -> true
+        }
+        fix limit = self.limit
+        if short && limit != none {
+            return "{limit.1} lets the C compiler use {limit.0 >> 20} MB of memory at most, and it may have needed more: try a header that includes less"
+        }
+        match self.told.how {
+            Signal(s) if s ==
+                "SIGKILL" -> "the system usually does this when memory is short: free some memory and build again; to split a very long function can help too"
+            Signal(
+                _,
+            ) if self.crashed() -> "a crash is usually a fault in the C compiler, though the C code that it was given may have set it off: try another version of it, or set CC to another one"
+            Signal(
+                _,
+            ) -> "zex did not send the signal: a person, another program or a limit of the system may have; build again"
+            NotStarted(why) if no_room(
+                why,
+            ) -> "the machine has too many processes or too little memory for another one: close some programs and build again"
+            NotStarted(_) -> "see whether the C compiler is installed whole"
+            NoMemory -> "free some memory and build again; to split a very long function can help too"
+        }
+    }
+}
+
+/// Why a check of the C compiler did not produce its result.
+pub type Why: Error, Copy {
+    /// As a sentence.
+    | Says(s: str)
+    | Broke(s: Stopped)
+
+    pub fc message(self): str {
+        match self {
+            Says(s) -> s
+            Broke(s) -> "{s.note()}; {s.help()}"
+        }
+    }
+}
+
+/// A signal that can end a compiler: its name, its number on Linux and on macOS, and what the C
+/// library calls it (glibc, musl, macOS).
+type Signal: Copy {
+    name: str
+    linux: int
+    mac: int
+    words: str
+    /// Another name, or the same one if there is none.
+    other: str
+}
+
+const SIGNALS: [Signal; 14] = [
+    Signal(name: "SIGHUP", linux: 1, mac: 1, words: "Hangup", other: "Hangup"),
+    Signal(name: "SIGINT", linux: 2, mac: 2, words: "Interrupt", other: "Interrupt"),
+    Signal(name: "SIGQUIT", linux: 3, mac: 3, words: "Quit", other: "Quit"),
+    Signal(
+        name: "SIGILL",
+        linux: 4,
+        mac: 4,
+        words: "Illegal instruction",
+        other: "Illegal instruction",
+    ),
+    Signal(
+        name: "SIGTRAP",
+        linux: 5,
+        mac: 5,
+        words: "Trace/breakpoint trap",
+        other: "Trace/BPT trap",
+    ),
+    Signal(name: "SIGABRT", linux: 6, mac: 6, words: "Aborted", other: "Abort trap"),
+    Signal(name: "SIGBUS", linux: 7, mac: 10, words: "Bus error", other: "Bus error"),
+    Signal(
+        name: "SIGFPE",
+        linux: 8,
+        mac: 8,
+        words: "Floating point exception",
+        other: "Arithmetic exception",
+    ),
+    Signal(name: "SIGKILL", linux: 9, mac: 9, words: "Killed", other: "Killed"),
+    Signal(
+        name: "SIGSEGV",
+        linux: 11,
+        mac: 11,
+        words: "Segmentation fault",
+        other: "Segmentation fault",
+    ),
+    Signal(name: "SIGPIPE", linux: 13, mac: 13, words: "Broken pipe", other: "Broken pipe"),
+    Signal(name: "SIGTERM", linux: 15, mac: 15, words: "Terminated", other: "Terminated"),
+    Signal(
+        name: "SIGXCPU",
+        linux: 24,
+        mac: 24,
+        words: "CPU time limit exceeded",
+        other: "Cputime limit exceeded",
+    ),
+    Signal(
+        name: "SIGXFSZ",
+        linux: 25,
+        mac: 25,
+        words: "File size limit exceeded",
+        other: "Filesize limit exceeded",
+    ),
+]
+
+/// The signals a program gets for its own faults.
+const CRASHES: [str; 6] = ["SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE", "SIGSEGV"]
+
+fc by_number(n: int): str {
+    loop s in SIGNALS { if (if kept.on_macos() { s.mac } else { s.linux }) == n { return s.name } }
+    "signal {n}"
+}
+
+/// Looks up what the C library calls it: `Killed`, or `Killed: 9` on macOS, possibly with
+/// ` (core dumped)`. In another language only the text itself is known.
+fc by_words(text: str): str {
+    var s = text.trim()
+    loop s.ends_with(" (core dumped)") { s = before(s, " (core dumped)") else s }
+    fix cut = cut_last(s, ": ")
+    if cut != none && is_number(cut.1) { s = cut.0 }
+    loop x in SIGNALS { if x.words == s || x.other == s { return x.name } }
+    "a signal (`{s}`)"
+}
+
+// ------------------------------------------------------------- parts of lines
+
+/// `split_once`
+fc cut(s: str, at: str): (str, str)? {
+    fix i = s.find(at) else { return none }
+    (s.slice(0, i), s.slice(i + at.len(), s.len()))
+}
+
+/// `rsplit_once`, for an ASCII separator.
+fc cut_last(s: str, at: str): (str, str)? {
+    var last = -1
+    loop {
+        fix i = s.slice(last + 1, s.len()).find(at) else { break }
+        last += 1 + i
+    }
+    if last < 0 { return none }
+    (s.slice(0, last), s.slice(last + at.len(), s.len()))
+}
+
+/// `strip_prefix`
+fc after(s: str, head: str): str? {
+    if s.starts_with(head) { s.slice(head.len(), s.len()) } else { none }
+}
+
+/// `strip_suffix`
+fc before(s: str, end: str): str? {
+    if s.ends_with(end) { s.slice(0, s.len() - end.len()) } else { none }
+}
+
+/// One or more digits, and nothing else.
+fc is_number(s: str): bool { s != "" && s.chars().all(fc(c) { is_digit(c) }) }
+
+fc is_digit(c: char): bool { c >= '0' && c <= '9' }
+
+/// Whether `s` has only ASCII letters and digits, or characters in `more`.
+fc is_plain(s: str, more: str): bool {
+    s
+        .chars()
+        .all(fc(c) {
+            is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || more.contains("{c}")
+        })
+}
+
+/// Whether a line that starts with `who` and `: ` comes from the C compiler `cc`: under its own
+/// name, or a usual name of gcc or clang (`clang-18`, `aarch64-linux-gnu-gcc-13`).
+fc driver(who: str, cc: str): bool {
+    fix path = cut_last(cc, "/")
+    if who != "" && (if path == none { cc } else { path.1 }) == who { return true }
+    var name = who
+    fix version = cut_last(who, "-")
+    if version != none && version.1.chars().all(fc(c) { is_digit(c) || c == '.' }) {
+        name = version.0
+    }
+    fix (machine, last) = cut_last(name, "-") else ("", name)
+    is_plain(machine, "-_.") && ["cc", "gcc", "clang"].contains(last)
+}
+
+/// Whether a line has the location of an error in C, as in `x.c:1:2: ` or `x.c:1: `. The file name
+/// comes from the C itself (`#line`), so it can be anything.
+fc about_a_file(l: str): bool {
+    var rest = l
+    loop {
+        // What follows the last `: ` is not a location.
+        fix (part, more) = cut(rest, ": ") else { return false }
+        fix number = cut_last(part, ":")
+        if number != none && is_number(number.1) { return true }
+        rest = more
+    }
+}
+
+/// What follows the name of the C compiler, if the line comes from it.
+fc of_driver(l: str, cc: str): str? {
+    fix (who, rest) = cut(l, ": ") else { return none }
+    if driver(who, cc) { rest } else { none }
+}
+
+/// `p` in backquotes, if it is a name or a path without spaces.
+fc known(p: str): str? {
+    if p == "" { return none }
+    loop c in p.chars() { if c.is_whitespace() || "'\"`:".contains("{c}") { return none } }
+    "`{p}`"
+}
+
+const NOT_RUN: str = "error: unable to execute command: "
+
+/// What a line written by `cc`, or by `collect2`, which gcc starts to link, says about a program it
+/// started. Each form is matched as gcc and clang write it, from the start of the line to its end:
+/// other programs print names that a user has chosen.
+fc line(l: str, last: str?, cc: str): Told? {
+    if about_a_file(l) { return none }
+    loop w in ["collect2: ", "lto-wrapper: "] {
+        fix r = after(l, w) else { continue }
+        return of_linker(r)
+    }
+    fix rest = of_driver(l, cc) else { return none }
+    // clang reports the signal on one line and the program on the next.
+    fix err_text = after(rest, "error: ")
+    if err_text != none {
+        fix e = before(err_text, " (use -v to see invocation)") else err_text
+        fix tool = before(e, " command failed due to signal")
+        if tool != none {
+            fix signal = told_before(last, cc)
+            return Told(program: "the {tool}", how: How.Signal(name: signal))
+        }
+        // A clang that compiles in its own process survives the crash.
+        fix code = after(e, "clang frontend command failed with exit code ")
+        if code != none {
+            fix n = i32.parse(code) else { return none }
+            fix signal = by_number(n.to_int() - 128)
+            if !CRASHES.contains(signal) { return none }
+            return Told(program: none, how: How.Signal(name: signal))
+        }
+    }
+    fix not_run = after(rest, NOT_RUN)
+    if not_run != none { return Told(program: none, how: How.NotStarted(why: not_run)) }
+    fix fatal = after(rest, "fatal error: ")
+    // `cannot execute 'cc1': execvp: No such file or directory`.
+    if fatal != none && fatal.starts_with("cannot execute ") {
+        var p = fatal
+        loop p.starts_with("cannot execute ") { p = after(p, "cannot execute ") else p }
+        fix quoted = p.starts_with("'") || p.starts_with("\u{2018}") || p.starts_with("`")
+        if !quoted || !p.contains(": ") { return none }
+        return Told(program: none, how: How.NotStarted(why: fatal))
+    }
+    var r = fatal else { after(rest, "internal compiler error: ") else { return none } }
+    fix two = cut(r, " signal terminated program ")
+    // gcc before version 8.
+    fix (words, p) = if two != none {
+        two
+    } else {
+        r = before(r, ")") else { return none }
+        cut(r, " (program ") else { return none }
+    }
+    fix program = known(p) else { return none }
+    Told(program: program, how: How.Signal(name: by_words(words)))
+}
+
+/// `ld terminated with signal 9 [Killed], core dumped`.
+fc of_linker(said: str): Told? {
+    fix r = after(said, "fatal error: ") else { after(said, "error: ") else said }
+    fix (p, end) = cut(r, " terminated with signal ") else { return none }
+    fix n = before(end, ", core dumped") else end
+    fix inner = before(n, "]") else { return none }
+    fix (number, words) = cut(inner, " [") else { return none }
+    if words.contains("[") || words.contains("]") { return none }
+    fix program = known(p) else { return none }
+    fix signal = i32.parse(number) else { return none }
+    Told(program: program, how: How.Signal(name: by_number(signal.to_int())))
+}
+
+/// The signal that clang reported on the line before.
+fc told_before(last: str?, cc: str): str {
+    if last == none { return "a signal" }
+    fix rest = of_driver(last, cc) else { return "a signal" }
+    fix words = after(rest, NOT_RUN) else { return "a signal" }
+    by_words(words)
+}
+
+/// What gcc writes when it runs out of memory; it then exits with 1, as for an error in C. The
+/// first message comes from its own allocator and has no name in front.
+fc no_memory(l: str): Told? {
+    if l == "virtual memory exhausted: Cannot allocate memory" {
+        return Told(program: none, how: How.NoMemory)
+    }
+    fix (who, r) = cut(l, ": out of memory allocating ") else { return none }
+    fix numbers = before(r, " bytes") else { return none }
+    fix (n, all) = cut(numbers, " bytes after a total of ") else { return none }
+    if who == "" || !is_plain(who, "+-_./") || !is_number(n) || !is_number(all) { return none }
+    Told(program: "`{who}`", how: How.NoMemory)
+}
+
+/// The same for its whole output, starting from the end. Nothing is written after the message about
+/// a stopped program, so whatever comes before an error in C (its location, its source line, the
+/// error count), or before a linker that exited on its own, is not about the compiler itself.
+fc told(output: str, cc: str): Told? {
+    fix all = output.lines().to_list()
+    var i = all.len() - 1
+    loop i >= 0 {
+        fix l = all[i]
+        fix indented = l.chars().to_list().get(0)
+        if (indented != none && indented.is_whitespace()) || l.ends_with(" generated.") ||
+                about_a_file(l) || l.contains("error: linker command failed with exit code ") ||
+                l.contains("error: ld returned ") {
+            return none
+        }
+        fix last: str? = if i > 0 { all[i - 1] } else { none }
+        fix found = line(l, last, cc) else { no_memory(l) }
+        if found != none { return found }
+        i -= 1
+    }
+    none
+}
+
+const LINUX: str = "HUP INT QUIT ILL TRAP ABRT BUS FPE KILL USR1 SEGV USR2 PIPE ALRM TERM STKFLT CHLD CONT STOP TSTP TTIN TTOU URG XCPU XFSZ VTALRM PROF WINCH IO PWR SYS"
+const MACOS: str = "HUP INT QUIT ILL TRAP ABRT EMT FPE KILL BUS SEGV SYS PIPE ALRM TERM URG STOP TSTP CONT CHLD TTIN TTOU IO XCPU XFSZ VTALRM PROF WINCH INFO USR1 USR2"
+
+/// Whether `cc`, which ended as `r` says, did not finish what it was `doing`. `none` if it did,
+/// or if it rejected its input.
+pub fc stopped(cc: str, doing: str, r: Ran): Stopped? {
+    if r.ok() { return none }
+    fix output = kept.lossy(r.err)
+    if r.signal != 0 {
+        fix how = How.Signal(name: by_number(r.signal))
+        return Stopped(doing: doing, output: output, cc: cc, told: Told(program: none, how: how))
+    }
+    fix t = told(output, cc) else { return none }
+    Stopped(doing: doing, output: output, cc: cc, told: t)
+}
+
+/// EAGAIN and ENOMEM.
+fc no_room(why: str): bool {
+    why.contains("Resource temporarily unavailable") || why.contains("Cannot allocate memory")
+}
+
+/// What is recognized in `output`, as text: the program, what happened, and the signal or reason.
+fc shown(output: str): str {
+    fix t = told(output, "/usr/bin/cc") else { return "nothing" }
+    fix how = match t.how {
+        Signal(s) -> "signal {s}"
+        NotStarted(why) -> "not started: {why}"
+        NoMemory -> "no memory"
+    }
+    "{t.program else "-"} {how}"
+}
+
+test "what a driver says of a program that was stopped" {
+    fix clang = fc(words: str, tool: str) {
+        shown("clang: error: unable to execute command: {words}\nclang: error: {tool} command failed due to signal (use -v to see invocation)\nApple clang version 17.0.0 (clang-1700.0.13.5)\nTarget: arm64-apple-darwin\n")
+    }
+    // The first seven were seen on macOS, the others are what Linux prints.
+    loop (words, name) in [
+        ("Killed: 9", "SIGKILL"),
+        ("Segmentation fault: 11", "SIGSEGV"),
+        ("Abort trap: 6", "SIGABRT"),
+        ("Illegal instruction: 4", "SIGILL"),
+        ("Bus error: 10", "SIGBUS"),
+        ("Terminated: 15", "SIGTERM"),
+        ("Trace/BPT trap: 5", "SIGTRAP"),
+        ("Killed", "SIGKILL"),
+        ("Segmentation fault (core dumped)", "SIGSEGV"),
+        ("Get\u{f6}tet", "a signal (`Get\u{f6}tet`)"),
+    ] {
+        assert_eq(clang(words, "linker"), "the linker signal {name}")
+    }
+    assert_eq(clang("Killed: 9", "clang frontend"), "the clang frontend signal SIGKILL")
+    fix own_end = "PLEASE submit a bug report\nclang-18: error: clang frontend command failed with exit code 139 (use -v to see invocation)\n"
+    assert_eq(shown(own_end), "- signal SIGSEGV")
+    loop (l, want) in [
+        (
+            "gcc: fatal error: Killed signal terminated program cc1\ncompilation terminated.",
+            "`cc1` signal SIGKILL"
+        ),
+        (
+            "x.c:1:1: warning: w\n    1 | int x\n      | ^\naarch64-linux-gnu-gcc-13: internal compiler error: Aborted signal terminated program cc1\nPlease submit a full bug report, with preprocessed source.\nSee <file:///usr/share/doc> for instructions.",
+            "`cc1` signal SIGABRT"
+        ),
+        ("gcc: internal compiler error: Killed (program cc1)", "`cc1` signal SIGKILL"),
+        (
+            "collect2: fatal error: ld terminated with signal 9 [Killed]\ncompilation terminated.",
+            "`ld` signal SIGKILL"
+        ),
+        (
+            "collect2: error: ld terminated with signal 11 [Segmentation fault], core dumped",
+            "`ld` signal SIGSEGV"
+        ),
+        (
+            "clang: error: unable to execute command: posix_spawn failed: Resource temporarily unavailable",
+            "- not started: posix_spawn failed: Resource temporarily unavailable"
+        ),
+        (
+            "gcc: fatal error: cannot execute 'cc1': vfork: Cannot allocate memory\ncompilation terminated.",
+            "- not started: cannot execute 'cc1': vfork: Cannot allocate memory"
+        ),
+        // What gcc 13.3.0 printed for a list of 3,000,000 numbers when it ran out of memory.
+        ("virtual memory exhausted: Cannot allocate memory\n", "- no memory"),
+        (
+            "x.c:1:1: warning: w\n\ncc1: out of memory allocating 6000 bytes after a total of 122253312 bytes\n",
+            "`cc1` no memory"
+        ),
+    ] {
+        assert_eq(shown(l), want)
+    }
+}
+
+test "errors in C are not that" {
+    loop l in [
+        "x.c:1:2: error: #error virtual memory exhausted: Cannot allocate memory",
+        "x.c:1:2: error: a\nvirtual memory exhausted: Cannot allocate memory\n    2 | _S\n",
+        "ld: library 'virtual memory exhausted: Cannot allocate memory' not found",
+        "ld: library 'x\nvirtual memory exhausted: Cannot allocate memory\ny' not found\ncollect2: error: ld returned 1 exit status",
+        "x.c:1:1: error: cc1: out of memory allocating 1 bytes after a total of 2 bytes",
+        "a b: out of memory allocating 1 bytes after a total of 2 bytes",
+        "cc1: out of memory allocating x bytes after a total of 2 bytes",
+        "",
+        "x.c:1:2: error: #error gcc: fatal error: Killed signal terminated program cc1",
+        "x.c:1:2: error: a\nclang: error: unable to execute command: Killed: 9\n    2 | _S\n",
+        "x.c:1:2: error: a\nclang: error: unable to execute command: Killed: 9\n1 error generated.",
+        "clang: error: linker command failed with exit code 1 (use -v to see invocation)",
+        "clang: error: clang frontend command failed with exit code 70 (use -v to see invocation)",
+        "collect2: error: ld returned 1 exit status",
+        "x.c:3:1: internal compiler error: in f, at g.cc:7",
+        // Names chosen by a user: of a library, and of a file through `#line`.
+        "ld: library 'x terminated with signal 9 y' not found",
+        "ld: library 'collect2: ld terminated with signal 9 [Killed]' not found",
+        "collect2: ld: library 'ld terminated with signal 9 [Killed]' not found",
+        "ld terminated with signal 9 [Killed]",
+        "ld: ld terminated with signal 9 [Killed]",
+        "x: fatal error: Killed signal terminated program cc1",
+        "ld: library 'x\ncollect2: fatal error: ld terminated with signal 9 [Killed]\ny' not found\nclang: error: linker command failed with exit code 1 (use -v to see invocation)",
+        "gcc: fatal error: cannot execute x:1:1: error: expected ';'",
+        "gcc: fatal error: cannot execute 'x': y:1:1: error: expected ';'",
+        "gcc: fatal error: cannot execute 'x': y:1: error: expected ';'",
+        "gcc: fatal error: cannot execute 'x': y: In function 'f':\ngcc: fatal error: cannot execute 'x': y:1:1: error: expected ';'",
+        "gcc: fatal error: Killed signal terminated program cc1:1:1: error: expected ';'",
+        "clang: error: unable to execute command: Killed: 9:1:1: error: expected ';'",
+        "collect2: ld terminated with signal 9 [Killed]:1:1: error: expected ';'",
+        "gcc: fatal error: cannot execute x",
+        "gcc: fatal error: no input files\ncompilation terminated.",
+    ] {
+        assert_eq(shown(l), "nothing")
+    }
+}
+
+test "the names of a driver" {
+    loop (who, cc) in [
+        ("gcc", "cc"),
+        ("cc", "gcc"),
+        ("clang-18", "cc"),
+        ("aarch64-linux-gnu-gcc-13", "cc"),
+        ("x86_64-linux-musl-gcc", "cc"),
+        ("gcc-13.2.0", "cc"),
+        ("my cc.sh", "/a/my cc.sh"),
+    ] {
+        assert(driver(who, cc), who)
+    }
+    loop (who, cc) in [
+        ("my cc.sh", "/a/b.sh"),
+        ("ld", "cc"),
+        ("collect2", "cc"),
+        ("cc1", "cc"),
+        ("x.c", "cc"),
+        ("a b-gcc", "cc"),
+        ("", "/a/"),
+    ] {
+        assert(!driver(who, cc), who)
+    }
+}
+
+/// If whoever started the compiler gave it little memory, that is suspected before the compiler
+/// itself, but not for failures that have nothing to do with memory.
+test "a limit of memory" {
+    fix missing = "cannot execute 'cc1': execvp: No such file or directory"
+    loop (how, limited) in [
+        (How.Signal(name: "SIGABRT"), true),
+        (How.Signal(name: "SIGSEGV"), true),
+        (How.NotStarted(why: "x: Cannot allocate memory"), true),
+        (How.NoMemory, true),
+        (How.Signal(name: "SIGTERM"), false),
+        (How.NotStarted(why: missing), false),
+    ] {
+        fix s = Stopped(doing: "", output: "", cc: "cc", told: Told(program: none, how: how))
+        assert(!s.help().contains(" MB "))
+        fix help = s.limited(4 << 30, "`zex bindgen`").help()
+        assert_eq(help.contains("lets the C compiler use 4096 MB"), limited)
+        assert(!limited || !help.contains("another version"), help)
+    }
+}

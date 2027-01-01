@@ -50,7 +50,8 @@ Zex $version, a preview, for macOS on Apple silicon
 "Install Zex.command" installs Zex for you alone, without a password:
   ~/.local/share/zex/$name/   the package
   ~/.local/bin/zex   a link to the program in it
-It prints what to add to your PATH, if that is needed. To build programs you also need the Command Line Tools:
+It prints what to add to your PATH, if that is needed. To build programs you also need the Command Line Tools
+of Apple. If they are missing, it opens the window of macOS that installs them, and waits. By hand:
   xcode-select --install
 
 This build is not signed with Apple, so macOS blocks it at first. If you trust the place where you got it, do one of
@@ -62,7 +63,7 @@ these:
       sh "/Volumes/$volume/install.sh" --from "/Volumes/$volume/$name"
   - Or remove the download mark from the disk image before you open it:
       xattr -d com.apple.quarantine ~/Downloads/$image
-The installer removes that mark from the zex that it installs, and from nothing else.
+The installer removes that mark from the programs that it installs, and from nothing else.
 
 To remove Zex, run
   sh "/Volumes/$volume/install.sh" --version $version --uninstall

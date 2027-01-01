@@ -1,0 +1,180 @@
+// Programs that are short of something: threads, memory, stack; and `[runtime]` in `zex.toml`.
+
+import kit.{Ran, note, ok, program, read_text, root, tree, write, zex}
+import sys
+
+import app.aid.{cc, ending, is_linux}
+import app.given.{no_probe_flag}
+
+/// Builds `p` into `d/target`. Returns the program.
+fc built(d: str, p: str, args: [str] = [], vars: [(str, str)] = []): str {
+    var c = zex(["build"])
+    c.args(args)
+    c.arg(p)
+    c.env("ZEX_TARGET_DIR", "{d}/target")
+    loop (name, value) in vars { c.env(name, value) }
+    ok(c).trim()
+}
+
+/// Runs a program with 8 workers under a limit of the shell.
+fc under(limit: str, exe: str): Ran {
+    var c = program("sh", ["-c", "ulimit {limit}; exec \"$0\"", exe])
+    c.env("ZEX_WORKERS", "8")
+    c.run()
+}
+
+const MANY: str = r"""
+    import std.time
+    fc main() ! {
+        var ts: [Task<void>] = []
+        loop _ in 0..100000 { ts.push(spawn { time.sleep(1h) }) }
+        print(ts.len())
+    }
+
+    """
+
+/// A machine that refuses new threads, or memory for stacks. The program must behave as usual or
+/// end with a message.
+test "short of threads and memory" {
+    if !is_linux() {
+        note("short of threads and memory: not tested, this is not Linux")
+        return
+    }
+    with d = tree([("many.zex", MANY)]) {
+        loop t in ["28_spawn", "29_channel", "30_1_group", "37_5_wait_tasks", "32_1_blocking"] {
+            fix p = "{root()}/tests/native/{t}"
+            fix want = read_text("{p}.out") else panic("no {t}.out")
+            fix r = under("-u 1", built(d, "{p}.zex"))
+            fix same = r.code == 0 && r.out_str() == want
+            assert(same, "{t} without threads: {ending(r)}\n{r.text()}")
+        }
+        fix r = under("-v 1000000", built(d, "{d}/many.zex"))
+        assert(r.code == 101 && r.out.is_empty(), "{ending(r)}\n{r.text()}")
+        assert(r.err_str().contains("memory"), r.err_str())
+    }
+}
+
+const SETTINGS: str = r"""
+    import std.env
+    import std.fs
+    import std.rt
+    import std.time
+
+    fc deep(n: int): int {
+        var a: [int; 64] = [n; 64]
+        if n > 0 { a[n % 64] = deep(n - 1) + 1 }
+        a[n % 64]
+    }
+
+    fc main() ! {
+        fix a = env.args()
+        if a[0] == "workers" { print(spawn { rt.workers() }.wait() else 0) }
+        if a[0] == "deep" { print(try spawn { deep(1000) }.wait()) }
+        if a[0] == "full" {
+            fix t = spawn { rt.blocking(fc() { time.sleep(20ms); fs.exists("/") }) }
+            fix u = spawn { fs.exists("/") }
+            print(try t.wait() && try u.wait())
+        }
+        if a[0] == "late" {
+            fix t = spawn { defer print("cleaned"); defer rt.blocking(fc() { time.sleep(100s) }); time.sleep(1h) }
+            time.sleep(5ms)
+            print(t.is_done())
+        }
+    }
+
+    """
+
+/// Every key of `[runtime]` in `zex.toml` has an effect.
+test "runtime settings" {
+    with d = tree([("p/src/main.zex", SETTINGS)]) {
+        fix go = fc(runtime: str, what: str, workers: str): (Ran, int) {
+            write("{d}/p/zex.toml", "[package]\nname = \"settings\"\n[runtime]\n{runtime}\n")
+            var c = program(built(d, "{d}/p", ["--release"]), [what])
+            c.env_remove("ZEX_WORKERS")
+            if workers != "" { c.env("ZEX_WORKERS", workers) }
+            fix from = sys.clock()
+            (c.run(), sys.clock() - from)
+        }
+        assert_eq(go("workers = 3", "workers", "").0.out_str().trim(), "3")
+        assert_eq(go("workers = 3", "workers", "2").0.out_str().trim(), "2")
+        fix (small, _) = go("stack = \"64kb\"", "deep", "")
+        assert(small.code == 101, small.text())
+        assert(small.err_str().contains("raise [runtime] stack"), small.err_str())
+        assert_eq(go("stack = \"2mb\"", "deep", "").0.out_str().trim(), "1000")
+        assert_eq(go("blocking_threads = 1", "full", "").0.out_str().trim(), "true")
+        fix (late, took) = go("exit_grace = \"100ms\"", "late", "")
+        assert(late.code == 0 && late.out_str().trim() == "false", late.text())
+        assert(took < 50_000_000_000, "{took} ns")
+    }
+}
+
+/// Every thread that runs C has a 128 KiB guard below its stack. zex compiles a program's own C
+/// with stack probes, which need less, but a third-party library may have none, and then a 100 KiB
+/// frame would jump over the default guard of the system.
+test "stack of c has a guard" {
+    with d = tree([("lib/none", "")]) {
+        fix from = "{root()}/tests/c_stack"
+        fix object = "{d}/deep.o"
+        fix flags = ["-O2", "-fPIC", no_probe_flag(), "-c", "-o", object, "{from}/c/deep.c"]
+        ok(program(cc(), flags))
+        ok(program("ar", ["rcs", "{d}/lib/libdeep.a", object]))
+        var bad: [str] = []
+        fix debug: [str] = []
+        loop args in [own debug, ["--release"]] {
+            fix exe = built(d, from, args, [("ZEX_LIB_DIRS", "{d}/lib")])
+            // A worker, an `rt.blocking` thread, and a `std.thread` thread.
+            loop what in ["task", "blocking", "thread"] {
+                var c = program(exe, [what])
+                c.env("ZEX_WORKERS", "2")
+                fix r = c.run()
+                fix told = r.err_str().contains("panic: stack overflow")
+                if r.code != 101 || !r.out.is_empty() || !told {
+                    bad.push("{what} {args}: {ending(r)} {r.text()}")
+                }
+            }
+        }
+        assert(bad.is_empty(), bad.join("\n"))
+    }
+}
+
+const NO_LOCKS: str = """
+    dead: cannot listen at unix:D/s (the file seems to be of a program that is gone; it was not removed because its file system has no locks): address already in use
+    the dead file is there: true
+    free: it listens; a second one: cannot listen at unix:D/free: address already in use
+
+    """
+
+/// Three servers compete for one `unix:` address, in the orders that could let two of them have it.
+/// The program supplies its own `unlinkat`, `bind` and so on to force each order; see
+/// tests/unix_order/c/order.c.
+test "unix servers in order" {
+    with d = tree([]) {
+        fix exe = built(d, "{root()}/tests/unix_order")
+        var bad: [str] = []
+        // The first server holds the lock and pauses, for less and for more than the second the
+        // others wait. Nobody may get in, or touch the socket file while its server is inside
+        // `bind`.
+        loop (gap, second) in [
+            ("300", "address already in use"),
+            ("1500", "(another program is starting there, or keeps the folder locked; try again)"),
+        ] {
+            var c = program(exe, [])
+            c.env("ORDER_GAP", gap)
+            c.env("ORDER_MOMENT", "300")
+            fix r = c.run()
+            fix out = r.out_str()
+            fix says = fc(who: str, what: str): bool {
+                out.lines().any(fc(l) { l.starts_with(who) && l.contains(what) })
+            }
+            fix right = r.code == 0 && out.ends_with("1 of 3 listen\n") &&
+                says("second: ", second) && says("third: ", "cannot listen at unix:D/s") &&
+                r.err_str() == "gap: nobody came\n"
+            if !right { bad.push("{gap} ms: {ending(r)} {r.text()}") }
+        }
+        var c = program(exe, ["alone"])
+        c.env("ORDER_NO_LOCKS", "1")
+        fix r = c.run()
+        if r.out_str() != NO_LOCKS { bad.push("no locks: {ending(r)} {r.out_str()}") }
+        assert(bad.is_empty(), bad.join("\n"))
+    }
+}

@@ -1,0 +1,450 @@
+// Rewrites `List<T>` and `Map<K, V>` in type positions as `[T]` and `{K: V}`, the short forms that
+// `zex fmt` writes.
+//
+// This is purely text in, text out, no file I/O. Edits only ever replace tokens, so line counts
+// never change, and comments and string text are left alone. Code inside an interpolation does get
+// rewritten.
+
+import std.text.{StrBuilder}
+
+import base.lists
+
+import app.build.{BuildCfg}
+import app.diag
+import app.diag.{Diags}
+import app.lexer
+import app.limits
+import app.parser
+import app.parser.{LongForm, ShortKind}
+import app.span
+import app.span.{FileId, Span}
+import app.token.{Kw, Tok, Token}
+
+/// Replaces the bytes `lo..hi` of the input with `text`.
+pub type Edit: Copy, Eq {
+    pub lo: int
+    pub hi: int
+    pub text: str
+}
+
+/// Rewrites `List<T>` and `Map<K, V>` in type positions as `[T]` and `{K: V}`. Fails with
+/// `line:col: message` if the program doesn't parse. Idempotent.
+pub fc canonical(src: str): (str, [Edit])! {
+    rewrite(src) else { fail error(err.say(src)) }
+}
+
+/// Why a program was rejected, and the byte offset.
+type Refusal: Error, Copy {
+    at: int
+    msg: str
+
+    fc message(self): str { self.msg }
+
+    /// `line:col: message`, with positions counted like the compiler does.
+    fc say(self, src: str): str {
+        fix (l, c) = span.source_file("", src, false).line_col(self.at)
+        "{l}:{c}: {self.msg}"
+    }
+}
+
+/// First error of a parse: its position and `[CODE] label`.
+fc first_error(diags: Diags): Refusal? {
+    loop d in diags.list {
+        if d.is_error() { return Refusal(at: d.span.lo, msg: "[{d.code}] {d.label}") }
+    }
+    none
+}
+
+/// Parses `src` and returns its long type forms, or else the first error.
+fc parse(src: str): [LongForm] ! Refusal {
+    var diags = diag.no_diags()
+    var next = 0
+    fix cfg = BuildCfg(lib: true)
+    fix (_, long) = parser.parse_source(src, FileId(n: 0), mut next, mut diags, cfg)
+    fix e = first_error(diags)
+    if e != none { fail e }
+    if diags.has_errors() || diags.more > 0 { fail Refusal(at: 0, msg: "it does not parse") }
+    long
+}
+
+fc rewrite(src: str): (str, [Edit]) ! Refusal {
+    if src.len() > limits.FILE_BYTES {
+        fail Refusal(at: 0, msg: "the program is larger than 4 MB")
+    }
+    var diags = diag.no_diags()
+    fix toks = lexer.lex(src, FileId(n: 0), mut diags)
+    if diags.has_errors() {
+        fail first_error(diags) else Refusal(at: 0, msg: "it does not lex")
+    }
+    fix long = try parse(src)
+    // Positions of long forms are wrong inside an interpolation that spans lines.
+    var shaky: [(int, int)] = []
+    shaky_names(src, toks, none, mut shaky)
+    shaky.sort_by(fc(a, b) { order(a.0, a.1, b.0, b.1) })
+    loop l in long {
+        fix i = partition(shaky.len(), fc(i) { shaky[i].0 < l.open.lo })
+        if i < shaky.len() && shaky[i].0 == l.open.lo {
+            fail Refusal(at: shaky[i].1, msg: SHAKY)
+        }
+    }
+    var edits: [Edit] = []
+    fix all = flat(toks)
+    loop l in long {
+        if shortens(all, l) { try frame_edits(src, l, mut edits) }
+    }
+    edits.sort_by(fc(a, b) { order(a.lo, a.hi, b.lo, b.hi) })
+    fix text = try apply(src, edits)
+    // Input that parsed must still parse, with no long form left that could have been shortened.
+    fix left = parse(text) else {
+        fail Refusal(
+            at: 0,
+            msg: "the result does not parse ({err.say(text)}); this is a bug of the tool",
+        )
+    }
+    var unused = diag.no_diags()
+    fix now = flat(lexer.lex(text, FileId(n: 0), mut unused))
+    loop l in left {
+        if shortens(now, l) {
+            fail Refusal(
+                at: 0,
+                msg: "a long form is left after the rewrite; this is a bug of the tool",
+            )
+        }
+    }
+    (text, own edits)
+}
+
+/// The first of `0..n` for which `f` does not hold; it holds for all before that one.
+fc partition(n: int, f: fc(int): bool): int {
+    var (a, b) = (0, n)
+    loop a < b {
+        fix mid = (a + b) / 2
+        if f(mid) { a = mid + 1 } else { b = mid }
+    }
+    a
+}
+
+/// How `(a0, a1)` stands to `(b0, b1)`.
+fc order(a0: int, a1: int, b0: int, b1: int): int {
+    if a0 != b0 { a0.compare(b0) } else { a1.compare(b1) }
+}
+
+/// A program's tokens in source order, including those in interpolations but without newlines and
+/// EOFs.
+fc flat(toks: [Token]): [Token] {
+    var out: [Token] = []
+    gather(toks, mut out)
+    lists.sort_by_key(mut out, fc(t) { t.span.lo })
+    out
+}
+
+fc gather(toks: [Token], mut out: [Token]) {
+    loop t in toks {
+        if t.tok != Tok.Newline && t.tok != Tok.Eof { out.push(t) }
+        match t.tok {
+            Str(pieces) -> {
+                loop i in 0..pieces.len() {
+                    match pieces[i] {
+                        // Recursion is bounded by `limits.TEXT_IN_TEXT`; the lexer goes no deeper.
+                        Interp(tokens, _, _) -> gather(unshared(tokens), mut out)
+                        Text(_) -> {}
+                    }
+                }
+            }
+            _ -> {}
+        }
+    }
+}
+
+/// The tokens of an interpolation as a list of its own, since a `shared [T]` isn't accepted where a
+/// `[T]` is expected.
+fc unshared(toks: shared [Token]): [Token] { toks.slice(0, toks.len()) }
+
+/// Whether a long form can be shortened. Not if it's an error type right after `!`, where a `{`
+/// would start the function body. And not if it's a `Map` whose key is a function type, even behind
+/// `*`, `shared` or `weak`: `fc(int): str` would take the `:` for its return type.
+fc shortens(all: [Token], l: LongForm): bool {
+    fix i = partition(all.len(), fc(i) { all[i].span.lo < l.open.lo })
+    if i > 0 && all[i - 1].tok == Tok.Bang { return false }
+    if l.kind != ShortKind.Map { return true }
+    // The key, past any leading `*`, `shared`, `weak` or `?`.
+    var k = partition(all.len(), fc(i) { all[i].span.lo < l.open.hi })
+    loop {
+        match tok_at(all, k) {
+            Star | Kw(Shared) | Kw(Weak) | Question -> { k += 1 }
+            _ -> break
+        }
+    }
+    match tok_at(all, k) {
+        Kw(Extern) | Kw(Fc) -> false
+        _ -> true
+    }
+}
+
+/// The token at `i`; `Eof` past the end.
+fc tok_at(toks: [Token], i: int): Tok { if i < toks.len() { toks[i].tok } else { Tok.Eof } }
+
+/// Shown when an interpolation spanning several lines of a `"""` string has code that needs changing.
+/// The lexer strips the margin from those lines before reading the code, so token positions in it
+/// come out too small, by the width of the margin (a known bug). An edit could hit other text that
+/// happens to be spelled the same.
+const SHAKY: str = "this interpolation spans lines of a `\"\"\"` text and has code to change, but the positions the lexer gives there are not exact; change it by hand"
+
+/// The bytes `lo..hi`; `none` when they are not all there or cut a character.
+fc part_of(src: str, lo: int, hi: int): str? {
+    if lo < 0 || lo > hi || hi > src.len() { return none }
+    fix b = src.to_bytes()
+    if !is_edge(b, lo) || !is_edge(b, hi) { return none }
+    src.slice(lo, hi)
+}
+
+fc is_edge(b: bytes, i: int): bool { i == b.len() || b[i] & 0xC0 != 0x80 }
+
+fc text_at(src: str, s: Span): str { part_of(src, s.lo, s.hi) else "" }
+
+/// Whether an interpolation spans several lines, which only one inside `"""` can.
+fc spans_lines(src: str, s: Span): bool { text_at(src, s).contains("\n") }
+
+/// Finds the names `List` and `Map` inside interpolations that span lines, each with where the
+/// interpolation starts. `inside` is the start of the one that `toks` are in.
+fc shaky_names(src: str, toks: [Token], inside: int?, mut out: [(int, int)]) {
+    loop t in toks {
+        match t.tok {
+            Ident(n) if n == "List" || n == "Map" -> {
+                if inside != none { out.push((t.span.lo, inside)) }
+            }
+            Str(pieces) -> {
+                loop i in 0..pieces.len() {
+                    match pieces[i] {
+                        Interp(tokens, _, at) -> {
+                            var here = inside
+                            if here == none && spans_lines(src, at) { here = at.lo }
+                            // At most `limits.TEXT_IN_TEXT` deep: the lexer goes no deeper.
+                            shaky_names(src, unshared(tokens), here, mut out)
+                        }
+                        Text(_) -> {}
+                    }
+                }
+            }
+            _ -> {}
+        }
+    }
+}
+
+fc only_blanks(s: str): bool {
+    fix b = s.to_bytes()
+    loop i in 0..b.len() {
+        if b[i] != 32 && b[i] != 9 { return false }
+    }
+    true
+}
+
+/// `List<` is `[` and its `>` is `]`; `Map<` is `{`, its `,` is `:` and its `>` is `}`. What is
+/// between them stays as it is.
+fc frame_edits(src: str, l: LongForm, mut out: [Edit]) ! Refusal {
+    fix is_map = l.kind == ShortKind.Map
+    fix (name, open, close) = if is_map { ("Map", "\{", "}") } else { ("List", "[", "]") }
+    fix o = text_at(src, l.open)
+    fix comma = l.comma
+    fix found = o.starts_with(name) && o.ends_with("<") &&
+        only_blanks(o.slice(name.len(), o.len() - 1)) && text_at(src, l.close) == ">" &&
+        (comma != none) == is_map && (comma == none || text_at(src, comma) == ",")
+    if !found {
+        fail Refusal(
+            at: l.open.lo,
+            msg: "cannot find the long form `{name}<...>` where the parser read it",
+        )
+    }
+    out.push(Edit(lo: l.open.lo, hi: l.open.hi, text: open))
+    if comma != none { out.push(Edit(lo: comma.lo, hi: comma.hi, text: ":")) }
+    out.push(Edit(lo: l.close.lo, hi: l.close.hi, text: close))
+}
+
+/// Applies edits that are sorted by `lo`. Fails if two overlap, or if the number of lines
+/// would change.
+fc apply(src: str, edits: [Edit]): str ! Refusal {
+    var out = StrBuilder.with_capacity(src.len() + src.len() / 8)
+    var at = 0
+    loop e in edits {
+        if e.lo < at || part_of(src, e.lo, e.hi) == none {
+            fail Refusal(at: e.lo, msg: "two edits overlap; this is a bug of the tool")
+        }
+        out.add(src.slice(at, e.lo))
+        out.add(e.text)
+        at = e.hi
+    }
+    out.add(src.slice(at, src.len()))
+    fix text = out.to_str()
+    if line_ends(text) != line_ends(src) {
+        fail Refusal(at: 0, msg: "the number of lines would change; this is a bug of the tool")
+    }
+    text
+}
+
+fc line_ends(s: str): int {
+    fix b = s.to_bytes()
+    var n = 0
+    loop i in 0..b.len() { if b[i] == 10 { n += 1 } }
+    n
+}
+
+// ------------------------------------------------------------------ tests
+
+/// `canonical`, with the checks every result must pass: the lines stay, the edits give the text,
+/// and a second run has nothing left to do.
+fc short(src: str): str {
+    fix (out, edits) = canonical(src) else panic("refused: {err.message()}\n{src}")
+    assert_eq(line_ends(out), line_ends(src))
+    assert_eq(apply(src, edits) else "", out)
+    fix (again, more) = canonical(out) else panic("{err.message()}\n{out}")
+    assert_eq(again, out)
+    assert(more.is_empty())
+    out
+}
+
+/// The message of `canonical`, which must fail.
+fc refusal(src: str): str {
+    canonical(src) else return err.message()
+    panic("taken: {src}")
+}
+
+test "short forms" {
+    fix cases = [
+        ("fc f(x: List<int>) \{ }\n", "fc f(x: [int]) \{ }\n"),
+        ("fc f(x: List<List<int>>) \{ }\n", "fc f(x: [[int]]) \{ }\n"),
+        (
+            "fc f(x: Map<str, List<int>>): List<Map<str, int>> \{ [] }\n",
+            "fc f(x: \{str: [int]}): [\{str: int}] \{ [] }\n"
+        ),
+        ("fc f(x: List<List<List<int>>>) \{ }\n", "fc f(x: [[[int]]]) \{ }\n"),
+        ("fc f(x: List<int>?) \{ }\n", "fc f(x: [int]?) \{ }\n"),
+        ("fc f(x: Set<List<int>>) \{ }\n", "fc f(x: Set<[int]>) \{ }\n"),
+        (
+            "fc main() \{\n    fix m: Map<str, int> = Map()\n    fix x = m as Map<str, int>\n}\n",
+            "fc main() \{\n    fix m: \{str: int} = Map()\n    fix x = m as \{str: int}\n}\n"
+        ),
+        (
+            "fc f(m: Map<\n    str,\n    List<int>\n>) \{ }\n",
+            "fc f(m: \{\n    str:\n    [int]\n}) \{ }\n"
+        ),
+        ("fc f(x: [int; 3]) \{ }\n", "fc f(x: [int; 3]) \{ }\n"),
+    ]
+    loop (src, want) in cases { assert_eq(short(src), want) }
+}
+
+test "expressions are left" {
+    // `List<int>` before `(` or `.` in an expression is not a type position.
+    fix cases = [
+        (
+            "fc main() \{\n    fix xs = List<int>()\n    print(xs.len())\n}\n",
+            "fc main() \{\n    fix xs = List<int>()\n    print(xs.len())\n}\n"
+        ),
+        ("fc main() \{ print(f<List<int>>(1)) }\n", "fc main() \{ print(f<[int]>(1)) }\n"),
+    ]
+    loop (src, want) in cases { assert_eq(short(src), want) }
+}
+
+test "interpolations" {
+    fix cases = [
+        (
+            "fc main() \{ print(\"\{g(fc(x: List<int>) \{ x })} and \{m as Map<str, int>}\") }\n",
+            "fc main() \{ print(\"\{g(fc(x: [int]) \{ x })} and \{m as \{str: int}}\") }\n"
+        ),
+        (
+            "fc main() \{ print(\"a \{f(\"b \{g(x as List<int>)}\")}\") }\n",
+            "fc main() \{ print(\"a \{f(\"b \{g(x as [int])}\")}\") }\n"
+        ),
+    ]
+    loop (src, want) in cases { assert_eq(short(src), want) }
+}
+
+test "comments and texts are left" {
+    fix src = "// fn let => -> List<int>\n/* fn f() -> int\n List<int> */\nfc main() \{\n    print(\"fn let => ) -> int List<int>\") // List<int>\n    print(r\"List<int> \{x as List<int>}\")\n    print(c\"List<int>\")\n    print(\"\"\"\n        List<int>\n        \"\"\")\n}\n"
+    assert_eq(short(src), src)
+}
+
+test "canonical rewrites and is idempotent" {
+    fix (out, edits) = try canonical(
+        "fc f(x: List<int>, m: Map<str, List<int>>): List<int> \{ x }\n",
+    )
+    assert_eq(out, "fc f(x: [int], m: \{str: [int]}): [int] \{ x }\n")
+    assert_eq(edits.len(), 9)
+    fix (again, more) = try canonical(out)
+    assert_eq(again, out)
+    assert(more.is_empty())
+    // A file that does not parse is refused.
+    assert(refusal("fc f( \{\n").starts_with("1:7: [E"))
+    assert(refusal("fn f() => \{ }\n").starts_with("1:1: [E0216]"))
+}
+
+test "edits are exact" {
+    fix (_, edits) = try canonical("fc f(): List<int> \{ [] }\n")
+    assert_eq(edits, [Edit(lo: 8, hi: 13, text: "["), Edit(lo: 16, hi: 17, text: "]")])
+}
+
+test "long forms that stay" {
+    // An error type after `!`, a key that is a function type, and what is short already.
+    fix cases = [
+        "fc e(): int ! Map<str, int> \{ 1 }\nfc main() \{ }\n",
+        "fc a(m: Map<fc(int), str>): int \{ 0 }\nfc main() \{ }\n",
+        "fc p() ! Map<str, int> \{ 0 }\n",
+        "fc q() ! List<int> \{ 0 }\n",
+        "fc e(f: fc() ! Map<str, int>): int \{ 1 }\n",
+        "fc e(): [int] ! Map<str, [int]> \{ [] }\n",
+        "fc a(m: Map<fc(int): str, int>): int \{ 0 }\n",
+        "fc a(m: Map<fc(int): [int], [int]>) \{ }\n",
+        "fc a(m: Map<*fc(int): int, int>) \{ }\n",
+        "fc a(m: Map<shared fc(int): int, int>) \{ }\n",
+        "fc a(m: Map<weak fc(int): int, int>) \{ }\n",
+        "fc a(f: (fc(int))!) \{ }\n",
+        "fc a(f: (fc(int)) ! E) \{ }\n",
+        "fc a(f: (extern fc(int))!) \{ }\n",
+        "fc a(f: [(fc(int))!]) \{ }\n",
+        "fc a(f: \{str: (fc(int))!}) \{ }\n",
+        "fc a(f: \{(fc(int))!: int}) \{ }\n",
+        "fc a() \{\n    fix f: fc((fc(int))!): int! = g\n}\n",
+        "fc a(f: fc(int): int!) \{ }\n",
+        "type E \{ c: int }\nfc a(): int ! Map<str, [int]> \{ 1 }\nfc b(): [int]! \{ [] }\nfc c(g: fc() !): \{str: int} \{ Map<str, int>() }\nfc d(m: Map<fc(int): int, fc(): int>): int \{ 0 }\nfc e(m: \{str: fc(int): \{int: int}}): int \{ 0 }\nfc f(m: \{(fc(int): int): int}): int \{ 0 }\nfc g(m: [fc(int): [int]]): int \{ 0 }\nfc h() ! List<\{str: int}> \{ 0 }\nfc main() \{ }\n",
+    ]
+    loop src in cases {
+        fix (out, edits) = try canonical(src)
+        assert_eq(out, src)
+        assert(edits.is_empty())
+    }
+}
+
+test "interpolations over several lines" {
+    // Nothing to change in it: not refused.
+    fix calm = "fc main() \{\n    fix c = \"\"\"\n        n = \{Map<str, int>()\n            .len()}\n        \"\"\"\n    print(c)\n}\n"
+    assert_eq(short(calm), calm)
+    // A long form in it is.
+    fix long = "fc main() \{\n    fix c = \"\"\"\n        n = \{g(\n            fc(x: List<int>) \{ 1 })}\n        \"\"\"\n    print(c)\n}\n"
+    assert_eq(refusal(long), "3:13: {SHAKY}")
+}
+
+test "odd inputs" {
+    fix inputs = [
+        "",
+        "\n\n",
+        "fc",
+        "->",
+        ") ->",
+        "fc f():",
+        "fc f() !",
+        "fc f(x: List<",
+        "fc f(x: Map<int",
+        "\"\{",
+        "\"\{fc(",
+        "fc_ fix_",
+        "```zex",
+        "\u{feff}fc f() \{ }",
+        "fc f() \{\r\n    fix x: List<int> = 1\r\n}\r\n",
+        "fc é(): List<int> \{ [] }",
+    ]
+    loop src in inputs {
+        fix (out, _) = canonical(src) else { continue }
+        assert_eq(line_ends(out), line_ends(src))
+    }
+    fix big = "a".repeat(limits.FILE_BYTES + 1)
+    assert_eq(refusal(big), "1:1: the program is larger than 4 MB")
+}

@@ -1,0 +1,316 @@
+// What an object, a program and a `target/` are kept for: the compiler, its variables and flags,
+// the headers it read, and the folder itself.
+
+import std.env
+
+import kit.{program, sorted_entries, tree, write}
+import sys
+
+import app.aid.{CALLS_C, ROOT_OF_16, SEC, bytes_of, calls, cc, compile, copy_dir, folder}
+import app.aid.{for_macos, good, has, logged, manifest, printed, project, refused, remove}
+import app.aid.{remove_all, sh, sqrt_header, text_of, zex}
+import app.shipped.{plant_evil}
+
+/// Environment variables that affect the C compiler are part of the project's build key, not only
+/// of the key in `ZEX_HOME`. Variables that `zex` doesn't pass on to the compiler change nothing.
+test "variables_of_the_c_compiler_are_in_every_key" {
+    with d = tree([("inc/math.h", sqrt_header(1)), ("p/sq.zex", ROOT_OF_16)]) {
+        fix p = "{d}/p"
+        var first = zex(p, ["run", "sq.zex"])
+        first.env("CPATH", "{d}/inc")
+        assert_eq(good(first).out_str(), "4\n")
+        // For variables that are passed on, each change compiles or links again. Going back to an
+        // earlier value finds the old objects and only links.
+        fix (cc, log) = logged(d)
+        fix build = fc(name: str, value: str): int {
+            var c = zex(p, ["run", "sq.zex"])
+            c.env("CC", cc)
+            if name != "" { c.env(name, value) }
+            assert_eq(good(c).out_str(), "4\n")
+            calls(log)
+        }
+        build("", "")
+        assert_eq(build("", ""), 0)
+        loop (name, value) in [
+            ("C_INCLUDE_PATH", "/nowhere"),
+            ("LIBRARY_PATH", "/nowhere"),
+            ("COMPILER_PATH", "/nowhere"),
+            ("GCC_EXEC_PREFIX", "/nowhere/"),
+            ("CCC_OVERRIDE_OPTIONS", "+-DZEX_T1"),
+            ("SOURCE_DATE_EPOCH", "1"),
+            ("ZERO_AR_DATE", "1"),
+            ("LD_RUN_PATH", "/nowhere"),
+            ("ZIG_LIB_DIR", "/nowhere"),
+            ("RC_UUID_SALT", "a"),
+        ] {
+            fix n = build(name, value)
+            assert(n == 0, "{name}: {n} calls")
+        }
+        if !for_macos("the variables of the SDK") { return }
+        fix sdk = program("/usr/bin/xcrun", ["--show-sdk-path"]).run().out_str().trim()
+        loop (name, value) in [("MACOSX_DEPLOYMENT_TARGET", "12.0"), ("SDKROOT", sdk)] {
+            if value == "" { continue }
+            assert(build(name, value) > 0, name)
+            assert(build(name, value) == 0, name)
+            assert(build("", "") > 0, name)
+        }
+    }
+}
+
+/// `zex` looks up the compiler recorded in `ZEX_HOME/cc` again when `DEVELOPER_DIR` changes.
+test "the_kept_compiler_follows_developer_dir" {
+    if !for_macos("the_kept_compiler_follows_developer_dir") { return }
+    with d = tree([]) {
+        fix p = project(d, "p")
+        // The line of the kept file that depends on it.
+        fix build = fc(dev: str): str {
+            var c = zex(p, ["run", "a.zex"])
+            c.env_remove("CC")
+            if dev != "" { c.env("DEVELOPER_DIR", dev) }
+            printed(good(c))
+            text_of("{d}/home/cc/cc-cc.txt").split("\n").to_list()[2]
+        }
+        fix first = build("")
+        fix dev = good(program("/usr/bin/xcode-select", ["-p"])).out_str().trim()
+        fix with_dev = build(dev)
+        assert(first != with_dev, "{first}\n{with_dev}")
+        assert_eq(build(""), first)
+    }
+}
+
+/// Without the developer tools, `cc` in `/usr/bin` only opens a window that asks to install them.
+/// `zex` says what to do instead of starting it.
+test "a_launcher_with_nothing_to_launch_is_not_started" {
+    if !for_macos("a_launcher_with_nothing_to_launch_is_not_started") { return }
+    with d = tree([]) {
+        fix p = project(d, "p")
+        fix run = fc(args: [str], cc: str): (int, str) {
+            var c = zex(p, args)
+            c.env_remove("CC")
+            c.env("PATH", "/usr/bin:/bin")
+            c.env("DEVELOPER_DIR", "{d}/none")
+            if cc != "" { c.env("CC", cc) }
+            fix r = c.run()
+            (r.code, r.out_str() + r.err_str())
+        }
+        loop cc in ["cc", "/usr/bin/clang"] {
+            fix (code, said) = run(["run", "a.zex"], cc)
+            assert(code == 2, said)
+            has(
+                said,
+                "`{cc}`, does not run: the Command Line Tools are not installed: run `xcode-select --install`",
+            )
+        }
+        fix (_, none_found) = run(["run", "a.zex"], "")
+        has(none_found, "no C compiler found")
+        has(none_found, "= help: run `xcode-select --install`;")
+        fix (code, said) = run(["doctor"], "")
+        assert(code == 1, said)
+        has(said, "To get a C compiler, run `xcode-select --install`.")
+        has(said, "git               missing")
+        has(said, "in use: chosen by the C compiler")
+    }
+}
+
+/// A static library `<dir>/libw.a` whose `c_val` returns `n`.
+fc lib_w(dir: str, n: int) {
+    write("{dir}/w.c", "int c_val(void) \{ return {n}; }\n")
+    compile("{dir}/w.c", "{dir}/w.o")
+    sys.remove("{dir}/libw.a") else {}
+    good(program("ar", ["rcs", "{dir}/libw.a", "{dir}/w.o"]))
+}
+
+/// A changed library from `[link] libs` causes a new link, even if its name and size are the same,
+/// if another folder in `ZEX_LIB_DIRS` now provides it, or if one appears in a folder searched
+/// before the one where it was found last time.
+test "a_library_that_changes_is_linked_again" {
+    with d = tree([("p/src/main.zex", CALLS_C)]) {
+        fix (l1, l2) = (folder("{d}/l1"), folder("{d}/l2"))
+        fix p = "{d}/p"
+        write("{p}/zex.toml", manifest("p9", "\n[link]\nlibs = [\"w\"]\n"))
+        fix run = fc(dirs: [str]): str {
+            var c = zex(p, ["run"])
+            c.env("ZEX_LIB_DIRS", dirs.join(":"))
+            good(c).out_str()
+        }
+        loop n in [1, 2] {
+            lib_w(l2, n)
+            assert_eq(run([l2]), "{n}\n")
+            assert_eq(run([l2]), "{n}\n")
+        }
+        assert_eq(run([l1, l2]), "2\n")
+        // A library appears in an earlier folder, then goes away again.
+        lib_w(l1, 3)
+        assert_eq(run([l1, l2]), "3\n")
+        assert_eq(run([l2, l1]), "2\n")
+        remove("{l1}/libw.a")
+        assert_eq(run([l1, l2]), "2\n")
+    }
+}
+
+/// Where the shell finds a program.
+fc found(name: str): str { good(program("/bin/sh", ["-c", "command -v {name}"])).out_str().trim() }
+
+fc with_path(first: str): str { "{first}:{env.get("PATH") else ""}" }
+
+/// If the first `cc` in `PATH` isn't Apple's, `zex` runs that one: it does the compiling and isn't
+/// just asked for its version.
+test "a_wrapper_cc_first_on_path_compiles" {
+    with d = tree([]) {
+        fix p = project(d, "p")
+        fix log = "{d}/wrapper.log"
+        sh("{d}/bin/cc", "echo \"$*\" >> '{log}'\nexec '{found("cc")}' \"$@\"")
+        var c = zex(p, ["run", "a.zex"])
+        c.env_remove("CC")
+        c.env("PATH", with_path("{d}/bin"))
+        printed(good(c))
+        fix said = text_of(log)
+        assert(said.lines().any(fc(l) { l.contains(" -c ") }), said)
+    }
+}
+
+/// Flags in `ZEX_CFLAGS` or `CC` that read more flags from a file (`@file`, `--config`, `-specs`)
+/// or name a folder of tools (`-B`, `--prefix`, `-ccc-…`, `--gcc-toolchain`) are rejected: `zex`
+/// couldn't tell when the contents change. E0805 likewise allows none of them in a package's C
+/// flags.
+test "a_file_of_more_flags_is_refused" {
+    with d = tree([("flags.rsp", "-O1\n")]) {
+        fix p = project(d, "p")
+        fix file = "{d}/flags.rsp"
+        loop w in [
+            "@{file}",
+            "-Wl,@{file}",
+            "--config={file}",
+            "-specs={file}",
+            "-B{d}",
+            "-B {d}",
+            "--prefix={d}",
+            "-ccc-install-dir {d}",
+            "-ccc-gcc-name gcc",
+            "--gcc-toolchain={d}",
+            "--gcc-install-dir={d}",
+        ] {
+            var c = zex(p, ["run", "a.zex"])
+            c.env("ZEX_CFLAGS", w)
+            has(refused(c, "E0805"), "ZEX_CFLAGS")
+            var again = zex(p, ["run", "a.zex"])
+            again.env("CC", "{cc()} {w}")
+            has(refused(again, "E0805"), "`CC`")
+        }
+        assert(!sys.exists("{p}/target/debug/a"))
+    }
+}
+
+/// An object is reused only while every header the C compiler read is unchanged, including headers
+/// from a folder added through `CC`. The project's own build cache checks them too.
+test "the_headers_that_were_read_are_in_the_key" {
+    with d = tree([("p/sq.zex", ROOT_OF_16)]) {
+        fix header = "{d}/inc/math.h"
+        fix (cc, log) = logged(d, " -I'{d}/inc'")
+        fix run = fc(): (str, int) {
+            var c = zex("{d}/p", ["run", "sq.zex"])
+            c.env("CC", cc)
+            fix out = good(c).out_str()
+            (out, calls(log))
+        }
+        loop n in [1, 2] {
+            write(header, sqrt_header(n))
+            // An object is recorded only if its headers didn't change around the time it was
+            // compiled.
+            sys.set_modified(header, sys.now() / SEC - 60, 0) else panic(err.message())
+            assert_eq(run().0, "{n + 4}\n")
+            assert_eq(run(), ("{n + 4}\n", 0))
+        }
+        // A header written just before the build isn't trusted: the object isn't recorded, so it is
+        // compiled and the program linked each time.
+        loop n in [5, 6] {
+            write(header, sqrt_header(n))
+            loop _ in 0..2 { assert_eq(run().0, "{n + 4}\n") }
+        }
+    }
+}
+
+/// Two `cc` programs that report the same version are still two compilers: objects built by one
+/// aren't reused for the other.
+test "which_cc_built_it_is_in_the_key" {
+    with d = tree([("inc/math.h", sqrt_header(1)), ("p/sq.zex", ROOT_OF_16)]) {
+        fix real = found(cc())
+        sh("{d}/a/cc", "exec {real} -I{d}/inc \"$@\"")
+        sh("{d}/b/cc", "exec {real} \"$@\"")
+        loop (which, want) in [("a", "5\n"), ("b", "4\n"), ("a", "5\n")] {
+            var c = zex("{d}/p", ["run", "sq.zex"])
+            c.env_remove("CC")
+            c.env("PATH", with_path("{d}/{which}"))
+            assert_eq(good(c).out_str(), want)
+        }
+    }
+}
+
+/// FNV-1a, from `h` on.
+fc fnv(h: u64, b: bytes): u64 {
+    var x = h
+    loop i in 0..b.len() { x = (x ^ b[i].to_u64()).wrapping_mul(0x100_0000_01b3) }
+    x
+}
+
+/// The hash that `zex` records for a file: FNV-1a of the bytes, and of a dot plus the bytes.
+fc hash_like_zex(b: bytes): str {
+    fix start: u64 = 0xcbf2_9ce4_8422_2325
+    "{fnv(start, b):016x}{fnv(fnv(start, ".".to_bytes()), b):016x}"
+}
+
+/// A `target/` that was moved away and replaced by a copy, stamp included but with a different
+/// object, isn't used. `ZEX_HOME/targets` keeps a copy of the stamp together with the folder's
+/// device and inode.
+test "a_target_that_came_back_as_a_copy_is_not_used" {
+    with d = tree([("p/src/main.zex", "fc main() \{\n    print(\"good\")\n}\n")]) {
+        fix p = "{d}/p"
+        write("{p}/zex.toml", manifest("p4"))
+        good(zex(p, ["build"]))
+        fix away = "{d}/away"
+        copy_dir("{p}/target", away)
+        fix main_o = plant_evil(away)
+        // The header record names the object by a hash that anybody could compute.
+        fix record = "{main_o.slice(0, main_o.len() - 2)}.h.txt"
+        var lines = text_of(record).lines().to_list()
+        lines[1] = hash_like_zex(bytes_of(main_o))
+        write(record, "{lines.join("\n")}\n")
+        remove_all("{p}/target")
+        copy_dir(away, "{p}/target")
+        assert_eq(good(zex(p, ["run"])).out_str(), "good\n")
+    }
+}
+
+/// A header isn't read again while its device, inode, size and times are unchanged. If a header is
+/// rewritten with the same size and its old modification time is put back, `zex` still notices,
+/// because the inode change time has moved. This is checked both when nothing needs compiling (the
+/// project's build cache) and when single objects are looked up.
+test "a_header_written_again_with_its_old_time_is_seen" {
+    with d = tree([("p/sq.zex", ROOT_OF_16)]) {
+        fix (p, h, wrapper) = ("{d}/p", "{d}/inc/math.h", "{d}/cc.sh")
+        fix old = sys.now() / SEC - 600
+        // `zex` trusts a file's times only once the file is at least 2 s old.
+        fix header = fc(n: int): int {
+            write(h, sqrt_header(n))
+            sys.set_modified(h, old, 0) else panic(err.message())
+            fix m = sys.metadata(h) else panic(err.message())
+            sys.sleep(2_500_000_000)
+            m.size
+        }
+        sh(wrapper, "exec {cc()} -I'{d}/inc' \"$@\"")
+        fix run = fc(): str {
+            var c = zex(p, ["run", "sq.zex"])
+            c.env("CC", wrapper)
+            good(c).out_str()
+        }
+        fix size = header(1)
+        assert_eq(run(), "5\n")
+        assert_eq(run(), "5\n")
+        assert_eq(header(2), size)
+        assert_eq(run(), "6\n")
+        // The same for the objects, without the project's build cache.
+        loop f in sorted_entries("{p}/target/debug/gen.c") { sys.remove("{f}/front.txt") else {} }
+        header(3)
+        assert_eq(run(), "7\n")
+    }
+}

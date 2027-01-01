@@ -4,14 +4,18 @@
 
 import std.env
 
+import sys
+import sys.{IoError, Ran}
+
+import app.apple
 import app.build
 import app.embed
 import app.kept
 import app.kept.{Seen}
 import app.manifest
 import app.paths
-import app.sys
-import app.sys.{IoError, Ran}
+import app.stopped
+import app.stopped.{Why}
 import app.trust
 
 /// The names `--target` accepts in this version. The others in spec §39.2 come later.
@@ -40,11 +44,10 @@ fc no(text: str): Trouble { Trouble(text: text) }
 const TOOL_ENV: [str; 4] = ["PATH", "HOME", "TMPDIR", "LANG"]
 
 /// The environment of a tool: the variables in `TOOL_ENV`, those starting with `LC_`, and on macOS
-/// those in `kept.MAC_ENV`. Values that are not UTF-8 are left out; `readable` rejects them for the
-/// names that matter.
+/// those in `kept.MAC_ENV`.
 pub fc tool_env(): {str: str} {
     var out: {str: str} = {}
-    loop (k, v) in env.vars() {
+    loop (k, v) in sys.vars() {
         if !goes_to_tools(k) { continue }
         // The C compiler puts its temporary files under `TMPDIR` and passes their names to the
         // linker, where a relative one such as `@t` would be taken as a flag.
@@ -59,23 +62,6 @@ fc goes_to_tools(name: str): bool {
     name.starts_with("LC_")
 }
 
-/// The compiler in Rust passes every value through as it is, but strings are UTF-8 here. Without
-/// its `PATH` a tool would silently be looked up elsewhere, so this is an error.
-fc readable() ! Trouble {
-    loop x in TOOL_ENV { try readable_one(x) }
-    if kept.on_macos() { loop x in kept.MAC_ENV { try readable_one(x) } }
-    try readable_one("CC")
-}
-
-fc readable_one(name: str) ! Trouble {
-    env.require(name) else {
-        if err.message().ends_with("is not valid UTF-8") {
-            fail no("the variable `{name}` is not UTF-8")
-        }
-        return
-    }
-}
-
 /// `TMPDIR` for a tool: absolute, or prefixed with `./` if there is no working directory, so
 /// that a path in it never starts with `-` or `@` and is never taken for a flag or a
 /// response file. Paths that zex itself passes to a tool (C files, objects, `-o`, `-I`,
@@ -84,7 +70,7 @@ fc readable_one(name: str) ! Trouble {
 /// result.
 fc whole_path(p: str): str {
     if paths.is_absolute(p) { return p }
-    fix d = env.cwd() else { return paths.join(".", p) }
+    fix d = sys.cwd() else { return paths.join(".", p) }
     if paths.is_absolute(d) { paths.join(d, p) } else { paths.join(".", p) }
 }
 
@@ -143,6 +129,9 @@ pub type Cc {
     /// The macOS SDK for a compiler that zex starts without `xcrun`, which would have set it
     /// (`behind`). The user's `SDKROOT` takes precedence.
     pub sdk: str? = none
+
+    /// `try_cc` with this compiler.
+    pub fc works(self, run: bool = true) ! Why { try try_cc(self, run) }
 
     pub fc command(self): Cmd {
         var c = tool(self.path)
@@ -204,8 +193,8 @@ pub type Cc {
     pub fc which(self): str {
         fix id = self.id()
         if id != none { return id }
-        fix here = env.cwd() else ""
-        "{self.path} from {sys.shown(here)} with {kept.quoted(env.get("PATH") else "")}"
+        fix here = sys.cwd() else ""
+        "{self.path} from {sys.shown(here)} with {kept.quoted(sys.variable("PATH") else "")}"
     }
 
     /// As one would type it.
@@ -217,7 +206,7 @@ pub type Cc {
 
     /// The program's file, looked up on `PATH` like the system does, with links resolved: `cc` is
     /// only a name, this says which program it is.
-    fc resolved(self): str? {
+    pub fc resolved(self): str? {
         fix p = if self.path.contains("/") {
             self.path
         } else {
@@ -234,7 +223,9 @@ pub type Cc {
         fix file = self.resolved()
         var s = "cc file: {if file == none { "(not found)" } else { sys.shown(file) }}\n"
         if kept.on_macos() {
-            loop k in ["SDKROOT", "DEVELOPER_DIR"] { s = "{s}{k}: {env.get(k) else "(not set)"}\n" }
+            loop k in ["SDKROOT", "DEVELOPER_DIR"] {
+                s = "{s}{k}: {sys.shown(sys.variable(k) else "(not set)")}\n"
+            }
         }
         s
     }
@@ -242,7 +233,7 @@ pub type Cc {
 
 /// The first file `name` in the directories of `PATH`.
 fc on_path(name: str): str? {
-    fix all = env.get("PATH") else { return none }
+    fix all = sys.variable("PATH") else { return none }
     loop d in all.split(":") {
         fix p = paths.join(d, name)
         if sys.is_file(p) { return p }
@@ -293,12 +284,13 @@ pub fc probe_flags(target: str?): [str; 2] {
 fc said(c: Cmd): str? {
     fix r = c.run() else { return none }
     if !r.ok() { return none }
-    fix s = r.out.to_str() else { return none }
+    fix s = kept.answer(r.out) else { return none }
     s.trim()
 }
 
 /// `sdk` in the Rust compiler. The SDK in use on macOS, as the C compiler finds it.
-fc sdk_of_system(): str? {
+pub fc sdk_of_system(): str? {
+    if apple.only_asks("xcrun") { return none }
     var c = tool("xcrun")
     c.arg("--show-sdk-path")
     fix p = said(c) else { return none }
@@ -307,6 +299,7 @@ fc sdk_of_system(): str? {
 
 /// `path` with `args` if it runs, or what is wrong with it.
 fc ask(path: str, args: [str], link: [str]): Cc ! Trouble {
+    if apple.only_asks(path) { fail no(apple.NO_TOOLS) }
     fix version_arg = if path == "zig" { "version" } else { "--version" }
     var c = tool(path)
     c.arg(version_arg)
@@ -329,11 +322,17 @@ fc probe(path: str, args: [str], link: [str]): Cc? {
 /// No C compiler at all; `zex` explains how to get one.
 pub const NO_CC: str = "no C compiler found (tried cc, clang, gcc)"
 
+/// How to get one, to put behind a word like "help".
+pub fc how_to_get_cc(): str {
+    if kept.on_macos() {
+        "run `xcode-select --install`"
+    } else {
+        "install the package `clang` or `gcc`"
+    }
+}
+
 /// The first line of the file that remembers a C compiler in ZEX_HOME.
 const KEPT: str = "zex cc 1"
-
-/// Where `xcode-select -s` stores its choice.
-const SELECTED: str = "/var/db/xcode_select_link"
 
 /// `resolved` in the Rust compiler.
 ///
@@ -355,7 +354,7 @@ fc behind(name: str, link: [str]): Cc? {
     if shim != "/usr/bin/{name}" { return none }
     // The key includes what decides which tools `xcrun` picks and what affects their
     // output.
-    fix chosen = sys.read_link(SELECTED) else ""
+    fix chosen = sys.read_link(apple.SELECTED) else ""
     fix shim_id = kept.file_id(shim) else { return none }
     fix hash = kept.fnv("{kept.env_text()}{sys.shown(chosen)}".to_bytes())
     fix head = "{KEPT}\n{shim} {shim_id}\nPATH {kept.fnv(path.to_bytes()):016x} {hash:016x}\n"
@@ -420,27 +419,8 @@ fc may_run(p: str): bool {
     fix real = sys.canonicalize(p) else { return false }
     fix m = sys.link_metadata(real) else { return false }
     if trust.judge(m, false, fc(u) { u == 0 || trust.is_me(u) }) != none { return false }
-    loop d in developer_dirs() { if paths.starts_with(real, d) { return true } }
+    loop d in apple.developer_dirs() { if paths.starts_with(real, d) { return true } }
     false
-}
-
-/// The location of the developer tools `xcrun` uses: `DEVELOPER_DIR`, the choice of `xcode-select`,
-/// or the default if nothing was chosen.
-fc developer_dirs(): [str] {
-    var all = ["/Applications/Xcode.app/Contents/Developer", "/Library/Developer/CommandLineTools"]
-    fix set = kept.set("DEVELOPER_DIR")
-    if set != none {
-        all = [set]
-    } else {
-        fix chosen = sys.read_link(SELECTED) else ""
-        if chosen != "" { all = [chosen] }
-    }
-    var out: [str] = []
-    loop d in all {
-        fix real = sys.canonicalize(d) else { continue }
-        out.push(real)
-    }
-    out
 }
 
 /// The compiler that Apple's `cc` starts, from the location it reports.
@@ -465,6 +445,7 @@ fc find_cc(release: bool): Cc ! Trouble {
     // never split into words.
     fix cc = kept.set("CC")
     if cc != none {
+        if sys.has_marks(cc) { fail no("the variable `CC` is not UTF-8") }
         return ask(cc, [], link) else {
             fail no("the C compiler in the variable `CC`, `{cc}`, does not run: {err.message()}")
         }
@@ -510,8 +491,8 @@ pub fc cc_for(target: str?, release: bool): shared Cc ! Trouble {
     found
 }
 
-fc look_for(target: str?, release: bool): Cc ! Trouble {
-    try readable()
+/// `cc_for` without its memory: every call asks again.
+pub fc look_for(target: str?, release: bool): Cc ! Trouble {
     if target == none {
         var cc = try find_cc(release)
         // Apple's compiler picks the architecture of the process that started it. This applies to
@@ -560,17 +541,24 @@ fc look_for(target: str?, release: bool): Cc ! Trouble {
 
 /// The C compiler of a Linux machine for programs running on it: static if the static libraries are
 /// installed, as they usually are. If not, a warning says that the program needs the C library of
-/// the machine it runs on.
+/// the machine it runs on. The same goes if a signal kills the compiler: otherwise a linker that
+/// crashes with `-static` would break every build.
 fc own_static(release: bool): Cc ! Trouble {
-    fix cc = try find_cc(release)
+    fix (cc, warning) = static_or_not(try find_cc(release))
+    if warning != "" { eprint(warning) }
+    cc
+}
+
+/// `cc` with `-static`, or unchanged along with a warning; the warning is empty if there is none.
+fc static_or_not(own cc: Cc): (Cc, str) {
     var fixed = cc.clone()
     fixed.link = ["-static"]
     loop x in cc.link { fixed.link.push(x) }
     try_cc(fixed) else {
-        eprint("warning: `{cc.shown()}` does not build a static program here ({err.text}); this one needs the C library of the machine it runs on")
-        return cc
+        fix warning = "warning: `{cc.shown()}` does not build a static program here ({err.message()}); this one needs the C library of the machine it runs on"
+        return (own cc, warning)
     }
-    fixed
+    (own fixed, "")
 }
 
 // --------------------------------------------------------- checks of a compiler
@@ -596,20 +584,22 @@ int main(int argc, char **argv) {
 /// users, like `/tmp`, someone else could have placed a link where a file gets written, or swap
 /// the program before it runs. If `ZEX_HOME` cannot be used, the directory is created in
 /// `TMPDIR`.
-fc new_dir(): str ! Trouble {
+fc says(text: str): Why { Why.Says(s: text) }
+
+fc new_dir(): str ! Why {
     fix tmp = kept.kept_dir(kept.home(), "tmp") else {
-        return trust.fresh_temp() else { fail no(err.message()) }
+        return trust.fresh_temp() else { fail says(err.message()) }
     }
     trust.fresh_dir(tmp) else {
-        fail no("cannot make a directory in {sys.shown(tmp)}: {err.message()}")
+        fail says("cannot make a directory in {sys.shown(tmp)}: {err.message()}")
     }
 }
 
 /// A file in a directory from `new_dir`.
-fc put_in(dir: str, name: str, text: str): str ! Trouble {
+fc put_in(dir: str, name: str, text: str): str ! Why {
     fix p = paths.join(dir, name)
     fix e = written(p, text)
-    if e != none { fail no("cannot write to {sys.shown(dir)}: {e.message()}") }
+    if e != none { fail says("cannot write to {sys.shown(dir)}: {e.message()}") }
     p
 }
 
@@ -627,8 +617,8 @@ fc first_error(b: bytes): str {
     if s == "" { "it does not say why" } else { l }
 }
 
-/// Compiles the test program with `cc` and runs it.
-fc try_cc(cc: Cc) ! Trouble {
+/// Compiles the test program with `cc` and, if `run` is set, runs it.
+fc try_cc(cc: Cc, run: bool = true) ! Why {
     fix dir = try new_dir()
     defer sys.remove_all(dir) else {}
     fix (c, exe) = (try put_in(dir, "probe.c", PROBE), paths.join(dir, "probe"))
@@ -637,12 +627,15 @@ fc try_cc(cc: Cc) ! Trouble {
     cmd.env["TMPDIR"] = dir
     cmd.add(["-std=c11", "-fexceptions", trust.path_arg(c), "-o", trust.path_arg(exe)])
     cmd.add(cc.link)
-    fix r = cmd.run() else { fail no("cannot run `{cc.shown()}`: {err.message()}") }
-    if !r.ok() { fail no("`{cc.shown()}` cannot build a small program: {first_error(r.err)}") }
+    fix r = cmd.run() else { fail says("cannot run `{cc.shown()}`: {err.message()}") }
+    fix broke = stopped.stopped(cc.path, "while it built a small program", r)
+    if broke != none { fail Why.Broke(s: broke) }
+    if !r.ok() { fail says("`{cc.shown()}` cannot build a small program: {first_error(r.err)}") }
+    if !run { return }
     // It sees the variables of this process, like any program started by `zex run`.
-    var it = Cmd(program: exe, env: env.vars())
-    fix out = it.run() else { fail no("a program just built does not start: {err.message()}") }
-    if kept.lossy(out.out) != "4\n" { fail no("a program just built does not run correctly") }
+    var it = Cmd(program: exe, env: sys.vars())
+    fix out = it.run() else { fail says("a program just built does not start: {err.message()}") }
+    if kept.lossy(out.out) != "4\n" { fail says("a program just built does not run correctly") }
 }
 
 /// Frame sizes that must be probed: more than the 64 KiB that gcc on arm64 leaves unprobed, the
@@ -663,21 +656,14 @@ fc big_frame(size: int): str {
 /// frame differs from code with none, and passes (clang 18 on Linux produces that with
 /// `-mstack-probe-size=1073741824`). The C compiler is trusted to do what its flag promises, and
 /// the list of E0805 has no flag that changes the distance.
-pub fc try_probes(cc: shared Cc, flags: [str], probes: [str; 2], runs: Runs) ! Trouble {
+pub fc try_probes(cc: shared Cc, flags: [str], probes: [str; 2], runs: Runs) ! Why {
     // Each check has its own directory, even if two run at once.
     fix dir = try new_dir()
     defer sys.remove_all(dir) else {}
     loop size in FRAMES { try try_frame(cc, flags, probes, dir, size, runs) }
 }
 
-fc try_frame(
-    cc: shared Cc,
-    flags: [str],
-    probes: [str; 2],
-    dir: str,
-    size: int,
-    runs: Runs,
-) ! Trouble {
+fc try_frame(cc: shared Cc, flags: [str], probes: [str; 2], dir: str, size: int, runs: Runs) ! Why {
     fix c = try put_in(dir, "frame{size}.c", big_frame(size))
     var code: [bytes] = []
     loop i in 0..2 {
@@ -689,14 +675,18 @@ fc try_frame(
         // No debug information: gcc records the flags in it, and that alone would make the code
         // differ.
         cmd.add(["-g0", "-Werror", "-S", flag, trust.path_arg(c), "-o", trust.path_arg(s)])
-        fix r = run_by(runs, cmd) else { fail no("cannot run `{cc.shown()}`: {err.message()}") }
+        fix r = run_by(runs, cmd) else { fail says("cannot run `{cc.shown()}`: {err.message()}") }
+        fix broke = stopped.stopped(cc.path, "while it checked that the stack can be guarded", r)
+        if broke != none { fail Why.Broke(s: broke) }
         if !r.ok() {
-            fail no("`{cc.shown()}` does not take `{flag}` with the flags of this build: {first_error(r.err)}")
+            fail says("`{cc.shown()}` does not take `{flag}` with the flags of this build: {first_error(r.err)}")
         }
-        code.push(sys.read(s) else { fail no("cannot write to {sys.shown(dir)}: {err.message()}") })
+        code.push(
+            sys.read(s) else { fail says("cannot write to {sys.shown(dir)}: {err.message()}") },
+        )
     }
     if code[0] == code[1] {
-        fail no("`{cc.shown()}` takes `{probes[0]}` but makes the same code without it (a frame of {size} bytes)")
+        fail says("`{cc.shown()}` takes `{probes[0]}` but makes the same code without it (a frame of {size} bytes)")
     }
 }
 
@@ -775,8 +765,7 @@ pub type Lib: Copy {
 /// `dirs` in libs.rs. The directories of `ZEX_LIB_DIRS`, split like `PATH`. An empty variable
 /// counts as unset; each directory has to be absolute.
 pub fc lib_dirs(): [str] ! Trouble {
-    try readable_one("ZEX_LIB_DIRS")
-    try split_dirs(env.get("ZEX_LIB_DIRS") else "")
+    try split_dirs(sys.variable("ZEX_LIB_DIRS") else "")
 }
 
 fc split_dirs(v: str): [str] ! Trouble {
@@ -784,7 +773,7 @@ fc split_dirs(v: str): [str] ! Trouble {
     fix dirs = v.split(":").to_list()
     loop d in dirs {
         if !paths.is_absolute(d) {
-            fail no("`ZEX_LIB_DIRS` has `{d}`: each directory is an absolute path")
+            fail no("`ZEX_LIB_DIRS` has `{sys.shown(d)}`: each directory is an absolute path")
         }
     }
     dirs
@@ -846,7 +835,7 @@ fc one_lib(name: str, dirs: [str], cc: shared Cc, target: str?): str ! Trouble {
     loop d in dirs {
         fix p = in_dir(d, files)
         if p != none { return p }
-        seen.push(d)
+        seen.push(sys.shown(d))
     }
     if mac {
         fix sdk = cc.sdk_in_use()
@@ -878,8 +867,7 @@ fc printed(cc: shared Cc, f: str): str? {
     c.arg("-print-file-name={f}")
     fix r = c.run() else { return none }
     if !r.ok() { return none }
-    var p = r.out.to_str() else { return none }
-    loop p.ends_with("\n") { p = p.slice(0, p.len() - 1) }
+    fix p = kept.answer(r.out) else { return none }
     if paths.is_absolute(p) && sys.is_file(p) { p } else { none }
 }
 
@@ -897,4 +885,28 @@ test "directories and files of libraries" {
 test "names of machines" {
     loop n in NAMES { assert(os_arch(n) != none) }
     assert(is_macos("macos-x64") && !is_macos("linux-x64"))
+}
+
+// Whatever stops the C compiler, even a signal, the program is built without `-static`.
+test "a static program that cannot be made is a warning" {
+    fix dir = try trust.fresh_temp()
+    defer sys.remove_all(dir) else {}
+    fix sh = paths.join(dir, "cc")
+    fix ld = "echo 'collect2: fatal error: ld terminated with signal 11 [Segmentation fault], core dumped' >&2; exit 1"
+    loop (how, says) in [
+        ("kill -KILL $$", "was stopped by SIGKILL"),
+        (ld, "`ld`, which `"),
+        ("echo 'ld: cannot find -lc' >&2; exit 1", "cannot find -lc"),
+    ] {
+        try trust.put_mode(sh, "#!/bin/sh\n{how}\n".to_bytes(), 0o755)
+        fix (got, warning) = static_or_not(Cc(
+            path: sh,
+            args: [],
+            version: "",
+            about: "",
+            link: ["-lm"],
+        ))
+        assert_eq(got.link, ["-lm"])
+        assert(warning.starts_with("warning: ") && warning.contains(says), "{how}: {warning}")
+    }
 }

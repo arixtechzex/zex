@@ -13,12 +13,13 @@
 
 import std.text.{StrBuilder}
 
+import sys
+
 import app.kept
 import app.kept.{Seen}
 import app.paths
 import app.sha256
 import app.stamps
-import app.sys
 import app.target.{Cc}
 import app.trust
 
@@ -64,9 +65,12 @@ pub type Headers {
 
 pub fc new_headers(): Headers { Headers() }
 
-/// The files listed after the colon in a `make` rule.
-pub fc prerequisites(rule: str): [str] {
-    fix colon = rule.find(": ") else { return [] }
+/// The files listed after the colon in a `make` rule, as the C compiler writes it for an object.
+/// `none` if there are none: it always lists the file that it compiled, so then we cannot read what
+/// it wrote, and do not know which headers to check.
+pub fc prerequisites(written: str): [str]? {
+    fix rule = written.replace("\r\n", "\n")
+    fix colon = rule.find(": ") else { return none }
     var out: [str] = []
     var last = StrBuilder()
     fix cs = rule.slice(colon + 2, rule.len()).chars().to_list()
@@ -90,7 +94,7 @@ pub fc prerequisites(rule: str): [str] {
         }
     }
     done(mut out, mut last)
-    out
+    if out.is_empty() { none } else { out }
 }
 
 fc done(mut out: [str], mut last: StrBuilder) {
@@ -116,7 +120,7 @@ pub type Shared {
     base: str
 
     /// The directory for the object built from `files`, the first of which is compiled.
-    pub fc place(self, files: [Source; 2]): str {
+    pub fc place(self, files: [Source]): str {
         var h = sha256.sha256()
         add(mut h, self.base)
         loop f in files {
@@ -158,7 +162,7 @@ pub type Shared {
 
     /// Writes the sources to where they are compiled. Debuggers find them there later, and the
     /// object does not mention any project. Returns the first one if that worked.
-    pub fc sources(self, place: str, files: [Source; 2]): str? {
+    pub fc sources(self, place: str, files: [Source]): str? {
         // A directory only its owner can access; `none` if others can write to it.
         trust.make_dirs(place, trust.DIR_MODE) else { return none }
         if trust.trusted_dir(place) != none { return none }
@@ -175,14 +179,19 @@ pub type Shared {
         var all = StrBuilder()
         all.add("{FIRST}\n{kept.hash(object)}\n")
         var heard: [Header] = []
-        loop f in prerequisites(deps) {
-            if in_place(f, place) { continue }
+        var itself = false
+        loop f in prerequisites(deps) else { return none } {
+            if in_place(f, place) {
+                itself = true
+                continue
+            }
             // Don't store it if the path depends on the current directory or contains a newline.
             if !paths.is_absolute(f) || f.contains("\n") { return none }
             fix now = headers.hash(f) else { return none }
             all.add("{now.hash} {f}\n")
             heard.push(Header(path: f, seen: now))
         }
+        if !itself { return none }
         all.add("\n")
         fix whole = sys.joined([all.to_str().to_bytes(), object])
         trust.put(paths.join(place, "object"), whole) else { return none }
@@ -328,8 +337,13 @@ fc trim(dir: str, most: int) {
 
 test "the files of a rule for make" {
     fix rule = "o: /a/b.h /c\\ d.h \\\n  /e$$f.h x\\#y\n/not: /this\n"
-    assert_eq(prerequisites(rule).join("|"), "/a/b.h|/c d.h|/e$f.h|x#y")
-    assert(prerequisites("").is_empty() && prerequisites("o:").is_empty())
+    loop r in [rule, rule.replace("\n", "\r\n")] {
+        fix all = prerequisites(r) else panic(r)
+        assert_eq(all.join("|"), "/a/b.h|/c d.h|/e$f.h|x#y")
+    }
+    loop r in ["", "o:", "o: ", "o: \n", "o: \r\n", "/a/b.c\n"] {
+        assert(prerequisites(r) == none, r)
+    }
 }
 
 test "arguments that name no file" {
@@ -339,4 +353,54 @@ test "arguments that name no file" {
     loop a in ["-I/x", "/x", "-Dx=/y", "-march=native", "-fsanitize=-x", "@x"] {
         assert(!plain(a), a)
     }
+}
+
+// `/usr` is old, and it can't be read as a file.
+test "a header the system says the same of is not read again" {
+    fix d = "/usr"
+    fix stat = kept.stat_of(d)
+    assert(stat != kept.NOT_KNOWN)
+    var h = new_headers()
+    fix then = Seen(hash: "x", stat: stat)
+    fix same = h.same(d, then) else panic("it was read again")
+    assert_eq(same.path, d)
+    assert_eq(same.seen.hash, "x")
+    assert_eq(same.seen.stat, stat)
+    assert(kept.same_text(d, then))
+    loop other in [kept.NOT_KNOWN, "1{stat}"] {
+        fix changed = Seen(hash: "x", stat: other)
+        assert(h.same(d, changed) == none, other)
+        assert(!kept.same_text(d, changed), other)
+    }
+    // A file written just now can't be recognized without reading it.
+    fix dir = try trust.fresh_temp()
+    defer sys.remove_all(dir) else {}
+    fix f = paths.join(dir, "f")
+    try trust.put(f, "x".to_bytes())
+    assert_eq(kept.stat_of(f), kept.NOT_KNOWN)
+}
+
+test "the oldest objects go" {
+    fix d = try trust.fresh_temp()
+    defer sys.remove_all(d) else {}
+    fix name = fc(i: int): str { paths.join(d, "{i:064x}") }
+    fix object = fc(i: int): str { paths.join(name(i), "object") }
+    fix text = "0".repeat(100).to_bytes()
+    fix now = sys.now() / 1_000_000_000
+    loop i in 0..8 {
+        try trust.make_dirs(name(i), trust.DIR_MODE)
+        try trust.put(object(i), text)
+        try sys.set_modified(object(i), now - 86400 * (10 - i), 0)
+    }
+    fix mine = paths.join(d, "mine")
+    try trust.make_dirs(mine, trust.DIR_MODE)
+    try trust.put(paths.join(mine, "x"), text)
+    trim(d, 900)
+    loop i in 0..8 { assert(sys.is_dir(name(i)), "{i}") }
+    used(object(0))
+    trim(d, 800)
+    var left: [int] = []
+    loop i in 0..8 { if sys.is_dir(name(i)) { left.push(i) } }
+    assert_eq(left, [0, 4, 5, 6, 7])
+    assert(sys.is_file(paths.join(mine, "x")))
 }

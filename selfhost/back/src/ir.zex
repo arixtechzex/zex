@@ -285,7 +285,32 @@ pub type Vtable {
     pub methods: [FuncId]
     /// Drops the data and frees its block.
     pub free: FuncId
+    /// The data contains a view, and the program moves interface values to other memory.
+    /// Such a value only ever borrows: it has no function to move it (`Lower.move_glue`)
+    /// and is never made from a box.
+    pub lent: bool
 }
+
+/// Runtime functions that start something concurrent.
+const STARTS: [str; 2] = ["zx_thread_start", TASK_START]
+pub const TASK_START: str = "zx_task_start"
+
+/// Runtime functions that wait. A task that is being cancelled, or has run out of time,
+/// leaves from inside of them as if they had panicked.
+pub const LEAVES: [str; 12] = [
+    "zx_io_listen",
+    "zx_io_connect",
+    "zx_io_accept",
+    "zx_io_read",
+    "zx_io_write",
+    "zx_read",
+    "zx_read_stdin",
+    "zx_read_line",
+    "zx_os_lock",
+    "zx_os_wait",
+    "zx_os_ready",
+    "zx_os_write_pipe",
+]
 
 pub type Global: Copy {
     pub name: str
@@ -294,6 +319,9 @@ pub type Global: Copy {
     pub mutable: bool
     /// One instance per thread.
     pub per_thread: bool
+    /// `@lang("ctx.<field>")` in `lib/`: one per task and per thread. In a single-threaded
+    /// program it is an ordinary variable.
+    pub ctx: str?
     /// `@align(n)`.
     pub align: int?
     /// Constant initial value; `none` means `static$init` stores it.
@@ -635,6 +663,9 @@ pub type Stmt: Copy {
     | Init(l: LocalId)
     /// No-op: the code that follows belongs to this line of `Module.files[file]`.
     | Line(file: int, n: int)
+    /// Start or end of the code of a `defer` (`tidy`). Never on a cleanup path, and removed
+    /// before `elab`.
+    | Tidy(begins: bool)
 }
 
 pub type Callee: Copy {
@@ -842,6 +873,10 @@ pub type Func {
     /// The body of a lending call inside a `defer` that runs after a panic. A second panic in it
     /// aborts, so it has nothing to clean up.
     pub cleaning: bool
+    /// The closure of a task in a `group`, or the `lib/` function that hands it to the group.
+    /// Even though such a closure owns its environment, it may hold borrows, because the group
+    /// keeps them until all its tasks are done.
+    pub grouped: bool
     /// Inlining hint for the C compiler.
     pub hint: Hint
 
@@ -939,6 +974,15 @@ pub type Known {
     pub fc forget(mut self) { self = Known.new() }
 }
 
+/// A cast of a pointer or a `mem.transmute` that's written in the source, not one that the compiler
+/// makes itself.
+pub type Claim: Copy, Hash {
+    pub from: TyId
+    pub to: TyId
+    /// It's in the library's own code.
+    pub lib: bool
+}
+
 pub type Module {
     pub tys: [Ty] = []
     pub ty_map: {Ty: TyId} = {}
@@ -967,6 +1011,13 @@ pub type Module {
     pub lib_files: Set<int>
     /// Functions that never panic, filled in by `elab`.
     pub quiet: Set<FuncId>
+    /// Functions in `lib/` that run the function values they are given in another task or
+    /// thread.
+    pub sends: Set<FuncId>
+    /// Where `unsafe` code says that a value or some memory has another type, each once.
+    pub claims: [Claim] = []
+    /// Something can be ended early from outside: a task, or a call with a time limit.
+    pub limits: bool = false
     /// Where each function is declared, or what instantiated it.
     pub spans: [Span] = []
     /// Source size in bytes.
@@ -974,7 +1025,9 @@ pub type Module {
     /// Cached facts about types.
     pub known: Known
 
-    pub fc new(): Module { Module(lib_files: Set(), quiet: Set(), known: Known.new()) }
+    pub fc new(): Module {
+        Module(lib_files: Set(), quiet: Set(), sends: Set(), known: Known.new())
+    }
 
     /// Sets the function that diagnostics from here on refer to.
     pub fc at(self, f: int) {
@@ -1000,11 +1053,44 @@ pub type Module {
     /// `m.funcs[id.n].name`.
     pub fc func(self, f: FuncId): Lend<Func> { yield self.funcs[f.n] }
 
-    /// Whether the program is single-threaded. The language version handled here starts no threads
-    /// itself, so a second one can only come from C, through a function the program passes to it.
-    pub fc one_thread(self): bool {
-        loop c in self.cfuncs { if c.body != none && !c.lib { return false } }
-        true
+    /// Whether the program is single-threaded: it starts no threads, and C cannot call in
+    /// from another one because the program never hands it a function.
+    pub fc one_thread(self): bool { !self.has_contexts() && !self.c_enters() }
+
+    /// Whether the program hands C a function it can call. That can happen on any thread,
+    /// including ones we know nothing about.
+    pub fc c_enters(self): bool {
+        self.cfuncs.each().any(fc(c) { c.body != none && !c.lib })
+    }
+
+    /// Whether the program starts threads or tasks, i.e. reaches a runtime function that
+    /// creates one. Per-task state then lives in the running context (`runtime/zex_ctx.h`)
+    /// and not in process-wide variables.
+    pub fc has_contexts(self): bool {
+        self.cfuncs.each().any(fc(c) { c.lib && c.body == none && STARTS.contains(c.name) })
+    }
+
+    /// Whether the program starts tasks, and not just threads.
+    pub fc has_tasks(self): bool {
+        self.cfuncs.each().any(fc(c) { c.body == none && c.name == TASK_START })
+    }
+
+    /// Whether anything can be ended early from outside: a task, or a call with a time limit.
+    /// `limits` in Rust.
+    pub fc has_limits(self): bool {
+        if self.has_contexts() { return true }
+        loop f in self.funcs {
+            loop b in f.blocks {
+                match b.term {
+                    Call(c) -> match c.callee {
+                        Intrinsic(n, _) -> { if n == "task.limited" { return true } }
+                        _ -> {}
+                    }
+                    _ -> {}
+                }
+            }
+        }
+        false
     }
 
     /// Whether values of the type have an owner: dropping one does something, copying one calls a
@@ -1303,6 +1389,16 @@ pub type Module {
         }
     }
 
+    /// Whether it is C code belonging to the program, as opposed to Zex or the runtime.
+    pub fc foreign(self, c: CFuncId): bool {
+        !self.cfuncs[c.n].lib && self.cfuncs[c.n].body == none
+    }
+
+    /// Whether a task can leave from inside the function (see `LEAVES`).
+    pub fc leaves(self, c: CFuncId): bool {
+        self.cfuncs[c.n].lib && LEAVES.contains(self.cfuncs[c.n].name)
+    }
+
     fc drop_can_panic(self, t: TyId): bool {
         match self.ty(t) {
             Str | Bytes -> return false
@@ -1319,7 +1415,8 @@ pub type Module {
             Panic(_) -> true
             Call(c) -> match c.callee {
                 Intrinsic(n, _) -> !no_panic(n)
-                C(_) | CValue -> false
+                C(c) -> self.limits && self.leaves(c)
+                CValue -> false
                 Func(g) | Known(g) -> !self.quiet.contains(g)
                 Value | Virtual(..) -> true
             }
@@ -1483,7 +1580,7 @@ pub type Module {
 /// Runtime operations that never panic: no checks, no allocation, no callback into the program. No
 /// cleanup path is generated for them, so they are safe to run while a value is partially taken
 /// apart.
-const NO_PANIC: [str; 20] = [
+const NO_PANIC: [str; 22] = [
     "array.len",
     "bytes.len",
     "bytes.ptr",
@@ -1504,6 +1601,8 @@ const NO_PANIC: [str; 20] = [
     "str.eq",
     "str.len",
     "str.ptr",
+    "task.free",
+    "task.hold",
 ]
 
 /// Positions of the arguments a runtime operation takes ownership of; the rest are borrowed.
@@ -1516,7 +1615,8 @@ pub fc takes(name: str): [int] {
 }
 
 /// Groups of purely arithmetic operations.
-const NO_PANIC_GROUPS: [str; 8] = [
+const NO_PANIC_GROUPS: [str; 9] = [
+    "atomic.",
     "bits.",
     "char.",
     "count.",

@@ -1,0 +1,321 @@
+// Memory for many small blocks, for one user at a time.
+//
+// The compiler makes and frees hundreds of millions of small blocks. Here they are cut from large
+// chunks, one after the other, and a block that is freed is the next one of its size again. There
+// is nothing between the blocks, and nothing is ever looked for.
+//
+// Between two calls, `used` of a chunk is exactly the sum of the sizes of its blocks that are in use,
+// each rounded up to a multiple of `STEP` and at least `STEP`, and `empty` is the number of chunks
+// where that is 0. After `end` a pool isn't used any more.
+
+import core.ptr
+
+import std.mem
+
+/// Sizes of small blocks are multiples of this, which is also what they are aligned to.
+const STEP: usize = 8
+/// The largest small block. Everything above comes from the process.
+pub const SMALL: usize = 512
+const KINDS: usize = 65
+/// How much is taken from the process at a time.
+pub const CHUNK: usize = 1 << 18
+
+/// What is known about a chunk. It is near the start of it, and the blocks come after. The address of
+/// a chunk is a multiple of `CHUNK`, so the address of a block says which chunk it is in.
+type Chunk {
+    next: *Chunk
+    /// Bytes of the blocks that are in use.
+    used: usize
+}
+
+/// How large that is, a multiple of `STEP`.
+const HEAD: usize = 16
+
+/// The first bytes of a block that is free.
+type Free { next: *Free }
+
+/// Nothing in here is locked: whoever has a pool sees to it that only one call runs at a time.
+pub type Pool {
+    /// For each size, the blocks that are free, the last one first.
+    lists: [*Free; KINDS]
+    /// The part of the newest chunk that was never used.
+    at: *u8
+    left: usize
+    /// The newest one first.
+    chunks: *Chunk
+    /// How many chunks there are, and in how many of them no block is in use.
+    count: u64 = 0
+    empty: u64 = 0
+
+    pub fc new(): Pool {
+        Pool(
+            lists: [ptr.null<Free>(); KINDS],
+            at: ptr.null<u8>(),
+            left: 0,
+            chunks: ptr.null<Chunk>(),
+        )
+    }
+
+    /// Whether the next `alloc` of this size takes a chunk from the process.
+    pub fc is_out_of(self, size: usize): bool {
+        fix k = kind(size)
+        self.lists[k.to_int()].is_null() && self.left < k * STEP
+    }
+
+    /// `size` bytes at a multiple of 8, or null if there is no more memory. `small` has to be
+    /// true for the block.
+    pub fc alloc(mut self, size: usize): *u8 {
+        fix k = kind(size)
+        fix p = self.lists[k.to_int()]
+        if p.is_null() { return self.cut(k * STEP) }
+        // SAFETY: it's on the list, so it's a free block of this size, and `free` wrote its start
+        unsafe {
+            self.lists[k.to_int()] = p.deref().next
+            self.took(chunk_of(p), k * STEP)
+        }
+        p.cast<u8>()
+    }
+
+    /// Takes back a block of `alloc`. `size` is what was asked for.
+    pub unsafe fc free(mut self, p: *u8, size: usize) {
+        fix k = kind(size)
+        fix f = p.cast<Free>()
+        f.write(Free(next: self.lists[k.to_int()]))
+        self.lists[k.to_int()] = f
+        fix c = chunk_of(f)
+        c.deref().used -= k * STEP
+        if c.deref().used == 0 { self.empty += 1 }
+    }
+
+    unsafe fc took(mut self, c: *Chunk, size: usize) {
+        if c.deref().used == 0 { self.empty -= 1 }
+        c.deref().used += size
+    }
+
+    fc cut(mut self, size: usize): *u8 {
+        if self.left < size {
+            // What is left of the old chunk stays unused: less than `SMALL`.
+            fix c = mem.heap().alloc(CHUNK, CHUNK)
+            if c.is_null() { return c }
+            fix skip = skipped(c.addr())
+            // SAFETY: the chunk is new, and much larger than both
+            unsafe {
+                fix head = c.offset(skip.to_isize()).cast<Chunk>()
+                head.write(Chunk(next: self.chunks, used: 0))
+                self.chunks = head
+                self.at = c.offset((skip + HEAD).to_isize())
+            }
+            self.left = CHUNK - skip - HEAD
+            self.count += 1
+            self.empty += 1
+        }
+        fix p = self.at
+        // SAFETY: `left` bytes of the newest chunk start at `at`
+        unsafe {
+            self.at = p.offset(size.to_isize())
+            self.took(self.chunks, size)
+        }
+        self.left -= size
+        p
+    }
+
+    /// Gives the chunks back in which no block is in use, except for the newest, and returns how
+    /// many bytes that is.
+    ///
+    /// It looks at every free block. Whoever is short of memory may ask again and again, so it only
+    /// does that if it gives back a sixteenth of what is not in use.
+    pub fc sweep(mut self): u64 {
+        fix newest = self.chunks
+        if newest.is_null() { return 0 }
+        // SAFETY: it is a chunk of this pool
+        fix empty = self.empty - (if unsafe { newest.deref().used } == 0 { 1 } else { 0 })
+        fix size = CHUNK.to_u64()
+        if empty == 0 || empty * size < (self.count * size - self.in_use()) / 16 { return 0 }
+        // SAFETY: what is on the lists are free blocks of this pool; a chunk goes when none of its
+        // blocks is in use, and after all of them have been taken off the lists
+        unsafe {
+            loop k in 1..KINDS.to_int() {
+                var p = self.lists[k]
+                var last = ptr.null<Free>()
+                self.lists[k] = last
+                loop !p.is_null() {
+                    fix next = p.deref().next
+                    fix c = chunk_of(p)
+                    if c == newest || c.deref().used != 0 {
+                        p.deref().next = ptr.null<Free>()
+                        if last.is_null() { self.lists[k] = p } else { last.deref().next = p }
+                        last = p
+                    }
+                    p = next
+                }
+            }
+            var before = newest
+            var c = newest.deref().next
+            loop !c.is_null() {
+                fix next = c.deref().next
+                if c.deref().used == 0 {
+                    before.deref().next = next
+                    give_back(c)
+                } else {
+                    before = c
+                }
+                c = next
+            }
+        }
+        self.count -= empty
+        self.empty -= empty
+        empty * size
+    }
+
+    /// Bytes of the blocks in use.
+    fc in_use(self): u64 {
+        var n: u64 = 0
+        var c = self.chunks
+        // SAFETY: every chunk on the list is one of this pool
+        unsafe {
+            loop !c.is_null() {
+                n += c.deref().used.to_u64()
+                c = c.deref().next
+            }
+        }
+        n
+    }
+
+    /// Gives every chunk back to the process, and returns how many bytes that is. None of the blocks
+    /// may be used any more.
+    pub unsafe fc end(mut self): u64 {
+        var bytes: u64 = 0
+        loop !self.chunks.is_null() {
+            fix c = self.chunks
+            self.chunks = c.deref().next
+            give_back(c)
+            bytes += CHUNK.to_u64()
+        }
+        bytes
+    }
+}
+
+/// How many bytes at the start of the chunk at address `a` are not used. They differ from chunk to
+/// chunk: every `alloc` and `free` writes to the head, and if all heads were at the same place in
+/// their chunks, a processor could only keep a few of them in its fastest cache.
+fc skipped(a: usize): usize { a / CHUNK % 32 * 128 }
+
+/// The chunk that a block is in.
+fc chunk_of(p: *Free): *Chunk {
+    fix a = p.addr()
+    p.cast<u8>().offset(skipped(a).to_isize() - (a % CHUNK).to_isize()).cast<Chunk>()
+}
+
+/// Gives a chunk back to the process.
+unsafe fc give_back(c: *Chunk) {
+    fix start = c.cast<u8>().offset(-(c.addr() % CHUNK).to_isize())
+    mem.heap().free(start, CHUNK, CHUNK)
+}
+
+/// Whether a block like this is one of the pool.
+pub fc small(size: usize, align: usize): bool {
+    size <= SMALL && align != 0 && align <= STEP && align & (align - 1) == 0
+}
+
+/// Which list a size belongs to: its length in steps, and at least one, which a free block needs.
+fc kind(size: usize): usize { ((size + (STEP - 1)) / STEP).max(1) }
+
+/// Whether a block can have the new size where it is.
+pub fc same_kind(old: usize, new: usize): bool { kind(old) == kind(new) }
+
+test "blocks of a pool never overlap, and come back" {
+    var pool = Pool.new()
+    var all: [(*u8, usize)] = []
+    // SAFETY: every block is written and read within its size, and freed once
+    unsafe {
+        loop round in 0..3 {
+            loop size in 0..(SMALL + 1).to_int() {
+                fix p = pool.alloc(size.to_usize())
+                assert(!p.is_null() && p.addr() % STEP == 0)
+                all.push((p, size.to_usize()))
+            }
+            // Each block has its own number in every byte.
+            loop (i, b) in all.enumerate() {
+                loop j in 0..b.1.to_int() { b.0.offset(j.to_isize()).write((i % 251).to_u8()) }
+            }
+            loop (i, b) in all.enumerate() {
+                loop j in 0..b.1.to_int() {
+                    fix got = b.0.offset(j.to_isize()).read()
+                    assert(got == (i % 251).to_u8(), "round {round}, block {i}, byte {j}: {got}")
+                }
+            }
+            // Every second one goes back, so that the next round gets old blocks and new ones.
+            var kept: [(*u8, usize)] = []
+            loop (i, b) in all.enumerate() {
+                if i % 2 == 0 { pool.free(b.0, b.1) } else { kept.push(b) }
+            }
+            all = own kept
+        }
+        // The next block of a size is the one that was freed last.
+        fix p = pool.alloc(40)
+        pool.free(p, 40)
+        assert(pool.alloc(33) == p)
+        assert(!pool.is_out_of(33))
+        // Every chunk goes back.
+        fix n = pool.end()
+        assert(n > 0 && n % CHUNK.to_u64() == 0)
+        assert(Pool.new().is_out_of(8))
+    }
+    assert(small(0, 1) && small(SMALL, 8) && !small(SMALL + 1, 8) && !small(8, 16))
+    assert(!small(8, 0) && !small(8, 3))
+    assert(same_kind(33, 40) && !same_kind(40, 41) && same_kind(0, 8))
+}
+
+test "a sweep gives back the chunks that are free, and no other" {
+    var pool = Pool.new()
+    // SAFETY: every block is written and read within its size, and freed once
+    unsafe {
+        assert(pool.sweep() == 0)
+        // For each pattern of blocks that stay, in some chunks and not in others.
+        loop every in [0, 1, 2, 1_000, 20_000] {
+            var kept: [(*u8, int)] = []
+            var free: [(*u8, int)] = []
+            var all = 0
+            loop i in 0..60_000 {
+                fix size = i * 7 % 512 + 1
+                fix p = pool.alloc(size.to_usize())
+                p.write((i % 251).to_u8())
+                p.offset(size.to_isize() - 1).write((i % 251).to_u8())
+                all += size
+                if every != 0 && i % every == 0 { kept.push((p, i)) } else { free.push((p, size)) }
+            }
+            loop (p, size) in free { pool.free(p, size.to_usize()) }
+            fix got = pool.sweep()
+            if every == 0 || every == 20_000 {
+                assert(got.to_int() > all * 8 / 10, "{every}: {got} of {all}")
+            }
+            if every == 1 || every == 2 { assert(got == 0, "{every}: {got}") }
+            var used = 0
+            loop (_, i) in kept { used += (i * 7 % 512 + 8) / 8 * 8 }
+            assert(pool.in_use() == used.to_u64(), "{every}: {pool.in_use()}, {used}")
+            // The next blocks are not where one is that stays.
+            free = []
+            loop i in 0..30_000 {
+                fix size = i * 11 % 512 + 1
+                fix p = pool.alloc(size.to_usize())
+                mem.set(p, 255, size.to_usize())
+                free.push((p, size))
+            }
+            loop (p, i) in kept {
+                fix size = i * 7 % 512 + 1
+                fix want = (i % 251).to_u8()
+                // One byte holds the last thing written.
+                assert(
+                    p.read() == want && p.offset(size.to_isize() - 1).read() == want,
+                    "{every} {i}",
+                )
+                pool.free(p, size.to_usize())
+            }
+            loop (p, size) in free { pool.free(p, size.to_usize()) }
+            fix _rest = pool.sweep()
+            assert(pool.sweep() == 0)
+        }
+        assert(pool.in_use() == 0 && pool.count == 1 && pool.empty == 1)
+        assert(pool.end() == CHUNK.to_u64())
+    }
+}

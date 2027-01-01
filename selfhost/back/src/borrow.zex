@@ -10,6 +10,7 @@
 import app.asks.{
     Cx,
     Memo,
+    Paused,
     facts,
     has_cell,
     has_seq,
@@ -29,7 +30,7 @@ import app.asks.{
 }
 import app.flow
 import app.flow.{Slots, analyze, edges, order_of}
-import app.form.{form, named_fn}
+import app.form.{drop_forms, form, named_fn}
 import app.ir.{
     Func,
     FuncId,
@@ -48,7 +49,7 @@ import app.ir.{
 }
 import app.items.{cell_begins, make_needs, make_parts, parts_step}
 import app.kept.{kept_by_open_call, kept_by_raw, made_for_others, written_for_others}
-import app.limits.{pay}
+import app.limits.{paid_before, pay}
 import app.loans.{
     Acc,
     At,
@@ -61,6 +62,7 @@ import app.loans.{
     Op,
     PARAM,
     Run,
+    SeenAs,
     State,
     Step,
     Sum,
@@ -74,8 +76,20 @@ import app.loans.{
     through,
     whole,
 }
+import app.pause.{pauses_of}
 import app.rooms.{Rooms, look_at_rooms}
 import app.runs.{runs, seq_env}
+import app.seen.{Seen, states}
+import app.statics.{
+    carries_fn,
+    memory_holds,
+    statics,
+    statics_of,
+    start_again,
+    stored_behind,
+    stored_raw,
+    stored_static,
+}
 import app.steps.{find_live, lives, make_steps}
 import app.track.{Data, Flow, guards, last_of, local_name, sum_of, wrong}
 
@@ -87,13 +101,23 @@ pub type Found {
     pub large: [str] = []
     /// The errors with file and line.
     pub at: [(int, int, str)] = []
+    /// Borrows of thread-local variables that are alive while the task may pause (E0752). These are
+    /// errors in the program, and the first check does not look for them.
+    pub paused: [Paused] = []
+    /// For tests: what the check knew along the way (`check_seen`).
+    pub states: [str] = []
 }
 
 /// With `lenient`, whatever is behind a `shared` or a `weak` counts as holding no borrow, and
 /// storing a value in memory with several owners is only refused where a `shared` is created.
 /// A program is never built on the strength of a lenient check: it only
 /// serves to tell a refusal by those rules from any other (E0737).
-pub fc check(mut m: Module, lenient: bool): Found {
+pub fc check(mut m: Module, lenient: bool): Found { checked(mut m, lenient, SeenAs.Not) }
+
+/// Like `check`, but also records what it knew along the way (`seen.zex`).
+pub fc check_seen(mut m: Module, how: SeenAs): Found { checked(mut m, false, how) }
+
+fc checked(mut m: Module, lenient: bool, how: SeenAs): Found {
     // The check adds pointer types that the program itself may not have.
     fix old = m.tys.len()
     loop i in 0..old {
@@ -102,7 +126,7 @@ pub fc check(mut m: Module, lenient: bool): Found {
             _ -> {}
         }
     }
-    fix found = check_all(m, lenient)
+    fix found = check_all(m, lenient, how)
     loop m.tys.len() > old {
         fix t = m.tys.pop() else { break }
         m.ty_map.remove(t)
@@ -110,21 +134,41 @@ pub fc check(mut m: Module, lenient: bool): Found {
     found
 }
 
-fc check_all(m: Module, lenient: bool): Found {
+fc check_all(m: Module, lenient: bool, how: SeenAs): Found {
+    fix all = statics_of(m)
     fix k = Memo.new()
+    k.how.set(how)
+    k.pauses.set(pauses_of(m))
+    k.statics.set(all)
     fix cx = Cx(m: m, lenient: lenient, k: k)
-    loop (i, f) in m.funcs.enumerate() {
-        if f.blocks.is_empty() { continue }
-        m.at(i)
-        look_at(cx, FuncId(n: i))
-    }
+    // What is found about the owners of a function depends on it and its bodies alone, so that is
+    // done right away, while its form is there.
     var rooms = Rooms.new()
-    loop (i, f) in m.funcs.enumerate() {
-        if f.blocks.is_empty() { continue }
-        m.at(i)
-        look_at_rooms(cx, mut rooms, FuncId(n: i))
+    var is_first = true
+    loop {
+        loop (i, f) in m.funcs.enumerate() {
+            if f.blocks.is_empty() { continue }
+            m.at(i)
+            look_at(cx, FuncId(n: i))
+            if is_first { look_at_rooms(cx, mut rooms, FuncId(n: i)) }
+            drop_forms(cx)
+        }
+        // An earlier function may pass something to a later one that puts it into a `static`.
+        if all == none || !start_again(cx, all) { break }
+        is_first = false
     }
-    var found = Found()
+    if !is_first {
+        // Some functions were checked again, which forgot their errors. Those that are still known
+        // aren't reported twice, and the steps were paid for the first time.
+        rooms = Rooms.new()
+        loop (i, f) in m.funcs.enumerate() {
+            if f.blocks.is_empty() { continue }
+            m.at(i)
+            paid_before(fc() { look_at_rooms(cx, mut rooms, FuncId(n: i)) })
+            drop_forms(cx)
+        }
+    }
+    var found = Found(paused: k.paused.read().clone(), states: states(cx, rooms))
     loop (i, f) in m.funcs.enumerate() {
         fix id = FuncId(n: i)
         if !k.errs.read().contains(id) { continue }
@@ -149,7 +193,17 @@ fc look_at(cx: Cx, id: FuncId) {
     if cx.k.sums.read().contains(id) { return }
     cx.k.sums.edit()[id] = shared Sum()
     fix form = form(cx, id)
-    loop (_t, gs) in form.bodies { loop g in gs { look_at(cx, g) } }
+    fix all = cx.k.statics.get()
+    loop (_t, gs) in form.bodies {
+        loop g in gs {
+            look_at(cx, g)
+            if all == none { continue }
+            with around = all.around.edit() {
+                if !around.contains(g) { around[g] = [] }
+                if !around[g].contains(id) { around[g].push(id) }
+            }
+        }
+    }
     var d = Data.new()
     number(cx, form, mut d)
     var s = Flow(cx: cx, form: form, id: id, d: mut d)
@@ -197,7 +251,9 @@ fc way_through(mut s: Flow) {
     loop i in form.outer..f.locals.len() {
         if !seqs && has_seq(s.cx, f.locals[i].ty) { seqs = true }
     }
-    if s.d.loans.is_empty() && !hands_on(s, steps) && s.d.parts.items.is_empty() && !seqs {
+    // And a function value that's passed in can go on into a `static`.
+    if s.d.loans.is_empty() && !hands_on(s, steps) && s.d.parts.items.is_empty() && !seqs &&
+            !given_fns(s) {
         loop (b, all) in steps.enumerate() {
             loop (i, st) in all.enumerate() {
                 loop op in st.ops { s.through_read((b, i), op.acc, op.place, op.ways) }
@@ -208,15 +264,28 @@ fc way_through(mut s: Flow) {
         return
     }
     fix (there, ins) = fix_states(mut s, steps)
+    var seen = Seen.new(s.cx.k.how.get())
     loop b in 0..f.blocks.len() {
         if !there[b] { continue }
         // Check a block now that its entry state is final.
         var st = ins[b].clone()
         loop (i, live) in lives(s, b).enumerate() {
             do_step(mut s, steps[b][i], (b, i), mut st, true, live)
+            seen.step((b, i), st, live)
         }
     }
+    seen.end(s)
     s.d.sum.needs = make_needs(mut s)
+}
+
+/// Whether a parameter or a captured variable can hold a function value and that matters
+/// (`statics.zex`).
+fc given_fns(s: Flow): bool {
+    if s.cx.k.statics.get() == none { return false }
+    fix f = s.form.f
+    loop i in 1..f.params + 1 { if carries_fn(s, f.locals[i].ty) { return true } }
+    loop i in s.form.outer..f.locals.len() { if carries_fn(s, f.locals[i].ty) { return true } }
+    false
 }
 
 /// The local a statement lends to code that expects a value in it. Only a body may be given a place
@@ -250,14 +319,13 @@ fc lends_empty(s: Flow) {
     }
     if !some { return }
     fix slots = Slots.some(lent)
-    fix found = analyze(f, slots)
+    var found = analyze(f, slots)
     loop (b, blk) in f.blocks.enumerate() {
-        if !found.reached[b] { continue }
+        var st = found.start(b) else { continue }
         pay(1 + blk.stmts.len() / 4)
-        var st = found.states[b].clone()
         loop (i, x) in blk.stmts.enumerate() {
             fix l = lends(form, x)
-            if l != none && (slots.of(l) < 0 || flow.get(st, slots.of(l)) != flow.INIT) {
+            if l != none && (slots.of(l) < 0 || st.get(slots.of(l)) != flow.INIT) {
                 s.error((b, i), "lends {local_name(form, l)}, which may be gone", NO_LOAN)
             }
             flow.stmt_effect(x, mut st, slots)
@@ -371,8 +439,19 @@ fc do_step(mut s: Flow, step: Step, at: At, mut st: State, look: bool, live: Bit
         }
     }
     loop x in begins { st.begun.add(x) }
+    if step.grouped && !brought.is_empty() {
+        loop x in brought[0].v {
+            if x >= PARAM { continue }
+            s.d.loans[x].apart = true
+            s.d.apart = true
+            st.begun.add(x)
+        }
+    }
     loop op in step.ops { loop x in op.new { begin(s, step, x, mut st) } }
     var h = result(mut s, step, brought, st)
+    // The task's handle holds nothing here. The group does, and when that ends the closure is gone,
+    // no matter who still has the task.
+    if step.grouped { h = Ids() }
     var rs: shared [Run] = shared []
     if step.call && !form.bodies.is_empty() { rs = runs(s.cx, form, at.0, envs_in(s, brought)) }
     if look {
@@ -505,12 +584,17 @@ fc call_moves(mut s: Flow, step: Step, at: At, mut st: State, brought: [Ids], lo
     // A function value that is called, or passed to a callee that may call it.
     loop (i, op) in step.ops.enumerate() {
         fix t = ptr_to(s.cx.m, op.ty) else op.ty
+        if step.grouped && !task_moves(s, op) { continue }
         if i == 0 && step.fn_value || facts(s.cx, t).fun {
             fn_value_moves(s, step, op, brought, mut st)
         }
     }
     fix h = given(s, step, brought)
-    if !h.is_empty() { loop l in kept_args(s, step) { s.fill_reached(l, h, mut st, Ids()) } }
+    if step.grouped {
+        group_has(s, step, h, mut st, brought)
+    } else if !h.is_empty() {
+        loop l in kept_args(s, step) { s.fill_reached(l, h, mut st, Ids()) }
+    }
     fix c = form.cells.get(at.0) else { return }
     if c.on {
         st.cells.push(at.0)
@@ -519,6 +603,58 @@ fc call_moves(mut s: Flow, step: Step, at: At, mut st: State, brought: [Ids], lo
     }
     fix i = last_of(form, st.cells, c.cell)
     if i >= 0 { st.cells.remove(i) }
+}
+
+/// A task cannot contain memory that others modify (`Send`), so its borrows `h` go to the group
+/// only, and not into what the group has from its other tasks, which comes with the pointer to it.
+fc group_has(s: Flow, step: Step, h: Ids, mut st: State, brought: [Ids]) {
+    fix group: TyId? = if step.ops.len() > 1 {
+        match s.cx.m.ty(step.ops[1].ty) {
+            Ptr(t, true) -> t
+            _ -> none
+        }
+    } else {
+        none
+    }
+    loop (i, b) in brought.enumerate() {
+        if i == 0 { continue }
+        loop x in b.v {
+            if x >= PARAM { break }
+            fix g = s.d.loans[x].place.root_local() else { continue }
+            if group == none || group == s.form.f.locals[g.n].ty { s.give_kept(g, h, mut st) }
+        }
+    }
+}
+
+/// Whether the task `f` of a group may write a borrow into a captured variable, i.e. it changes one
+/// whose type can hold a borrow.
+fc task_moves(s: Flow, f: Op): bool {
+    fix m = s.cx.m
+    var at = f.place.as_local()
+    loop _i in 0..8 {
+        fix l = at else { break }
+        match s.form.d[l.n] {
+            One(Use(o)) -> { at = whole(o) }
+            One(MakeFn(code, _, _)) -> {
+                fix g = named_fn(code) else { break }
+                fix e = m.funcs[g.n].locals.get(1) else { break }
+                fix env = ptr_to(m, e.ty) else { break }
+                fix ts = match m.ty(env) {
+                    Tuple(ts) -> ts
+                    _ -> break
+                }
+                return ts.each().any(fc(t) {
+                    match m.ty(t) {
+                        Ptr(a, true) -> holds(s.cx, a)
+                        _ -> false
+                    }
+                })
+            }
+            _ -> break
+        }
+    }
+    // The group itself does not count as a place to write to.
+    ptr_to(m, f.ty) == none
 }
 
 /// The environments passed to a call.
@@ -996,7 +1132,7 @@ fc fix_states(mut s: Flow, steps: [[Step]]): ([bool], [State]) {
     var ins = f.blocks.map(fc(_b) { State() })
     ins[0] = start(s)
     there[0] = true
-    fix nothing = Bits()
+    fix nothing = Bits.new(0)
     // Indexed by position in `order`; always continue with the first changed block.
     var queued = order.map(fc(_b) { false })
     queued[0] = true
@@ -1021,7 +1157,7 @@ fc fix_states(mut s: Flow, steps: [[Step]]): ([bool], [State]) {
             fix dest = match t {
                 Call(c) if unwind -> c.dest
                 _ -> {
-                    if enter(s, mut there, mut ins, to.n, st, false) {
+                    if enter(s, mut there, mut ins, to.n, mut st, false) {
                         next = queue(mut queued, at[to.n], next)
                     }
                     continue
@@ -1041,7 +1177,7 @@ fc fix_states(mut s: Flow, steps: [[Step]]): ([bool], [State]) {
                     out.held.remove(n)
                 }
             }
-            if enter(s, mut there, mut ins, to.n, out, false) {
+            if enter(s, mut there, mut ins, to.n, mut out, false) {
                 next = queue(mut queued, at[to.n], next)
             }
         }
@@ -1052,7 +1188,9 @@ fc fix_states(mut s: Flow, steps: [[Step]]): ([bool], [State]) {
                     fix h = s.held(LocalId(n: 0), st)
                     if !h.is_empty() { st.hold(s.d.num[k.n], h) }
                 }
-                if enter(s, mut there, mut ins, 0, st, true) { next = queue(mut queued, 0, next) }
+                if enter(s, mut there, mut ins, 0, mut st, true) {
+                    next = queue(mut queued, 0, next)
+                }
             }
             _ -> {}
         }
@@ -1081,7 +1219,14 @@ fc dies(s: Flow, b: int, st: State): bool {
 }
 
 /// Merges `st` into the entry state of block `to`. Returns whether anything changed.
-fc enter(s: Flow, mut there: [bool], mut ins: [State], to: int, st: State, only_outer: bool): bool {
+fc enter(
+    s: Flow,
+    mut there: [bool],
+    mut ins: [State],
+    to: int,
+    mut st: State,
+    only_outer: bool,
+): bool {
     pay(st.size())
     var grew = !there[to]
     if !there[to] {
@@ -1097,7 +1242,7 @@ fc enter(s: Flow, mut there: [bool], mut ins: [State], to: int, st: State, only_
     }
     // Many bodies run only once, so nothing here comes from an earlier run.
     if !only_outer {
-        if ins[to].unsure.join(st.unsure) { grew = true }
+        if ins[to].unsure.join(mut st.unsure) { grew = true }
         if ins[to].walked.join(st.walked) { grew = true }
     }
     loop (n, b) in st.held {
@@ -1151,7 +1296,10 @@ fc check_step(
     }
     // New borrows against all the others.
     var during = after.clone()
-    if step.term { loop b in brought { during.join(b) } }
+    if step.term {
+        loop b in brought { during.join(b) }
+        s.over_pause(step, at, st, during)
+    }
     loop x in begins {
         fix l = s.d.loans[x]
         // Loans derived from it in this same step do not conflict with it.
@@ -1167,6 +1315,7 @@ fc check_step(
             x,
         )
     }
+    if s.d.apart { beside_tasks(s, step, at, st, after) }
     // The operands.
     loop (k, op) in step.ops.enumerate() {
         s.through_read(at, op.acc, op.place, op.ways)
@@ -1228,12 +1377,30 @@ fc check_step(
         s.through_read(at, Acc.Write, dest.place, dest.ways)
         s.through_fixed(at, Acc.Write, dest.place, dest.ways)
         s.access(at, Acc.Write, dest.place, dest.ways, after, st, NO_LOAN)
-        stored(mut s, dest.place, dest.ways, dest.ty, at, st, h)
+        stored(mut s, step, dest.place, dest.ways, dest.ty, at, st, h)
     }
     if step.ret { leaves(s, at, st) }
     if step.keeps { kept_for_good(s, step, at, brought) }
     if !st.cells.is_empty() { cell_roots(s, step, at, st) }
     kept_by_call(mut s, step, at, st, brought)
+    statics(s, step, at, st, brought)
+    if step.sends { s.of_thread(at, st, brought) }
+}
+
+/// Checks what a step only reads, directly or through a pointer created just for the step. Nothing
+/// the function itself does can interfere, but a task of a group may change the place at any time.
+fc beside_tasks(s: Flow, step: Step, at: At, st: State, after: Ids) {
+    loop op in step.ops {
+        if op.acc != Acc.Look { continue }
+        if !op.raw { s.access(at, Acc.Look, op.place, op.ways, after, st, NO_LOAN) }
+        if all_in(op.ways) { continue }
+        fix l = op.place.root_local() else { continue }
+        loop x in s.held(l, st).v {
+            if x >= PARAM { break }
+            fix loan = s.d.loans[x]
+            s.access(at, Acc.Look, loan.place, loan.ways, after, st, x)
+        }
+    }
 }
 
 /// A `with` borrows the contents of its cell until the end of the block, whether or not its name is
@@ -1277,13 +1444,15 @@ fc kept_for_good(s: Flow, step: Step, at: At, brought: [Ids]) {
 }
 
 /// A value with borrows stored in the caller's memory.
-fc stored(mut s: Flow, p: Place, w: Ways, t: TyId, at: At, st: State, h: Ids) {
-    if h.is_empty() { return }
+fc stored(mut s: Flow, step: Step, p: Place, w: Ways, t: TyId, at: At, st: State, h: Ids) {
     fix l = p.root_local()
     if l == none {
-        s.error(at, "a value that borrows {s.what(h.v[0])} goes into a `static`", h.v[0])
+        stored_static(s, step, at, t, h, st)
         return
     }
+    if w.contains(Way.Raw) { stored_raw(mut s, p, step, at, t, h, st) }
+    stored_behind(s, l, step, t, at, st, h)
+    if h.is_empty() { return }
     if !p.proj.is_empty() && all_own(w) {
         // The borrow would be left dangling when the value moves.
         loop x in h.v {
@@ -1297,11 +1466,11 @@ fc stored(mut s: Flow, p: Place, w: Ways, t: TyId, at: At, st: State, h: Ids) {
         // The contents of a `Cell` are written through a `&` to the `Cell`, so this counts as
         // mutable memory.
         fix part = s.fn_part(h)
-        var next = st.copy()
-        if !part.is_empty() && kept_through(mut s, at, l, part, mut next) { return }
+        var next = st.brief()
+        if !part.is_empty() && kept_through(mut s, at, l, part, mut next, true) { return }
     }
     if !w.contains(Way.Mut) { return }
-    var next = st.copy()
+    var next = st.brief()
     fix to = s.fill_behind(l, t, h, mut next)
     s.goes_to_params(at, t, h, to)
 }
@@ -1375,32 +1544,10 @@ fc owned_dyn(s: Flow, t: TyId): bool {
     }
 }
 
-/// What the memory that loan `x` points to holds. If the path goes through a pointer, that is what
-/// the memory behind the pointer holds, not the loan of the pointer variable. What is behind a
-/// pointer that came in through a parameter is the caller's business, so nothing is reported here.
-fc memory_holds(s: Flow, x: int, st: State): Ids {
-    var out = Ids()
-    var seen = Ids()
-    var todo = [x]
-    loop {
-        fix x = todo.pop() else { return out }
-        pay(1)
-        if x >= PARAM || !seen.add(x) { continue }
-        fix loan = s.d.loans[x]
-        fix r = loan.place.root_local() else { continue }
-        fix held = s.held(r, st)
-        if loan.ways.contains(Way.Read) || loan.ways.contains(Way.Mut) {
-            loop y in held.v { todo.push(y) }
-        } else {
-            out.join(held)
-        }
-    }
-}
-
 /// Stores `h` into the places `l` leads to, as a call would. An error if one of them is what a
 /// parameter points to.
-fc kept_through(mut s: Flow, at: At, l: LocalId, h: Ids, mut st: State): bool {
-    loop q in s.fill_reached(l, h, mut st, Ids()) {
+fc kept_through(mut s: Flow, at: At, l: LocalId, h: Ids, mut st: State, cells: bool): bool {
+    loop q in s.fill_reached_but(l, h, mut st, Ids(), cells) {
         loop t in opens(s.cx, s.form.f.locals[q - PARAM].ty).kept {
             if s.goes_to_params(at, t, h, [q]) { return true }
         }
@@ -1425,8 +1572,11 @@ fc kept_args(s: Flow, step: Step): [LocalId] {
 fc kept_by_call(mut s: Flow, step: Step, at: At, st: State, brought: [Ids]) {
     fix h = given(s, step, brought)
     if h.is_empty() { return }
-    var next = st.copy()
-    loop l in kept_args(s, step) { if kept_through(mut s, at, l, h, mut next) { return } }
+    var next = st.brief()
+    // A group and its tasks have no `Cell`, since everything in them has to be `Send`.
+    loop l in kept_args(s, step) {
+        if kept_through(mut s, at, l, h, mut next, !step.grouped) { return }
+    }
 }
 
 /// What the frame holds when it ends.
@@ -1470,14 +1620,25 @@ fc leaves(s: Flow, at: At, st: State) {
                 continue
             }
             fix loan = s.d.loans[x]
-            fix r = loan.place.root_local() else { continue }
             // The caller of a closure does not see what it stores where.
-            fix here = r.n < form.outer || outer && f.kind == FuncKind.Closure && r != l
-            if !here || loan.kind == Kind.Bytes || !loan.inside() { continue }
+            fix shut = outer && f.kind == FuncKind.Closure
+            // A thread may end, and its copy of a variable with it. So that copy is treated like a
+            // variable of the function around the body, or of the closure.
+            fix of_thread = s.per_thread(loan.place.root)
+            fix r = loan.place.root_local()
+            fix here = if r != none {
+                r.n < form.outer || shut && r != l
+            } else {
+                of_thread && (!outer || shut)
+            }
+            fix inside = if of_thread { all_own(loan.ways) } else { loan.inside() }
+            if !here || loan.kind == Kind.Bytes || !inside { continue }
             fix who = if outer { local_name(form, l) } else { "the result" }
             s.error(
                 at,
-                if r.n >= form.outer {
+                if r == none {
+                    "{who} borrows {s.what(x)}, which each thread has for itself"
+                } else if r.n >= form.outer {
                     "a borrow of {s.what(x)} stays in {who} after the closure"
                 } else {
                     "{who} borrows {s.what(x)}, which ends with the function"

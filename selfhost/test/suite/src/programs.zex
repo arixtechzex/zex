@@ -1,0 +1,428 @@
+// Programs that should run: tests/run, tests/native, tests/late_drop.
+
+import std.env
+import std.fs
+import std.path
+import std.sync.{Atomic}
+import std.time
+
+import kit
+import kit.{Cmd, Ran, check_output, outcome, program, read_text, root, write, zex}
+import sys
+
+import app.built.{c_of, check_restrict, exe_of, of_program}
+import app.found.{Found, beside, exit_of, in_folder, stem, words}
+import app.known
+import app.known.{Seen, given}
+
+/// The result for a program that `zex build` can't build and `run` refuses as well.
+pub const NOTHING: str = "nothing to build"
+
+/// Whether to do without `run --interp`, for a `zex` that has no interpreter.
+pub fc without_interp(): bool { env.get("ZEX_TEST_WITHOUT_INTERP") != none }
+
+pub fc run_files(): [Found] { in_folder("tests/run", "/") }
+pub fc native_only_files(): [Found] { in_folder("tests/native") }
+pub fc late_files(): [Found] { in_folder("tests/late_drop") }
+
+/// Those of tests/run that are built. A package with a `test.args` says itself how it is run.
+pub fc native_files(): [Found] {
+    in_folder("tests/run").filter(fc(f) { !sys.exists(path.join(f.path, "test.args")) })
+}
+
+/// One way to build a program: a name, flags for `zex build`, and flags for the C compiler.
+pub type Build: Copy {
+    pub name: str
+    release: bool
+    c: str
+
+    fc words(self): [str] { if self.release { ["build", "--release"] } else { ["build"] } }
+
+    /// The flags for the C compiler, with those of the caller.
+    fc flags(self): str { "-Wall -Wextra -Werror {self.c} {env.get("ZEX_CFLAGS") else ""}" }
+}
+
+const BUILDS: [Build; 3] = [
+    Build(name: "debug", release: false, c: ""),
+    Build(name: "release", release: true, c: ""),
+    Build(name: "O2", release: true, c: "-O2"),
+]
+
+/// The builds for tests/attack. With `ZEX_TEST_BUILDS=debug` only the first one is made, for a
+/// quick check: the C compiler spends most of its time on the others.
+pub fc attack_builds(): int {
+    fix v = env.get("ZEX_TEST_BUILDS") else ""
+    if kit.full() || v == "" { return BUILDS.len() }
+    if v != "debug" { panic("ZEX_TEST_BUILDS is `{v}`, not `debug`") }
+    1
+}
+
+/// Whether to build `p` this way. `-O2` is used only for the programs that look for wrong aliasing
+/// assumptions in the C compiler, or for all with `ZEX_TEST_O2=1`. Release builds use `-O3`.
+fc wanted(b: Build, p: str): bool {
+    fix name = path.name(p) else ""
+    b.name != "O2" || name.starts_with("alias_") || env.get("ZEX_TEST_O2") != none
+}
+
+/// `zex build` with these flags, into the folder `dir`.
+fc build(b: Build, p: str, dir: str): Ran! {
+    var c = of_program(b.words(), p)
+    c.env("ZEX_TARGET_DIR", dir)
+    c.env("ZEX_CFLAGS", b.flags())
+    c.try_run()
+}
+
+/// Whether `p` built as `b` is known to give what it should: what the run is compared with, and what
+/// the program gets, are `more`.
+fc look(b: Build, p: str, more: [bytes]): Seen { known.look(p, b.name, b.words(), b.flags(), more) }
+
+/// What the files of a program say that it should do, and what it reads.
+fc files_of(p: str): [bytes] {
+    [
+        given(read_text(beside(p, "out"))),
+        "{exit_of(p)}".to_bytes(),
+        given(read_text(beside(p, "err"))),
+        input_of(p),
+    ]
+}
+
+/// Runs one build per folder alone first. If `target/` was left by an older `zex`, the first build
+/// clears it while the others wait and print "zex waits: ..." on stderr. That is correct, but here
+/// the extra line would count as a difference. The result is ignored: the program is built again.
+pub fc warm_up(all: [Found]) {
+    loop b in BUILDS {
+        loop f in all {
+            if !wanted(b, f.path) { continue }
+            build(b, f.path, "{root()}/target/native-tests/{b.name}") else {
+                panic("{f.path}: {err.message()}")
+            }
+            break
+        }
+    }
+}
+
+/// The arguments of a program, from its `.args`.
+fc args_of(p: str): [str] { words("{stem(p)}.args") }
+
+/// What a program reads, from its `.in`. It may not be valid UTF-8.
+fc feed(mut c: Cmd, p: str) {
+    fix input = sys.read(beside(p, "in")) else { return }
+    c.input(input)
+}
+
+/// The same for the key in `known`. Without the file it is empty, as what the program gets is.
+fc input_of(p: str): bytes { sys.read(beside(p, "in")) else "".to_bytes() }
+
+/// tests/run: `run --interp`, or `run` without an interpreter.
+pub fc run_one(p: str): void! {
+    if sys.is_dir(p) && sys.exists("{p}/test.args") {
+        if !without_interp() { try package(p, true) }
+        try package(p, false)
+        return
+    }
+    var c = zex(if without_interp() { ["run"] } else { ["run", "--interp"] })
+    c.arg(p)
+    c.env("ZEX_TARGET_DIR", folder_of(p))
+    if !sys.is_dir(p) {
+        if !args_of(p).is_empty() {
+            c.arg("--")
+            c.args(args_of(p))
+        }
+        feed(mut c, p)
+    }
+    try as_expected(try c.try_run(), p)
+}
+
+/// A folder to build `p` in, separate for each program name.
+pub fc folder_of(p: str): str { "{root()}/target/native-run/{path.name(p) else ""}" }
+
+/// Compares with the `.out`, `.exit` and `.err` of a program.
+fc as_expected(r: Ran, p: str) ! {
+    fix out = read_text(beside(p, "out")) else { fail error("missing {beside(p, "out")}") }
+    fix said = read_text(beside(p, "err"))
+    // Only the interpreter knows where the stack ran out; a native program says no more than that.
+    fix want = if said != none && without_interp() && said.contains("stack overflow") {
+        "panic: stack overflow\n"
+    } else {
+        said
+    }
+    try check_output(r, out, exit_of(p), want)
+}
+
+/// `as_expected` for a built program of tests/run. Its files are for the interpreter, which tells
+/// where the stack overflowed; a built program has no stack left to look for that.
+fc native_as_expected(r: Ran, p: str) ! {
+    fix all = read_text(beside(p, "err")) else ""
+    if !all.contains(OVERFLOW) { return try as_expected(r, p) }
+    fix out = read_text(beside(p, "out")) else { fail error("missing {beside(p, "out")}") }
+    try check_output(r, out, exit_of(p), OVERFLOW)
+}
+
+const OVERFLOW: str = "panic: stack overflow"
+
+/// A package with a `test.args`, one argument per line: `zex` runs with them inside the package.
+pub fc package(p: str, interp: bool) ! {
+    fix args = words("{p}/test.args")
+    var c = zex(args.slice(0, 1))
+    if interp { c.arg("--interp") }
+    c.args(args.slice(1, args.len()))
+    c.dir(p)
+    c.env("ZEX_TARGET_DIR", folder_of(p))
+    as_expected(try c.try_run(), p) else {
+        fail error("{if interp { "--interp: " } else { "" }}{err.message()}")
+    }
+}
+
+/// Whether `run` refuses `p` with an error, so there is no program to build.
+pub fc refused(p: str): bool {
+    if (read_text(beside(p, "exit")) else "").trim() != "2" { return false }
+    (read_text(beside(p, "err")) else "").starts_with("E")
+}
+
+/// Builds and runs a program of tests/run in every way and compares it with the interpreter; with
+/// its files if there is no interpreter.
+pub fc native_one(p: str): str! {
+    fix args = args_of(p)
+    if refused(p) { return NOTHING }
+    var want = ("", "", 0)
+    if !without_interp() {
+        var c = of_program(["run", "--interp"], p)
+        if !args.is_empty() {
+            c.arg("--")
+            c.args(args)
+        }
+        feed(mut c, p)
+        fix r = try c.try_run()
+        want = outcome(r)
+    } else if exit_of(p) == 2 {
+        return NOTHING
+    }
+    loop b in BUILDS {
+        if !wanted(b, p) { continue }
+        fix by_files = if without_interp() { files_of(p) } else { [input_of(p)] }
+        var more = [
+            want.0.to_bytes(),
+            want.1.to_bytes(),
+            "{want.2}".to_bytes(),
+            args.join("\n").to_bytes(),
+        ]
+        loop x in by_files { more.push(x) }
+        fix seen = look(b, p, more)
+        if seen.is_same() { continue }
+        fix built = try build(b, p, "{root()}/target/native-tests/{b.name}")
+        fix warnings = built.err_str()
+        if built.code != 0 {
+            // Start at the error, since warnings about the program may precede it.
+            fix at = warnings.find("error: ") else 0
+            fix lines = warnings.slice(at, warnings.len()).lines().to_list()
+            fail error("{b.name}: {lines.slice(0, lines.len().min(8)).join("\n")}")
+        }
+        fix exe = exe_of(built)
+        try check_restrict(try c_of(exe))
+        var c = program(exe, args)
+        feed(mut c, p)
+        fix r = try c.try_run()
+        if without_interp() {
+            native_as_expected(r, p) else { fail error("{b.name}: {err.message()}") }
+        } else {
+            // `zex run --interp` prints compiler warnings to the same stderr.
+            fix (out, err, code) = outcome(r)
+            fix got = (out, "{warnings}{err}", code)
+            if got != want {
+                fail error("{b.name}: the native program differs from the interpreter\n--- interpreter (exit {want.2})\n{want.0}{want.1}--- native (exit {got.2})\n{got.0}{got.1}")
+            }
+        }
+        if b.name == "debug" && env.get("ZEX_TEST_MEMORY") != none { try memory(exe, args, p, r) }
+        seen.passed()
+    }
+    ""
+}
+
+/// tests/native: every build, or the one that `.only` names. With `.refused`, `zex build` has to
+/// refuse it with that text.
+pub fc native_only(p: str, dir: str, builds: int = 3): void! {
+    fix refused = read_text(beside(p, "refused"))
+    if refused != none {
+        var c = zex(["build", p])
+        c.env("ZEX_TARGET_DIR", dir)
+        fix r = try c.try_run()
+        fix err = r.err_str()
+        // Refusing the program must not look like an internal compiler error.
+        if r.code != 2 || !err.contains(refused.trim()) || err.contains("internal:") {
+            fail error("exit {r.code}, expected 2 and `{refused.trim()}`\n{err}")
+        }
+        return
+    }
+    fix only = (read_text(beside(p, "only")) else "").trim()
+    // If `.only` named a build that isn't made here, the program would go untested.
+    var made = 0
+    loop i in 0..builds {
+        fix b = BUILDS[i]
+        if !wanted(b, p) || (only != "" && only != b.name) { continue }
+        made += 1
+        var more = files_of(p)
+        fix tried = orders(path.name(stem(p)) else "") else -1
+        more.push("{tried}".to_bytes())
+        fix seen = look(b, p, more)
+        if seen.is_same() { continue }
+        fix into = path.join(dir, b.name)
+        fix built = try build(b, p, into)
+        if built.code != 0 { fail error("{b.name}: {built.err_str()}") }
+        fix exe = exe_of(built)
+        try with_workers(exe, p, b.name, into)
+        var c = program(exe, [])
+        feed(mut c, p)
+        fix r = try c.try_run()
+        as_expected(r, p) else { fail error("{b.name}: {err.message()}") }
+        fix name = path.name(stem(p)) else ""
+        if b.name == "debug" && env.get("ZEX_TEST_MEMORY") != none &&
+                !not_with_tools().contains(name) {
+            try memory(exe, [], p, r)
+        }
+        seen.passed()
+    }
+    if made == 0 {
+        fail error("no build is made: `.only` names `{only}`; the builds are debug, release and O2")
+    }
+}
+
+/// These are slow. macOS takes 5 seconds to notice that a client is gone, once per process.
+/// 28_pack_many waits 2.5 seconds for the rounds that put stacks away, 28_main_leaves for four
+/// programs that end 200 ms late, and 37_5_net_connect_next_tasks for addresses that never answer.
+fc slow(): [str] {
+    [
+        "37_5_bad_clients_tasks",
+        "30_2_every_wait",
+        "28_pack_many",
+        "28_main_leaves",
+        "37_5_net_connect_next_tasks",
+    ]
+}
+
+/// How many task orders to try, besides the usual one, for a program about concurrency (its name
+/// starts with 28 to 32 or ends in `_tasks`): `ZEX_TEST_CHAOS`. `none` for any other program.
+fc orders(name: str): int? {
+    fix part = int.parse(name.slice(0, name.find("_") else name.len())) else 0
+    if (part < 28 || part > 32) && !name.ends_with("_tasks") { return none }
+    fix n = int.parse(env.get("ZEX_TEST_CHAOS") else "0") else 0
+    if slow().contains(name) { n.min(20) } else { n }
+}
+
+/// Runs a program about concurrency with one, two and eight workers. A failing run doesn't stop the
+/// rest, since a long test session would lose their results. Its output is saved next to the
+/// program, and we give up after the 20th failure.
+fc with_workers(exe: str, p: str, how: str, dir: str) ! {
+    fix name = path.name(stem(p)) else ""
+    fix most = orders(name) else { return }
+    var failed: [str] = []
+    loop workers in ["1", "2", "8"] {
+        var rounds = Rounds()
+        loop seed in 0..most + 1 {
+            var c = program(exe, [])
+            c.env("ZEX_WORKERS", workers)
+            c.env("ZEX_RT_CHAOS", "{seed}")
+            feed(mut c, p)
+            fix r = try c.try_run()
+            rounds.add(r.err_str())
+            as_expected(r, p) else {
+                fix kept = "{dir}/failed-{name}-{workers}-{seed}"
+                write("{kept}.out", r.out_str())
+                write("{kept}.err", r.err_str())
+                failed.push("{how}, {workers} workers, seed {seed}, at {time.now()}: {err.message()} (kept in {kept})")
+                if failed.len() == 20 { fail error(failed.join("\n")) }
+            }
+        }
+        rounds.tell("{name} {how} w{workers}")
+        if late_gates() && rounds.late > rounds.late_allowed() {
+            failed.push("{how}, {workers} workers: {rounds.late} late steps in {rounds.runs} runs, at most {rounds.late_allowed()} may be")
+        }
+    }
+    if !failed.is_empty() { fail error(failed.join("\n")) }
+}
+
+/// Timing problems that a program reported on stderr, over all runs with one number of workers.
+type Rounds {
+    runs: int = 0
+    /// Rounds repeated because the machine stalled (28_lend_wake prints "machine stalled: ...").
+    stalls: int = 0
+    /// Rounds with a late step that no machine stall explains (28_lend_wake), or that were
+    /// repeated because the watching thread was held up as well (28_lend).
+    late: int = 0
+
+    fc add(mut self, err: str) {
+        self.runs += 1
+        loop l in err.lines() {
+            if l.starts_with("machine stalled: ") { self.stalls += 1 }
+            if l.starts_with("late: ") { self.late += 1 }
+        }
+    }
+
+    /// One late round, or one per 10,000 runs. With `late_gates`, more than that fails.
+    fc late_allowed(self): int { (self.runs / 10_000).max(1) }
+
+    fc tell(self, what: str) {
+        if self.stalls + self.late == 0 { return }
+        fix line = "{what} runs {self.runs} stalls {self.stalls} late {self.late}"
+        eprint(line)
+        fix p = env.get("ZEX_TEST_STALLS") else ""
+        if p != "" { fs.append_str(p, "{line}\n") else {} }
+    }
+}
+
+/// With `ZEX_TEST_LATE_GATES=1`, too many rounds with a late step fail the test. Set it only when
+/// nothing else runs on the machine: their number depends on how busy it is, so normally they are
+/// just counted and reported.
+fc late_gates(): bool { (env.get("ZEX_TEST_LATE_GATES") else "") == "1" }
+
+/// Programs that can't do their job under `libgmalloc`: it stops a program that requests too much
+/// memory, and it writes to stderr, which one of these has closed.
+fc not_with_tools(): [str] { ["21_1_odd_requests", "37_5_sigpipe"] }
+
+/// With `ZEX_TEST_MEMORY=1` (macOS): runs the program with every memory block placed between
+/// inaccessible pages, then once more to look for blocks that were never freed.
+fc memory(exe: str, args: [str], p: str, want: Ran) ! {
+    // Stack overflow detection doesn't work under these tools.
+    if want.err_str().contains("stack overflow") { return }
+    var guarded = program(exe, args)
+    guarded.env("DYLD_INSERT_LIBRARIES", "/usr/lib/libgmalloc.dylib")
+    feed(mut guarded, p)
+    fix r = try guarded.try_run()
+    if r.code != want.code || r.out != want.out {
+        fail error("with guarded memory: exit {r.code}, signal {r.signal}")
+    }
+    // `leaks` pauses a process that is about to exit. If that is a `fork` child that failed to start
+    // its program, or a copy of the program itself, nobody resumes it.
+    if exe.ends_with("_proc") { return }
+    var leaks = program("leaks", ["--atExit", "--", exe])
+    leaks.args(args)
+    feed(mut leaks, p)
+    fix text = (try leaks.try_run()).out_str()
+    if text.contains(": 0 leaks for 0 total") { return }
+    fix lines = text.slice(text.find("leaks Report") else 0, text.len()).lines().to_list()
+    fail error("memory is not freed\n{lines.slice(0, lines.len().min(20)).join("\n")}")
+}
+
+/// tests/late_drop: native output in `.out`, that of `--interp` in `.interp`.
+pub fc late_one(p: str): void! {
+    try native_only(p, "{root()}/target/late-drop")
+    if without_interp() { return }
+    fix want = read_text(beside(p, "interp")) else { fail error("missing .interp file") }
+    fix r = try zex(["run", "--interp", p]).try_run()
+    check_output(r, want, 0, none) else { fail error("--interp: {err.message()}") }
+}
+
+test "late rounds are counted" {
+    var r = Rounds()
+    r.add("after sleeping: longest step 7 ms\nmachine stalled: canary 40 ms, step 61 ms\n")
+    r.add("after sleeping: longest step 61 ms\nlate: step 61 ms\n")
+    assert_eq((r.runs, r.stalls, r.late), (2, 1, 1))
+    assert_eq(r.late_allowed(), 1)
+    r.runs = 20_000
+    assert_eq(r.late_allowed(), 2)
+    // The output of 28_lend for one phase that it repeated.
+    var s = Rounds()
+    s.add(
+        "main: a step of 505 ms, the watching thread did not look for 506 ms\nlate: step 505 ms\n",
+    )
+    assert_eq((s.stalls, s.late), (0, 1))
+}

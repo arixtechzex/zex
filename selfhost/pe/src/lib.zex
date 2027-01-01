@@ -1,0 +1,396 @@
+// Writes a program for Windows x64 (PE32+), without a linker and without import libraries.
+//
+// An address is a distance from where the program begins in memory, as in the file itself. The
+// caller chooses where the sections are, as the code in them has to know that:
+//
+//    imports(at, dlls)    the bytes of the import tables at the address `at`, and the cell in
+//                         which the system puts each function: `call [rip + distance to it]`
+//    write(program)       the file
+//
+// The system puts a program at an address of its own choice. Code gets by with distances;
+// each 8 byte pointer in the data is `BASE` plus an address, and has to be in `pointers`.
+
+/// Where a program is if the system doesn't move it.
+pub const BASE: int = 0x1_4000_0000
+/// In memory each section begins at a multiple of this.
+pub const PAGE: int = 0x1000
+
+/// In the file each section begins at a multiple of this.
+const BLOCK: int = 0x200
+/// Everything has to be within reach of a signed distance of 4 bytes.
+const MOST: int = 0x7fff_ffff
+/// `e_lfanew`: the headers begin right after that of DOS, without a program for DOS.
+const HEADERS_AT: int = 0x40
+/// The signature, the file header and the optional header with its 16 directories.
+const HEADERS_LEN: int = 4 + 20 + 240
+const SECTION_LEN: int = 40
+/// So the headers fit in front of the first page.
+const MOST_SECTIONS: int = (PAGE - HEADERS_AT - HEADERS_LEN) / SECTION_LEN
+
+/// `len` bytes at the address `at`.
+pub type Span: Copy {
+    pub at: int = 0
+    pub len: int = 0
+}
+
+pub type Section {
+    /// 1 to 8 characters.
+    pub name: str
+    pub at: int
+    pub data: [u8]
+    /// How long it is in memory, where zeros follow `data`. 0 means as long as `data`.
+    pub size: int = 0
+    pub runs: bool = false
+    pub writes: bool = false
+
+    fc len(self): int { if self.size == 0 { self.data.len() } else { self.size } }
+    fc end(self): int { self.at + self.len() }
+}
+
+/// Functions of a DLL, by name.
+pub type Dll {
+    pub name: str
+    pub functions: [str]
+}
+
+pub type Imports {
+    pub data: [u8]
+    pub table: Span
+    pub cells: Span
+    /// The address of the cell of each function: `at[dll][function]`.
+    pub at: [[int]]
+}
+
+pub type Program {
+    /// Where it starts. The stack is as after a call: 8 more than a multiple of 16.
+    pub entry: int
+    /// By address, without gaps of a page or more.
+    pub sections: [Section]
+    /// `table` and `cells` of [`imports`].
+    pub imports: Span = Span()
+    pub cells: Span = Span()
+    /// The table of functions for the unwinder (`.pdata`), 12 bytes for each.
+    pub unwind: Span = Span()
+    /// The addresses of all 8 byte pointers.
+    pub pointers: [int] = []
+    pub console: bool = true
+    /// How much of the main stack is set aside, and how much of that is there from the start.
+    pub stack: int = 0x80_0000
+    pub stack_ready: int = 0x1_0000
+}
+
+pub fc imports(at: int, dlls: [Dll]): Imports! {
+    if dlls.is_empty() { fail error("no DLL to import from") }
+    var count = 0
+    loop d in dlls {
+        try name_ok("a DLL", d.name)
+        if d.functions.is_empty() { fail error("no function to import from {shown(d.name)}") }
+        loop f in d.functions { try name_ok("a function of {shown(d.name)}", f) }
+        count += d.functions.len() + 1
+    }
+    // For each DLL a row of 20 bytes, and one of zeros; then two tables of all functions, with a
+    // zero after those of each DLL; then the names. The system overwrites the second table.
+    fix table = 20 * (dlls.len() + 1)
+    fix lookup = up(table, 8)
+    fix cells = lookup + 8 * count
+    var rows = Out()
+    var words = Out()
+    var names = Out()
+    fix names_at = at + cells + 8 * count
+    var places: [[int]] = []
+    var k = 0
+    loop d in dlls {
+        rows.four(at + lookup + 8 * k)
+        rows.four(0)
+        rows.four(0)
+        rows.four(names_at + names.b.len())
+        rows.four(at + cells + 8 * k)
+        names.text(d.name)
+        names.b.push(0)
+        var found: [int] = []
+        loop f in d.functions {
+            names.fill(2)
+            words.eight(names_at + names.b.len())
+            // Its likely place in the list of the DLL: not known.
+            names.two(0)
+            names.text(f)
+            names.b.push(0)
+            found.push(at + cells + 8 * k)
+            k += 1
+        }
+        words.eight(0)
+        k += 1
+        places.push(own found)
+    }
+    rows.zeros(20)
+    rows.fill(8)
+    fix Out(b) = own rows
+    var all = Out(b: own b)
+    all.bytes(words.b.view())
+    all.bytes(words.b.view())
+    all.bytes(names.b.view())
+    if at + all.b.len() > MOST { fail error("the import tables end after 2 GB") }
+    fix Out(b: data) = own all
+    Imports(
+        data: own data,
+        table: Span(at: at, len: table),
+        cells: Span(at: at + cells, len: 8 * count),
+        at: own places,
+    )
+}
+
+pub fc write(p: Program): [u8]! {
+    fix end = try sections_ok(p.sections)
+    fix start = try holder(p.sections, "the entry", Span(at: p.entry, len: 1))
+    if !p.sections[start].runs {
+        fail error(
+            "the entry {hex(p.entry)} is in {shown(p.sections[start].name)}, which has no code",
+        )
+    }
+    loop (what, s, row) in [
+        ("the table of imports", p.imports, 20),
+        ("the cells of imports", p.cells, 8),
+        ("the table for the unwinder", p.unwind, 12),
+    ] {
+        if s.len == 0 { continue }
+        if s.len < 0 || s.len % row != 0 {
+            fail error("{what} has {s.len} bytes: each row has {row}")
+        }
+        try holder(p.sections, what, s)
+    }
+    if p.stack_ready < PAGE || p.stack < p.stack_ready || p.stack > MOST {
+        fail error("a stack of {p.stack} bytes, {p.stack_ready} of them ready")
+    }
+    fix moves = try relocations(p)
+    fix with_moves = !moves.is_empty()
+    fix count = p.sections.len() + if with_moves { 1 } else { 0 }
+    if count > MOST_SECTIONS { fail error("{count} sections: at most {MOST_SECTIONS} fit") }
+    fix moves_at = up(end, PAGE)
+    fix whole = up(if with_moves { moves_at + moves.len() } else { end }, PAGE)
+    if whole > MOST { fail error("the program ends after 2 GB") }
+
+    var rows = Out()
+    fix headers = up(HEADERS_AT + HEADERS_LEN + SECTION_LEN * count, BLOCK)
+    var file_at = headers
+    var code = 0
+    var data = 0
+    var first_code = 0
+    loop s in p.sections {
+        fix kept = up(s.data.len(), BLOCK)
+        if s.runs {
+            code += kept
+            if first_code == 0 { first_code = s.at }
+        } else {
+            data += kept
+        }
+        // Code or data, then read, run, write.
+        fix how = 0x4000_0000 + if s.runs { 0x2000_0020 } else { 0x40 } +
+            if s.writes { 0x8000_0000 } else { 0 }
+        rows.section(s.name, s.len(), s.at, kept, if kept == 0 { 0 } else { file_at }, how)
+        file_at += kept
+    }
+    if with_moves {
+        fix kept = up(moves.len(), BLOCK)
+        data += kept
+        // Not needed any more when the program runs.
+        rows.section(".reloc", moves.len(), moves_at, kept, file_at, 0x4200_0040)
+        file_at += kept
+    }
+    // Sizes and places in the file have 4 bytes.
+    if file_at > MOST { fail error("the file would have more than 2 GB") }
+
+    var o = Out()
+    // The header of DOS: only its mark and where the next one is.
+    o.text("MZ")
+    o.zeros(58)
+    o.four(HEADERS_AT)
+    o.text("PE")
+    o.two(0)
+    // The file header.
+    o.two(0x8664) // the machine: x64
+    o.two(count)
+    o.four(0) // no time, so that the same program is the same file
+    o.four(0)
+    o.four(0) // no symbols
+    o.two(240) // the length of the optional header
+    // It runs, and may be above 2 GB. "Can't be moved" stays off, without pointers too.
+    o.two(0x0022)
+    // The optional header, which a program has to have.
+    o.two(0x020b) // PE32+
+    o.two(0) // no linker
+    o.four(code)
+    o.four(data)
+    o.four(0)
+    o.four(p.entry)
+    o.four(first_code)
+    o.eight(BASE)
+    o.four(PAGE)
+    o.four(BLOCK)
+    // The versions of the system, of the program and of the subsystem. Measured on Windows 11
+    // for the last: 5.2, 6.0 and 6.2 run, 6.3 and 10.0 are refused with 0xC000007B. A guess, not
+    // tested: from 6.3 on it wants a table of the load configuration.
+    o.two(6)
+    o.two(0)
+    o.two(0)
+    o.two(0)
+    o.two(6)
+    o.two(0)
+    o.four(0)
+    o.four(whole)
+    o.four(headers)
+    o.four(0) // no checksum: only drivers need one
+    o.two(if p.console { 3 } else { 2 })
+    // It can be moved, anywhere in 64 bits, and its data never runs.
+    o.two(0x0040 + 0x0020 + 0x0100 + 0x8000)
+    o.eight(p.stack)
+    o.eight(p.stack_ready)
+    o.eight(0x10_0000) // the heap of the process, as linkers have it
+    o.eight(PAGE)
+    o.four(0)
+    o.four(16)
+    loop k in 0..16 {
+        fix s = match k {
+            1 -> p.imports
+            3 -> p.unwind
+            5 -> if with_moves { Span(at: moves_at, len: moves.len()) } else { Span() }
+            12 -> p.cells
+            _ -> Span()
+        }
+        o.four(if s.len == 0 { 0 } else { s.at })
+        o.four(s.len)
+    }
+    o.bytes(rows.b.view())
+    o.fill(BLOCK)
+    loop s in p.sections {
+        o.bytes(s.data.view())
+        o.fill(BLOCK)
+    }
+    o.bytes(moves.view())
+    o.fill(BLOCK)
+    fix Out(b) = own o
+    b
+}
+
+/// Checks the sections and returns where the last one ends.
+fc sections_ok(all: [Section]): int! {
+    if all.is_empty() { fail error("no sections") }
+    var next = PAGE
+    var before = ""
+    loop s in all {
+        fix name = shown(s.name)
+        try name_ok("a section", s.name)
+        if s.name.len() > 8 { fail error("the name {name} is longer than 8 characters") }
+        if s.len() > MOST { fail error("{name} has {s.len()} bytes: at most 2 GB") }
+        if s.len() < s.data.len() {
+            fail error("{name} has {s.data.len()} bytes, in {s.size} of memory")
+        }
+        if s.len() == 0 { fail error("{name} is empty") }
+        if s.runs && s.writes { fail error("{name} could be written and run") }
+        if s.at < 0 || s.at > MOST || s.at % PAGE != 0 {
+            fail error("{name} begins at {hex(s.at)}, which isn't a multiple of {PAGE} below 2 GB")
+        }
+        if s.at < next {
+            fix what = if before == "" { "the headers" } else { before }
+            fail error("{name} begins at {hex(s.at)}, inside of {what}")
+        }
+        // The system doesn't load a program with a gap.
+        if s.at > next { fail error("{name} begins at {hex(s.at)}, and not at {hex(next)}") }
+        if s.end() > MOST { fail error("{name} ends after 2 GB") }
+        next = up(s.end(), PAGE)
+        before = name
+    }
+    fix last = all[all.len() - 1].end()
+    last
+}
+
+/// The section with all of `s` in its data.
+fc holder(all: [Section], what: str, s: Span): int! {
+    loop k in 0..all.len() {
+        fix one = all[k]
+        if s.at >= one.at && s.at < one.end() {
+            if s.len > one.data.len() - (s.at - one.at) {
+                fail error("{what} at {hex(s.at)} goes past the data of {shown(one.name)}")
+            }
+            return k
+        }
+    }
+    fail error("{what} at {hex(s.at)} is in no section")
+}
+
+/// The table of pointers for the system: a block for each page that has any.
+fc relocations(p: Program): [u8]! {
+    var places = p.pointers.clone()
+    places.sort()
+    var out = Out()
+    var k = 0
+    var before = -8
+    loop k < places.len() {
+        fix page = places[k] / PAGE * PAGE
+        var block = Out()
+        loop k < places.len() && places[k] / PAGE * PAGE == page {
+            fix at = places[k]
+            try holder(p.sections, "a pointer", Span(at: at, len: 8))
+            if at < before + 8 { fail error("the pointers at {hex(before)} and {hex(at)} overlap") }
+            before = at
+            // 10: 8 bytes that hold an address.
+            block.two(10 * 0x1000 + (at - page))
+            k += 1
+        }
+        block.fill(4)
+        out.four(page)
+        out.four(8 + block.b.len())
+        out.bytes(block.b.view())
+    }
+    fix Out(b) = own out
+    b
+}
+
+/// Names in the file end with a zero byte. The system compares them byte by byte.
+fc name_ok(what: str, name: str) ! {
+    if name == "" { fail error("{what} without a name") }
+    loop b in name.to_bytes().view() {
+        if b <= 32 || b >= 127 {
+            fail error("{what} has {shown(name)}: only letters, digits and marks of ASCII")
+        }
+    }
+}
+
+/// A name for a message, which a terminal may show.
+fc shown(name: str): str {
+    loop b in name.to_bytes().view() {
+        if b < 32 || b >= 127 { return "a name of {name.len()} bytes" }
+    }
+    "`{name}`"
+}
+
+fc hex(n: int): str { "0x{n:x}" }
+
+fc up(n: int, to: int): int { (n + to - 1) / to * to }
+
+/// The bytes of a part of the file.
+type Out {
+    b: [u8] = []
+
+    fc number(mut self, n: int, len: int) {
+        loop k in 0..len { self.b.push((n >> (8 * k) & 0xff).to_u8()) }
+    }
+
+    fc two(mut self, n: int) { self.number(n, 2) }
+    fc four(mut self, n: int) { self.number(n, 4) }
+    fc eight(mut self, n: int) { self.number(n, 8) }
+    fc bytes(mut self, more: Slice<u8>) { loop x in more { self.b.push(x) } }
+    fc text(mut self, s: str) { self.bytes(s.to_bytes().view()) }
+    fc zeros(mut self, n: int) { loop _ in 0..n { self.b.push(0) } }
+    fc fill(mut self, to: int) { self.zeros(up(self.b.len(), to) - self.b.len()) }
+
+    fc section(mut self, name: str, len: int, at: int, kept: int, file_at: int, how: int) {
+        self.text(name)
+        self.fill(8)
+        self.four(len)
+        self.four(at)
+        self.four(kept)
+        self.four(file_at)
+        self.zeros(12)
+        self.four(how)
+    }
+}

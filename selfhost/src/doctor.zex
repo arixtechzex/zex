@@ -1,0 +1,284 @@
+// `zex doctor`: whether this machine can build programs, and for which targets.
+
+import std.env
+
+import sys
+
+import app.apple
+import app.build_c
+import app.kept
+import app.paths
+import app.said
+import app.stopped.{Why}
+import app.target
+import app.target.{Cc, Really}
+import app.trust
+
+pub type Line {
+    pub what: str
+    pub ok: bool
+    pub detail: str
+    /// If it fails, builds only get slower.
+    pub slower: bool = false
+    /// The C compiler was killed, so we can't tell whether this is ok.
+    pub stopped: bool = false
+}
+
+pub type Report {
+    pub lines: [Line] = []
+    /// Whether zex can build for this machine.
+    pub ok: bool = true
+
+    /// Adds a line; returns whether it is ok.
+    fc add(mut self, what: str, own r: str ! Why): bool {
+        fix slower = what == "ZEX_HOME"
+        fix detail = own r else {
+            fix is_stopped = match err {
+                Broke(_) -> true
+                Says(_) -> false
+            }
+            self.lines.push(Line(
+                what: what,
+                ok: false,
+                detail: err.message(),
+                slower: slower,
+                stopped: is_stopped,
+            ))
+            return false
+        }
+        self.lines.push(Line(what: what, ok: true, detail: detail, slower: slower))
+        true
+    }
+
+    /// `add` for something without which nothing can be built.
+    fc need(mut self, what: str, own r: str ! Why) { if !self.add(what, own r) { self.ok = false } }
+}
+
+fc says(text: str): Why { Why.Says(s: text) }
+
+fc compiler_for(t: str?, release: bool): shared Cc ! Why {
+    target.cc_for(t, release) else { fail says(err.text) }
+}
+
+/// The C compiler of this machine, after building and running a small program with it.
+fc host(release: bool): str ! Why {
+    fix cc = try compiler_for(none, release)
+    try cc.works()
+    "{cc.shown()}: {cc.version}"
+}
+
+/// `zex build` doesn't build without stack probes, so say why here.
+fc probes(t: str?, release: bool): str ! Why {
+    fix cc = try compiler_for(t, release)
+    fix flags = target.probe_flags(t)
+    target.try_probes(cc, build_c.c_flags(cc, release, []), flags, Really()) else {
+        fail match err {
+            Says(s) -> says("{s}; `zex build` refuses to build without it (E1101)")
+            _ -> err
+        }
+    }
+    "`{flags[0]}`: a large stack frame cannot jump over the guard"
+}
+
+pub fc report(target_dir: str): Report {
+    var r = Report()
+    // The same rule as in `zex build`.
+    fix cc = env.get("CC") else ""
+    if cc.chars().any(fc(c) { c.is_whitespace() }) {
+        r.need(
+            "CC",
+            refused("`{cc}` is refused (E0805): `CC` names one program, with no arguments"),
+        )
+    }
+    r.need("C compiler", host(false))
+    r.need("stack probes", probes(none, false))
+    r.need("output directory", output(target_dir))
+    r.add("ZEX_HOME", kept_things())
+    // The toolchain is trusted like `CC` (§39.2), so say which one it is.
+    fix found = which_file()
+    if found != none { r.add("C compiler file", ok(found)) }
+    r.add("SDK", ok(sdk()))
+    r.add("with --release", with_release())
+    loop t in target.NAMES { r.add(t, one_target(t)) }
+    r
+}
+
+fc refused(why: str): str ! Why { fail says(why) }
+
+fc ok(text: str): str ! Why { text }
+
+fc which_file(): str? {
+    fix cc = target.cc_for(none, false) else { return none }
+    fix file = cc.resolved()
+    "{if file == none { "not found on PATH" } else { sys.shown(file) }}: {cc.version}"
+}
+
+fc sdk(): str {
+    if !kept.on_macos() { return "headers and libraries chosen by the C compiler" }
+    fix one = fc(k: str): str { env.get(k) else "(not set)" }
+    // The one in use, found the way the C compiler finds it.
+    fix used = target.sdk_of_system()
+    fix shown = if used == none { "chosen by the C compiler" } else { sys.shown(used) }
+    "SDKROOT={one("SDKROOT")}, DEVELOPER_DIR={one("DEVELOPER_DIR")}, in use: {shown}"
+}
+
+fc with_release(): str ! Why {
+    fix s = try host(true)
+    try probes(none, true)
+    s
+}
+
+fc one_target(t: str): str ! Why {
+    fix cc = try compiler_for(t, true)
+    fix here = t == target.host()
+    try cc.works(here)
+    try probes(t, true)
+    fix is_static = !t.starts_with("linux") || cc.link.contains("-static")
+    fix note = if !here {
+        ""
+    } else if is_static {
+        " (this machine)"
+    } else {
+        " (this machine; not static, there is no static C library)"
+    }
+    "{cc.shown()}{note}"
+}
+
+/// Whether zex can use what it keeps between builds (§39.2).
+fc kept_things(): str ! Why {
+    fix home = kept.home()
+    if !paths.is_absolute(home) {
+        fix h = kept.set("ZEX_HOME")
+        fix why = if h == none {
+            "`HOME` is not set, nor `ZEX_HOME`"
+        } else {
+            "`ZEX_HOME` ({sys.shown(h)}) is not a full path"
+        }
+        fail says("{why}: nothing is kept between builds, so every build compiles everything")
+    }
+    trust.kept_dir(home, "build") else {
+        fix place = trust.where_kept(err.at, home)
+        fail says("{place} is not used: {err.why.message()}; {err.why.remedy(err.at, home)}; until then every build compiles everything")
+    }
+    "{sys.shown(home)} is yours alone"
+}
+
+/// Whether zex can write where it would build: `target/` if the path to it is safe (`trust.chain`),
+/// otherwise the cache in `ZEX_HOME`, and then that is what we try. Never writes to an unsafe
+/// `target/` or creates anything on the way to it.
+fc output(target_dir: str): str ! Why {
+    fix bad = trust.chain(target_dir).first() else { return try writable(target_dir) }
+    fix elsewhere = "zex does not build in {sys.shown(target_dir)} ({bad.why.of(bad.at)}), but in its cache"
+    fix cache = trust.kept_dir(kept.home(), "cache") else {
+        return "{elsewhere}, a new temporary directory, as {err.why.of(err.at)}"
+    }
+    "{elsewhere}; {try writable(cache)}"
+}
+
+fc writable(dir: str): str ! Why {
+    fix made = !sys.exists(dir)
+    fix file = trust.beside(paths.join(dir, "doctor"))
+    fix wrong = try_write(dir, file)
+    sys.remove(file) else {}
+    if made { sys.remove_dir(dir) else {} }
+    if wrong != none { fail says("cannot write to {sys.shown(dir)}: {wrong.message()}") }
+    "{sys.shown(dir)} can be written"
+}
+
+fc try_write(dir: str, file: str): sys.IoError? {
+    trust.make_dirs(dir, trust.DIR_MODE) else { return err }
+    trust.create_new(file, trust.FILE_MODE) else { return err }
+    none
+}
+
+/// Prints the report. Returns the exit code.
+pub fc command(target_dir: str): int {
+    fix r = report(target_dir)
+    loop l in r.lines {
+        fix mark = if l.ok {
+            "ok"
+        } else if l.stopped {
+            "stopped"
+        } else if l.slower {
+            "not used"
+        } else {
+            "missing"
+        }
+        said.put("{l.what:<17} {mark:<8} {l.detail}\n")
+    }
+    fix git = git_version()
+    fix mark = if git == none { "missing" } else { "ok" }
+    said.put("{"git":<17} {mark:<8} {git else "packages from git cannot be fetched"}\n")
+    fix (there, gone) = beside()
+    if !there {
+        said.put("{OTHER:<17} {"missing":<8} `zex lsp` and `zex bindgen` need it beside `zex`; install Zex again\n")
+    }
+    if !gone.is_empty() {
+        said.put("{"other names":<17} {"missing":<8} {gone.join(", ")}: links that belong beside `zex`, for programs that start them; `zex` itself needs none of them\n")
+    }
+    if r.ok { return 0 }
+    said.put("\n`zex build`, `zex run` and `zex test` cannot work here until the first three lines are ok.\n")
+    target.cc_for(none, false) else {
+        if err.text.starts_with(target.NO_CC) {
+            said.put("To get a C compiler, {target.how_to_get_cc()}.\n")
+        }
+        return 1
+    }
+    1
+}
+
+/// The names that `zex` has in a package besides its own, as links beside it. Under each of them it is
+/// the program that had that name when they were several.
+pub const NAMES: [str; 3] = ["zex-interp", "zex-fmt", "zex-pkg"]
+
+/// The one other program of a package (`beside` in cmd/zex), and its other name.
+pub const OTHER: str = "zex-lsp"
+pub const OTHER_NAME: str = "zex-bindgen"
+
+/// The name of its file.
+pub fc other_file(): str { if kept.on_windows() { "{OTHER}.exe" } else { OTHER } }
+
+/// Whether `OTHER` is there, and the links that don't lead where they should.
+fc beside(): (bool, [str]) {
+    fix own_file = sys.canonicalize(sys.exe() else "") else { return (true, []) }
+    fix dir = paths.parent(own_file) else { return (true, []) }
+    // Links to files need a right on Windows that users don't have.
+    if kept.on_windows() { return (sys.is_file(paths.join(dir, other_file())), []) }
+    fix other = sys.canonicalize(paths.join(dir, other_file())) else ""
+    fix leads = fc(name: str, to: str): bool {
+        (sys.canonicalize(paths.join(dir, name)) else "") == to
+    }
+    var gone: [str] = []
+    loop n in NAMES {
+        if !leads(n, own_file) { gone.push(n) }
+    }
+    if other != "" && !leads(OTHER_NAME, other) { gone.push(OTHER_NAME) }
+    (sys.is_file(other), own gone)
+}
+
+/// The first line of `git --version`, if git is installed.
+fc git_version(): str? {
+    if apple.only_asks("git") { return none }
+    var c = target.Cmd(program: "git", args: ["--version"], env: sys.vars())
+    c.env["LC_ALL"] = "C"
+    fix r = c.run() else { return none }
+    if !r.ok() { return none }
+    fix text = r.out.to_str() else { return none }
+    trust.name(kept.first_line(text))
+}
+
+test "a directory that can be written" {
+    fix d = trust.fresh_temp() else { panic(err.message()) }
+    fix inner = paths.join(d, "a")
+    assert_eq(writable(inner) else err.message(), "{inner} can be written")
+    // It leaves nothing behind.
+    assert(!sys.exists(inner))
+    fix file = paths.join(d, "f")
+    trust.put(file, "x".to_bytes()) else { panic(err.message()) }
+    writable(file) else {
+        assert(err.message().starts_with("cannot write to {file}: "))
+        sys.remove_all(d) else {}
+        return
+    }
+    panic("a file is no directory")
+}

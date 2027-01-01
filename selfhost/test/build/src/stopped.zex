@@ -1,0 +1,224 @@
+// A C compiler that is stopped while it works. `zex` says that, and doesn't take it for a mistake
+// in the C or for a compiler that can't do something.
+
+import kit.{ok, program, script, tree, write}
+
+import app.aid.{cc, ending, gone, line_with, names, zex_home}
+
+/// The machine's C compiler, except that while a file `sick` exists next to it, it writes half of
+/// its output and then does what `sick` says. `at` selects when: `compile`, `link`, `expand`
+/// (`-E`), or `probe` (the check that the compiler adds stack probes).
+fc sick_cc(d: str, at: str): str {
+    fix sh = "{d}/cc.sh"
+    script(sh, """
+        #!/bin/sh
+        kind=link; out=
+        for a; do
+          [ "$last" = -o ] && out=$a
+          case $a in -c) kind=compile;; -E) kind=expand;; -S) kind=probe;; esac
+          last=$a
+        done
+        [ "$1" = --version ] && kind=asked
+        if [ -e '{d}/sick' ] && [ $kind = {at} ]; then
+          [ -n "$out" ] && printf half > "$out"
+          . '{d}/sick'
+        fi
+        exec {cc()} "$@"
+
+        """)
+    sh
+}
+
+/// A signal ends the compiler itself.
+const KILLED: str = "kill -KILL $$"
+
+/// The ways a C compiler can be stopped, and what the error must say. A signal ends the compiler
+/// itself, or a program it started, which it then reports (clang's messages are copied from macOS,
+/// gcc's from its source). Or it can't start a program because the machine has no room for another
+/// process.
+fc stops(): [(str, [str])] {
+    fix says = fc(lines: [str], code: int): str {
+        "{lines.map(fc(l) { "echo '{l}' >&2\n" }).join("")}exit {code}"
+    }
+    fix unable = "clang: error: unable to execute command:"
+    fix failed = "failed due to signal (use -v to see invocation)"
+    [
+        (KILLED, ["was stopped by SIGKILL", "memory"]),
+        ("kill -SEGV $$", ["crashed with SIGSEGV", "fault in the C compiler"]),
+        ("kill -TERM $$", ["was stopped by SIGTERM"]),
+        (
+            says(
+                [
+                    "gcc: fatal error: Killed signal terminated program cc1",
+                    "compilation terminated.",
+                ],
+                1,
+            ),
+            ["`cc1`, which `", "was stopped by SIGKILL", "memory"]
+        ),
+        (
+            says(
+                [
+                    "gcc: internal compiler error: Segmentation fault signal terminated program cc1",
+                    "Please submit a full bug report, with preprocessed source.",
+                ],
+                4,
+            ),
+            ["`cc1`, which `", "crashed with SIGSEGV"]
+        ),
+        (
+            says(
+                [
+                    "collect2: fatal error: ld terminated with signal 9 [Killed]",
+                    "compilation terminated.",
+                ],
+                1,
+            ),
+            ["`ld`, which `", "was stopped by SIGKILL"]
+        ),
+        (
+            says(["{unable} Killed: 9", "clang: error: linker command {failed}"], 1),
+            ["the linker, which `", "was stopped by SIGKILL"]
+        ),
+        (
+            says(
+                ["{unable} Trace/BPT trap: 5", "clang: error: clang frontend command {failed}"],
+                254,
+            ),
+            ["the clang frontend, which `", "crashed with SIGTRAP"]
+        ),
+        (
+            says(["{unable} posix_spawn failed: Resource temporarily unavailable"], 1),
+            ["could not start a program", "Resource temporarily unavailable", "too many processes"]
+        ),
+    ]
+}
+
+/// What must not be said about a C compiler that didn't finish.
+const NOT_SAID: [str; 6] = [
+    "bug in zex",
+    "refused",
+    "cannot guard the stack",
+    "E1101",
+    "E0805",
+    "cannot be linked",
+]
+
+/// Builds with a `sick_cc` that stops in each of these ways. The error must be E1131 with `doing`
+/// and claim nothing false. Once the compiler works again, the same build succeeds, so nothing from
+/// the failed one was cached.
+fc stops_and_is_well_again(d: str, at: str, build: [str], doing: str, says: str) {
+    fix p = "{d}/p"
+    fix vars = [("CC", sick_cc(d, at))]
+    fix mode = if build.contains("--release") { "release" } else { "debug" }
+    loop (how, said) in stops() {
+        gone("{p}/target")
+        write("{d}/sick", how)
+        fix r = zex_home(p, build, vars).run()
+        fix t = r.err_str()
+        assert(r.code == 2, "{how}: {ending(r)}\n{t}")
+        assert(t.contains("error[E1131]"), "{how}: {t}")
+        assert(t.contains(doing), "{how}: no `{doing}` in:\n{t}")
+        loop s in said { assert(t.contains(s), "{how}: no `{s}` in:\n{t}") }
+        loop s in NOT_SAID { assert(!t.contains(s), "{how}: `{s}` in:\n{t}") }
+        gone("{d}/sick")
+        ok(zex_home(p, build, vars))
+        assert_eq(ok(program("{p}/target/{mode}/p", [])), says)
+    }
+}
+
+const TOML: str = "[package]\nname = \"p\"\nversion = \"1.0.0\"\nzex = \"0.2\"\n"
+
+const WITH_C: str = r"""
+    extern "C" {
+        fc twice(x: i64): i64
+    }
+    fc main() {
+        print(unsafe { twice(21) })
+    }
+
+    """
+
+/// A package with C code of its own.
+fc with_c(d: str) {
+    write("{d}/p/zex.toml", "{TOML}[link]\nc_sources = [\"c/x.c\"]\n")
+    write("{d}/p/c/x.c", "long twice(long x) \{ return x + x; }\n")
+    write("{d}/p/src/main.zex", WITH_C)
+}
+
+/// A package without C code.
+fc without_c(d: str) {
+    write("{d}/p/zex.toml", TOML)
+    write("{d}/p/src/main.zex", "fc main() \{\n    print(42)\n}\n")
+}
+
+test "a c compiler that is stopped at generated code" {
+    with d = tree([]) {
+        without_c(d)
+        stops_and_is_well_again(d, "compile", ["build"], ".c`", "42\n")
+    }
+}
+
+test "a c compiler that is stopped at c of a package" {
+    with d = tree([]) {
+        with_c(d)
+        stops_and_is_well_again(d, "expand", ["build"], "c/x.c`", "42\n")
+        stops_and_is_well_again(d, "compile", ["build"], "c/x.c`", "42\n")
+    }
+}
+
+test "a c compiler that is stopped at the link" {
+    with d = tree([]) {
+        without_c(d)
+        fix build = ["build", "--release"]
+        stops_and_is_well_again(d, "link", build, "while it linked the program", "42\n")
+    }
+}
+
+/// If the compiler is stopped during the stack probe check, that says nothing about its probes.
+/// Neither a build nor `zex doctor` may claim so or blame a flag of the user.
+test "a c compiler that is stopped at the check of the stack" {
+    with d = tree([]) {
+        without_c(d)
+        fix doing = "while it checked that the stack can be guarded"
+        stops_and_is_well_again(d, "probe", ["build"], doing, "42\n")
+        fix (p, cc_sh) = ("{d}/p", "{d}/cc.sh")
+        gone("{p}/target")
+        write("{d}/sick", KILLED)
+        fix flags = [("CC", cc_sh), ("ZEX_CFLAGS", "-O1")]
+        fix err = zex_home(p, ["build"], flags).run().err_str()
+        assert(err.contains("error[E1131]") && !err.contains("E0805"), err)
+        fix objects = names("{p}/target/debug/gen.o")
+        assert(objects.is_empty(), "{objects}")
+        fix r = zex_home(p, ["doctor"], [("CC", cc_sh)]).run()
+        fix out = r.out_str()
+        fix line = line_with(out, "stack probes") else panic(out)
+        assert(line.contains(" stopped ") && line.contains(doing), line)
+        assert(line.contains("SIGKILL"), line)
+        assert(!line.contains("missing") && !line.contains("E1101"), line)
+        assert(r.code == 1, out)
+    }
+}
+
+/// C code can't speak for the compiler: text from the source quoted in an error isn't taken for a
+/// message about the compiler itself.
+test "c code that says that the compiler was stopped" {
+    with d = tree([]) {
+        with_c(d)
+        loop c in [
+            "#error gcc: fatal error: Killed signal terminated program cc1\n",
+            "gcc: fatal error: Killed signal terminated program cc1\n",
+            "_Static_assert(0, \"a\\nclang: error: unable to execute command: Killed: 9\\nclang: error: clang frontend command failed due to signal\");\n",
+            "_Static_assert(0, \"a\\nclang: error: unable to execute command: x\");\n",
+            "#line 1 \"gcc: fatal error: cannot execute 'x': y\"\nint f(void) \{ return x; }\n",
+            "#line 1 \"clang: error: unable to execute command: x\"\nint f(void) \{ return x; }\n",
+        ] {
+            write("{d}/p/c/x.c", c)
+            fix r = zex_home("{d}/p", ["build"]).run()
+            fix t = r.err_str()
+            assert(r.code == 2, "{ending(r)}\n{t}")
+            assert(t.contains("error: the C compiler refused "), t)
+            assert(!t.contains("E1131"), t)
+        }
+    }
+}

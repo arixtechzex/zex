@@ -1,0 +1,214 @@
+// `tests/lsp/<name>/session.txt` is a session, stored with the files it needs. They are copied to a
+// separate directory first. A line that starts with whitespace continues the previous one, and `#`
+// starts a comment. The commands:
+//
+// - `-> <id> <method> <params>`: a request, `-> <method> <params>` a notification.
+// - `<- <method> <params>`, `<- <id> <result>`, `<- <id> error <code>`: the server's next message,
+//   which must be exactly this. After the code there can be a part of the error text.
+// - `raw <text>`: raw bytes, using JSON escapes; `body <text>`: the same with a header in front.
+// - `ask <id> <method> <file> <params>`: a `textDocument/<method>` request for the file. The params
+//   are an object or just a position.
+// - `labels <id> <label> -<label> ...`: the answer is a list that contains the first label but not
+//   the second.
+// - `start`: `initialize` and `initialized`. `open <file>`: `didOpen` with the file's text, version
+//   1. `stop`: `shutdown` and `exit`; there must be no more messages, and the exit code is 0.
+//   `quiet`: the server is silent for half a second. `calm`: silent for two, long enough to check the
+//   whole program.
+// - `deaf`: from here on, ignore diagnostics. For sessions that don't wait for them, because their
+//   timing depends on the machine.
+// - `write <file> <text>`, `remove <file>`: changes files on disk.
+// - `end <code>`: closes the input, and the server must exit with this code.
+//
+// `$ROOT` is the directory and `$VERSION` the version of `zex`. `"@3:4"` stands for the position at
+// line 3, character 4, and `"@3:4-5:6"` for a range that ends on line 5.
+
+import std.path
+
+import compiler.chars
+import kit
+import kit.{filter, ok, root, sorted_entries, tree, zex}
+import lsp.json
+import lsp.json.{Value, map}
+import lsp.rpc
+import sys
+
+import app.editor.{CALM, Editor, doc, is, list_at, place, places, read, text_at}
+
+test "sessions" {
+    var bad: [str] = []
+    var count = 0
+    loop d in sorted_entries("{root()}/tests/lsp") {
+        fix name = path.name(d) else ""
+        if !sys.is_dir(d) || !name.contains(filter()) { continue }
+        count += 1
+        with at = tree([]) {
+            copy(d, at)
+            session(at) else { bad.push("tests/lsp/{name}/{err.message()}") }
+        }
+    }
+    assert(count > 0)
+    assert(bad.is_empty(), "{bad.len()} of {count}:\n{bad.join("\n")}")
+    print("{count} sessions")
+}
+
+fc copy(from: str, to: str) {
+    kit.make_dirs(to)
+    loop p in sorted_entries(from) {
+        fix at = "{to}/{path.name(p) else ""}"
+        if sys.is_dir(p) { copy(p, at) } else { kit.write(at, read(p)) }
+    }
+}
+
+/// `t` up to the first blank, and what follows that.
+fc word(t: str): (str, str) {
+    fix i = t.find(" ") else { return (t, "") }
+    (t.slice(0, i), t.slice(i + 1, t.len()))
+}
+
+/// Runs a session script. An error names the script line.
+fc session(dir: str) ! {
+    fix version = word(ok(zex(["--version"])).trim()).1
+    var steps: [(int, str)] = []
+    loop (i, l) in read("{dir}/session.txt").lines().enumerate() {
+        fix more = l.starts_with(" ") || l.starts_with("\t")
+        if more && !steps.is_empty() {
+            fix (n, s) = steps[steps.len() - 1]
+            steps[steps.len() - 1] = (n, "{s}{chars.trim_start(l)}")
+        } else if l != "" && !l.starts_with("#") {
+            steps.push((i + 1, l))
+        }
+    }
+    var e = Editor.start(dir)
+    loop (n, s) in steps {
+        fix s = s.replace("$ROOT", dir).replace("$VERSION", version)
+        step(mut e, dir, s) else { fail error("session.txt:{n}: {err.message()}") }
+    }
+}
+
+fc value(t: str): Value! {
+    if t == "" { return Value.Null }
+    fix v = json.parse(t.to_bytes()) else { fail error("in the script: {err.message()}") }
+    places(own v)
+}
+
+fc text(t: str): str! {
+    fix v = json.parse("\"{t}\"".to_bytes()) else { fail error("in the script: {err.message()}") }
+    v.str() else { fail error("in the script: {t}") }
+}
+
+/// `<id> <rest>`, if there is an id: a number or `null`.
+fc id(t: str): (Value, str)? {
+    fix (a, b) = word(t)
+    fix v = json.parse(a.to_bytes()) else { return none }
+    (own v, b)
+}
+
+fc step(mut e: Editor, dir: str, s: str) ! {
+    fix (first, rest) = word(s)
+    match first {
+        "->" -> {
+            fix numbered = id(rest)
+            fix (method, more) = word(if numbered == none { rest } else { word(rest).1 })
+            fix params = try value(more)
+            fix (n, _) = own numbered else {
+                e.note(method, own params)
+                return
+            }
+            e.request(own n, method, own params)
+        }
+        "<-" -> {
+            var got = try e.next()
+            fix want = try wanted(rest, got)
+            if id(rest) == none { drop_id(mut got) }
+            if !is(want, got) {
+                fail error("\n  want {want.to_str()}\n   got {got.to_str()}")
+            }
+        }
+        "labels" -> { try labels(rest, try e.next()) }
+        "raw" -> { e.raw((try text(rest)).to_bytes()) }
+        "body" -> {
+            fix b = try text(rest)
+            e.raw("Content-Length: {b.len()}\r\n\r\n{b}".to_bytes())
+        }
+        "ask" -> {
+            fix (n, call) = word(rest)
+            fix (method, of) = word(call)
+            fix (file, params) = word(of)
+            var p = if params == "" {
+                map([])
+            } else if params.starts_with("@") {
+                map([("position", place(params) else panic("in the script: {params}"))])
+            } else {
+                try value(params)
+            }
+            match mut p {
+                Map(m) -> { m.set("textDocument", doc("{dir}/{file}")) }
+                _ -> {}
+            }
+            e.request(try value(n), "textDocument/{method}", own p)
+        }
+        "start" -> {
+            fix r = e.initialize(dir)
+            if r.at(["result", "capabilities"]) == none { fail error("got {r.to_str()}") }
+        }
+        "open" -> { e.open("{dir}/{rest}") }
+        "write" -> {
+            fix (file, t) = word(rest)
+            kit.write("{dir}/{file}", try text(t))
+        }
+        "remove" -> { try sys.remove("{dir}/{rest}") }
+        "deaf" -> { e.deaf = true }
+        "quiet" -> { try e.quiet(500ms) }
+        // Long enough for the check of the whole program that follows.
+        "calm" -> { try e.quiet(CALM * 2) }
+        "stop" -> { try e.stop() }
+        "end" -> {
+            fix code = try e.end()
+            if "{code}" != rest { fail error("exit code {code}") }
+        }
+        _ -> { fail error("in the script: unknown word `{first}`") }
+    }
+}
+
+/// The message that `rest` describes. `got` gives the text of an error, if the part of it in the
+/// script fits.
+fc wanted(rest: str, got: Value): Value! {
+    fix (n, r) = id(rest) else {
+        fix (method, params) = word(rest)
+        return rpc.note(method, try value(params))
+    }
+    if !r.starts_with("error ") { return rpc.answer(own n, try value(r)) }
+    fix (number, part) = word(word(r).1)
+    fix code = (try value(number)).int() else 0
+    fix said = text_at(got, ["error", "message"]) else part
+    fix msg = if said.contains(part) { said } else { part }
+    rpc.answer(own n, fault(code, msg))
+}
+
+fc fault(code: int, msg: str): Value ! rpc.Fault { fail rpc.Fault(code: code, msg: msg) }
+
+/// Requests from the server carry ids of their own.
+fc drop_id(mut m: Value) {
+    match mut m {
+        Map(of) -> { if of.contains("method") { of.remove("id") } }
+        _ -> {}
+    }
+}
+
+fc labels(rest: str, got: Value) ! {
+    fix (n, words) = word(rest)
+    fix list = list_at(got, ["result"])
+    fix all = list else { fail error("got {got.to_str()}") }
+    fix answers = got.get("id") else Value.Null
+    if !is(answers, try value(n)) { fail error("got {got.to_str()}") }
+    var labels: [str] = []
+    loop i in all {
+        fix l = text_at(i, ["label"])
+        if l != none { labels.push(chars.trim_end_of(l, 32)) }
+    }
+    loop w in words.split(" ") {
+        fix not = w.starts_with("-")
+        fix label = if not { w.slice(1, w.len()) } else { w }
+        if labels.contains(label) == not { fail error("`{w}`: got {labels.join(" ")}") }
+    }
+}

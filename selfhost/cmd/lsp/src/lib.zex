@@ -1,0 +1,119 @@
+// `zex lsp` (spec §39.7), a Language Server Protocol server. It only reads
+// the open directory and packages that have been fetched before. It doesn't
+// build or start anything and doesn't use the network. The only things it
+// writes, through the package `pkg`, are in `$ZEX_HOME`: for a project with
+// dependencies it creates missing directories there, and with `vendor = true`
+// it writes `$ZEX_HOME/seen/<hash of the path>` for each package in
+// `vendor/`, a hash that says its files were compared with `zex.lock`. It
+// writes nothing in the project itself.
+
+import std.io.{BufReader, Reader, Writer}
+import std.mem
+import std.thread
+
+import guard.mem as counts
+
+pub import app.ask
+pub import app.check
+pub import app.complete
+pub import app.env
+import app.env.{Env, LEAVE, PANICKED}
+pub import app.json
+import app.json.{Value}
+pub import app.made
+pub import app.names
+pub import app.quick
+pub import app.rename
+pub import app.rpc
+import app.rpc.{Fault, Message, PARSE_ERROR, Queue}
+pub import app.server
+import app.server.{Server}
+pub import app.show
+pub import app.tame
+pub import app.text
+pub import app.uri
+pub import app.work
+import app.work.{Done, NO_THREAD, STACK, is_refused, leave, panics}
+
+/// Either the session is over or just the input.
+type Over: Copy {
+    | Session(code: int)
+    | Input(code: int)
+}
+
+/// Serves one editor until it sends `exit` or goes away. Returns the exit code.
+/// Threads that are blocked or in an endless check can be left behind, so the
+/// process has to exit after this.
+pub fc serve<R: Reader + Send, W: Writer + Send>(own input: R, own output: W, own env: Env): int {
+    fix over = Channel<Over>(capacity: 2)
+    fix queue = shared Queue<Done>.new()
+    var from: R? = own input
+    var to: W? = own output
+    fix settings = shared own env
+    fix bad = is_refused(fc() {
+        fix input = mem.take(mut from) else { return }
+        leave(thread.spawn(own fc() {
+            var left: R? = own input
+            counts.counted(fc() {
+                panics(fc() {
+                    var from = BufReader(mem.take(mut left) else { return })
+                    fix code = read_all(mut from, queue)
+                    over.send(Over.Input(code: code)) else {}
+                })
+            })
+        }))
+        fix output = mem.take(mut to) else { return }
+        leave(thread.spawn_sized(STACK, own fc() {
+            var left: W? = own output
+            // `counted` does not return, so the last message is sent inside it.
+            counts.counted(fc() {
+                var code = PANICKED
+                panics(fc() {
+                    var s = Server.new(mem.take(mut left) else { return }, settings, queue)
+                    code = s.run()
+                })
+                over.send(Over.Session(code: code)) else {}
+            })
+        }))
+    })
+    if bad {
+        eprint(NO_THREAD)
+        return 1
+    }
+    match over.recv() else Over.Session(code: PANICKED) {
+        Session(code) -> code
+        Input(code) -> select {
+            last = over.recv() -> match last {
+                Session(code) -> code
+                _ -> code
+            }
+            // It's formatting something large, or nobody reads its output.
+            after LEAVE -> code
+        }
+    }
+}
+
+/// Passes on the messages until the end. Returns the exit code for when the session doesn't
+/// have one.
+fc read_all<R: Reader>(mut from: BufReader<R>, queue: shared Queue<Done>): int {
+    var code = 1
+    loop {
+        fix frame = rpc.read_frame(mut from) else {
+            fix fault = Fault(code: PARSE_ERROR, msg: err.message())
+            queue.push(Message.Bad(id: Value.Null, fault: fault), 0)
+            break
+        }
+        fix body = frame else { break }
+        fix m = rpc.read_message(body)
+        var exit = false
+        match m {
+            Request(_, method, _) -> { if method == "shutdown" { code = 0 } }
+            Note(method, _) -> { exit = method == "exit" }
+            _ -> {}
+        }
+        queue.push(own m, body.len())
+        if exit { break }
+    }
+    queue.close()
+    code
+}

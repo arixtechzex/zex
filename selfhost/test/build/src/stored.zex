@@ -1,0 +1,187 @@
+// The objects of the library and the runtime, which all projects share: `build` in `ZEX_HOME`.
+
+import std.path
+import std.thread
+
+import kit.{make_dirs, mode, ok, sorted_entries, tree, write}
+import sys
+
+import app.aid.{bytes_of, compiled, counted, gone, has, link_to, names, project, write_bytes}
+import app.aid.{zex_home}
+
+/// The runtime headers, which are stored with each shared object.
+fc headers(): [str] { ["zex_rt.h", "zex_ctx.h", "zex_wait.h", "zex_switch.h"] }
+
+fc kept(d: str): [str] { sorted_entries("{d}/home/build") }
+
+fc is_library(file: str): bool { file.starts_with("m__") || file == "zex_rt.c" }
+
+test "the library is compiled once for all projects" {
+    with d = tree([]) {
+        fix (cc, log) = counted(d)
+        fix (one, two) = (project(d, "one"), project(d, "two"))
+        fix build = fc(p: str): str { ok(zex_home(p, ["run", "a.zex"], [("CC", cc)])) }
+        fix said = build(one)
+        fix all = compiled(log)
+        fix shared_ = all.filter(fc(f) { is_library(f) })
+        assert(shared_.len() > 3, "{all}")
+        assert_eq(shared_.len(), kept(d).len())
+        assert_eq(build(two), said)
+        fix rest = all.filter(fc(f) { !is_library(f) })
+        assert_eq(compiled(log), rest)
+        assert(rest.each().all(fc(f) { f == "program.c" || f.starts_with("m_a_zex_") }), "{rest}")
+        // Shared objects contain nothing from a project, and nothing is left over.
+        loop k in kept(d) {
+            loop p in sorted_entries(k) {
+                fix name = path.name(p) else ""
+                assert(!has(bytes_of(p), one), p)
+                assert(name == "object" || name.ends_with(".c") || headers().contains(name), name)
+                // These belong to a single program.
+                assert(!["zex_set.c", "zex_active.c"].contains(name), name)
+            }
+        }
+        // A different target, flag or compiler gives a different object.
+        var n = kept(d).len()
+        gone("{two}/target")
+        fix flags = [("ZEX_CFLAGS", "-O1"), ("CC", cc)]
+        assert_eq(ok(zex_home(two, ["run", "a.zex"], flags)), said)
+        assert_eq(compiled(log).len(), all.len())
+        assert_eq(kept(d).len(), 2 * n)
+        n = kept(d).len()
+        // In a release build the library is compiled into the program, but the runtime isn't.
+        loop compiles in [2, 1] {
+            gone("{two}/target")
+            ok(zex_home(two, ["build", "--release", "a.zex"], [("CC", cc)]))
+            assert_eq(compiled(log).len(), compiles)
+            assert_eq(kept(d).len(), n + 1)
+        }
+    }
+}
+
+/// Makes a file a minute older. Objects aren't stored if a header changed just before compiling: it
+/// could have changed while it was being read.
+fc aged(p: str) {
+    fix now = sys.now()
+    sys.set_modified(p, now / 1_000_000_000 - 60, now % 1_000_000_000) else {
+        panic("{p}: {err.message()}")
+    }
+}
+
+/// Changes every stored object.
+fc spoil(d: str, f: fc(bytes): bytes) {
+    loop k in kept(d) { write_bytes("{k}/object", f(bytes_of("{k}/object"))) }
+}
+
+/// With one bit of the byte in the middle turned.
+fc flipped(b: bytes): bytes {
+    var all: [u8] = []
+    loop i in 0..b.len() { all.push(if i == b.len() / 2 { b[i] ^ 1 } else { b[i] }) }
+    sys.of_list(own all)
+}
+
+test "what is kept is used only when it is right" {
+    with d = tree([]) {
+        // A system header that this test can change.
+        fix header = "{d}/inc/math.h"
+        write(header, "#include_next <math.h>\n")
+        aged(header)
+        fix (cc, log) = counted(d, "-isystem '{d}/inc'")
+        fix p = project(d, "p")
+        fix build = fc(): int {
+            gone("{p}/target")
+            fix out = ok(zex_home(p, ["run", "a.zex"], [("CC", cc)]))
+            assert(out.starts_with("3 "), out)
+            compiled(log).len()
+        }
+        fix all = build()
+        fix few = build()
+        assert(few < all && few > 0, "{few} of {all}")
+
+        // Damaged objects are built again.
+        spoil(d, fc(b) { b.slice(0, b.len() - 1) })
+        assert_eq(build(), all)
+        assert_eq(build(), few)
+        spoil(d, fc(b) { flipped(b) })
+        assert_eq(build(), all)
+        spoil(d, fc(_b) { "".to_bytes() })
+        assert_eq(build(), all)
+        spoil(d, fc(_b) { "zex object 1\n\n".to_bytes() })
+        assert_eq(build(), all)
+
+        // The time of a header doesn't matter, only its contents.
+        write(header, "#include_next <math.h>\n")
+        assert_eq(build(), few)
+        write(header, "#include_next <math.h>\n#define Q 1\n")
+        aged(header)
+        assert_eq(build(), all)
+        assert_eq(build(), few)
+        // A stored source file that was altered is written again.
+        loop k in kept(d) {
+            sys.remove("{k}/object") else panic(err.message())
+            write("{k}/zex_rt.h", "#error no\n")
+        }
+        assert_eq(build(), all)
+        assert_eq(build(), few)
+    }
+}
+
+test "a build needs no place to keep anything" {
+    with d = tree([]) {
+        fix p = project(d, "p")
+        fix build = fc(home: str) {
+            gone("{p}/target")
+            fix out = ok(zex_home(p, ["run", "a.zex"], [("ZEX_HOME", home)]))
+            assert(out.starts_with("3 "), out)
+        }
+        // A relative path could point into the project, so it isn't used.
+        build("home")
+        assert(!sys.exists("{p}/home"))
+        // A regular file, and directories that aren't writable.
+        write("{d}/file", "")
+        build("{d}/file")
+        make_dirs("{d}/shut/build")
+        mode("{d}/shut/build", 0o555)
+        {
+            defer mode("{d}/shut/build", 0o755)
+            build("{d}/shut")
+        }
+        // If others can write the directory, anybody could have planted an object.
+        loop (name, home_mode, build_mode) in [("all", 0o777, 0o755), ("group", 0o755, 0o775)] {
+            fix home = "{d}/{name}"
+            make_dirs("{home}/build")
+            mode("{home}/build", build_mode)
+            mode(home, home_mode)
+            build(home)
+            assert(names("{home}/build").is_empty(), name)
+        }
+        // A link to another directory.
+        make_dirs("{d}/link")
+        make_dirs("{d}/linked")
+        link_to("{d}/linked", "{d}/link/build")
+        build("{d}/link")
+        assert(names("{d}/linked").is_empty())
+    }
+}
+
+test "several builds at once" {
+    with d = tree([]) {
+        loop round in 0..3 {
+            gone("{d}/home")
+            thread.scope(fc() {
+                loop i in 0..8 {
+                    thread.spawn(fc() {
+                        fix p = project(d, "p{round}_{i}")
+                        fix out = ok(zex_home(p, ["run", "a.zex"]))
+                        assert(out.starts_with("3 "), out)
+                    })
+                }
+            })
+            loop k in kept(d) {
+                fix there = names(k)
+                // The headers, the C file and its object, and nothing from another build.
+                assert(headers().each().all(fc(h) { there.contains(h) }), "{there}")
+                assert_eq(there.len(), headers().len() + 2)
+            }
+        }
+    }
+}

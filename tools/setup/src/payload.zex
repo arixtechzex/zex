@@ -1,0 +1,321 @@
+//! The files that a setup carries. Their bytes stand after those of the setup, one entry
+//! after the other, and a trailer of fixed size ends the file. An entry:
+//!
+//!     4 bytes   how many bytes the name has
+//!               the name, one of `NAMES`
+//!     8 bytes   how many bytes the file has
+//!               the file
+//!
+//! The trailer:
+//!
+//!     8 bytes   ZEXSETUP
+//!     4 bytes   version of the format, 2
+//!     8 bytes   how many bytes all entries have together
+//!    32 bytes   SHA-256 of all entries
+//!
+//! The numbers are little-endian.
+// The way from `[u8]` to `bytes`: `std` has no better place for it yet.
+import std.multipart.{bytes_of}
+import std.test
+
+import app.sha256
+
+const MAGIC: str = "ZEXSETUP"
+const VERSION: u32 = 2
+pub const TRAILER: int = 52
+
+pub const PROGRAM: str = "zex.exe"
+/// Every setup carries each of these once, and nothing else. The program is the first.
+pub static NAMES: [str; 5] = [
+    "zex.exe",
+    "LICENSE",
+    "THIRD-PARTY.md",
+    "licenses/rust-standard-library.html",
+    "licenses/mingw-w64-runtime.txt",
+]
+
+pub type Entry {
+    pub name: str
+    pub data: bytes
+}
+
+pub fc is_known(name: str): bool {
+    loop n in NAMES { if n == name { return true } }
+    false
+}
+
+/// All that goes after the setup itself. Fails unless `entries` are what a setup must carry.
+pub fc tail(entries: [Entry]): [u8]! {
+    try check_names(entries)
+    var out: [u8] = []
+    loop e in entries {
+        loop b in e.name.len().to_u32().to_le_bytes() { out.push(b) }
+        loop b in e.name.to_bytes().view() { out.push(b) }
+        loop b in e.data.len().to_u64().to_le_bytes() { out.push(b) }
+        loop b in e.data.view() { out.push(b) }
+    }
+    loop b in trailer(bytes_of(out[..])) { out.push(b) }
+    out
+}
+
+fc trailer(body: bytes): [u8] {
+    var out: [u8] = []
+    loop b in MAGIC.to_bytes().view() { out.push(b) }
+    loop b in VERSION.to_le_bytes() { out.push(b) }
+    loop b in body.len().to_u64().to_le_bytes() { out.push(b) }
+    loop b in sha256.of(body) { out.push(b) }
+    out
+}
+
+/// How many trailers are in `file`, wherever they are and whatever their hash is. The magic
+/// alone is none: it is in the code of every setup.
+pub fc trailers(file: bytes): int {
+    fix first = MAGIC.to_bytes()[0]
+    var n = 0
+    loop at in 0..file.len() - TRAILER + 1 {
+        if file[at] == first && has_magic(file, at) && u32_at(file, at + 8) == VERSION {
+            fix size = u64_at(file, at + 12)
+            if size > 0 && size < at.to_u64() { n += 1 }
+        }
+    }
+    n
+}
+
+/// The files that `file` carries. Fails unless every byte is what was put there.
+pub fc find(file: bytes): [Entry]! {
+    fix at = file.len() - TRAILER
+    if at < 0 || !has_magic(file, at) {
+        fail error("this setup carries no zex.exe: it is not complete. Download it again")
+    }
+    if u32_at(file, at + 8) != VERSION {
+        fail error("this setup is damaged: its format is unknown")
+    }
+    fix size = u64_at(file, at + 12)
+    // Compared before it becomes an `int`, which could not hold every value.
+    if size == 0 || size >= at.to_u64() {
+        fail error("this setup is damaged: the length of what it carries is wrong")
+    }
+    if trailers(file) != 1 {
+        fail error(
+            "this setup is damaged: it carries more than one set of files. Download it again",
+        )
+    }
+    fix body = file.slice(at - size.to_int(), at)
+    fix hash = sha256.of(body)
+    loop i in 0..32 {
+        if hash[i] != file[at + 20 + i] {
+            fail error(
+                "this setup is damaged: the SHA-256 of what it carries is wrong. Download it again",
+            )
+        }
+    }
+    fix entries = try entries_of(body)
+    try check_names(entries)
+    entries
+}
+
+fc entries_of(body: bytes): [Entry]! {
+    var out: [Entry] = []
+    var at = 0
+    loop at < body.len() {
+        fix name = try piece(body, at, 4)
+        at += 4 + name.len()
+        fix data = try piece(body, at, 8)
+        at += 8 + data.len()
+        fix known = name.to_str() else ""
+        if !is_known(known) {
+            fail error("this setup is damaged: it carries a file of unknown name")
+        }
+        out.push(Entry(name: known, data: data))
+    }
+    out
+}
+
+/// The bytes after a length at `at`, which has `width` bytes itself.
+fc piece(body: bytes, at: int, width: int): bytes! {
+    fix from = at + width
+    if from <= body.len() {
+        fix n = if width == 4 { u32_at(body, at).to_u64() } else { u64_at(body, at) }
+        if n <= (body.len() - from).to_u64() { return body.slice(from, from + n.to_int()) }
+    }
+    fail error("this setup is damaged: a length in it is wrong")
+}
+
+/// Fails unless each of `NAMES` is there once, with something in it, and nothing else is.
+fc check_names(entries: [Entry]) ! {
+    loop e in entries {
+        if !is_known(e.name) { fail error("{e.name} is not a file that a setup carries") }
+        if e.data.len() == 0 { fail error("{e.name} is empty") }
+    }
+    loop name in NAMES {
+        var n = 0
+        loop e in entries { if e.name == name { n += 1 } }
+        if n == 0 { fail error("{name} is missing in this setup") }
+        if n > 1 { fail error("{name} is in this setup twice") }
+    }
+}
+
+/// The caller has checked that there are that many bytes.
+fc has_magic(file: bytes, at: int): bool { file.slice(at, at + 8) == MAGIC.to_bytes() }
+
+fc u32_at(b: bytes, at: int): u32 {
+    var x: [u8; 4] = [0; 4]
+    loop i in 0..4 { x[i] = b[at + i] }
+    u32.from_le_bytes(x)
+}
+
+fc u64_at(b: bytes, at: int): u64 {
+    var x: [u8; 8] = [0; 8]
+    loop i in 0..8 { x[i] = b[at + i] }
+    u64.from_le_bytes(x)
+}
+
+/// One of each name, each with a text of its own.
+pub fc sample(word: str): [Entry] {
+    var out: [Entry] = []
+    loop name in NAMES { out.push(Entry(name: name, data: "{word} {name}".to_bytes())) }
+    out
+}
+
+fc joined(parts: [bytes]): bytes {
+    var out: [u8] = []
+    loop p in parts { loop b in p.view() { out.push(b) } }
+    bytes_of(out[..])
+}
+
+fc made(entries: [Entry]): bytes! {
+    joined(["setup".to_bytes(), bytes_of((try tail(entries))[..])])
+}
+
+/// A file whose hash and trailer are right, whatever `body` is.
+fc sealed(body: bytes): bytes {
+    joined(["setup".to_bytes(), body, bytes_of(trailer(body)[..])])
+}
+
+fc entry(name: str, data: str): bytes {
+    joined([
+        bytes_of(name.len().to_u32().to_le_bytes()[..]),
+        name.to_bytes(),
+        bytes_of(data.len().to_u64().to_le_bytes()[..]),
+        data.to_bytes(),
+    ])
+}
+
+test "what was put in comes out" {
+    fix got = try find(try made(sample("a")))
+    assert_eq(got.len(), 5)
+    loop i in 0..5 {
+        assert_eq(got[i].name, NAMES[i])
+        assert(got[i].data == "a {NAMES[i]}".to_bytes())
+    }
+    // In another order too.
+    var other = sample("b")
+    other.reverse()
+    assert_eq((try find(try made(other)))[0].name, NAMES[4])
+}
+
+test "without files" {
+    loop s in ["", "setup", "ZEXSETUP", "x".repeat(TRAILER), "ZEXSETUP" + "x".repeat(TRAILER)] {
+        assert_eq(trailers(s.to_bytes()), 0)
+        assert(test.expect_fail(find(s.to_bytes())).message().contains("carries no zex.exe"))
+    }
+}
+
+test "a cut file is refused at every length" {
+    fix file = try made(sample("a"))
+    loop n in 0..file.len() { fix _ = test.expect_fail(find(file.slice(0, n))) }
+    // Cut at the front, until less is left than the trailer says.
+    loop n in 5..file.len() { fix _ = test.expect_fail(find(file.slice(n, file.len()))) }
+}
+
+test "a change of any bit after the setup is refused" {
+    fix file = try made(sample("a"))
+    loop i in 5..file.len() {
+        loop bit in [1, 2, 4, 8, 16, 32, 64, 128] {
+            var other: [u8] = []
+            loop b in file.view() { other.push(b) }
+            other[i] = other[i] ^ bit.to_u8()
+            fix _ = test.expect_fail(find(bytes_of(other[..])))
+        }
+    }
+}
+
+test "a second trailer is refused wherever it is" {
+    fix one = try made(sample("a"))
+    assert_eq(trailers(one), 1)
+    // One after the other, and one inside a file of the other.
+    var nested = sample("b")
+    nested[1] = Entry(name: NAMES[1], data: joined([one, "text".to_bytes()]))
+    loop file in [joined([one, try made(sample("b"))]), joined([one, one]), try made(nested)] {
+        assert_eq(trailers(file), 2)
+        assert(test.expect_fail(find(file)).message().contains("more than one"))
+    }
+    // Its hash need not be right.
+    var wrong: [u8] = []
+    loop b in one.view() { wrong.push(b) }
+    wrong[one.len() - 1] = wrong[one.len() - 1] ^ 1
+    fix after = joined([bytes_of(wrong[..]), try made(sample("b"))])
+    assert(test.expect_fail(find(after)).message().contains("more than one"))
+    // Something after the only one.
+    assert(test.expect_fail(find(joined([one, "x".to_bytes()]))).message().contains("carries no"))
+}
+
+test "the magic alone does not count" {
+    fix rest = bytes_of((try tail(sample("a")))[..])
+    fix zeros = "\0".repeat(60).to_bytes()
+    loop word in ["ZEXSETUP", "ZEXSETUPZEXSETUP", "ZEXSETUP\u{2}\0\0\0"] {
+        fix file = joined([word.to_bytes(), zeros, rest])
+        assert_eq(trailers(file), 1)
+        assert_eq((try find(file)).len(), 5)
+    }
+}
+
+test "a wrong list of files is refused, even with the right hash" {
+    var all: [bytes] = []
+    loop name in NAMES { all.push(entry(name, "x")) }
+    assert_eq((try find(sealed(joined(all)))).len(), 5)
+    loop i in 0..5 {
+        var less = all.clone()
+        fix _ = less.remove(i)
+        assert(test.expect_fail(find(sealed(joined(less)))).message().contains("missing"))
+        var more = all.clone()
+        more.push(all[i])
+        assert(test.expect_fail(find(sealed(joined(more)))).message().contains("twice"))
+        var empty = all.clone()
+        empty[i] = entry(NAMES[i], "")
+        assert(test.expect_fail(find(sealed(joined(empty)))).message().contains("empty"))
+    }
+    loop name in [
+        "",
+        "zex",
+        "ZEX.EXE",
+        "..\\zex.exe",
+        "C:\\zex.exe",
+        "zex.exe\0",
+        "licenses\\mingw-w64-runtime.txt",
+        "zex-setup.txt",
+    ] {
+        var more = all.clone()
+        more.push(entry(name, "x"))
+        assert(test.expect_fail(find(sealed(joined(more)))).message().contains("unknown name"))
+        fix one = [Entry(name: name, data: "x".to_bytes())]
+        assert(test.expect_fail(tail(one)).message().contains("is not a file"))
+    }
+    assert(test.expect_fail(tail([])).message().contains("missing"))
+}
+
+test "a wrong length is refused, even with the right hash" {
+    fix good = entry("LICENSE", "text")
+    loop n in 1..good.len() {
+        fix e = test.expect_fail(find(sealed(good.slice(0, n))))
+        assert(e.message().contains("a length in it"))
+    }
+    // The highest byte of each length, and one too many.
+    loop (at, to) in [(3, 255), (3, 128), (0, 200), (18, 255), (18, 128), (18, 127), (11, 5)] {
+        var bad: [u8] = []
+        loop b in good.view() { bad.push(b) }
+        bad[at] = to.to_u8()
+        fix e = test.expect_fail(find(sealed(bytes_of(bad[..]))))
+        assert(e.message().contains("a length in it"))
+    }
+}

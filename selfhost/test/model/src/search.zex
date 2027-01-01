@@ -1,0 +1,180 @@
+// The search: visits every state that can be reached and checks that
+//   1. who touches the queues of a worker has it (`state` is ACTIVE with its id);
+//   2. no task runs on two threads, and none is in two queues or twice in one;
+//   3. none of the `zx_fatal("internal error")` of zex_task.c can happen;
+//   4. from every state the end of the program can still be reached: no lost wake, no deadlock, no
+//      task left lying.
+//
+// A step of a thread is one access that others can see, or one critical section when nothing in it is
+// read without the lock. What only touches what a thread owns is part of the step before.
+
+import std.mem
+
+import app.finger.{finger}
+import app.program.{C, done, start}
+import app.state.{ME, NO, S}
+import app.steps.{steps}
+import app.thread.{Steps}
+
+/// What is wrong, after how many states, and how it came to it.
+pub type Found: Error {
+    pub states: int
+    pub what: str
+    pub way: [str]
+    pub fc message(self): str { "{self.what} ({self.states} states)" }
+}
+
+/// Where a state was first seen: from which one, and by which of its steps.
+type From: Copy {
+    state: u32
+    step: u8
+}
+
+/// How many states and steps there are.
+pub fc check(c: shared C, most: int): (int, int) ! Found {
+    fix s0 = start(c)
+    var seen = Map<u64, u32>.trusted_keys()
+    seen[finger(s0)] = 0
+    var parent = [From(state: 0, step: 0)]
+    var edges: [u32] = []
+    var first: [u32] = [0]
+    var goal: [u32] = []
+    // States are looked at in the order of their numbers: `first[i]..first[i + 1]` are the steps from
+    // state i.
+    var now: [(u32, S)] = [(0, s0)]
+    var next: [(u32, S)] = []
+    loop !now.is_empty() {
+        loop (i, s) in now {
+            if done(c, s) {
+                goal.push(i)
+                first.push(edges.len().to_u32())
+                continue
+            }
+            var k: u8 = 0
+            loop e in 0..ME {
+                fix v = steps(c, s, e) else {
+                    fix what = err.what
+                    fail Found(
+                        states: parent.len(),
+                        what: what,
+                        way: way(c, parent, i, "E{e}: {what}"),
+                    )
+                }
+                loop (t, _) in v {
+                    fix h = finger(t)
+                    fix n = parent.len().to_u32()
+                    fix j = seen.get(h) else n
+                    if j == n {
+                        seen[h] = n
+                        parent.push(From(state: i, step: k))
+                        next.push((n, t))
+                    }
+                    edges.push(j)
+                    k += 1
+                }
+            }
+            first.push(edges.len().to_u32())
+            if parent.len() > most {
+                fail Found(states: parent.len(), what: "TOO LARGE: not checked to the end", way: [])
+            }
+        }
+        now.clear()
+        mem.swap(mut now, mut next)
+    }
+    mem.drop(own seen)
+    fix n = parent.len()
+    fix lost = no_end(n, edges, first, own goal) else { return (n, edges.len()) }
+    fail Found(
+        states: n,
+        what: "from here the program never ends",
+        way: way(c, parent, lost.to_u32(), none),
+    )
+}
+
+/// The first state from which the end can't be reached: goes backwards from the end.
+fc no_end(n: int, edges: [u32], first: [u32], own goal: [u32]): int? {
+    // `from[at[j]..at[j + 1]]` are the states with a step to j.
+    var at = zeros(n + 1)
+    loop j in edges { at[j.to_int() + 1] += 1 }
+    loop i in 0..n { at[i + 1] += at[i] }
+    var from = zeros(edges.len())
+    var fill = at.clone()
+    loop i in 0..n {
+        loop k in first[i].to_int()..first[i + 1].to_int() {
+            fix j = edges[k].to_int()
+            from[fill[j].to_int()] = i.to_u32()
+            fill[j] += 1
+        }
+    }
+    var can: [bool] = []
+    loop _ in 0..n { can.push(false) }
+    loop g in goal { can[g.to_int()] = true }
+    var todo = own goal
+    loop {
+        fix j = (todo.pop() else break).to_int()
+        loop k in at[j].to_int()..at[j + 1].to_int() {
+            fix i = from[k]
+            if !can[i.to_int()] {
+                can[i.to_int()] = true
+                todo.push(i)
+            }
+        }
+    }
+    loop i in 0..n { if !can[i] { return i } }
+    none
+}
+
+fc zeros(n: int): [u32] {
+    var all: [u32] = []
+    loop _ in 0..n { all.push(0) }
+    all
+}
+
+/// The way to state `to`: the numbers of the steps, done once more from the start. Then `last`, or
+/// what the state looks like.
+fc way(c: shared C, parent: [From], to: u32, last: str?): [str] {
+    var k: [u8] = []
+    var i = to.to_int()
+    loop i != 0 {
+        k.push(parent[i].step)
+        i = parent[i].state.to_int()
+    }
+    k.reverse()
+    var s = start(c)
+    var out: [str] = []
+    loop n in k {
+        var all: Steps = []
+        loop e in 0..ME {
+            fix v = steps(c, s, e) else []
+            loop (t, l) in v { all.push((t, l)) }
+        }
+        fix (t, l) = all[n.to_int()]
+        out.push(l)
+        s = t
+    }
+    if last != none {
+        out.push(last)
+    } else {
+        look(s, mut out)
+    }
+    out
+}
+
+fc look(s: S, mut out: [str]) {
+    out.push("then: seekers {s.seekers} sleepers {s.sleepers} spare {s.spares.n}")
+    loop i in 0..s.wn.to_int() {
+        fix w = s.w[i]
+        fix who = "  W{i} {w.st.how.said()} E{w.st.who} asleep {w.asleep} seeks {w.seeks}"
+        fix queues = "ready {w.ready.said()} inbox {w.inbox.said()} back {w.back.said()} unborn {w.unborn.said()}"
+        out.push("{who} {queues} held {w.held} recall {w.recall}")
+    }
+    loop e in 0..ME {
+        if !s.e[e].made { continue }
+        fix on = s.e[e].on
+        fix f = if on != NO { s.t[on.to_int()].fr } else { s.e[e].fr }
+        var at: [str] = []
+        loop i in 0..f.n.to_int() { at.push(f.f[i].p.said()) }
+        fix where_ = if on == NO { "its loop" } else { "t{on}" }
+        out.push("  E{e} on {where_} at [{at.join(", ")}]")
+    }
+}

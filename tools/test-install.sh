@@ -166,6 +166,73 @@ stub nocc xcode-select 'exit 2'
 inst "PATH=$work/nocc" --
 check "it says when there is no C compiler" eval 'installed && says "No C compiler"'
 
+if [ "$platform" = macos-arm64 ]; then
+  # Stand-ins for the tools of Apple: `xcode-select --install` leaves a file, and `cc` runs once `sleep` was called
+  # three times after that. `sleep` does not wait.
+  # shellcheck disable=SC2086
+  only notools $needs curl shasum perl
+  # tools <lines of sh for sleep>: new stand-ins.
+  tools() {
+    rm -f -- "$work/asked" "$work/slept"
+    stub notools xcode-select "[ \"\$1\" = --install ] || exit 2; echo x >> '$work/asked'"
+    stub notools cc "[ -f '$work/asked' ] && [ \"\$(grep -c . '$work/slept')\" -ge 3 ]"
+    stub notools sleep "echo x >> '$work/slept'; $1"
+  }
+  # at_terminal [VAR=value]... -- [option]...: like inst, but with a terminal on both ends, as for a person.
+  at_terminal() {
+    local env=()
+    while [ "$1" != -- ]; do env+=("$1"); shift; done
+    shift
+    env -i PATH="$work/notools" HOME="$home" TMPDIR="$work/tmp$homes" ZEX_VERSION="$version" ZEX_RELEASES_URL="$url" \
+      ${env[@]+"${env[@]}"} "$(command -v python3)" -c '
+import os, pty, signal, sys
+pid, fd = pty.fork()
+if pid == 0:
+    # A job in the background ignores Ctrl-C, and so would all that it starts.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    os.execv(sys.argv[1], sys.argv[1:])
+while True:
+    try:
+        said = os.read(fd, 4096)
+    except OSError:
+        said = b""
+    if not said:
+        break
+    os.write(1, said)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+' /bin/$shell "$script" "$@" > "$work/out" 2>&1 < /dev/null
+    code=$?
+  }
+  new_home
+  tools :
+  at_terminal --
+  check "without the tools it asks for them and waits" eval \
+    'installed && says "A window of Apple" && says "The C compiler is ready." && [ "$(grep -c . "$work/asked")" = 1 ]'
+
+  new_home
+  tools "rm -f -- '$work/asked'"
+  at_terminal --
+  check "it gives up after 30 minutes" eval \
+    'installed && says "There is still no C compiler" && says "xcode-select --install" && [ "$(grep -c . "$work/slept")" = 360 ]'
+
+  new_home
+  tools 'kill -INT $PPID'
+  at_terminal --
+  check "Ctrl-C stops the waiting and leaves zex installed" eval \
+    '[ "$code" = 130 ] && says "Stopped waiting" && code=0 && installed'
+
+  for who in SSH_CONNECTION=1 CI=true --no-tools; do
+    new_home
+    tools :
+    case $who in --*) at_terminal -- $who ;; *) at_terminal "$who" -- ;; esac
+    check "no window with $who" eval 'installed && says "To get it: xcode-select --install" && [ ! -e "$work/asked" ]'
+  done
+  new_home
+  tools :
+  inst "PATH=$work/notools" --
+  check "no window without a terminal" eval 'installed && says "To get it: xcode-select --install" && [ ! -e "$work/asked" ]'
+fi
+
 # shellcheck disable=SC2086
 only nocurl $needs shasum sha256sum perl xcode-select
 new_home
@@ -241,6 +308,27 @@ with tarfile.open(out, "w:gz") as t:
     if kind == "beside": add("evil", "x")
     if kind == "symlink": add(top + "/evil", type=tarfile.SYMTYPE, linkname="/tmp")
     if kind == "hardlink": add(top + "/evil", type=tarfile.LNKTYPE, linkname=top + "/zex")
+    def link(name, to="zex"): add(top + "/" + name, type=tarfile.SYMTYPE, linkname=to)
+    if not version.startswith("0.1.") and kind not in ("no-lsp", "lsp-link"): add(top + "/zex-lsp", "#!/bin/sh\necho zex-lsp\n")
+    if kind == "lsp-link": link("zex-lsp")
+    if kind in ("four", "three", "more"):
+        for x in ("fmt", "pkg"): link("zex-" + x)
+        link("zex-bindgen", "zex-lsp")
+    if kind in ("four", "more"): link("zex-interp")
+    if kind == "more": link("zex-more")
+    if kind == "other-program": link("zex-fmt", "zex-lsp")
+    if kind == "bindgen-zex": link("zex-bindgen")
+    if kind == "away": link("zex-fmt", "/tmp")
+    if kind == "above": link("zex-fmt", "../zex")
+    if kind == "deeper": link("bin/zex-fmt")
+    if kind == "hard": add(top + "/zex-fmt", type=tarfile.LNKTYPE, linkname=top + "/zex")
+    if kind == "program": add(top + "/zex-fmt", "x")
+    # Their lines in `tar -tv` end like that of a good link.
+    if kind == "arrow": link("zex-fmt", "/tmp " + top + "/zex-fmt -> zex")
+    if kind == "blank": link("evil " + top + "/zex-fmt")
+    if kind == "twice":
+        link("zex-fmt")
+        add(top + "/zex-fmt", "x")
 END
   (cd "$bad" && sha "$archive" > "$archive.sha256")
 }
@@ -265,6 +353,53 @@ for kind in version:"not 'zex" start:"does not start"; do
   inst --
   check "a zex that is wrong (${kind%%:*}): refused" eval 'none && says "$want"'
 done
+# From 0.2 on there is a second program, zex-lsp, and the other commands are links: these four, and no other link.
+older=("$version" "$name" "$archive")
+version=9.9.9 name=zex-9.9.9-$platform archive=zex-9.9.9-$platform.tar.gz
+linked() {
+  [ "$code" = 0 ] && [ "$(find "$dest" -type l | grep -c .)" = 4 ] || return 1
+  local x
+  for x in interp fmt pkg; do
+    [ "$(readlink "$dest/zex-$x")" = zex ] && [ "$("$dest/zex-$x")" = "zex $version" ] || return 1
+  done
+  [ "$(readlink "$dest/zex-bindgen")" = zex-lsp ] && [ "$("$dest/zex-bindgen")" = zex-lsp ]
+}
+for kind in four three plain; do
+  odd $kind
+  new_home
+  inst --
+  check "the links of a package ($kind in the archive): all four are installed" linked
+done
+for kind in more away above deeper hard arrow blank lsp-link other-program bindgen-zex; do
+  odd $kind
+  new_home
+  inst --
+  check "a link that is not one of those ($kind): refused" eval 'refused && says "a link"'
+done
+for kind in program twice; do
+  odd $kind
+  new_home
+  inst --
+  check "something else with the name of a link ($kind): refused" eval 'none && says "is not a link to zex"'
+done
+odd no-lsp
+new_home
+inst --
+check "a package without zex-lsp: refused" eval 'none && says "has no zex-lsp"'
+version=${older[0]} name=${older[1]} archive=${older[2]}
+odd plain
+new_home
+inst --
+case $version in
+  0.1.*) check "zex 0.1 gets no links" eval '[ "$code" = 0 ] && [ -z "$(find "$dest" -type l)" ]' ;;
+  *)
+    new_home
+    url=$base
+    inst --
+    "$dest/zex-fmt" --version > "$work/out" 2>&1
+    check "zex-fmt is the formatter" says "unknown option"
+    ;;
+esac
 url=$base
 
 for system in "Darwin x86_64" "Linux aarch64" "MINGW64_NT-10.0 x86_64" "MSYS_NT-10.0 x86_64" "CYGWIN_NT-10.0 x86_64" "FreeBSD amd64"; do
@@ -369,14 +504,19 @@ if [ "$platform" = macos-arm64 ]; then
   else
     red "the image can be mounted"
   fi
-  # The download mark goes from the installed zex alone.
+  # The download mark goes from what is installed alone, but from each program there: one that zex starts, too.
   new_home
   mkdir "$work/marked"
   cp -R "$work/package/$name" "$work/marked/$name"
-  xattr -w com.apple.quarantine "0081;00000000;Test;" "$work/marked/$name/zex"
+  cp "$work/marked/$name/zex" "$work/marked/$name/zex-other"
+  cp "$work/marked/$name/zex" "$work/marked/$name/zex-unmarked"
+  xattr -w com.apple.quarantine "0081;00000000;Test;" "$work/marked/$name/zex" "$work/marked/$name/zex-other"
+  # Of the programs alone: for a link, xattr shows the mark of the program it leads to.
+  marks() { find "$1" -type f -name 'zex*' -exec xattr {} + | grep -c com.apple.quarantine; }
   inst -- --from "$work/marked/$name"
-  check "the download mark is gone from the installed zex" eval 'installed && says "Removed the download mark" && ! xattr -p com.apple.quarantine "$dest/zex" 2> /dev/null'
-  check "and still on the one that was given" eval 'xattr -p com.apple.quarantine "$work/marked/$name/zex" > /dev/null'
+  check "the download mark is gone from each installed program" eval \
+    '[ "$code" = 0 ] && diff -r "$work/marked/$name" "$dest" > /dev/null && says "Removed the download mark" && [ "$(marks "$dest")" = 0 ]'
+  check "and still on those that were given" eval '[ "$(marks "$work/marked/$name")" = 2 ]'
 
   "$here/dmg.sh" "$work/www/flipped/v$version/$archive" "$work/no.dmg" > "$work/out" 2>&1
   code=$?

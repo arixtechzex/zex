@@ -1,0 +1,349 @@
+// Programs of hand-written machine code: they have to run, and in the file has to be what was
+// asked for. The reader goes by the numbers in Microsoft's description of the format ("PE
+// Format"), and takes nothing from the package but the file.
+
+import std.fs
+import std.proc
+import std.test
+
+import pe
+import pe.{Dll, Program, Section, Span}
+
+const CODE: int = 0x1000
+const READ_ONLY: int = 0x2000
+const DATA: int = 0x3000
+
+/// Machine code, with the places in it that hold a distance to another address.
+type Code {
+    b: [u8] = []
+
+    fc add(mut self, more: [u8]) { loop x in more { self.b.push(x) } }
+
+    /// The four bytes of the distance from their end to `to`.
+    fc far(mut self, op: [u8], to: int) {
+        self.add(op)
+        self.four(to - (CODE + self.b.len() + 4))
+    }
+
+    fc four(mut self, n: int) {
+        loop k in 0..4 { self.b.push((n >> (8 * k) & 0xff).to_u8()) }
+    }
+}
+
+/// `ExitProcess(42)`.
+fc ends_with_42(): Program! {
+    fix i = try pe.imports(READ_ONLY, [Dll(name: "KERNEL32.dll", functions: ["ExitProcess"])])
+    var c = Code()
+    c.add([0x48, 0x83, 0xec, 0x28]) // sub rsp, 40
+    c.add([0xb9]) // mov ecx, 42
+    c.four(42)
+    c.far([0xff, 0x15], i.at[0][0]) // call [ExitProcess]
+    c.add([0xcc]) // int3
+    Program(
+        entry: CODE,
+        sections: [
+            Section(name: ".text", at: CODE, data: c.b.clone(), runs: true),
+            Section(name: ".rdata", at: READ_ONLY, data: i.data.clone()),
+        ],
+        imports: i.table,
+        cells: i.cells,
+    )
+}
+
+const LINE: str = "a line from no C compiler\n"
+
+/// Writes `LINE`. It gets there by a pointer in `.data`, which is right only if the system has
+/// changed it to where the program is; and it has a table for the unwinder.
+fc writes_a_line(): Program! {
+    fix names = ["GetStdHandle", "WriteFile", "ExitProcess"]
+    fix i = try pe.imports(READ_ONLY, [Dll(name: "KERNEL32.dll", functions: own names)])
+    fix (handle, write, exit) = (i.at[0][0], i.at[0][1], i.at[0][2])
+    var c = Code()
+    c.add([0x48, 0x83, 0xec, 0x38]) // sub rsp, 56
+    c.add([0xb9, 0xf5, 0xff, 0xff, 0xff]) // mov ecx, -11
+    c.far([0xff, 0x15], handle) // call [GetStdHandle]
+    c.add([0x48, 0x89, 0xc1]) // mov rcx, rax
+    c.far([0x48, 0x8b, 0x15], DATA) // mov rdx, [pointer]
+    c.add([0x41, 0xb8]) // mov r8d, length
+    c.four(LINE.len())
+    c.add([0x4c, 0x8d, 0x4c, 0x24, 0x30]) // lea r9, [rsp + 48]
+    c.add([0x48, 0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]) // mov qword [rsp + 32], 0
+    c.far([0xff, 0x15], write) // call [WriteFile]
+    c.add([0x31, 0xc9]) // xor ecx, ecx
+    c.far([0xff, 0x15], exit) // call [ExitProcess]
+    c.add([0xcc]) // int3
+    fix length = c.b.len()
+    // The pointer, then the text it points to.
+    var data = Code()
+    data.four(0x40000000 + DATA + 8)
+    data.four(1)
+    loop b in LINE.to_bytes().view() { data.b.push(b) }
+    // One function: `sub rsp, 56` in its first 4 bytes.
+    fix table = 0x4000
+    var unwind = Code()
+    unwind.four(CODE)
+    unwind.four(CODE + length)
+    unwind.four(table + 12)
+    unwind.add([1, 4, 1, 0, 4, 0x62, 0, 0])
+    Program(
+        entry: CODE,
+        sections: [
+            Section(name: ".text", at: CODE, data: c.b.clone(), runs: true),
+            Section(name: ".rdata", at: READ_ONLY, data: i.data.clone()),
+            Section(name: ".data", at: DATA, data: data.b.clone(), size: 0x40, writes: true),
+            Section(name: ".pdata", at: table, data: unwind.b.clone()),
+        ],
+        imports: i.table,
+        cells: i.cells,
+        unwind: Span(at: table, len: 12),
+        pointers: [DATA],
+    )
+}
+
+/// Elsewhere the files are only read.
+fc runs(): bool {
+    const if build.os == "windows" { return true }
+    false
+}
+
+test "a program ends with 42" {
+    if !runs() { return }
+    fix b = try pe.write(try ends_with_42())
+    with d = test.temp_dir() {
+        try fs.write("{d}/ends.exe", b.view())
+        fix out = try proc.run("{d}/ends.exe", [])
+        assert_eq(out.code, 42)
+        assert_eq(out.stdout.len() + out.stderr.len(), 0)
+    }
+}
+
+test "a program writes a line" {
+    if !runs() { return }
+    fix b = try pe.write(try writes_a_line())
+    with d = test.temp_dir() {
+        try fs.write("{d}/line.exe", b.view())
+        // The system may put it at another address each time, and the pointer has to be right.
+        loop _ in 0..5 {
+            fix out = try proc.run("{d}/line.exe", [])
+            assert_eq(out.stdout_str(), LINE)
+            assert_eq(out.code, 0)
+        }
+    }
+}
+
+test "the same program is the same file" {
+    assert(try pe.write(try writes_a_line()) == try pe.write(try writes_a_line()))
+}
+
+fc number(b: [u8], at: int, len: int): int {
+    var n = 0
+    loop k in 0..len { n |= b[at + k].to_int() << (8 * k) }
+    n
+}
+
+/// Whether `want` and a zero byte are at `at`.
+fc is_name(b: [u8], at: int, want: str): bool {
+    var k = at
+    loop x in want.to_bytes().view() {
+        if b[k] != x { return false }
+        k += 1
+    }
+    b[k] == 0
+}
+
+/// Where the headers begin, and the optional one in them.
+const PE: int = 0x40
+const OPTIONAL: int = PE + 24
+const TABLES: int = OPTIONAL + 112
+
+/// The place in the file of what is at the address `at` in memory.
+fc place(b: [u8], at: int): int {
+    loop k in 0..number(b, PE + 6, 2) {
+        fix s = OPTIONAL + number(b, PE + 20, 2) + 40 * k
+        fix begins = number(b, s + 12, 4)
+        if at >= begins && at < begins + number(b, s + 16, 4) {
+            return number(b, s + 20, 4) + at - begins
+        }
+    }
+    panic("nothing in the file is at {at}")
+}
+
+test "each field of the headers" {
+    fix b = try pe.write(try writes_a_line())
+    assert_eq(b.len() % 512, 0)
+    loop (what, at, len, want) in [
+        ("the mark of DOS, MZ", 0, 2, 0x5a4d),
+        ("where the headers are: right after this one", 0x3c, 4, PE),
+        ("the mark of PE", PE, 4, 0x4550),
+        ("the machine, x64", PE + 4, 2, 0x8664),
+        ("sections: the four of the program and .reloc", PE + 6, 2, 5),
+        ("no time, or building again gives another file", PE + 8, 4, 0),
+        ("no symbols", PE + 12, 4, 0),
+        ("no symbols", PE + 16, 4, 0),
+        ("the length of the optional header", PE + 20, 2, 240),
+        ("a program (2), which may be above 2 GB (0x20)", PE + 22, 2, 0x22),
+        ("PE32+", OPTIONAL, 2, 0x20b),
+        ("code, in blocks", OPTIONAL + 4, 4, 0x200),
+        ("the other four sections, in blocks", OPTIONAL + 8, 4, 0x800),
+        ("no section without bytes in the file", OPTIONAL + 12, 4, 0),
+        ("the entry", OPTIONAL + 16, 4, 0x1000),
+        ("where the code begins", OPTIONAL + 20, 4, 0x1000),
+        ("the address it's written for: above 4 GB", OPTIONAL + 24, 8, 0x1_4000_0000),
+        ("a section begins at a page", OPTIONAL + 32, 4, 0x1000),
+        ("and at a block in the file", OPTIONAL + 36, 4, 0x200),
+        ("the version of the system, 6.0", OPTIONAL + 40, 4, 6),
+        ("no version of the program", OPTIONAL + 44, 4, 0),
+        ("the version of the subsystem, below 6.3", OPTIONAL + 48, 4, 6),
+        ("always 0", OPTIONAL + 52, 4, 0),
+        ("all of it in memory, with the headers", OPTIONAL + 56, 4, 0x6000),
+        ("the headers in the file: 528 bytes, in blocks", OPTIONAL + 60, 4, 0x400),
+        ("no checksum: only drivers need one", OPTIONAL + 64, 4, 0),
+        ("on the console", OPTIONAL + 68, 2, 3),
+        (
+            "anywhere in 64 bits (0x20), moved (0x40), no code in data (0x100), no old terminals (0x8000)",
+            OPTIONAL + 70,
+            2,
+            0x8160
+        ),
+        ("8 MB of stack", OPTIONAL + 72, 8, 0x80_0000),
+        ("64 KB of it from the start", OPTIONAL + 80, 8, 0x1_0000),
+        ("1 MB of heap", OPTIONAL + 88, 8, 0x10_0000),
+        ("a page of it from the start", OPTIONAL + 96, 8, 0x1000),
+        ("always 0", OPTIONAL + 104, 4, 0),
+        ("the number of tables", OPTIONAL + 108, 4, 16),
+        ("the table of imports", TABLES + 8, 4, 0x2000),
+        ("its two rows", TABLES + 12, 4, 40),
+        ("the table for the unwinder", TABLES + 24, 4, 0x4000),
+        ("its one row", TABLES + 28, 4, 12),
+        ("the table of pointers", TABLES + 40, 4, 0x5000),
+        ("one block with one pointer", TABLES + 44, 4, 12),
+        ("the cells of imports", TABLES + 96, 4, 0x2048),
+        ("three and a zero", TABLES + 100, 4, 32),
+    ] {
+        fix got = number(b, at, len)
+        assert(got == want, "{what}: {got}, not {want}")
+    }
+    // No other table is there.
+    loop k in [0, 2, 4, 6, 7, 8, 9, 10, 11, 13, 14, 15] {
+        assert_eq(number(b, TABLES + 8 * k, 8), 0)
+    }
+}
+
+test "each section" {
+    fix b = try pe.write(try writes_a_line())
+    var k = 0
+    loop (title, length, at, kept, how) in [
+        (".text", 60, 0x1000, 0x200, 0x6000_0020),
+        (".rdata", 160, 0x2000, 0x200, 0x4000_0040),
+        (".data", 0x40, 0x3000, 0x200, 0xc000_0040),
+        (".pdata", 20, 0x4000, 0x200, 0x4000_0040),
+        (".reloc", 12, 0x5000, 0x200, 0x4200_0040),
+    ] {
+        fix s = OPTIONAL + 240 + 40 * k
+        assert(is_name(b, s, title))
+        assert_eq(number(b, s + 8, 4), length)
+        assert_eq(number(b, s + 12, 4), at)
+        assert_eq(number(b, s + 16, 4), kept)
+        assert_eq(number(b, s + 20, 4), 0x200 * (k + 2))
+        // No relocations or lines of an object file.
+        assert_eq(number(b, s + 24, 8) + number(b, s + 32, 4), 0)
+        assert_eq(number(b, s + 36, 4), how)
+        k += 1
+    }
+    assert_eq(b.len(), 0x200 * 7)
+}
+
+test "the imports by name" {
+    fix b = try pe.write(try writes_a_line())
+    fix row = place(b, number(b, TABLES + 8, 4))
+    assert(is_name(b, place(b, number(b, row + 12, 4)), "KERNEL32.dll"))
+    fix (lookup, cells) = (number(b, row, 4), number(b, row + 16, 4))
+    assert_eq(cells, number(b, TABLES + 96, 4))
+    var k = 0
+    loop f in ["GetStdHandle", "WriteFile", "ExitProcess"] {
+        fix at = number(b, place(b, lookup) + 8 * k, 8)
+        // The system finds the name in both tables, and overwrites the second.
+        assert_eq(number(b, place(b, cells) + 8 * k, 8), at)
+        assert_eq(at % 2, 0)
+        assert(is_name(b, place(b, at) + 2, f))
+        k += 1
+    }
+    assert_eq(number(b, place(b, lookup) + 8 * k, 8), 0)
+    assert_eq(number(b, place(b, cells) + 8 * k, 8), 0)
+    // The row after the last one is zeros.
+    assert_eq(number(b, row + 20, 8) + number(b, row + 28, 8) + number(b, row + 36, 4), 0)
+}
+
+test "the pointers and the unwinder" {
+    fix b = try pe.write(try writes_a_line())
+    fix r = place(b, number(b, TABLES + 40, 4))
+    assert_eq(number(b, r, 4), 0x3000)
+    assert_eq(number(b, r + 4, 4), 12)
+    // 10: 8 bytes, at the start of the page. Then one that means nothing, as 4 divides a block.
+    assert_eq(number(b, r + 8, 2), 0xa000)
+    assert_eq(number(b, r + 10, 2), 0)
+    assert_eq(number(b, place(b, 0x3000), 8), 0x1_4000_3008)
+    assert(is_name(b, place(b, 0x3008), LINE))
+    fix u = place(b, number(b, TABLES + 24, 4))
+    assert_eq(number(b, u, 4), 0x1000)
+    assert_eq(number(b, u + 4, 4), 0x1000 + 60)
+    // Version 1, 4 bytes at the start, one step: 56 bytes of stack.
+    assert_eq(number(b, place(b, number(b, u + 8, 4)), 8), 0x6204_0001_0401)
+}
+
+/// Pointers on several pages, given in any order.
+test "a block of pointers for each page" {
+    var data: [u8] = []
+    loop _ in 0..0x3000 { data.push(0) }
+    fix p = Program(
+        entry: 0x1000,
+        sections: [
+            Section(name: ".text", at: 0x1000, data: [0xc3], runs: true),
+            Section(name: ".data", at: 0x2000, data: own data, writes: true),
+        ],
+        pointers: [0x4ff8, 0x2010, 0x2ffc, 0x2000],
+    )
+    fix b = try pe.write(p)
+    fix r = place(b, number(b, TABLES + 40, 4))
+    fix words = [0x2000, 0, 16, 0, 0xa000, 0xa010, 0xaffc, 0, 0x4000, 0, 12, 0, 0xaff8, 0]
+    assert_eq(number(b, TABLES + 44, 4), 2 * words.len())
+    loop k in 0..words.len() { assert_eq(number(b, r + 2 * k, 2), words[k]) }
+}
+
+/// What another reader makes of it, if there is one on this machine.
+test "objdump reads the same" {
+    fix b = try pe.write(try writes_a_line())
+    with d = test.temp_dir() {
+        fix file = "{d}/line.exe"
+        try fs.write(file, b.view())
+        fix out = proc.run("objdump", ["-x", file]) else {
+            print("no objdump here")
+            return
+        }
+        // One of another system can't read the format.
+        if out.code != 0 { return }
+        // That of LLVM, which macOS has, says the same in other words.
+        fix which = try proc.run("objdump", ["--version"])
+        if !which.stdout_str().contains("GNU") {
+            print("no objdump of GNU here")
+            return
+        }
+        fix said = out.stdout_str()
+        loop part in [
+            "file format pei-x86-64",
+            "start address 0x0000000140001000",
+            "(PE32+)",
+            "HIGH_ENTROPY_VA",
+            "DYNAMIC_BASE",
+            "NX_COMPAT",
+            "(Windows CUI)",
+            "DLL Name: KERNEL32.dll",
+            "GetStdHandle",
+            "WriteFile",
+            "ExitProcess",
+            "DIR64",
+        ] {
+            assert(said.contains(part), "{part} is not in\n{said}")
+        }
+    }
+}

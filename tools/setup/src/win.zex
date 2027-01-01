@@ -1,0 +1,174 @@
+//! The Win32 calls of the installer. All `unsafe` of the program is here.
+import core.ptr
+
+import std.c.{c_void}
+
+import app.path_list.{units_of}
+
+extern "C" {
+    fc GetLastError(): u32
+    fc GetStdHandle(which: u32): *c_void
+    fc GetConsoleMode(handle: *c_void, mode: *u32): i32
+    fc RegOpenKeyExW(key: *c_void, name: *u16, options: u32, access: u32, out: **c_void): i32
+    fc RegQueryValueExW(
+        key: *c_void,
+        name: *u16,
+        reserved: *u32,
+        kind: *u32,
+        data: *u8,
+        size: *u32,
+    ): i32
+    fc RegSetValueExW(key: *c_void, name: *u16, reserved: u32, kind: u32, data: *u8, size: u32): i32
+    fc RegCloseKey(key: *c_void): i32
+    fc SendMessageTimeoutW(
+        window: *c_void,
+        message: u32,
+        wide: usize,
+        long: *u16,
+        flags: u32,
+        ms: u32,
+        result: *usize,
+    ): isize
+}
+
+extern "C" {
+    fc RegLoadAppKeyW(file: *u16, out: **c_void, access: u32, options: u32, reserved: u32): i32
+}
+
+const ERROR_FILE_NOT_FOUND: i32 = 2
+const ERROR_MORE_DATA: i32 = 234
+
+/// A call that Windows refused.
+pub type WinError: Error {
+    pub call: str
+    pub code: int
+
+    fc message(self): str { "{self.call} failed with Windows error {self.code}" }
+}
+
+/// A value of the registry as it is stored.
+pub type Raw {
+    pub kind: u32
+    pub data: [u8]
+}
+
+/// An open key of the registry.
+pub type Key: Drop {
+    raw: *c_void
+
+    /// The value, or `none` if there is none of that name.
+    pub fc read(self, name: str): Raw?! {
+        fix wide = with_zero(name)
+        var size: u32 = 0
+        loop {
+            // Two more bytes than asked for, so that the pointer is never null.
+            fix room = size.to_int() + 2
+            var data: [u8] = []
+            loop _ in 0..room { data.push(0) }
+            var kind: u32 = 0
+            size = room.to_u32()
+            // SAFETY: the name ends with a zero, `size` is the room in `data`, and all outlive the call
+            fix e = unsafe {
+                RegQueryValueExW(
+                    self.raw,
+                    wide.ptr(),
+                    ptr.null<u32>(),
+                    ptr.of(mut kind),
+                    data.ptr(),
+                    ptr.of(mut size),
+                )
+            }
+            if e == ERROR_FILE_NOT_FOUND { return none }
+            if e == ERROR_MORE_DATA { continue }
+            try check("RegQueryValueExW", e)
+            fix raw: Raw? = Raw(kind: kind, data: data.slice(0, size.to_int()))
+            return raw
+        }
+    }
+
+    pub fc write(self, name: str, value: Raw) ! {
+        fix wide = with_zero(name)
+        // SAFETY: the name ends with a zero, and `data` has as many bytes as the call is told
+        fix e = unsafe {
+            RegSetValueExW(
+                self.raw,
+                wide.ptr(),
+                0,
+                value.kind,
+                value.data.ptr(),
+                value.data.len().to_u32(),
+            )
+        }
+        try check("RegSetValueExW", e)
+    }
+
+    /// Closes the key and says whether that worked. Without it, `drop` closes the key.
+    pub fc close(mut self) ! {
+        fix raw = self.raw
+        self.raw = ptr.null<c_void>()
+        if raw.is_null() { return }
+        // SAFETY: the key was open, and it is forgotten above, so it is closed once
+        try check("RegCloseKey", unsafe { RegCloseKey(raw) })
+    }
+
+    fc drop(mut self) {
+        // An earlier error is on its way to the user; this one could not add to it.
+        self.close() else {}
+    }
+}
+
+/// The key with the environment of this user, `HKEY_CURRENT_USER\Environment`.
+pub fc user_environment(): Key! {
+    fix user = ptr.from_addr<c_void>(0xFFFF_FFFF_8000_0001)
+    fix name = with_zero("Environment")
+    fix access: u32 = 0x0001 | 0x0002 // KEY_QUERY_VALUE, KEY_SET_VALUE
+    var raw = ptr.null<c_void>()
+    // SAFETY: `user` is always open, the name ends with a zero, and `raw` outlives the call
+    fix e = unsafe { RegOpenKeyExW(user, name.ptr(), 0, access, ptr.of(mut raw)) }
+    try check("RegOpenKeyExW", e)
+    Key(raw: raw)
+}
+
+/// Tells the open windows that the environment has changed. One that hangs is passed over.
+pub fc tell_environment_changed() ! {
+    fix all = ptr.from_addr<c_void>(0xFFFF) // HWND_BROADCAST
+    fix what = with_zero("Environment")
+    var result: usize = 0
+    // SAFETY: the text ends with a zero, and both pointers outlive the call, which waits for the answers
+    fix e = unsafe {
+        // WM_SETTINGCHANGE, SMTO_ABORTIFHUNG, and at most a second for a window
+        fix done = SendMessageTimeoutW(all, 0x001A, 0, what.ptr(), 0x0002, 1000, ptr.of(mut result))
+        if done != 0 { return }
+        GetLastError()
+    }
+    fail WinError(call: "SendMessageTimeoutW", code: e.to_int())
+}
+
+/// Whether somebody can type an answer.
+pub fc stdin_is_console(): bool {
+    var mode: u32 = 0
+    // SAFETY: the handle is not ours to close, and one that is no console gives an error
+    unsafe { GetConsoleMode(GetStdHandle(0xFFFF_FFF6), ptr.of(mut mode)) != 0 }
+}
+
+/// Opens a hive of its own in `file`, which is made if it is not there. Nothing of the
+/// registry of the machine is in it. Only tests use it, so it is not in the built programs.
+pub fc private_hive(file: str): Key! {
+    fix name = with_zero(file)
+    fix access: u32 = 0xF003F // KEY_ALL_ACCESS
+    var raw = ptr.null<c_void>()
+    // SAFETY: the name ends with a zero, and `raw` outlives the call
+    fix e = unsafe { RegLoadAppKeyW(name.ptr(), ptr.of(mut raw), access, 0, 0) }
+    try check("RegLoadAppKeyW", e)
+    Key(raw: raw)
+}
+
+fc check(call: str, e: i32) ! {
+    if e != 0 { fail WinError(call: call, code: e.to_int()) }
+}
+
+fc with_zero(s: str): [u16] {
+    var u = units_of(s)
+    u.push(0)
+    u
+}

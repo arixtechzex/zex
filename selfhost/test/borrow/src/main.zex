@@ -1,0 +1,287 @@
+// The second ownership check, the one on ZIR, on its own: errors from the first check are ignored, and
+// that one is only asked for the facts it computes.
+//
+//   borrow <part>... [--filter <text>] [--jobs <n>]
+//
+// Run it inside the repository. It checks the compiler it was built with, not a `zex` program: the parts
+// need switches that no `zex` has (`base.switches`).
+//
+//   programs   tests/zir_borrow/<name>.zex: the first line is `//! <text>`, and the check has to refuse
+//              the program with that text. `ok_<name>.zex` has no such line and is accepted. The type
+//              checker already refuses those in checker_refuses.txt, so for them its errors about
+//              borrowing closures are left out. A line may end in `// control: <line>`: with that line in
+//              its place the program is safe and accepted, so the refusal comes from this line alone.
+//   sends      tests/zir_send, in the same format: values that are not `Send` stay in their task even if
+//              the type checker does not complain
+//   attacks    the programs of tests/attack that the first check refuses: the second refuses them too,
+//              except those in not_refused.txt
+//   inline     inlining a call never changes the answer, for all programs of tests/zir_borrow and
+//              tests/attack. The exceptions are in inline_stricter.txt: the first check refuses them, and
+//              only the inlined code shows that the call does no harm.
+//   views      tests/zir_borrow/views: a view where none is allowed is refused by the check on ZIR alone
+//   task       the same next to a task. In a program with tasks, interface values are moved to other
+//              memory, and the function table of a view has no entry for that.
+//   late       tests/zir_borrow/late: right programs, which are refused if a call that takes a body
+//              evaluates its arguments only when it runs
+//   ways       the check reads a copy without the paths that never run (back/src/known_way.zex). If the
+//              other path is left out, the programs tests/fail/08_known_way_* are accepted, so they show
+//              such a mistake; tests/run/s08_and_or_* are right and accepted.
+//   loops      closures with a loop that give a result (loops.zex)
+//   library    the library passes the ownership check whole, in every build there is
+//   left       a program gives the same with the bodies of the library that it needs, and with none
+//   limit      the same for a budget that is only just enough, and for a library with a syntax error
+//
+// Exits with 0 if all is right, 1 if not, and 2 if the command is wrong.
+
+import std.env
+import std.proc
+
+import kit
+import kit.{filter, parallel, tree}
+
+import app.job.{Job, Verdict, attacks, in_folder, names_in, text_of}
+import app.library
+import app.library.{AGAIN, MISSED}
+import app.limit
+import app.loops
+import app.loops.{Case, Loops}
+import app.part.{Part}
+
+fc known(): [str] {
+    [
+        "programs", "sends", "attacks", "inline", "views", "task", "late", "ways", "loops",
+        "library", "left", "limit",
+    ]
+}
+
+fc usage(why: str): never {
+    eprint("borrow: {why}")
+    eprint("usage: borrow <part>... [--filter <text>] [--jobs <n>]")
+    eprint("parts: {known().join(" ")}")
+    proc.exit(2)
+}
+
+fc main() {
+    var parts: [str] = []
+    fix args = env.args()
+    var i = 0
+    loop i < args.len() {
+        fix a = args[i]
+        i += 1
+        if a == "--filter" || a == "--jobs" {
+            if i == args.len() { usage("`{a}` needs a value") }
+            env.set(if a == "--jobs" { "ZEX_TEST_JOBS" } else { "ZEX_TEST_FILTER" }, args[i])
+            i += 1
+            continue
+        }
+        if !known().contains(a) { usage("there is no part `{a}`") }
+        parts.push(a)
+    }
+    if parts.is_empty() { usage("no part given") }
+    kit.gate_env()
+    var bad = 0
+    loop p in parts { if !done(p) { bad += 1 } }
+    if bad > 0 { proc.exit(1) }
+}
+
+fc done(name: str): bool {
+    var ok = false
+    with dir = tree([]) {
+        var r = Report(part: name)
+        match name {
+            "programs" -> programs(mut r, dir)
+            "sends" -> {
+                r.go("sends", in_folder("tests/zir_send"), dir)
+                r.at_least("programs", r.count, 19)
+            }
+            "attacks" -> attacked(mut r, dir)
+            "inline" -> inline_off(mut r, dir)
+            "views" -> {
+                r.go("views", in_folder("tests/zir_borrow/views"), dir)
+                r.at_least("programs", r.count, 77)
+            }
+            "task" -> beside_a_task(mut r, dir)
+            "late" -> {
+                r.go("late", in_folder("tests/zir_borrow/late"), dir)
+                r.at_least("programs", r.count, 8)
+            }
+            "ways" -> {
+                r.go("wrong-way", in_folder("tests/fail", "08_known_way_"), dir)
+                r.at_least("wrong programs", r.count, 4)
+                fix n = r.count
+                r.go("right-way", in_folder("tests/run", "s08_and_or_"), dir)
+                r.at_least("right programs", r.count - n, 2)
+            }
+            "library" -> whole_library(mut r, dir)
+            "left" -> left_out(mut r, dir)
+            "limit" -> { loop (n, v) in limit.cases(dir) { r.take(n, v) } }
+            _ -> closures(mut r, dir)
+        }
+        ok = r.end()
+    }
+    ok
+}
+
+/// What a part found so far.
+type Report {
+    part: str
+    count: int = 0
+    bad: int = 0
+    /// What was noted: the name of the program, and what.
+    notes: [(str, str)] = []
+
+    fc wrong(mut self, text: str) {
+        self.bad += 1
+        print("{self.part}: {text}\n")
+    }
+
+    fc go(mut self, how: str, jobs: [Job], dir: str) {
+        fix all = parallel<Job, Verdict, Part>(jobs, Part(name: how, dir: dir))
+        loop i in 0..jobs.len() { self.take(jobs[i].name, all[i]) }
+    }
+
+    fc take(mut self, name: str, v: Verdict) {
+        self.count += 1
+        match v {
+            Right -> {}
+            Wrong(why) -> self.wrong("{name}: {why}")
+            Noted(what) -> self.notes.push((name, what))
+        }
+    }
+
+    fc noted(self, what: str): Set<str> {
+        var out: Set<str> = Set()
+        loop (name, w) in self.notes { if w == what { out.add(name) } }
+        out
+    }
+
+    /// Programs that get lost must not go unnoticed. The numbers are what there was when they were last
+    /// set; raise them when adding programs. With a filter there are fewer.
+    fc at_least(mut self, what: str, n: int, least: int) {
+        if filter() == "" && n < least { self.wrong("only {n} {what}, not {least}") }
+    }
+
+    /// The names in a list are exactly the programs found.
+    fc same(mut self, list: str, listed: Set<str>, found: Set<str>, more: str) {
+        loop x in found { if !listed.contains(x) { self.wrong("{x}: {more}") } }
+        if filter() != "" { return }
+        loop x in listed {
+            if !found.contains(x) {
+                self.wrong("{x}: not so any more, or gone; take it out of {list}")
+            }
+        }
+    }
+
+    fc end(mut self): bool {
+        if self.count == 0 { self.wrong("no program checked") }
+        var by: {str: int} = {}
+        loop (_, w) in self.notes { by[w] = (by.get(w) else 0) + 1 }
+        var more = ""
+        loop (w, n) in by { more = "{more}, {n} {w}" }
+        print("{self.part}: {self.count} programs, {self.bad} wrong{more}")
+        self.bad == 0
+    }
+}
+
+/// The programs of tests/zir_borrow, with whether the type checker refuses them.
+fc all_programs(): [Job] {
+    fix refused = names_in("checker_refuses.txt")
+    var jobs = in_folder("tests/zir_borrow")
+    loop i in 0..jobs.len() { jobs[i].listed = refused.contains(jobs[i].name) }
+    jobs
+}
+
+fc programs(mut r: Report, dir: str) {
+    fix jobs = all_programs()
+    r.go("programs", jobs, dir)
+    r.at_least("programs", r.count, 559)
+    r.at_least("controls", r.noted("control").len(), 42)
+    var there: Set<str> = Set()
+    loop j in jobs { if j.listed { there.add(j.name) } }
+    r.same("checker_refuses.txt", names_in("checker_refuses.txt"), there, "")
+}
+
+fc attacked(mut r: Report, dir: str) {
+    // Only those the first check refuses.
+    r.go("attacks", attacks(dir, fc(t) { t.lines().any(fc(l) { l.starts_with("//! E07") }) }), dir)
+    r.at_least("programs", r.count, 1204)
+    // What the type checker refuses (E0726, E0730, …) does not test the borrow checks.
+    r.at_least("programs that come to both checks", r.count - r.noted("dropped").len(), 966)
+    r.same(
+        "not_refused.txt",
+        names_in("not_refused.txt"),
+        r.noted("through"),
+        "the first check refuses it and ZIR does not. Is what it compiles to harmless? Then say so in not_refused.txt",
+    )
+}
+
+fc inline_off(mut r: Report, dir: str) {
+    var jobs: [Job] = []
+    loop j in all_programs() {
+        var x = j.clone()
+        x.name = "zir_borrow/{j.name}"
+        jobs.push(own x)
+    }
+    loop j in attacks(dir, fc(_t) { true }) { jobs.push(j.clone()) }
+    r.go("inline", jobs, dir)
+    r.at_least("programs", r.count, 3650)
+    r.same(
+        "inline_stricter.txt",
+        names_in("inline_stricter.txt"),
+        r.noted("stricter"),
+        "inlined not refused, not inlined refused",
+    )
+}
+
+fc beside_a_task(mut r: Report, dir: str) {
+    r.go("task", in_folder("tests/zir_borrow/views"), dir)
+    r.at_least("programs", r.count, 77)
+    r.at_least("programs with E0726", 2 * r.noted("E0726").len(), 40)
+    // Also every program of tests/attack/m2_view_moves.zexs that the type checker refuses only because
+    // of the view. All of them have a task.
+    var ways: [Job] = []
+    loop j in attacks(dir, fc(_t) { true }) {
+        if !j.name.starts_with("m2_view_moves/") { continue }
+        var codes: [str] = []
+        loop l in text_of(j.path).lines() {
+            if !l.starts_with("//! ") { break }
+            codes.push(l.slice(4, 9))
+        }
+        if codes.each().any(fc(c) { c != "E0726" && c != "E0727" }) { continue }
+        ways.push(Job(name: j.name, path: j.path, want: codes.get(0), listed: true))
+    }
+    r.at_least("ways to move a view", ways.len(), 28)
+    r.go("task", ways, dir)
+}
+
+fc closures(mut r: Report, dir: str) {
+    fix all = loops.cases()
+    fix found = parallel<Case, Verdict, Loops>(all, Loops(dir: dir))
+    loop i in 0..all.len() { r.take("case {i}", found[i]) }
+    if r.count != 96 { r.wrong("{r.count} cases, not 96") }
+    var wrong = 0
+    loop c in all { if c.is_wrong { wrong += 1 } }
+    if wrong != 12 { r.wrong("{wrong} wrong cases, not 12") }
+}
+
+/// The library in every build, with nothing left out.
+fc whole_library(mut r: Report, dir: str) {
+    var jobs: [Job] = []
+    loop (i, w) in library.ways().enumerate() {
+        if w.name().contains(filter()) { jobs.push(Job(name: w.name(), path: "{dir}/w{i}.zex")) }
+    }
+    r.go("library", jobs, dir)
+    r.at_least("builds", r.count, 48)
+}
+
+/// Programs, right and wrong, with the library left out.
+fc left_out(mut r: Report, dir: str) {
+    var jobs = in_folder("tests/run")
+    loop j in in_folder("tests/fail") { jobs.push(j.clone()) }
+    loop j in attacks(dir, fc(_t) { true }) { jobs.push(j.clone()) }
+    r.go("left", jobs, dir)
+    fix missed = r.noted(MISSED)
+    loop x in missed { print("left: {x}: `reach` missed a function\n") }
+    // Almost every program needs something of the library.
+    r.at_least("programs checked twice", r.noted(AGAIN).len() + missed.len(), 500)
+}

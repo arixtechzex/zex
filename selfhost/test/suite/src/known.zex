@@ -1,0 +1,479 @@
+// Skips test programs known to pass. Off unless `ZEX_TEST_KNOWN` names a folder and
+// `ZEX_TEST_KNOWN_PLAN` a plan in it from `cc-store plan`.
+//
+// Most changes leave most test programs exactly as they were: same C, same flags, same C compiler.
+// Such a program behaves as it did before. So `zex` first builds it with `plan/<hash>/cc` as the C
+// compiler, which compiles nothing and records everything the program would be made of
+// (`selfhost/cmd/ccstore/src/plan.zex`). If a program with the same record and the same expected
+// results has passed before, it counts as passed and is reported as `same as <commit>`.
+//
+// This is sound only while all of the following hold. `known_runs.zex` tests each of them.
+//
+// 1. The key covers everything the result depends on: every C file and header that `zex` writes,
+//    which includes all of `runtime/` that goes into the program; the flags of each compile and of
+//    the link; the environment; the C compiler, linker and SDK; the output of `zex`; the expected
+//    output, exit code and stderr, or what `--interp` did; the arguments and stdin; how often it
+//    runs and with how many workers; the system and its limits; the source of the test runner
+//    (`RUNNER`), and the source of the parts of `zex` that start the C compiler and process its
+//    results (`MAKERS`), since with `plan/cc` those don't do everything they do in a real build.
+//    The `zex` under test and this program are files that somebody built, maybe before the source
+//    changed, so both are in the key as they are too: another `zex` knows nothing.
+// 2. Only deterministic programs qualify (`settled`): every runtime function used must be listed in
+//    `SAME_EACH_TIME`, and there may be no `unsafe` and no C code. It is an allow list, so new
+//    functions are excluded by default. This rules out tasks, threads, time, random numbers, files,
+//    sockets, other programs and environment variables, and also hash tables, whose key is random.
+//    The key covers every byte of the C and the names of its files. Those depend on the program's
+//    location only through the path passed to `zex`: in panic messages, in `#line`, and in the hash
+//    in file names. `zex` is therefore started at the root of the checkout with a relative path, so
+//    a panic says `tests/run/a.zex:3:5` in every checkout and the C is the same. An absolute path
+//    would give different C and a different key.
+// 3. A program is recorded only after it has passed every run of its test.
+// 4. The folder is outside the checkout. Each key is one file, written completely or not at all.
+// 5. None of this happens without the variable, or with `ZEX_TEST_FULL=1`: no key is computed and no
+//    record read or written. If `ZEX_TEST_MEMO=write` is set as well, every program runs, known or
+//    not, and passes are recorded for later runs.
+//
+// What it can't detect is a program with the same key that now behaves differently. That would take
+// a fault in the C compiler or the machine, or a hole in the memory safety of the language. Regular
+// full runs, and one before each release, look for that.
+
+import std.env
+import std.fs
+import std.path
+import std.sync.{Atomic, Once}
+
+import compiler.sha256
+import compiler.sha256.{Sha256}
+import kit
+import kit.{ok, program, read_text, root}
+import sys
+
+import app.built.{c_of, check_restrict, exe_of, in_word, of_program}
+
+/// The source of the runner is part of the key, since another version may check more.
+const RUNNER: [str; 3] = ["selfhost/test/suite", "selfhost/test/kit", "selfhost/cmd/guard"]
+
+/// The parts of `zex` whose work a `plan/cc` build doesn't show. When `CC` names the compiler, no
+/// `-arch` is passed, and nothing is done to a program that is only a text file.
+const MAKERS: [str; 6] = [
+    "selfhost/src",
+    "selfhost/base",
+    "selfhost/back",
+    "selfhost/sys",
+    "selfhost/cmd/zex",
+    "selfhost/cmd/ccstore",
+]
+
+/// The same in the compiler in Rust, while the checkout has it.
+const RUST_MAKERS: [str; 3] = [
+    "compiler/zex_build/src",
+    "compiler/zex_ccstore/src",
+    "compiler/zex_cli/src",
+]
+
+/// Generated from `lib/`, `runtime/` and `docs/ERRORS.md`. It needs no place in the key: the first
+/// two reach a program only as C and headers, which the record covers, and the third is only for
+/// `zex explain`.
+const GENERATED: str = "selfhost/src/embed.zex"
+
+/// Adds `b` with its length, so that no two lists of texts give the same hash.
+fc put(mut h: Sha256, b: bytes) {
+    h.update("{b.len()} ".to_bytes())
+    h.update(b)
+}
+
+/// One hash over the files in `folders` of the checkout `top` that `wanted` takes, names included.
+/// Each folder must have one.
+fc sources(top: str, folders: [str], wanted: fc(str): bool): str {
+    var h = sha256.sha256()
+    loop folder in folders {
+        var n = 0
+        fix missing = "no source of zex: {path.join(top, folder)}"
+        if !sys.is_dir(path.join(top, folder)) { panic(missing) }
+        // Not what a build leaves there.
+        fix made = "{folder}/target"
+        var left = [folder]
+        loop {
+            fix name = left.pop() else { break }
+            fix p = path.join(top, name)
+            if sys.is_dir(p) {
+                loop e in sys.list_all(p) else panic("{p}: {err.message()}") {
+                    fix below = "{name}/{e}"
+                    if below != made { left.push(below) }
+                }
+                continue
+            }
+            if !wanted(name) { continue }
+            put(mut h, sys.raw(name))
+            put(mut h, sys.read(p) else panic("{p}: {err.message()}"))
+            n += 1
+        }
+        if n == 0 { panic(missing) }
+    }
+    sha256.to_hex(h.finish())
+}
+
+/// One hash over every file of `MAKERS` in the checkout `top`, names included.
+pub fc makers(top: str): str {
+    var all: [str] = []
+    loop m in MAKERS { all.push(m) }
+    if sys.exists(path.join(top, "compiler")) { loop m in RUST_MAKERS { all.push(m) } }
+    sources(top, all, fc(p) { p != GENERATED })
+}
+
+/// The same for `RUNNER`.
+pub fc runner(top: str): str {
+    var all: [str] = []
+    loop r in RUNNER { all.push(r) }
+    sources(top, all, fc(p) { p.ends_with(".zex") || p.ends_with("/zex.toml") })
+}
+
+/// What a deterministic program may use from the runtime: functions that work only on their
+/// arguments, print, or stop the program. `known_runs.zex` checks what they call in
+/// `runtime/zex_rt.c`.
+pub static SAME_EACH_TIME: [str] = [
+    // Types, and definitions that the header gets from the language itself.
+    "zx_code",
+    "zx_dyn",
+    "zx_fn",
+    "zx_nothing",
+    "zx_str",
+    "zx_void",
+    "zx_vt",
+    // Program start and exit.
+    "zx_main",
+    "zx_run",
+    "zx_unreachable",
+    "zx_catch",
+    "zx_caught",
+    "zx_caught_free",
+    "zx_panic",
+    "zx_panic_at",
+    "zx_panic_cell",
+    "zx_panic_index",
+    "zx_panic_index_u64",
+    "zx_panic_overflow",
+    "zx_panic_overlap",
+    "zx_panic_slice",
+    // Values and their memory.
+    "zx_copy_one",
+    "zx_mem_copy",
+    "zx_mem_set",
+    "zx_overlap",
+    "zx_same",
+    "zx_dyn_drop",
+    "zx_dyn_move",
+    "zx_fn_drop",
+    "zx_fn_move",
+    "zx_give_back",
+    "zx_last_back",
+    "zx_count_add",
+    "zx_count_change",
+    "zx_count_gain",
+    "zx_count_lose",
+    "zx_count_read",
+    "zx_cell_begin_edit",
+    "zx_cell_begin_read",
+    "zx_cell_check_edit",
+    "zx_cell_check_read",
+    "zx_str_drop",
+    "zx_str_eq",
+    "zx_str_retain",
+    "zx_text_copy",
+    "zx_text_end",
+    // Numbers.
+    "zx_count",
+    "zx_len",
+    "zx_range_len",
+    "zx_pow_impl",
+    "zx_is_char",
+    "zx_f64_to_int",
+    "zx_fmod",
+    "zx_float_fixed",
+    "zx_float_text",
+    "zx_parse_float",
+    "zx_parse_float32",
+    // Output, and the arguments, which are part of the key.
+    "zx_print",
+    "zx_eprint",
+    "zx_arg",
+    "zx_arg_count",
+]
+
+/// The C functions that `lib/alloc` and `lib/core` call. A program that calls others has `extern`.
+static OF_C: [str] = ["aligned_alloc", "free", "malloc", "memchr", "memcmp", "realloc", "strlen"]
+
+/// The operations from `ZX_INT_OPS`, `ZX_WIDE_*` and `ZX_SAT_*` in `runtime/zex_rt.h`. Each is
+/// followed by one of `INTS`.
+static OF_INTS: [str] = [
+    "abs", "div", "max", "min", "pow", "rem", "satadd", "satmul", "satsub", "shl", "shr", "wide",
+]
+static INTS: [str] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"]
+
+/// Whether a deterministic program may contain the word `w`. Names defined by the generated C itself
+/// start with `zx_f_`, or are `zx_retain_` plus a hash.
+fc same_each_time(w: str): bool {
+    fix rest = kit.after(w, "zx_") else { return true }
+    if SAME_EACH_TIME.contains(w) || rest.starts_with("f_") { return true }
+    fix hash = kit.after(rest, "retain_")
+    if hash != none && hash.len() == 16 && hash.chars().all(is_hex) { return true }
+    fix i = rest.find("_") else { return false }
+    OF_INTS.contains(rest.slice(0, i)) && INTS.contains(rest.slice(i + 1, rest.len()))
+}
+
+fc is_hex(c: char): bool { c.is_digit() || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+type Known {
+    dir: str
+    /// The folder with the C compiler that compiles nothing.
+    plan: str
+    /// The C compiler, linker and SDK, as `plan` reported them at the start.
+    tools: str
+    commit: str
+    /// The part shared by all keys.
+    base: [bytes]
+
+    fc at(self, key: str): str { "{self.dir}/passed/{key.slice(0, 2)}/{key}" }
+
+    fc key(self, p: str, words: [str], cflags: str, head: [str], want: [bytes]): str! {
+        try settled_source(p)
+        fix dir = "{root()}/target/known-plan/{sys.pid()}-{NEXT.add(1)}"
+        defer sys.remove_all(dir) else {}
+        var plan = of_program(words, p)
+        plan.env("ZEX_TARGET_DIR", dir)
+        plan.env("ZEX_CFLAGS", cflags)
+        plan.env("CC", "{self.plan}/cc")
+        fix out = try plan.try_run()
+        fix said = out.err_str()
+        if out.code != 0 {
+            fail error(said.lines().find(fc(l) { l.contains("cc-plan: ") }) else "not built")
+        }
+        fix exe = exe_of(out)
+        fix gen = try c_of(exe)
+        try check_restrict(gen)
+        try settled(gen)
+        fix text = sys.read(exe) else { fail error("{exe}: {err.message()}") }
+        try of_tools(text, self.tools)
+        var h = sha256.sha256()
+        loop b in self.base { put(mut h, b) }
+        loop s in head { put(mut h, s.to_bytes()) }
+        put(mut h, text)
+        put(mut h, out.err)
+        loop w in want { put(mut h, w) }
+        sha256.to_hex(h.finish())
+    }
+}
+
+/// For a folder of its own for each plan.
+static NEXT: Atomic<int> = Atomic(0)
+
+static KNOWN: Once<Known?> = Once()
+
+/// What we know about a program before building it.
+pub type Seen {
+    /// It has passed before.
+    | Same
+    /// It hasn't. Call `passed` once it does.
+    | New(at: str, what: str, commit: str)
+    /// It doesn't qualify.
+    | Not
+
+    pub fc is_same(self): bool {
+        match self {
+            Same -> true
+            _ -> false
+        }
+    }
+
+    /// Call this after every run of the test has passed. Does nothing for one that doesn't qualify.
+    pub fc passed(self) {
+        match self {
+            New(at, what, commit) -> {
+                fix above = path.parent(at) else "/"
+                fix new = "{above}/.{path.name(at) else ""}.{sys.pid()}"
+                record(above, new, at, "{commit}\n{what}\n") else { sys.remove(new) else {} }
+                tell("new {what}")
+            }
+            _ -> {}
+        }
+    }
+}
+
+/// Whole or not at all: under another name first.
+fc record(above: str, new: str, at: str, text: str) ! {
+    try fs.make_dirs(above)
+    try sys.write(new, text.to_bytes())
+    try sys.rename(new, at)
+}
+
+/// A variable that is set and not empty.
+fc variable(name: str): str? {
+    fix v = sys.variable(name) else ""
+    if v == "" { none } else { v }
+}
+
+fc open(): Known? {
+    fix given_dir = variable("ZEX_TEST_KNOWN") else { return none }
+    // Check this first, because it fails if it is set outside a full run.
+    fix write = kit.memo_write()
+    if kit.full() && !write { return none }
+    if !path.is_absolute(given_dir) { panic("ZEX_TEST_KNOWN is not a whole path") }
+    fix dir = path.normalize(given_dir)
+    fix made = path.normalize(variable("ZEX_TEST_KNOWN_PLAN") else ".")
+    if !path.is_absolute(made) || !made.starts_with("{dir}/") {
+        panic("ZEX_TEST_KNOWN_PLAN is not in ZEX_TEST_KNOWN")
+    }
+    fix plan = fs.read_str("{made}/plan") else {
+        panic("ZEX_TEST_KNOWN_PLAN: {made}: {err.message()}")
+    }
+    fix lines = plan.lines().to_list()
+    // Real builds use the C compiler that `zex` finds, or `CC`. It must be the one the plan was made
+    // for, or `cc-store/bin/cc`, which has the same description next to it.
+    fix cc = variable("CC")
+    if cc != none {
+        fix real = lines.get(0) else ""
+        fix store = read_text(path.join(path.parent(cc) else "", "config")) else ""
+        fix same = (sys.canonicalize(cc) else "") == real && real != ""
+        if !same && store != plan { panic("ZEX_TEST_KNOWN is for {real}, and CC is `{cc}`") }
+    }
+    fix top = root()
+    var base = [runner(top).to_bytes(), makers(top).to_bytes()]
+    loop p in [sys.exe() else panic(err.message()), kit.zex_path()] {
+        base.push(sha256.hex(sys.read(p) else panic("{p}: {err.message()}")).to_bytes())
+    }
+    base.push(ok(program("/usr/bin/uname", ["-srm"])).to_bytes())
+    base.push(ok(program("/bin/sh", ["-c", "ulimit -a"])).to_bytes())
+    fix env = variables()
+    base.push("{env.len()} variables".to_bytes())
+    loop (k, v) in env {
+        base.push(sys.raw(k))
+        base.push(sys.raw(v))
+    }
+    Known(
+        dir: dir,
+        plan: made,
+        tools: lines.get(3) else "",
+        commit: variable("ZEX_TEST_KNOWN_COMMIT") else "",
+        base: own base,
+    )
+}
+
+/// Variables that change what is built or how it runs.
+fc variables(): [(str, str)] {
+    fix own_ones = [
+        "ZEX_HOME",
+        "ZEX_TARGET_DIR",
+        "ZEX_TEST_FILTER",
+        "ZEX_TEST_JOBS",
+        "ZEX_TEST_SHARD",
+        "ZEX_TEST_SHARD_LOG",
+        "ZEX_TEST_FIRST_LOG",
+        "ZEX_TEST_BUILDS",
+        "ZEX_TEST_FULL",
+        "ZEX_TEST_MEMO",
+        "ZEX_TEST_NOTES",
+        "ZEX_GATE",
+    ]
+    fix starts = ["ZEX_", "LC_", "DYLD_", "LD_", "Malloc", "MALLOC_"]
+    var all = sys.every_variable().filter(fc(e) {
+        fix k = e.0
+        (starts.each().any(fc(s) { k.starts_with(s) }) || k == "LANG" || k == "TZ") &&
+            !own_ones.contains(k) && !k.starts_with("ZEX_TEST_KNOWN")
+    })
+    all.sort_by(fc(a, b) {
+        fix by_name = sys.order(a.0, b.0)
+        if by_name != 0 { by_name } else { sys.order(a.1, b.1) }
+    })
+    all
+}
+
+/// Adds a line to the report, in a single `write` because many tests do so at once.
+fc tell(line: str) {
+    fix p = env.get("ZEX_TEST_KNOWN_LOG") else { return }
+    var f = sys.open(p, sys.CREATE + sys.APPEND) else { return }
+    f.write_all("{line}\n".to_bytes()) else {}
+}
+
+/// A text for the key that may be missing.
+pub fc given(t: str?): bytes { if t == none { "none".to_bytes() } else { "some {t}".to_bytes() } }
+
+/// Builds the program `p` with the C compiler that compiles nothing and looks up whether the result
+/// has passed with `want`: everything the test compares with or passes to the program. `words` are
+/// for `zex`, and `build` is their name.
+pub fc look(p: str, build: str, words: [str], cflags: str, want: [bytes]): Seen {
+    with known = KNOWN.get(open) {
+        if known == none { return Seen.Not }
+        fix name = path.name(p) else ""
+        fix what = "{name} {build}"
+        fix key = known.key(p, words, cflags, [build, path.stem(p) else ""], want) else {
+            tell("not {what}: {err.message()}")
+            return Seen.Not
+        }
+        fix at = known.at(key)
+        // A full run that records results trusts no existing record and rewrites them all.
+        fix said: str? = if kit.full() { none } else { read_text(at) }
+        if said != none {
+            tell("same {what}: same as {said.lines().first() else ""}")
+            return Seen.Same
+        }
+        Seen.New(at: at, what: what, commit: known.commit)
+    }
+}
+
+/// Checks that `text` is a `plan/<hash>/cc` record made for the C compiler that `CC` was compared
+/// with at the start. Otherwise, a result from one compiler would be recorded under another.
+pub fc of_tools(text: bytes, tools: str) ! {
+    fix start = "#!/usr/bin/false\ncc-plan program 1\n"
+    fix rest = kit.after(text.to_str() else "", start) else {
+        fail error("what was built is not a plan")
+    }
+    if tools == "" || (rest.lines().first() else "") != "tools {tools}" {
+        fail error("the C compiler is another one than at the start")
+    }
+}
+
+/// Accepts a single file with no `unsafe` and no C, whose behaviour the language defines. This is a
+/// plain text search: a match in a comment only means that the test runs.
+fc settled_source(p: str) ! {
+    if !sys.is_file(p) { fail error("a package") }
+    fix text = try fs.read_str(p)
+    loop w in ["unsafe", "extern"] { if text.contains(w) { fail error("it has `{w}`") } }
+}
+
+/// Whether the C in `gen` is deterministic; see point 2 at the top.
+pub fc settled(gen: str) ! {
+    var seen = 0
+    loop name in try sys.list_all(gen) {
+        if !name.ends_with(".c") || name == "zex_rt.c" { continue }
+        if name != "program.c" && !name.starts_with("m_") { fail error("it has {name}") }
+        fix text = fs.read_str("{gen}/{name}") else { fail error("{name}: {err.message()}") }
+        try settled_c(text)
+        seen += 1
+    }
+    if seen == 0 { fail error("no C") }
+}
+
+/// `settled` for a single file.
+pub fc settled_c(text: str) ! {
+    fix b = text.to_bytes()
+    var from = 0
+    loop i in 0..=b.len() {
+        if i < b.len() && in_word(b[i]) { continue }
+        // An empty word may be inside a character, where no text can be cut.
+        fix w = if from < i { text.slice(from, i) } else { "" }
+        from = i + 1
+        // These two reveal where the C file is, which isn't part of the key.
+        if !same_each_time(w) || w.starts_with("__FILE") || w == "__BASE_FILE__" {
+            fail error("it has {w}")
+        }
+    }
+    // This is how functions from outside the generated C are declared.
+    fix symbol = "ZX_SYMBOL(\""
+    loop l in text.lines() {
+        fix at = l.find(symbol) else { continue }
+        if l.trim().starts_with("#") { continue }
+        fix rest = l.slice(at + symbol.len(), l.len())
+        fix name = rest.slice(0, rest.find("\"") else rest.len())
+        if !name.starts_with("zx_") && !OF_C.contains(name) { fail error("it has {name}") }
+    }
+}

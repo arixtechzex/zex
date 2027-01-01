@@ -1,0 +1,146 @@
+// Nothing is removed or written through a link.
+
+import kit.{tree, write}
+import sys
+
+import app.aid.{PROGRAM, bytes_of, contents, files, folder, good, has, hex_name, is_link, is_there}
+import app.aid.{lacks, link, manifest, precious, printed, project, refused, unchanged, zex}
+
+/// What follows `help:` in an error.
+fc help_in(err: str): str {
+    fix at = err.find("help:") else { return "" }
+    err.slice(at, err.len())
+}
+
+/// A project ships `target` as a link to someone else's folder, which may even contain a
+/// `CACHEDIR.TAG`. Neither a build nor `zex clean` may remove or write anything there. A link that
+/// the user made is accepted once their own stamp is in the folder, which building there with
+/// `ZEX_TARGET_DIR` does.
+test "nothing_is_removed_through_a_link_at_target" {
+    with d = tree([]) {
+        fix other = precious("{d}/other")
+        fix p = project(d, "p")
+        link("../other", "{p}/target")
+        fix before = contents(other)
+        fix err = refused(zex(p, ["run", "a.zex"]), "E1123")
+        // The help must not reveal where the link leads.
+        has(err, "`ZEX_TARGET_DIR` to an empty directory of your own")
+        lacks(help_in(err), other)
+        unchanged(other, before)
+        lacks(help_in(refused(zex(p, ["clean"]), "E1123")), other)
+        unchanged(other, before)
+        assert(is_link("{p}/target"))
+        // When the user names the folder, building there is fine.
+        var c = zex(p, ["run", "a.zex"])
+        c.env("ZEX_TARGET_DIR", other)
+        printed(good(c))
+        printed(good(zex(p, ["run", "a.zex"])))
+    }
+}
+
+/// A package contains `sub -> ../other` and is built as `zex build sub`. A link on the way to
+/// `target` is treated like a link at `target` itself: E1123 for both a build and `zex clean`.
+/// Nothing is removed or written at its destination, and no new `target/` is made there. If the
+/// user names the folder with `ZEX_TARGET_DIR`, or their stamp is already in it, it is used.
+test "nothing_is_removed_through_a_link_on_the_way_to_target" {
+    with d = tree([("other/src/main.zex", PROGRAM)]) {
+        fix other = "{d}/other"
+        write("{other}/zex.toml", manifest("other"))
+        fix p = folder("{d}/p")
+        link("../other", "{p}/sub")
+        // There is no `target/` yet, and none may be created through the link.
+        has(refused(zex(p, ["build", "sub"]), "E1123"), "`sub` is a link")
+        assert(!sys.exists("{other}/target"))
+        // Now with a `target/` that came with the package.
+        precious("{other}/target")
+        fix before = contents(other)
+        loop arg in ["sub", "{p}/sub"] {
+            lacks(help_in(refused(zex(p, ["build", arg]), "E1123")), other)
+            unchanged(other, before)
+        }
+        refused(zex(p, ["clean", "sub"]), "E1123")
+        unchanged(other, before)
+        assert(is_link("{p}/sub"))
+        // Links inside `ZEX_TARGET_DIR` are fine, since the user chose that path.
+        folder("{d}/real")
+        link("real", "{d}/lnk")
+        var c = zex(p, ["build", "sub"])
+        c.env("ZEX_TARGET_DIR", "{d}/lnk/t")
+        good(c)
+        assert(sys.exists("{d}/real/t/.zex-stamp"))
+        // Building in `other` itself leaves the user's stamp there, and through the link it is the
+        // same folder.
+        good(zex(other, ["build"]))
+        good(zex(p, ["build", "sub"]))
+    }
+}
+
+/// A shipped `target/` with a link at `target/debug` or `target/debug/gen.o` is an error, and the
+/// folder the link points to stays exactly as it was.
+test "nothing_is_removed_through_a_link_under_target" {
+    loop (at, above, up) in [
+        ("debug", "target", "../../outside"),
+        ("debug/gen.o", "target/debug", "../../../outside"),
+    ] {
+        with d = tree([("p/target/.zex-stamp", "0123456789abcdef0123456789abcdef")]) {
+            fix outside = precious("{d}/outside")
+            fix p = project(d, "p")
+            folder("{p}/{above}")
+            fix l = "{p}/target/{at}"
+            link(up, l)
+            fix before = contents(outside)
+            has(refused(zex(p, ["run", "a.zex"]), "E1123"), "`target/{at}` is a link")
+            unchanged(outside, before, at)
+            assert(is_link(l))
+            // `zex clean` leaves the link's destination alone, as `zex` didn't make it.
+            good(zex(p, ["clean"]))
+            unchanged(outside, before, at)
+        }
+    }
+}
+
+/// In a shipped `target/`, a link among the objects is removed without touching what it points to,
+/// by a build and by `zex clean` alike. This applies only to links with names that `zex` uses. Any
+/// other link stays and is never read.
+test "a_link_among_the_objects_is_removed_itself" {
+    with d = tree([("victim.o", "precious\n")]) {
+        fix (outside, victim) = (precious("{d}/outside"), "{d}/victim.o")
+        fix before = contents(outside)
+        fix named = "{hex_name("a")}.o"
+        loop clean in [false, true] {
+            fix p = project(d, "p{clean}")
+            fix objects = folder("{p}/target/debug/gen.o")
+            link(victim, "{objects}/{named}")
+            link(victim, "{objects}/x.o")
+            link(outside, "{objects}/sub")
+            fix c = "{folder("{p}/target/release")}/gen.c"
+            link(outside, c)
+            if clean {
+                good(zex(p, ["clean"]))
+            } else {
+                printed(good(zex(p, ["run", "a.zex"])))
+            }
+            assert(!is_there("{objects}/{named}"))
+            assert(!is_there(c))
+            assert(is_link("{objects}/x.o") && is_link("{objects}/sub"))
+            unchanged(outside, before, "clean: {clean}")
+            assert(bytes_of(victim) == "precious\n".to_bytes(), "clean: {clean}")
+        }
+    }
+}
+
+/// `zex clean` removes what `zex` made, including the programs. Any other file stays, and so does
+/// the folder that holds it.
+test "clean_removes_what_zex_made" {
+    with d = tree([]) {
+        fix p = project(d, "p")
+        good(zex(p, ["build", "a.zex"]))
+        fix out = good(zex(p, ["clean"])).out_str()
+        assert(out.starts_with("removed "), out)
+        assert(!sys.exists("{p}/target"))
+        good(zex(p, ["build", "a.zex"]))
+        write("{p}/target/debug/mine.txt", "mine\n")
+        has(good(zex(p, ["clean"])).out_str(), "stays")
+        assert_eq(files("{p}/target"), ["{p}/target/debug/mine.txt"])
+    }
+}

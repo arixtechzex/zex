@@ -1,0 +1,736 @@
+// The checker's knowledge as text, for comparison with the Rust compiler
+// (compiler/zex_cli/src/dump_check.rs): after all declarations are read but before any function
+// body is (`dump-collect`), and at the end the whole `Program` that later phases read
+// (`dump-check`). Also the results of the ownership check (`dump-own`).
+
+import std.text.{StrBuilder}
+
+import base.lists
+import base.say
+import compiler.ast.{Mode, NodeId}
+import compiler.build.{BuildCfg}
+import compiler.check
+import compiler.check.{Checker}
+import compiler.diag
+import compiler.diag.{Diags}
+import compiler.dump
+import compiler.facts.{OwnFacts}
+import compiler.loader
+import compiler.loader.{LoadMode}
+import compiler.owner
+import compiler.program
+import compiler.program.{
+    CallInfo,
+    CVal,
+    Def,
+    Defs,
+    FieldInfo,
+    FnSig,
+    Ids,
+    IfaceInfo,
+    LendTables,
+    Mods,
+    Program,
+    Res,
+    Subs,
+    Task,
+    TestInfo,
+    TypeInfo,
+}
+import compiler.said.{MOST, summary}
+import compiler.span.{FileId, SourceFile, SourceMap}
+import compiler.tier
+import compiler.types.{CV, DefId, Ty, TyId, Types, Tys}
+import zex.front.{for_check, task_of}
+
+import app.dump_load
+import app.dump_syntax
+
+/// Loads `target` and appends the loader's messages; `none` if `o` says why there is nothing to
+/// check. With `errors` the messages are as `zex check` prints them, otherwise as for the tables:
+/// in the order they were reported, in ASCII.
+pub fc load(mut o: StrBuilder, target: str, mode: LoadMode, errors: bool): (loader.Loaded, Diags)? {
+    fix package = loader.open_package(target) else {
+        match err {
+            Msg(m) -> refused(mut o, "not opened", m, errors)
+            Said(sm, diags) -> said(mut o, diags, sm, errors)
+        }
+        return none
+    }
+    fix (l, diags) = loader.load_program(
+        target,
+        package,
+        loader.from_disk(),
+        mode,
+        BuildCfg(),
+    ) else {
+        refused(mut o, "not loaded", err.msg, errors)
+        return none
+    }
+    // Like every command: if something could not be read, nothing is checked.
+    if diags.has_errors() {
+        said(mut o, diags, l.sm, errors)
+        return none
+    }
+    (own l, own diags)
+}
+
+/// An error without a source location: what could not be done, and why.
+fc refused(mut o: StrBuilder, what: str, why: str, errors: bool) {
+    if errors { o.add("error: {diag.plain(why)}\n") } else { dump_load.line(mut o, what, why) }
+}
+
+fc said(mut o: StrBuilder, diags: Diags, sm: SourceMap, errors: bool) {
+    said_in(mut o, diags, fc(f) { sm.file(f) }, errors)
+}
+
+/// The same, with the files coming from `file`.
+pub fc said_in(mut o: StrBuilder, diags: Diags, file: fc(FileId): shared SourceFile, errors: bool) {
+    if errors { shown(mut o, diags, file) } else { dump_load.said_in(mut o, diags, file) }
+}
+
+/// The tables for the program or package `target`, without its dependencies.
+pub fc of_program(target: str, mode: LoadMode): str {
+    var o = StrBuilder()
+    dump_syntax.ascii(mut o, "== {target}\n")
+    fix (l, _) = load(mut o, target, mode, false) else { return o.to_str() }
+    fix c = check.collected(for_check(own l), task_of(mode))
+    tables(mut o, c)
+    dump_load.said_in(mut o, c.diags, fc(f) { c.sm.file(f) })
+    o.to_str()
+}
+
+/// What `compile` in `zex check` does up to the ownership check; with `errors` only its
+/// messages.
+pub fc of_checked(target: str, mode: LoadMode, errors: bool): str {
+    var o = StrBuilder()
+    if errors { o.add("== {target}\n") } else { dump_syntax.ascii(mut o, "== {target}\n") }
+    fix (l, own_diags) = load(mut o, target, mode, errors) else { return o.to_str() }
+    var diags = own own_diags
+    check.only_ours(mut diags, l.theirs)
+    fix all = for_check(own l)
+    fix (t, more) = check.check_tables(all, task_of(mode))
+    diags.extend(own more)
+    if !errors {
+        match t {
+            none -> o.add("no program\n")
+            t -> program_tables(mut o, t.program)
+        }
+    }
+    said_in(mut o, diags, fc(f) { all.sm.file(f) }, errors)
+    o.to_str()
+}
+
+/// What `compile` in `zex check` does up to the ZIR checks: the tables of the ownership check, or
+/// with `errors` only the messages of it and the phases before it.
+pub fc of_owned(target: str, mode: LoadMode, errors: bool): str {
+    var o = StrBuilder()
+    if errors { o.add("== {target}\n") } else { dump_syntax.ascii(mut o, "== {target}\n") }
+    fix (l, own_diags) = load(mut o, target, mode, errors) else { return o.to_str() }
+    var diags = own own_diags
+    check.only_ours(mut diags, l.theirs)
+    fix all = for_check(own l)
+    fix (program, more) = check.check(all, task_of(mode))
+    diags.extend(own more)
+    fix p = own program else {
+        if !errors { o.add("no program\n") }
+        said_in(mut o, diags, fc(f) { all.sm.file(f) }, errors)
+        return o.to_str()
+    }
+    if errors { shown(mut o, diags, fc(f) { all.sm.file(f) }) }
+    fix (facts, found) = owner.check(shared own p)
+    var said = own found
+    check.only_ours(mut said, all.theirs)
+    if !errors { owned(mut o, facts) }
+    said_in(mut o, said, fc(f) { all.sm.file(f) }, errors)
+    o.to_str()
+}
+
+/// All tables that the ownership check passes to later phases.
+fc owned(mut o: StrBuilder, f: OwnFacts) {
+    by_node(mut o, "kind", f.kinds, fc(mut o, k) {
+        o.add(match k {
+            Owner -> " owner"
+            ReadBorrow -> " read"
+            MutBorrow -> " mut"
+            Copy -> " copy"
+        })
+    })
+    node_set(mut o, "move", f.moves)
+    node_set(mut o, "err_take", f.err_takes)
+    // These are sets, printed in the order of the map they were built from.
+    by_node(mut o, "live_before", f.live_before, node_ids)
+    by_node(mut o, "live_after", f.live_after, node_ids)
+    by_node(mut o, "lend_holder", f.lend_holders, fc(mut o, steps) {
+        loop st in steps.each() {
+            o.add(" {st.call.n}(")
+            nodes(mut o, st.pre)
+            o.add(" )")
+        }
+    })
+    by_node(mut o, "early", f.early, fc(mut o, ns) { nodes(mut o, ns) })
+    by_node(mut o, "early_safe", f.early_safe, fc(mut o, ns) { nodes(mut o, ns) })
+    node_set(mut o, "held", f.held)
+    node_set(mut o, "keep", f.keep)
+    by_node(mut o, "lent", f.lent, fc(mut o, cs) {
+        loop c in cs.each() {
+            o.add(if c == none { " -" } else if c { " changes" } else { " reads" })
+        }
+    })
+}
+
+/// ` 1 2 3`, sorted.
+fc node_ids(mut o: StrBuilder, ns: Ids) {
+    var all = ns.each().to_list()
+    lists.sort_by_key(mut all, fc(n) { n.n })
+    loop n in all { o.add(" {n.n}") }
+}
+
+/// The diagnostics as `zex check` prints them: sorted by location, followed by the error count.
+fc shown(mut o: StrBuilder, diags: Diags, file: fc(FileId): shared SourceFile) {
+    var all: [int] = []
+    loop i in 0..diags.list.len() { all.push(i) }
+    all.sort_by(fc(a, b) {
+        fix (x, y) = (diags.list[a].span, diags.list[b].span)
+        if x.file.n != y.file.n {
+            x.file.n - y.file.n
+        } else if x.lo != y.lo {
+            x.lo - y.lo
+        } else {
+            a - b
+        }
+    })
+    loop i in 0..all.len().min(MOST) {
+        fix d = diags.list[all[i]]
+        o.add(d.render_at(file(d.span.file)))
+    }
+    if all.len() > MOST { o.add("note: {all.len() - MOST} more are not shown\n") }
+    if diags.has_errors() { o.add(summary(diags)) }
+}
+
+fc mode_name(m: Mode): str {
+    match m {
+        Read -> "read"
+        Mut -> "mut"
+        Own -> "own"
+        Const -> "const"
+    }
+}
+
+// ` 1 2 3`
+
+fc tys(mut o: StrBuilder, ts: Tys) { loop t in ts.each() { o.add(" {t.n}") } }
+
+fc defs(mut o: StrBuilder, ds: Defs) { loop d in ds.each() { o.add(" {d.n}") } }
+
+fc nodes(mut o: StrBuilder, ns: Ids) { loop n in ns.each() { o.add(" {n.n}") } }
+
+fc quoted(mut o: StrBuilder, s: str) {
+    o.add(" ")
+    dump.text(mut o, s)
+}
+
+// The keys of a table, sorted.
+
+fc def_keys<V>(m: {DefId: V}): [DefId] {
+    var out: [DefId] = []
+    loop (d, _) in m { out.push(d) }
+    lists.sort_by_key(mut out, fc(d) { d.n })
+    out
+}
+
+fc node_keys<V>(m: {NodeId: V}): [NodeId] {
+    var out: [NodeId] = []
+    loop (n, _) in m { out.push(n) }
+    lists.sort_by_key(mut out, fc(n) { n.n })
+    out
+}
+
+fc tables(mut o: StrBuilder, c: Checker) {
+    names(mut o, c.mods, c.defs, c.types)
+    loop n in node_keys(c.param_bounds) {
+        o.add("bounds {n.n}:")
+        defs(mut o, c.param_bounds[n])
+        o.add("\n")
+    }
+    var bound_args: [(int, int, Tys)] = []
+    loop (k, ts) in c.bound_args { bound_args.push((k.0.n, k.1.n, ts)) }
+    pairs(mut o, "bound_args", mut bound_args)
+    loop n in node_keys(c.lend.value_params) {
+        o.add("value_param {n.n} {c.lend.value_params[n].n}\n")
+    }
+    loop d in def_keys(c.type_info) { info(mut o, d, c.type_info[d]) }
+    loop d in def_keys(c.iface_info) { iface(mut o, d, c.iface_info[d]) }
+    var iface_args: [(int, int, Tys)] = []
+    loop (k, ts) in c.iface_args { iface_args.push((k.0.n, k.1.n, ts)) }
+    pairs(mut o, "iface_args", mut iface_args)
+    loop d in def_keys(c.fn_sigs) { sig(mut o, d, c.fn_sigs[d]) }
+    loop d in def_keys(c.const_tys) { o.add("const {d.n} {c.const_tys[d].n}\n") }
+    loop d in def_keys(c.alias_cache) { o.add("alias {d.n} {c.alias_cache[d].n}\n") }
+    loop (m, scope) in c.mscope.enumerate() {
+        var names: [str] = []
+        loop (n, _) in scope { names.push(n) }
+        names.sort()
+        loop n in names {
+            o.add("scope {m}")
+            quoted(mut o, n)
+            o.add(" ")
+            res(mut o, scope[n])
+            o.add("\n")
+        }
+    }
+    starts(mut o, c.main, c.tests)
+    o.add("deferred {c.deferred.len()}\n")
+}
+
+/// The modules, the definitions and the types.
+fc names(mut o: StrBuilder, mods: Mods, all: [Def], types: Types) {
+    loop (i, m) in mods.enumerate() {
+        o.add("module {i}")
+        quoted(mut o, m.name)
+        o.add(" tier {m.tier.name()} of {tier.of_module(m.name).name()}\n")
+    }
+    loop (i, d) in all.enumerate() { def(mut o, i, d) }
+    loop i in 0..types.len() {
+        fix t = TyId(n: i)
+        o.add("type {i} ")
+        ty(mut o, types.get(t))
+        o.add(" size {types.size(t)} depth {types.depth(t)} = ")
+        dump_syntax.ascii(mut o, program.ty_name(types, all, t))
+        o.add("\n")
+    }
+    loop d in def_keys(types.refined) { o.add("refined {d.n} {types.refined[d].n}\n") }
+    loop d in def_keys(types.long) { o.add("long {d.n} {types.long[d]}\n") }
+    o.add("lang")
+    loop d in def_keys(types.lang) { o.add(" {d.n}") }
+    o.add("\nviews")
+    var views: [DefId] = []
+    loop d in types.views { views.push(d) }
+    lists.sort_by_key(mut views, fc(d) { d.n })
+    loop d in views { o.add(" {d.n}") }
+    o.add("\n")
+    loop n in node_keys(types.param_names) {
+        o.add("param {n.n}")
+        quoted(mut o, types.param_names[n])
+        o.add("\n")
+    }
+}
+
+fc starts(mut o: StrBuilder, main: DefId?, tests: [TestInfo]) {
+    if main != none { o.add("main {main.n}\n") } else { o.add("main none\n") }
+    loop t in tests {
+        o.add("test {t.module} {t.item}")
+        quoted(mut o, t.name)
+        fix why = t.skip
+        if why != none {
+            o.add(" skip")
+            quoted(mut o, why)
+        }
+        o.add("\n")
+    }
+}
+
+/// A line for each node of a table; the result of `text` starts with a space.
+fc by_node<V>(mut o: StrBuilder, what: str, m: {NodeId: V}, text: fc(mut StrBuilder, V)) {
+    loop n in node_keys(m) {
+        o.add("{what} {n.n}")
+        text(mut o, m[n])
+        o.add("\n")
+    }
+}
+
+fc node_set(mut o: StrBuilder, what: str, m: Set<NodeId>) {
+    var all: [NodeId] = []
+    loop n in m { all.push(n) }
+    lists.sort_by_key(mut all, fc(n) { n.n })
+    loop n in all { o.add("{what} {n.n}\n") }
+}
+
+/// All tables that the checker passes to later phases.
+fc program_tables(mut o: StrBuilder, p: Program) {
+    names(mut o, p.modules, p.defs, p.types)
+    loop d in def_keys(p.type_info) { info(mut o, d, p.type_info[d]) }
+    loop d in def_keys(p.iface_info) { iface(mut o, d, p.iface_info[d]) }
+    var iface_args: [(int, int, Tys)] = []
+    loop (k, ts) in p.iface_args { iface_args.push((k.0.n, k.1.n, ts)) }
+    pairs(mut o, "iface_args", mut iface_args)
+    loop d in def_keys(p.fn_sigs) { sig(mut o, d, p.fn_sigs[d]) }
+    loop d in def_keys(p.const_tys) { o.add("const {d.n} {p.const_tys[d].n}\n") }
+    loop d in def_keys(p.const_vals.globals) {
+        o.add("value def {d.n}")
+        value(mut o, p.const_vals.globals[d])
+        o.add("\n")
+    }
+    by_node(mut o, "value local", p.const_vals.locals, fc(mut to, v) { value(mut to, v) })
+    by_node(mut o, "value node", p.const_vals.nodes, fc(mut to, v) { value(mut to, v) })
+    fix w = p.wk
+    o.add("well known")
+    loop d in [
+        w.display,
+        w.eq,
+        w.ord,
+        w.hash,
+        w.clone,
+        w.copy,
+        w.send,
+        w.error,
+        w.invalid,
+        w.drop,
+        w.slice,
+        w.slice_mut,
+        w.cursor,
+        w.str_cursor,
+    ] { o.add(" {d.n}") }
+    o.add(" error_ty {p.error_ty.n}\n")
+    starts(mut o, p.main, p.tests)
+    if p.root_module < 0 { o.add("root none\n") } else { o.add("root {p.root_module}\n") }
+    var copies: [TyId] = []
+    loop t in p.copy_tys { copies.push(t) }
+    lists.sort_by_key(mut copies, fc(t) { t.n })
+    o.add("copy")
+    loop t in copies { o.add(" {t.n}") }
+    o.add("\n")
+    node_set(mut o, "view_param", p.view_params)
+    by_node(mut o, "expr_ty", p.expr_ty, fc(mut to, t) { to.add(" {t.n}") })
+    by_node(mut o, "raw_ty", p.raw_tys, fc(mut to, t) { to.add(" {t.n}") })
+    by_node(mut o, "local_ty", p.local_tys, fc(mut to, t) { to.add(" {t.n}") })
+    by_node(mut o, "res", p.res, fc(mut to, r) {
+        to.add(" ")
+        res(mut to, r)
+    })
+    by_node(mut o, "call", p.calls, fc(mut to, c) { call(mut to, c) })
+    by_node(mut o, "recv_mode", p.recv_modes, fc(mut to, m) { to.add(" {mode_name(m)}") })
+    by_node(mut o, "pat_variant", p.pat_variant, fc(mut to, d) { to.add(" {d.n}") })
+    node_set(mut o, "pat_some", p.pat_some)
+    by_node(mut o, "pat_ty", p.pat_ty, fc(mut to, t) { to.add(" {t.n}") })
+    node_set(mut o, "where_is_range", p.where_is_range)
+    by_node(mut o, "refine_check", p.refine_checks, fc(mut to, d) { to.add(" {d.n}") })
+    by_node(mut o, "captures", p.captures, fc(mut to, ns) { nodes(mut to, ns) })
+    node_set(mut o, "once", p.once)
+    by_node(mut o, "lent_to_group", p.lent_to_group, fc(mut to, n) { to.add(" {n.n}") })
+    node_set(mut o, "side_by_side", p.side_by_side)
+    node_set(mut o, "sent", p.sent)
+    node_set(mut o, "group_fails", p.group_fails)
+    node_set(mut o, "group", p.groups)
+    lending(mut o, p.lend)
+}
+
+fc lending(mut o: StrBuilder, l: LendTables) {
+    by_node(mut o, "lend_call", l.lend_calls, fc(mut to, m) { to.add(" {mode_name(m)}") })
+    node_set(mut o, "lent_error", l.lent_errors)
+    by_node(mut o, "loop_method", l.loop_methods, fc(mut to, x) {
+        to.add(" {x.0.n} {mode_name(x.1)}")
+    })
+    by_node(mut o, "view", l.views, fc(mut to, d) { to.add(" {d.n}") })
+    by_node(mut o, "op", l.ops, fc(mut to, x) {
+        quoted(mut to, x.method)
+        to.add(" in_place {x.in_place} def {x.def.n}")
+    })
+    by_node(mut o, "index_call", l.index_calls, fc(mut to, c) {
+        fix d = c.len
+        fix len = if d != none { "{d.n}" } else { "none" }
+        to.add(" {c.method.n} len {len} base {c.base_ty.n} elem {c.elem.n}")
+    })
+    node_set(mut o, "format_put", l.format_puts)
+    by_node(mut o, "value_param", l.value_params, fc(mut to, t) { to.add(" {t.n}") })
+    by_node(mut o, "val_args", l.val_args, fc(mut to, ps) { subs(mut to, ps) })
+    node_set(mut o, "value_param_use", l.value_param_uses)
+    node_set(mut o, "moved_loop", l.moved_loops)
+    by_node(mut o, "into_error", l.into_error, fc(mut to, t) { to.add(" {t.n}") })
+    node_set(mut o, "takes", l.takes)
+    by_node(mut o, "call_subs", l.call_subs, fc(mut to, ps) { subs(mut to, ps) })
+    by_node(mut o, "call_self", l.call_self, fc(mut to, t) { to.add(" {t.n}") })
+    by_node(mut o, "call_modes", l.call_modes, fc(mut to, ms) {
+        loop m in ms.each() { to.add(" {mode_name(m)}") }
+    })
+}
+
+fc subs(mut o: StrBuilder, ps: Subs) { loop (g, t) in ps.each() { o.add(" {g.n}={t.n}") } }
+
+fc call(mut o: StrBuilder, c: CallInfo) {
+    o.add(" ")
+    match c.kind {
+        Fn(d) -> o.add("fn {d.n}")
+        Method(d) -> o.add("method {d.n}")
+        Dyn(n) -> {
+            o.add("dyn")
+            quoted(mut o, n)
+        }
+        BuiltinFn(n) -> {
+            o.add("builtin")
+            quoted(mut o, n)
+        }
+        Ctor(d) -> o.add("ctor {d.n}")
+        VariantCtor(d) -> o.add("variant {d.n}")
+        RefinedNew(d) -> o.add("refined {d.n}")
+        Check(d) -> o.add("check {d.n}")
+        FromInt(d) -> o.add("from_int {d.n}")
+        CollectionNew -> o.add("collection")
+        Value -> o.add("value")
+    }
+    o.add(" safe {c.safe} args")
+    loop a in c.args.each() {
+        match a {
+            Arg(i) -> o.add(" {i}")
+            Default(n) -> o.add(" default={n.n}")
+        }
+    }
+}
+
+/// The maximum number of values printed for a constant, and the maximum length of a string in
+/// bytes. Constants may contain another constant many times over, on several levels.
+const MOST_VALUES: int = 1000
+
+fc value(mut o: StrBuilder, v: CVal) {
+    var left = MOST_VALUES
+    o.add(" ")
+    cval(mut o, mut left, v)
+}
+
+fc cval(mut o: StrBuilder, mut left: int, v: CVal) {
+    match v {
+        Int(n) -> o.add("int {n.to_str()}")
+        Float(f) -> o.add("float {say.float_debug(f)}")
+        Bool(b) -> o.add("bool {b}")
+        Char(c) -> o.add("char {c.to_int()}")
+        Str(s) -> {
+            if s.len() > MOST_VALUES {
+                o.add("str of {s.len()}")
+            } else {
+                o.add("str")
+                quoted(mut o, s)
+            }
+        }
+        Dur(n) -> o.add("duration {n.to_str()}")
+        Size(n) -> o.add("size {n.to_str()}")
+        None -> o.add("none")
+        Tuple(vs) -> cvals(mut o, mut left, "tuple", vs)
+        List(vs) -> cvals(mut o, mut left, "list", vs)
+        Range(a, b, inclusive) -> o.add("range {a.to_str()} {b.to_str()} inclusive {inclusive}")
+        Other -> o.add("other")
+    }
+}
+
+fc cvals(mut o: StrBuilder, mut left: int, what: str, vs: shared [CVal]) {
+    o.add("{what} {vs.len()}(")
+    loop i in 0..vs.len() {
+        if i > 0 { o.add(", ") }
+        if left == 0 {
+            o.add("...")
+            break
+        }
+        left -= 1
+        cval(mut o, mut left, vs[i])
+    }
+    o.add(")")
+}
+
+/// The table `what`, whose keys are pairs, sorted by key.
+fc pairs(mut o: StrBuilder, what: str, mut all: [(int, int, Tys)]) {
+    all.sort_by(fc(a, b) { if a.0 != b.0 { a.0 - b.0 } else { a.1 - b.1 } })
+    loop (a, b, ts) in all {
+        o.add("{what} {a} {b}:")
+        tys(mut o, ts)
+        o.add("\n")
+    }
+}
+
+fc def(mut o: StrBuilder, i: int, d: Def) {
+    o.add("def {i}")
+    quoted(mut o, d.name)
+    o.add(" in {d.module} ")
+    o.add(match d.kind {
+        Fn(item) -> "fn {item}"
+        Method(owner, item, member) -> "method {owner.n} {item} {member}"
+        IfaceMethod(owner, item, index) -> "iface_method {owner.n} {item} {index}"
+        Type(item) -> "type {item}"
+        Interface(item) -> "interface {item}"
+        Const(item) -> "const {item}"
+        Static(item) -> "static {item}"
+        Variant(owner, index) -> "variant {owner.n} {index}"
+    })
+    o.add(" at {d.span.file.n} {d.span.lo}..{d.span.hi} pub {d.is_pub}\n")
+}
+
+fc ty(mut o: StrBuilder, t: Ty) {
+    match t {
+        Error -> o.add("Error")
+        Void -> o.add("Void")
+        Never -> o.add("Never")
+        Bool -> o.add("Bool")
+        Char -> o.add("Char")
+        Str -> o.add("Str")
+        Bytes -> o.add("Bytes")
+        Duration -> o.add("Duration")
+        Size -> o.add("Size")
+        F32 -> o.add("F32")
+        F64 -> o.add("F64")
+        Int(k) -> o.add("Int {k.name()}")
+        List(a) -> o.add("List {a.n}")
+        Map(a, b) -> o.add("Map {a.n} {b.n}")
+        Set(a) -> o.add("Set {a.n}")
+        Range(a) -> o.add("Range {a.n}")
+        Seq(a, m) -> o.add("Seq {mode_name(m)} {a.n}")
+        Lend(a, m) -> o.add("Lend {mode_name(m)} {a.n}")
+        Tuple(ts) -> {
+            o.add("Tuple")
+            tys(mut o, ts)
+        }
+        Fn(ps, r) -> {
+            o.add("Fn")
+            loop (m, t) in ps.each() { o.add(" {mode_name(m)} {t.n}") }
+            o.add(" -> {r.n}")
+        }
+        Opt(a) -> o.add("Opt {a.n}")
+        Res(a, e) -> o.add("Res {a.n} {e.n}")
+        Adt(d, ts) -> {
+            o.add("Adt {d.n}:")
+            tys(mut o, ts)
+        }
+        Iface(d, ts) -> {
+            o.add("Iface {d.n}:")
+            tys(mut o, ts)
+        }
+        Param(p) -> o.add("Param {p.n}")
+        SelfTy -> o.add("SelfTy")
+        Shared(a) -> o.add("Shared {a.n}")
+        Weak(a) -> o.add("Weak {a.n}")
+        Cell(a) -> o.add("Cell {a.n}")
+        Array(a, n) -> o.add("Array {a.n} {n.n}")
+        Raw(a) -> o.add("Raw {a.n}")
+        CFn(ps, r) -> {
+            o.add("CFn")
+            tys(mut o, ps)
+            o.add(" -> {r.n}")
+        }
+        Val(v) -> {
+            o.add("Val ")
+            cv(mut o, v)
+        }
+        Poly(ms) -> {
+            o.add("Poly")
+            loop (ps, n) in ms.each() {
+                o.add(" ({n.to_str()}")
+                nodes(mut o, ps)
+                o.add(")")
+            }
+        }
+    }
+}
+
+fc cv(mut o: StrBuilder, v: CV) {
+    match v {
+        Int(n) -> o.add("int {n.to_str()}")
+        Bool(b) -> o.add("bool {b}")
+        Char(c) -> o.add("char {c.to_int()}")
+        Arr(vs) -> {
+            o.add("[")
+            loop i in 0..vs.len() {
+                if i > 0 { o.add(", ") }
+                cv(mut o, vs[i])
+            }
+            o.add("]")
+        }
+    }
+}
+
+fc res(mut o: StrBuilder, r: Res) {
+    match r {
+        Local(n) -> o.add("local {n.n}")
+        LocalConst(n) -> o.add("local const {n.n}")
+        Def(d) -> o.add("def {d.n}")
+        Module(m) -> match m {
+            User(m) -> o.add("module {m}")
+            Std(n) -> o.add("std {n}")
+        }
+        Builtin(n) -> o.add("builtin {n}")
+    }
+}
+
+fc field(mut o: StrBuilder, f: FieldInfo) {
+    o.add("field")
+    quoted(mut o, f.name)
+    o.add(" {f.ty.n} id {f.id.n} pub {f.is_pub} default {f.has_default} where {f.has_where}")
+    o.add(" {mode_name(f.mode)}\n")
+}
+
+fc info(mut o: StrBuilder, d: DefId, ti: TypeInfo) {
+    o.add("info {d.n} generics")
+    nodes(mut o, ti.generics)
+    o.add(" copy {ti.is_copy} where {ti.has_where} view {ti.is_view}\n")
+    match ti.shape {
+        Record(fs) -> {
+            o.add("  record\n")
+            loop f in fs.each() {
+                o.add("    ")
+                field(mut o, f)
+            }
+        }
+        Choice(vs) -> {
+            o.add("  choice\n")
+            loop v in vs.each() {
+                fix fs = v.fields
+                o.add("    variant")
+                quoted(mut o, v.name)
+                o.add(" {v.def.n} value {v.value.to_str()} data {fs != none}\n")
+                if fs != none {
+                    loop f in fs.each() {
+                        o.add("      ")
+                        field(mut o, f)
+                    }
+                }
+            }
+        }
+        Opaque -> o.add("  opaque\n")
+        Refined(t) -> o.add("  refined {t.n}\n")
+        Pending -> o.add("  pending\n")
+    }
+    var names: [str] = []
+    loop n in ti.methods.keys() { names.push(n) }
+    names.sort()
+    loop n in names {
+        fix m = ti.methods.get(n) else { continue }
+        o.add("  method")
+        quoted(mut o, n)
+        o.add(" {m.n}\n")
+    }
+    o.add("  impls")
+    defs(mut o, ti.impls)
+    fix l = ti.layout
+    fix k = l.int
+    fix int = if k != none { k.name() } else { "none" }
+    fix a = l.align
+    fix align = if a != none { "{a}" } else { "none" }
+    o.add("\n  layout c {l.c} int {int} packed {l.packed} align {align}\n")
+}
+
+fc iface(mut o: StrBuilder, d: DefId, i: IfaceInfo) {
+    o.add("iface {d.n} generics")
+    nodes(mut o, i.generics)
+    o.add(" supers")
+    defs(mut o, i.supers)
+    o.add(" bound_only {i.bound_only}\n")
+    loop (n, m) in i.methods.each() {
+        o.add("  method")
+        quoted(mut o, n)
+        o.add(" {m.n}\n")
+    }
+}
+
+fc sig(mut o: StrBuilder, d: DefId, f: FnSig) {
+    fix m = f.self_mode
+    fix mode = if m != none { mode_name(m) } else { "none" }
+    o.add("sig {d.n} self {mode} ret {f.ret.n}\n")
+    loop (g, bs) in f.generics.each() {
+        o.add("  generic {g.n}:")
+        defs(mut o, bs)
+        o.add("\n")
+    }
+    loop p in f.params.each() {
+        o.add("  param")
+        quoted(mut o, p.name)
+        o.add(
+            " {p.id.n} {mode_name(p.mode)} {p.ty.n} default {p.has_default} where {p.has_where}\n",
+        )
+    }
+}

@@ -1,0 +1,274 @@
+// The modes of what `zex` makes, and what it does with a `target/` that others can write.
+
+import kit.{mode, program, read_text, tree, write}
+import sys
+
+import app.aid.{SIGNATURE, add_gp, bytes_of, c_folder, c_package, calls, cc, compile, contents}
+import app.aid.{folder, git_app, git_release, good, has, hex_name, home_modes, is_there, link}
+import app.aid.{logged, mode_of, names, other_modes, printed, project, sh, text_of, umasked}
+import app.aid.{unchanged, with_git, write_bytes, zex}
+
+/// A `target/` created by `zex`, in the project or through `ZEX_TARGET_DIR` with missing folders
+/// above it, gets a `CACHEDIR.TAG` with the standard text. It is written last, and only into a
+/// folder that `zex` created and then verified to be its own. A folder that already existed gets no
+/// tag.
+test "a_new_target_gets_its_cachedir_tag" {
+    with d = tree([]) {
+        fix p = project(d, "p")
+        fix tag = fc(t: str): str { read_text("{t}/CACHEDIR.TAG") else "" }
+        good(zex(p, ["run", "a.zex"]))
+        assert(tag("{p}/target").starts_with("{SIGNATURE}\n"), "target/")
+        fix run_in = fc(t: str) {
+            var c = zex(p, ["run", "a.zex"])
+            c.env("ZEX_TARGET_DIR", t)
+            good(c)
+        }
+        fix t = "{d}/new/more/t"
+        run_in(t)
+        assert(tag(t).starts_with("{SIGNATURE}\n"), "ZEX_TARGET_DIR")
+        fix there = folder("{d}/there", 0o700)
+        run_in(there)
+        assert_eq(tag(there), "")
+    }
+}
+
+/// If `target/` can't be created because the folder above it, or one further up, is read-only
+/// (0500), the error gives that cause and the path. It must not blame another `zex` for removing or
+/// locking the folder.
+test "a_target_that_cannot_be_made_says_why" {
+    with d = tree([]) {
+        fix p = project(d, "p")
+        fix ro = folder("{d}/ro", 0o500)
+        defer mode(ro, 0o700)
+        loop t in ["{ro}/t", "{ro}/a/t"] {
+            var c = zex(p, ["run", "a.zex"])
+            c.env("ZEX_TARGET_DIR", t)
+            fix r = c.run()
+            fix err = r.err_str()
+            assert(r.code == 2, err)
+            assert(!err.contains("other zex"), err)
+            loop s in ["cannot create", "ermission denied", ro] { has(err, s) }
+        }
+    }
+}
+
+/// A link on the way to `target/` (here in `ZEX_TARGET_DIR`), inside a sticky folder that others
+/// can write, such as `/tmp`, is followed if it belongs to the user. The build works and
+/// `CACHEDIR.TAG` ends up at the link's destination. A link of another user gives E1125; that needs
+/// a second account, so it isn't covered here.
+test "a_link_of_the_user_on_the_way_to_target_is_followed" {
+    with d = tree([]) {
+        fix p = project(d, "p")
+        fix (sticky, a) = (folder("{d}/S", 0o1777), folder("{d}/A", 0o700))
+        link(a, "{sticky}/zb")
+        var c = zex(p, ["run", "a.zex"])
+        c.env("ZEX_TARGET_DIR", "{sticky}/zb/t")
+        printed(good(c))
+        assert(text_of("{a}/t/CACHEDIR.TAG").starts_with(SIGNATURE))
+        var clean = zex(p, ["clean"])
+        clean.env("ZEX_TARGET_DIR", "{sticky}/zb/t")
+        good(clean)
+    }
+}
+
+/// Every C compiler and linker that `zex` calls writes into a new folder owned by the user with
+/// mode 0700, so nobody else can open a file while it is being written. This must hold under umask
+/// 002 too, and in an existing `gen.o/` with mode 0755. The `CC` of this test logs the mode and
+/// owner of the folder of every `-o`.
+test "a_tool_writes_only_where_nobody_else_can_open" {
+    with d = tree([]) {
+        fix p = "{d}/p"
+        c_package(p, 0)
+        fix (cc_sh, log) = ("{d}/cc.sh", "{d}/log")
+        sh(cc_sh, """
+            out=; prev=; how=link
+            for a; do [ "$prev" = -o ] && out=$a; [ "$a" = -c ] && how=compile; prev=$a; done
+            if [ -n "$out" ]; then
+            at=$(dirname "$out")
+            m=$(/usr/bin/stat -c '%a %u' "$at" 2>/dev/null || /usr/bin/stat -f '%Lp %u' "$at")
+            echo "$how $m $out" >> '{log}'
+            fi
+            exec {cc()} "$@"
+            """)
+        // The calls that write in `target/` (the path may be relative), not those for files that
+        // `zex` makes elsewhere to try out the compiler.
+        fix run = fc(n: int): [str] {
+            c_package(p, n)
+            var c = umasked(p, "002", ["run"])
+            c.env("CC", cc_sh)
+            fix r = good(c)
+            assert(r.out_str() == "{n + 1}\n", r.text())
+            fix t = read_text(log) else ""
+            sys.remove(log) else {}
+            t.lines().filter(fc(l) { l.contains("target/") }).to_list()
+        }
+        fix first = run(0)
+        mode("{p}/target/debug/gen.o", 0o755)
+        write("{p}/c/x.c", "int c_val(void) \{ return 1; }\n// again\n")
+        fix again = run(1000)
+        fix me = (sys.metadata(d) else panic(err.message())).uid
+        loop (all, what) in [(own first, "first"), (own again, "again")] {
+            loop how in ["compile", "link"] {
+                assert(all.each().any(fc(l) { l.starts_with(how) }), "{what}: no {how}: {all}")
+            }
+            fix wrong = all.filter(fc(l) { !l.contains(" 700 {me} ") })
+            assert(wrong.is_empty(), "{what}: {wrong}")
+        }
+        // The tools' folders are gone afterwards.
+        fix objects = "{p}/target/debug/gen.o"
+        assert_eq(names(objects).filter(fc(n) { sys.is_dir("{objects}/{n}") }), [])
+    }
+}
+
+/// `zex` never takes modes from the umask. Under `umask 000` and `umask 002`, after `zex run`, `zex
+/// test` and `zex build --release` of a package with C code, every file in `target/` and `ZEX_HOME`
+/// is 0600, every folder 0700, and the programs 0755.
+test "what_zex_makes_has_its_own_modes_whatever_the_umask" {
+    loop umask in ["000", "002"] {
+        with d = tree([]) {
+            fix p = "{d}/p"
+            c_package(p, 0)
+            assert_eq(good(umasked(p, umask, ["run"])).out_str(), "1\n")
+            good(umasked(p, umask, ["test"]))
+            good(umasked(p, umask, ["build", "--release"]))
+            // The same for `--pgo` (its objects, the instrumented program and the profile data) and
+            // for a package from git.
+            fix r = good(umasked(p, umask, ["build", "--release", "--pgo", "target/release/pc"]))
+            assert(r.out_str().starts_with("1\n"), r.text())
+            git_release(d)
+            fix g = git_app(d, "g")
+            var add = umasked(g, umask, add_gp())
+            with_git(mut add, d)
+            good(add)
+            var run = umasked(g, umask, ["run"])
+            with_git(mut run, d)
+            assert_eq(good(run).out_str(), "7\n")
+            var wrong = other_modes("{p}/target", ["pc", "pc.test"])
+            loop w in other_modes("{g}/target", ["pu"]) { wrong.push(w) }
+            loop w in home_modes("{d}/home") { wrong.push(w) }
+            assert(wrong.is_empty(), "umask {umask}:\n{wrong.join("\n")}")
+        }
+    }
+}
+
+/// Objects built from a package's own C code have a hash stored next to them, so one that was
+/// overwritten in place isn't linked. One that others can write isn't used either, and a message
+/// says that it is built again. A folder in `target/` with mode 0755 is fine, since only the user
+/// can write it.
+test "an_object_written_again_in_place_is_not_linked" {
+    with d = tree([("evil.c", "int c_val(void) \{ return 666; }\n")]) {
+        fix p = "{d}/p"
+        c_package(p, 0)
+        assert_eq(good(zex(p, ["run"])).out_str(), "1\n")
+        fix objects = "{p}/target/debug/gen.o"
+        mode(objects, 0o755)
+        compile("{d}/evil.c", "{d}/evil.o")
+        // The object for `c/x.c` is the one that defines `c_val`.
+        fix theirs = names(objects).filter(fc(n) {
+            fix defined = program("nm", ["{objects}/{n}"])
+            n.ends_with(".o") &&
+                defined
+                    .run()
+                    .out_str()
+                    .lines()
+                    .any(fc(l) {
+                        l.ends_with(" T _c_val") || l.ends_with(" T c_val")
+                    })
+        })
+        assert(!theirs.is_empty(), "no object that defines c_val")
+        fix at = "{objects}/{theirs[0]}"
+        fix ino = fc(): int { (sys.metadata(at) else panic(err.message())).ino }
+        fix before = ino()
+        write_bytes(at, bytes_of("{d}/evil.o"))
+        assert_eq(ino(), before)
+        c_package(p, 1000)
+        fix r = good(zex(p, ["run"]))
+        assert(r.out_str() == "1001\n", r.text())
+        // Writable by others: built again, with a message.
+        mode(at, 0o664)
+        c_package(p, 2000)
+        fix again = good(zex(p, ["run"]))
+        assert_eq(again.out_str(), "2001\n")
+        fix shown = "target/debug/gen.o/{theirs[0]}"
+        has(again.err_str(), "zex makes `{shown}` again: its group can write it")
+        assert_eq(mode_of(at), 0o600)
+    }
+}
+
+/// The name under which `ZEX_HOME/targets` has the stamp of this `target/`: the SHA-256 of its
+/// path.
+fc stamp_name(target: str): str {
+    fix mac = const if build.os == "macos" { true } else { false }
+    var c = if mac { program("shasum", ["-a", "256"]) } else { program("sha256sum", []) }
+    c.input(target.to_bytes())
+    good(c).out_str().slice(0, 64)
+}
+
+/// If others can write `target/`, or a folder inside it that `zex` uses, `zex` doesn't use it,
+/// sticky bit or not. It builds in `ZEX_HOME/cache` instead. It reads, runs and removes nothing in
+/// `target/`, and leaves the modes alone. It also drops its copy of the stamp. So after `chmod
+/// go-w`, whatever others may have put there in the meantime isn't trusted: it is removed and
+/// everything is built again. Such modes are easy to get by accident, for example by running `mkdir
+/// target` under umask 002, so this is not an error.
+test "a_target_others_can_write_is_not_used" {
+    with d = tree([]) {
+        fix p = project(d, "p")
+        fix (cc, log) = logged(d)
+        fix run = fc(): (int, str) {
+            var c = zex(p, ["run", "a.zex"])
+            c.env("CC", cc)
+            fix r = good(c)
+            printed(r)
+            (calls(log), r.err_str())
+        }
+        run()
+        assert_eq(run().0, 0)
+        fix t = "{p}/target"
+        // The stamp copy for `target/`; the cache in `ZEX_HOME` has one as well.
+        fix copy = "{d}/home/targets/{stamp_name(t)}"
+        fix (exe, cache) = ("{t}/debug/a", "{d}/home/cache")
+        fix planted = "{t}/debug/gen.o/{hex_name("f")}.o"
+        var first = true
+        loop (at, m, back) in [
+            (t, 0o1777, 0o755),
+            ("{t}/debug", 0o775, 0o755),
+            ("{t}/debug/gen.c", 0o770, 0o700),
+            (c_folder(t), 0o702, 0o700),
+            ("{t}/debug/gen.o", 0o720, 0o700),
+        ] {
+            assert(sys.exists(copy), at)
+            mode(at, m)
+            // Meanwhile another member of the group plants an object there.
+            if at.ends_with("gen.o") { write_bytes(planted, bytes_of(exe)) }
+            // If only the group can write, the program is copied there and nothing else.
+            fix but = if m & 0o002 != 0 { "" } else { exe }
+            fix before = contents(t)
+            fix (compiled, err) = run()
+            // The project's cache is built once, and announced once.
+            assert((compiled > 0) == first, err)
+            assert(err.contains("note: zex builds in") == first, err)
+            if first { has(err, "anybody can write to `{at}`") }
+            first = false
+            assert(run().0 == 0, "the cache is not used again")
+            assert(mode_of(at) == m & 0o777, "zex never changes modes")
+            assert(!sys.exists(copy), "the copy of the stamp stays")
+            unchanged(t, before, at, but)
+            // One, and its tag.
+            assert_eq(names(cache).len(), 2)
+            if at == "{t}/debug" {
+                fix now = contents(t)
+                fix out = good(zex(p, ["clean"])).out_str()
+                has(out, "zex removes nothing in target")
+                has(out, "removed ")
+                // The tag.
+                assert_eq(names(cache).len(), 1)
+                unchanged(t, now, at, but)
+                run()
+            }
+            mode(at, back)
+            assert(run().0 > 0, at)
+            assert(!is_there(planted))
+            assert_eq(run().0, 0)
+        }
+    }
+}

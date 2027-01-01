@@ -1,0 +1,609 @@
+// Answers after an edit without checking the whole program. A function
+// is checked on its own: its diagnostics depend only on the function and
+// on declarations outside of functions. So when an edit only changes the
+// bodies of some functions, we only check those again, plus the ones
+// that had diagnostics, because these can contain line numbers. The
+// others are still fine.
+//
+// There is one thing that depends on all bodies: whether a type parameter of a
+// view type is a view somewhere, since that's how the methods of the type are
+// checked. We give no answer for programs where one is.
+//
+// Ownership diagnostics depend on other bodies too: whether a call lends a
+// value containing a `Cell` by copying it (E0735) follows from what the
+// generic functions it reaches do with their values. So if ownership is
+// checked, these functions keep their bodies, and we give no answer after an
+// edit in one of them.
+//
+// ZIR needs all bodies, so we don't look for errors that only show up there
+// (E0726, E0727, and E0737 for a concrete type). We give no answer for
+// programs that had some. If an edit adds one, the check of the whole
+// program will report it.
+//
+// Whenever we have no answer the whole program is checked. That happens soon
+// after each edit anyway.
+
+import std.collections.{SortedMap}
+
+import base.lists
+import compiler.ast.{
+    Block,
+    FnBody,
+    FnDecl,
+    FnQual,
+    Item,
+    ItemKind,
+    LoopKind,
+    Member,
+    Module,
+    Stmt,
+    StmtKind,
+    TypeBody,
+}
+import compiler.check.{Tables, check_tables, only_ours}
+import compiler.diag
+import compiler.diag.{Diagnostic, Diags}
+import compiler.lexer
+import compiler.loader.{Files}
+import compiler.owner
+import compiler.program
+import compiler.program.{Imports, ModInfo, ModRef, Program}
+import compiler.span
+import compiler.span.{FileId, Span}
+import compiler.token.{Tok}
+import sys
+import sys.{IoError}
+
+import app.ask.{Path, Paths}
+import app.check.{
+    Checked,
+    Docs,
+    Found,
+    Kept,
+    LAST_ID,
+    Opened,
+    Overlay,
+    Stage,
+    Target,
+    Tried,
+    for_check,
+    parse,
+    task_of,
+}
+
+/// A program as of its last full check, without the bodies of functions
+/// that had nothing wrong.
+pub type Base {
+    kept: Kept
+    pub stage: Stage
+    /// The epoch of the job that made it. If there's a later one, files on
+    /// disk may have changed.
+    epoch: int
+    opened: shared Opened
+    found: shared Found
+    paths: Paths
+    /// Per module, in order.
+    bodies: [[Body]]
+    /// Per module: whether it had diagnostics.
+    said: [bool]
+    /// There were no diagnostics outside of functions.
+    inside: bool
+    /// A view type of the program has a view as a type argument.
+    views: bool
+    /// A view type of the program implements an interface.
+    view_impls: bool
+    /// Its ZIR had errors that nothing else shows.
+    refused: bool
+
+    /// `none` if there is nothing to answer from.
+    pub fc of(c: Checked, epoch: int): Base? {
+        fix (sm, modules, views) = match c.known {
+            Nothing -> return none
+            Loaded(l) -> (l.sm, l.modules, false)
+            Tables(p, _) -> (p.sm, p.modules, has_view_params(p))
+        }
+        if c.next_id > LAST_ID { return none }
+        var places: {int: [int]} = {}
+        loop s in c.said {
+            if !places.contains(s.file.n) { places[s.file.n] = [] }
+            places[s.file.n].push(s.lo)
+        }
+        var texts = span.source_map()
+        var shells: {str: Module} = {}
+        var all: [[Body]] = []
+        var had: [bool] = []
+        var inside = true
+        var view_impls = false
+        loop m in modules.each() {
+            view_impls = view_impls || !m.is_lib && has_view_impl(m.ast)
+            fix f = sm.file(m.ast.file)
+            texts.add(f.name, f.text)
+            var left: [int] = (places.get(m.ast.file.n) else []).clone()
+            had.push(!left.is_empty())
+            var bodies: [Body] = []
+            fix shell = with_bodies(m.ast, fc(at, generic, block) {
+                fix before = left.len()
+                lists.keep(mut left, fc(x) { x < at.lo || at.hi < x })
+                // When checking ownership, whether a call lends a `Cell`
+                // depends on this body.
+                fix needed = generic && c.stage == Stage.Whole
+                fix quiet = before == left.len() && !needed
+                bodies.push(Body(all: at, block: block.span, quiet: quiet, generic: generic))
+                if quiet { endless(block) } else { none }
+            })
+            inside = inside && left.is_empty()
+            if !c.unclean.contains(m.ast.file.n) { shells[m.path] = own shell }
+            all.push(own bodies)
+        }
+        Base(
+            kept: Kept(
+                build: c.build,
+                sm: shared own texts,
+                modules: shared own shells,
+                first_id: c.next_id,
+            ),
+            stage: c.stage,
+            epoch: epoch,
+            opened: c.opened,
+            found: c.found,
+            paths: c.paths,
+            bodies: own all,
+            said: own had,
+            inside: inside,
+            views: views,
+            view_impls: view_impls,
+            refused: c.refused,
+        )
+    }
+
+    /// `none` if the base is no help.
+    fc load(
+        self,
+        t: Target,
+        docs: shared Docs,
+        tried: shared Tried,
+        disk: bool,
+    ): (program.Loaded, Diags)? {
+        fix strange = shared Cell(false)
+        fix files: Files = Frozen(
+            found: self.found,
+            paths: self.paths,
+            kept: self.kept,
+            open: Overlay.new(docs, tried),
+            disk: disk,
+            strange: strange,
+        )
+        fix (loaded, diags) = parse(t, own files, self.opened, self.kept) else { return none }
+        if strange.get() { return none }
+        (for_check(own loaded), own diags)
+    }
+
+    /// Which modules come from the base, without the bodies. All ids in
+    /// them are old ones.
+    fc ours(self, l: program.Loaded): [bool] {
+        l.modules.map(fc(m) {
+            !m.ast.items.is_empty() && m.ast.items[0].id.n < self.kept.first_id
+        })
+    }
+
+    /// Whether these are the same modules as in the base, in the same order.
+    fc same_modules(self, l: program.Loaded): bool {
+        if l.modules.len() != self.paths.len() { return false }
+        loop (i, m) in l.modules.enumerate() {
+            fix p = self.paths[i]
+            if !m.is_lib && (p == none || p != m.path) { return false }
+        }
+        true
+    }
+
+    /// Removes the bodies of functions that haven't changed, and says where those
+    /// functions are. `none` if anything outside of functions is different.
+    fc thin(self, i: int, m: Module, new: str): (Module, [Span])? {
+        if i >= self.bodies.len() { return none }
+        fix old = self.kept.sm.file(FileId(n: i)).text
+        var now: [Span] = []
+        each_body(m, fc(_, _, b) { now.push(b.span) })
+        if now.len() != self.bodies[i].len() { return none }
+        if old != new && !same_outside(old, self.bodies[i].map(fc(b) { b.block }), new, now) {
+            return none
+        }
+        var out: [Span] = []
+        var n = 0
+        // An edit in a generic function can change the diagnostics for calls to it in
+        // any other function.
+        var moved = false
+        fix thin = with_bodies(m, fc(at, _, b) {
+            fix k = self.bodies[i][n]
+            n += 1
+            fix same = old.slice(k.block.lo, k.block.hi) == new.slice(b.span.lo, b.span.hi)
+            moved = moved || !same && k.generic && self.stage == Stage.Whole
+            if k.quiet && same {
+                out.push(at)
+                endless(b)
+            } else {
+                none
+            }
+        })
+        if moved { return none }
+        (own thin, own out)
+    }
+
+    /// The diagnostics of all files, same as from a check of the whole program.
+    fc check(self, t: Target, docs: shared Docs): Checked? {
+        fix got = self.load(t, docs, shared SortedMap(), false)
+        fix (first, read) = own got else { return none }
+        var l = own first
+        var diags = own read
+        var c = Checked.new()
+        fix paths: Paths = shared l.modules.map(fc(m): str? { if m.is_lib { none } else { m.path } })
+        c.paths = paths
+        c.loaded(l, diags)
+        if diags.has_errors() {
+            c.add(l.sm, paths, own diags)
+            return c
+        }
+        if self.stage == Stage.Loaded || self.views || self.refused || !self.same_modules(l) {
+            return none
+        }
+        fix ours = self.ours(l)
+        fix emptied = self.empty(mut l, ours) else { return none }
+        // A diagnostic for one declaration can affect another one too.
+        // A method body in an interface depends on the types that implement it.
+        if self.inside && !self.view_impls {
+            var from: [int] = []
+            loop i in 0..ours.len() { if !ours[i] || self.said[i] { from.push(i) } }
+            prune(mut l, own from)
+        }
+        only_ours(mut diags, l.theirs)
+        // We know that a function without its body returns no value.
+        fix is_news = fc(d: Diagnostic): bool {
+            if d.span.file.n >= emptied.len() { return true }
+            !emptied[d.span.file.n].each().any(fc(s) { s.lo <= d.span.lo && d.span.hi <= s.hi })
+        }
+        fix (r, found) = check_tables(l, task_of(t.mode()))
+        var more = own found
+        fix Tables(program: tables, ..) = own r else { return none }
+        fix made = shared own tables
+        if has_view_params(made) { return none }
+        fix any = more.has_errors()
+        more.retain(is_news)
+        fix bad = more.has_errors()
+        // Without its body the function has a different error, for example because it has
+        // to `yield`. If there's an error, the checker leaves out things that the
+        // ownership check needs.
+        if any && !bad && self.stage == Stage.Whole { return none }
+        diags.extend(own more)
+        c.add(l.sm, paths, own diags)
+        if !bad && self.stage == Stage.Whole {
+            fix (_, said) = owner.check(made)
+            var more = own said
+            more.retain(is_news)
+            only_ours(mut more, l.theirs)
+            c.add(l.sm, paths, own more)
+        }
+        // Nobody has checked ownership in the other functions yet.
+        if !bad && self.stage != Stage.Whole || !c.in_library.is_empty() { return none }
+        c
+    }
+
+    /// Where the functions without bodies are, per module.
+    fc empty(self, mut l: program.Loaded, ours: [bool]): [[Span]]? {
+        var out: [[Span]] = []
+        var modules: [ModInfo] = []
+        loop (i, m) in l.modules.enumerate() {
+            var m = m.clone()
+            if ours[i] {
+                out.push(
+                    self.bodies[i].each().filter(fc(b) { b.quiet }).map(fc(b) { b.all }).to_list(),
+                )
+            } else {
+                fix got = self.thin(i, m.ast, l.sm.file(m.ast.file).text)
+                fix (ast, at) = own got else { return none }
+                m.ast = own ast
+                out.push(own at)
+            }
+            modules.push(own m)
+        }
+        l.modules = shared own modules
+        out
+    }
+
+    /// Asks about a position in a file whose text is different. `f` also gets the
+    /// index of its module.
+    fc look<T>(
+        self,
+        t: Target,
+        place: Place,
+        docs: shared Docs,
+        f: fc(shared Program, Imports, int): T,
+    ): T? {
+        var tried: Tried = SortedMap()
+        tried.set(Path(s: place.path), place.text)
+        fix got = self.load(t, docs, shared own tried, true)
+        fix (first, _) = own got else { return none }
+        var l = own first
+        fix here = module_at(l, place.path) else { return none }
+        fix ours = self.ours(l)
+        var modules: [ModInfo] = []
+        loop (i, m) in l.modules.enumerate() {
+            var m = m.clone()
+            if !ours[i] {
+                m.ast = with_bodies(m.ast, fc(_, _, b): (shared Block)? {
+                    if i == here && b.span.lo <= place.at && place.at <= b.span.hi { return none }
+                    shared Block(id: b.id, stmts: [], span: b.span)
+                })
+            }
+            modules.push(own m)
+        }
+        l.modules = shared own modules
+        prune(mut l, [here])
+        fix (r, _) = check_tables(l, task_of(t.mode()))
+        fix Tables(program: made, imports: imports) = own r else { return none }
+        f(shared own made, imports, here)
+    }
+}
+
+fc module_at(l: program.Loaded, path: str): int? {
+    loop (i, m) in l.modules.enumerate() { if !m.is_lib && m.path == path { return i } }
+    none
+}
+
+/// A position in a file with the given text.
+pub type Place: Copy {
+    pub path: str
+    pub text: str
+    pub at: int
+}
+
+/// The body of a function or `test`. Doesn't include `const fc`, because the rest
+/// of the program depends on what they return.
+type Body: Copy {
+    /// Including the signature.
+    all: Span
+    block: Span
+    /// It had no diagnostics and the rest of the program doesn't depend on its
+    /// body, so that's left out.
+    quiet: bool
+    /// It has a type parameter, possibly one of its type or the `Self` of an interface.
+    /// The diagnostics for a call to it can depend on its body.
+    generic: bool
+}
+
+/// Replaces the body of a function that's left out: an endless loop, which is
+/// valid whatever the function returns. It reuses ids from the body. If we left
+/// it empty, "it gives no value" would be an error in the program. The checker
+/// then wouldn't say which types are copied, and the ownership check needs to
+/// know (see `Base.check`).
+fc endless(b: shared Block): (shared Block)? {
+    if b.stmts.is_empty() { return b }
+    fix (first, last) = (b.stmts[0], b.stmts[b.stmts.len() - 1])
+    fix kind = StmtKind.Loop(
+        label: none,
+        kind: LoopKind.Infinite,
+        body: shared Block(id: last.id, stmts: [], span: first.span),
+    )
+    fix one = shared Stmt(id: first.id, kind: own kind, span: first.span)
+    shared Block(id: b.id, stmts: [one], span: b.span)
+}
+
+/// Gets the span of a function, whether it's generic (see `Body`), and its body.
+/// Gives the new body, or `none` to keep it.
+type Change = fc(Span, bool, shared Block): (shared Block)?
+
+/// The module with other bodies. All else is shared with `m`.
+fc with_bodies(m: Module, f: Change): Module {
+    fix function = fc(d: shared FnDecl, generic: bool): shared FnDecl {
+        fix b = d.body.here()
+        if b == none || d.qual == FnQual.Const { return d }
+        fix new = f(d.span.to(b.span), generic || !d.generics.is_empty(), b)
+        if new == none { return d }
+        var other = d.copy()
+        other.body = FnBody.Here(b: new)
+        shared own other
+    }
+    var out = m.clone()
+    loop (i, it) in m.items.enumerate() {
+        fix new: ItemKind? = match it.kind {
+            Fn(d) -> ItemKind.Fn(d: function(d, false))
+            Interface(i) -> {
+                var new = i.copy()
+                new.methods = i.methods.map(fc(d) { function(d, true) })
+                ItemKind.Interface(d: shared own new)
+            }
+            Type(t) -> match t.body {
+                Members(ms) -> {
+                    fix generic = !t.generics.is_empty()
+                    fix members = ms.map(fc(m): Member {
+                        match m {
+                            Method(d) -> Member.Method(d: function(d, generic))
+                            m -> m.clone()
+                        }
+                    })
+                    var new = t.copy()
+                    new.body = TypeBody.Members(members: own members)
+                    ItemKind.Type(d: shared own new)
+                }
+                _ -> none
+            }
+            Test(t) -> {
+                fix b = f(it.span.to(t.body.span), false, t.body)
+                if b == none {
+                    none
+                } else {
+                    var new = t.copy()
+                    new.body = b
+                    ItemKind.Test(d: shared own new)
+                }
+            }
+            _ -> none
+        }
+        if new != none { out.items[i].kind = own new }
+    }
+    out
+}
+
+/// The bodies in the same order, without changing them.
+fc each_body(m: Module, f: fc(Span, bool, shared Block)) {
+    with_bodies(m, fc(at, generic, b): (shared Block)? {
+        f(at, generic, b)
+        none
+    })
+}
+
+fc has_view_impl(m: Module): bool {
+    m.items.each().any(fc(i) {
+        match i.kind {
+            Type(t) -> t.is_view && !t.impls.is_empty()
+            _ -> false
+        }
+    })
+}
+
+/// Whether a type parameter of a view type outside of the library is
+/// a view somewhere.
+fc has_view_params(p: shared Program): bool {
+    if p.view_params.is_empty() { return false }
+    loop (d, i) in p.type_info {
+        if !i.is_view || !i.generics.each().any(fc(g) { p.view_params.contains(g) }) { continue }
+        fix def = p.defs.get(d.n) else { continue }
+        if def.module >= p.modules.len() || !p.modules[def.module].is_lib { return true }
+    }
+    false
+}
+
+/// Leaves out the modules that aren't visible from the given ones.
+fc prune(mut l: program.Loaded, own from: [int]) {
+    var seen = l.modules.map(fc(m) { m.is_lib })
+    var todo = own from
+    loop {
+        fix i = todo.pop() else { break }
+        if seen[i] { continue }
+        seen[i] = true
+        loop (_, to) in l.imports[i] {
+            if to == none { continue }
+            match to {
+                User(i) -> todo.push(i)
+                _ -> {}
+            }
+        }
+    }
+    if seen.each().all(fc(x) { x }) { return }
+    var modules: [ModInfo] = []
+    var imports: [[(int, ModRef?)]] = []
+    loop (i, m) in l.modules.enumerate() {
+        var m = m.clone()
+        if !seen[i] { m.ast.items = [] }
+        modules.push(own m)
+        imports.push(if seen[i] { l.imports[i].clone() } else { [] })
+    }
+    l.modules = shared own modules
+    l.imports = shared own imports
+}
+
+/// The files as they were for the base, except for open ones. If allowed to, asks
+/// the disk about things the base doesn't know.
+type Frozen: Files {
+    found: shared Found
+    paths: Paths
+    kept: Kept
+    open: Overlay
+    disk: bool
+    /// Someone asked for something the base doesn't have.
+    strange: shared Cell<bool>
+
+    pub fc read(self, path: str): str ! IoError {
+        fix p = self.found.get(path)?.path
+        if p != none {
+            loop (i, q) in self.paths.enumerate() {
+                if q == none || q != p { continue }
+                return (self.open.open(p) else self.kept.sm.file(FileId(n: i)).text)
+            }
+        }
+        if self.disk { return try self.open.read(path) }
+        self.strange.set(true)
+        fail sys.other("it was not there")
+    }
+
+    pub fc exists(self, path: str): bool {
+        fix known = self.found.get(path)
+        if known != none { return known.path != none }
+        if self.disk { return self.open.exists(path) }
+        self.strange.set(true)
+        false
+    }
+
+    /// Files of the base weren't too large, and open ones are within the
+    /// limit of `zex lsp`.
+    pub fc size(self, _path: str): int { 0 }
+}
+
+/// Whether two texts only differ inside the given spans, which are in order, or in
+/// whitespace and comments.
+fc same_outside(old: str, before: [Span], new: str, now: [Span]): bool {
+    outside(old, before) == outside(new, now)
+}
+
+fc outside(text: str, spans: [Span]): [Tok] {
+    var diags = diag.no_diags()
+    var out: [Tok] = []
+    var i = 0
+    loop t in lexer.lex(text, FileId(n: 0), mut diags) {
+        loop i < spans.len() && spans[i].hi <= t.span.lo { i += 1 }
+        if i == spans.len() || t.span.lo < spans[i].lo { out.push(t.tok) }
+    }
+    out
+}
+
+/// The bases of one program: the latest, and the latest without errors. The second
+/// one lets us answer after an edit that fixes an error too.
+pub type Bases {
+    whole: Base? = none
+    last: Base? = none
+
+    pub fc new(): Bases { Bases() }
+
+    pub fc add(mut self, own b: Base) {
+        if b.stage == Stage.Whole {
+            self.whole = own b
+            self.last = none
+        } else {
+            self.last = own b
+        }
+    }
+
+    pub fc check(self, t: Target, docs: shared Docs, epoch: int): Checked? {
+        match self.whole {
+            none -> {}
+            b -> {
+                if b.epoch == epoch {
+                    fix c = b.check(t, docs)
+                    if c != none { return c }
+                }
+            }
+        }
+        match self.last {
+            none -> none
+            b -> if b.epoch == epoch { b.check(t, docs) } else { none }
+        }
+    }
+
+    pub fc look<T>(
+        self,
+        t: Target,
+        place: Place,
+        docs: shared Docs,
+        f: fc(shared Program, Imports, int): T,
+    ): T? {
+        match self.last {
+            none -> {}
+            b -> {
+                fix r = b.look(t, place, docs, f)
+                if r != none { return r }
+            }
+        }
+        match self.whole {
+            none -> none
+            b -> b.look(t, place, docs, f)
+        }
+    }
+}

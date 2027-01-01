@@ -33,6 +33,7 @@ import back.ir.{
     CFuncId,
     CallTerm,
     Callee,
+    Claim,
     Const,
     Data,
     DropTerm,
@@ -75,9 +76,12 @@ import back.ir.{
 import back.limits
 import back.limits.{pay}
 import back.places
+import back.send.{Starts}
 import base.lists
+import base.switches
 import base.wide
 import base.wide.{U128, Wide}
+import sys
 
 import app.annots
 import app.ast
@@ -128,6 +132,7 @@ import app.program.{
 }
 import app.span
 import app.span.{FileId}
+import app.times
 import app.token.{FormatSpec}
 import app.types
 import app.types.{CV, DefId, Types}
@@ -138,9 +143,35 @@ pub type CTy = types.TyId
 pub type CTys = types.Tys
 pub type Operands = shared [Operand]
 
+/// Operations with which `unsafe` code gives a value or some memory another type.
+const CLAIMS: [str] = ["mem.transmute", "ptr.from_addr", "ptr.cast", "ptr.of", "value.at"]
+
 /// The largest `static` in bytes that is stored as data even though the source does not spell it
 /// out (`[1; 1000000]`).
 const BIG_DATA: int = 65536
+
+/// The `lib/` functions that start a task or a thread.
+const STARTS: [str; 10] = [
+    "task.spawn",
+    "task.spawn_in",
+    "task.loose",
+    "thread.spawn",
+    "thread.spawn_fallible",
+    "thread.spawn_sized",
+    "thread.spawn_sized_fallible",
+    "thread.spawn_in",
+    "thread.spawn_in_fallible",
+    "thread.loose",
+]
+
+/// The ones that add a task or a thread to a group.
+const GROUPED: [str; 5] = [
+    "task.spawn_in",
+    "task.loose",
+    "thread.spawn_in",
+    "thread.spawn_in_fallible",
+    "thread.loose",
+]
 
 /// `subs`: the generic parameters of an instance with their concrete types, sorted by node id.
 pub type InstKey: Copy {
@@ -207,6 +238,10 @@ pub type ClosureJob: Copy {
     pub muts: shared [bool]
     pub env_ty: TyId
     pub is_own: bool
+    /// It runs at most once, and consumes its environment.
+    pub once: bool
+    /// Captures that are borrowed even though the closure is `own`: those of a `group` task.
+    pub lent: shared [bool?]
     /// The environment slot that says whether the closure is running.
     pub busy: int?
 }
@@ -557,6 +592,11 @@ pub type Work {
     pub outside: [LocalId] = []
     /// In a generator, the value of `block.steady` before the outermost of them.
     pub steady: LocalId? = none
+    /// For `var b = [x; n]`: the literal, and the name and type of the variable it fills in place
+    /// (`repeat_lit`). `filled` is the local that was filled. It becomes the variable, so the
+    /// frame holds the array only once.
+    pub fill_into: (NodeId, str, CTy)? = none
+    pub filled: LocalId? = none
     /// The current source line, if the program reports where it allocates.
     pub here: str? = none
     /// The result, while the code that leaves the function is running. A panic there drops it too,
@@ -644,17 +684,23 @@ pub type Lower {
     pub m: Module
     /// The function being built.
     pub f: Work
+    /// A function that it met and whose body was not checked. What was lowered so far is then thrown
+    /// away.
+    unchecked: DefId? = none
     /// The index of each source file in `Module.files`.
     pub files: {int: int} = {}
     ty_cache: {CTy: TyId} = {}
     /// For each ZIR type made from a checker type, one such checker type. Needed for the arguments
     /// of `lib/` functions that the compiler itself calls.
-    ct_of: {TyId: CTy} = {}
+    pub ct_of: {TyId: CTy} = {}
     /// Functions with a body that `lib/` marks with `@lang`.
     lib_fns: {str: DefId}
     adt_cache: {(DefId, CTys): AdtId} = {}
     pub adt_src: [(DefId, CTys)] = []
     in_progress: Set<(DefId, CTys)>
+    /// For each type, the types with a field that holds it in place, as far as fields have been laid
+    /// out. Boxed fields are left out, so no type leads back to itself here.
+    held_by: {(DefId, CTys): [(DefId, CTys)]} = {}
     /// Maps and sets whose fields have yet to be determined.
     later_colls: [(CTy, TyId)] = []
     /// Fields stored behind a box: (adt, variant, field).
@@ -691,10 +737,11 @@ pub type Lower {
     pub broken: {(NodeId, CTy): FuncId} = {}
     /// `value.rooted`, if the program uses it.
     pub rooted: FuncId? = none
-    /// `block.at`, which holds the source line being executed. Only in debug builds of programs
-    /// that can have their own allocators.
+    /// `ctx.at`, the source line being executed. Only in debug builds of programs that can have
+    /// more than one context.
     pub line_at: GlobalId? = none
-    /// Whether the program contains a `with allocator(...)`.
+    /// Whether there is a `with allocator(...)` in the program or in a module of the library that
+    /// it loads.
     pub has_regions: bool
     /// Whether interface values and closures must be movable.
     pub moves: bool = false
@@ -702,6 +749,11 @@ pub type Lower {
     pub envs: [TyId] = []
     cfuncs: {DefId: CFuncId} = {}
     pub statics: {DefId: GlobalId} = {}
+    /// The `lib/` functions that start a task or a thread, and those that run a function value in
+    /// several tasks at once (`back.send`).
+    pub starts: Starts
+    /// What is in `Module.claims`.
+    claims: Set<Claim>
     /// Default expressions of parameters and fields, by node id.
     defaults: {NodeId: shared Expr}
     /// Constants declared inside bodies.
@@ -725,7 +777,9 @@ pub type Lower {
         }
         loop (_, ids) in facts.early { loop x in ids.each() { want.add(x) } }
         loop (_, ids) in facts.early_safe { loop x in ids.each() { want.add(x) } }
-        var has_regions = false
+        // A body of the library that nobody reaches counts too, so that the code does not depend on
+        // whether it was read and checked.
+        var has_regions = p.modules.each().any(fc(m) { m.ast.regions })
         loop (_, c) in p.calls { if is_allocator(p, c.kind) { has_regions = true } }
         Lower(
             p: p,
@@ -739,6 +793,8 @@ pub type Lower {
             exprs: owner.exprs_by_id(p, want),
             names: Set(),
             has_regions: has_regions,
+            starts: Starts.new(),
+            claims: Set(),
             defaults: collect_defaults(p),
         )
     }
@@ -751,7 +807,7 @@ pub type Lower {
             _ -> return none
         }
         fix f = self.p.fn_decl(d)
-        if f.body != none { return none }
+        if f.body.exists() { return none }
         check.lang_name(f.annotations, self.is_lib_def(d))
     }
 
@@ -760,6 +816,13 @@ pub type Lower {
 
     /// The default expression of a parameter or field.
     pub fc default_value(self, id: NodeId): (shared Expr)? { self.defaults.get(id) }
+
+    /// Notes a cast that's written in the source.
+    fc claim(mut self, c: Claim) {
+        if self.claims.contains(c) { return }
+        self.claims.add(c)
+        self.m.claims.push(c)
+    }
 
     pub fc err(mut self, s: str) { if !self.errors.contains(s) { self.errors.push(s) } }
 
@@ -1384,6 +1447,20 @@ pub type Lower {
         zt
     }
 
+    /// Records the types declared `unsafe Send` (spec §31.1), with their type arguments. Only
+    /// needed if the program starts a task or a thread.
+    fc promised(mut self) {
+        if self.starts.all.is_empty() { return }
+        loop i in 0..self.adt_src.len() {
+            fix (d, args) = self.adt_src[i]
+            fix ti = self.p.type_info.get(d) else { continue }
+            if !ti.impls.contains(self.p.wk.send) { continue }
+            var ts: [TyId] = []
+            loop a in args.each() { ts.push(self.zty(a)) }
+            self.starts.promised[AdtId(n: i)] = own ts
+        }
+    }
+
     /// A readable name for a concrete checker type in ZIR terms, used in ZIR function and type
     /// names. Messages use `said_name`.
     pub fc cty_name(self, t: CTy): str {
@@ -1412,7 +1489,7 @@ pub type Lower {
         is_view: bool,
         mode: Mode,
     ): TyId {
-        if self.inline_holds_open(ft) {
+        if self.would_hold_itself(id, ft) {
             self.boxed.add((id, variant, index))
             fix inner = self.zty(ft)
             return self.m.intern(Ty.Box(t: inner))
@@ -1424,33 +1501,70 @@ pub type Lower {
         zt
     }
 
-    /// Whether a field type contains, with no pointer in between, a type that is still being laid
-    /// out, i.e. is recursive.
-    fc inline_holds_open(mut self, t: CTy): bool {
+    /// Whether the type `id` would contain itself, with no pointer in between, if a field of type
+    /// `ft` were stored in place. If not, the field is noted in `held_by`.
+    ///
+    /// That a type is still being laid out isn't enough: it may have been reached through a pointer.
+    /// Two `Copy` types can refer to each other like that, and a box can't be copied.
+    fc would_hold_itself(mut self, id: AdtId, ft: CTy): bool {
+        var parts: Set<(DefId, CTys)> = Set()
+        self.parts_in_place(ft, mut parts)
+        fix whole = self.adt_src[id.n]
+        // A type that hasn't been laid out yet doesn't hold anything.
+        var known = false
+        loop p in parts { if self.adt_cache.contains(p) { known = true } }
+        if known {
+            var seen: Set<(DefId, CTys)> = Set()
+            var todo = [whole]
+            loop {
+                fix x = todo.pop() else { break }
+                pay(1)
+                if parts.contains(x) { return true }
+                seen.add(x)
+                fix by = self.held_by.get(x) else { continue }
+                loop b in by { if !seen.contains(b) { todo.push(b) } }
+            }
+        }
+        loop p in parts {
+            var by = self.held_by.remove(p) else []
+            by.push(whole)
+            self.held_by[p] = own by
+        }
+        false
+    }
+
+    /// The records and choices that a value of type `t` holds with no pointer in between, not
+    /// counting what those hold themselves.
+    fc parts_in_place(mut self, t: CTy, mut out: Set<(DefId, CTys)>) {
         pay(1)
         // A refined type is laid out like its base.
         fix b = self.refined_base(t)
-        if b != none { return self.inline_holds_open(b) }
+        if b != none {
+            self.parts_in_place(b, mut out)
+            return
+        }
         match self.ct(t) {
             // Instance keys have `where` stripped from the arguments (`adt_ty`). Inside `G<int>`, a
             // `G<R>` with `R` a refined `int` is the same instance, so the type contains itself.
             Adt(d, args) -> {
                 fix args = self.all_no_where(args)
-                self.in_progress.contains((d, args))
+                out.add((d, args))
             }
-            Tuple(ts) -> {
-                loop x in ts.each() { if self.inline_holds_open(x) { return true } }
-                false
-            }
+            Tuple(ts) -> { loop x in ts.each() { self.parts_in_place(x, mut out) } }
             // Laid out inline, matching `ty_uncached`.
-            Opt(a) | Array(a, _) | Range(a) | Cell(a) | Lend(a, _) -> self.inline_holds_open(a)
-            Res(a, b) -> self.inline_holds_open(a) || self.inline_holds_open(b)
+            Opt(a) | Array(a, _) | Range(a) | Cell(a) | Lend(a, _) -> {
+                self.parts_in_place(a, mut out)
+            }
+            Res(a, b) -> {
+                self.parts_in_place(a, mut out)
+                self.parts_in_place(b, mut out)
+            }
             // Behind a pointer, or without parts.
             List(_) | Map(..) | Set(_) | Seq(..) | Fn(..) | CFn(..) | Iface(..) | Shared(_) |
                     Weak(_) | Raw(_) | Error | Void | Never | Bool | Char | Str | Bytes | Duration |
-                    Size | F32 | F64 | Int(_) | Val(_) | Poly(_) -> false
+                    Size | F32 | F64 | Int(_) | Val(_) | Poly(_) -> {}
             // `zty` rejects these: they should be gone after monomorphization.
-            Param(_) | SelfTy -> false
+            Param(_) | SelfTy -> {}
         }
     }
 
@@ -1584,7 +1698,7 @@ pub type Lower {
         fix id = VtableId(n: self.m.vtables.len())
         fix zt = self.zty(t)
         fix free = self.glue(zt, GlueKind.Free)
-        self.m.vtables.push(Vtable(iface: iface, ty: zt, methods: [], free: free))
+        self.m.vtables.push(Vtable(iface: iface, ty: zt, methods: [], free: free, lent: false))
         self.vt_cache[(t, iface)] = id
         loop k in 0..self.m.ifaces[iface.n].methods.len() {
             fix f = self.table_entry(id, t, it, k)
@@ -1772,6 +1886,7 @@ pub type Lower {
             fresh: false,
             pure: false,
             cleaning: false,
+            grouped: false,
             hint: Hint.None,
         ))
         id
@@ -1939,6 +2054,15 @@ pub type Lower {
         limits.at(outer)
         self.m.funcs[f.n].lib = self.is_lib_def(d)
         self.m.funcs[f.n].fresh = self.marked(d, "fresh")
+        // Its `@lang` name, if it is a `lib/` function with a body.
+        fix known = self.known_as(d)
+        if STARTS.contains(known) { self.starts.all.add(f) }
+        if self.p.is_blocking(d) {
+            self.starts.all.add(f)
+            self.starts.blocking.add(f)
+        }
+        if program.SIDE_BY_SIDE.contains(known) { self.starts.side.add(f) }
+        self.m.funcs[f.n].grouped = GROUPED.contains(known)
         if self.marked(d, "no_overflow") { self.sure.push(f) }
         fix first = subs.get(0)
         fix of_text = if first != none {
@@ -1964,6 +2088,14 @@ pub type Lower {
         f
     }
 
+    /// The name for which `lib_fn` returns `d`, or "" if there is none.
+    fc known_as(self, d: DefId): str {
+        if !self.is_lib_def(d) { return "" }
+        fix n = check.lang_name(self.p.fn_decl(d).annotations, true) else { return "" }
+        fix of = self.lib_fn(n) else { return "" }
+        if of == d { n } else { "" }
+    }
+
     /// The C function that stands for `d`, declared `extern "C"`: either the external one, or the
     /// entry point through which C calls the Zex body.
     pub fc c_func(mut self, d: DefId): CFuncId {
@@ -1975,7 +2107,7 @@ pub type Lower {
         var params: [TyId] = []
         loop (_, t) in sig.params.each() { params.push(self.zty(t)) }
         fix ret = self.zty(sig.ret)
-        fix body: FuncId? = if decl.body != none { self.inst(d, shared [], none) } else { none }
+        fix body: FuncId? = if decl.body.exists() { self.inst(d, shared [], none) } else { none }
         fix link: str? = if body == none { name } else { text_of(decl.annotations, "export") }
         fix lib = self.is_lib_def(d)
         // Two modules may declare the same C function.
@@ -2066,9 +2198,13 @@ pub type Lower {
         fix def = p.def(d)
         var per_thread = false
         var align: int? = none
+        var ctx: str? = none
         match def.kind {
             Static(item) -> {
-                loop a in p.modules[def.module].ast.items[item].annotations {
+                fix anns = p.modules[def.module].ast.items[item].annotations
+                fix name = check.lang_name(anns, p.modules[def.module].is_lib)
+                if name != none && name.starts_with("ctx.") { ctx = name.slice(4, name.len()) }
+                loop a in anns {
                     if a.is("thread_local") { per_thread = true }
                     if align == none && a.is("align") { align = check.align_arg(a) }
                 }
@@ -2094,6 +2230,7 @@ pub type Lower {
             ty: zt,
             mutable: decl.is_var,
             per_thread: per_thread,
+            ctx: ctx,
             align: align,
             data: data,
             lib: p.modules[def.module].is_lib,
@@ -2401,9 +2538,12 @@ pub type Lower {
                 var homes: {NodeId: int} = {}
                 mem.swap(mut self.f.homes, mut homes)
                 self.mark(e.span)
+                fix ends = !self.f.in_cleanup
+                if ends { self.push(Stmt.Tidy(begins: true)) }
                 self.push_scope(ScopeK.Temps)
                 fix _ = self.expr(e)
                 self.pop_scope()
+                if ends && !self.is_dead() { self.push(Stmt.Tidy(begins: false)) }
                 self.f.homes = own homes
             }
             Intr(name, p, t, tys) -> {
@@ -2544,13 +2684,18 @@ pub type Lower {
 
     /// A call into C. It cannot panic, so it needs no cleanup path.
     pub fc call_c(mut self, callee: Callee, own args: [Operand], dest: Place, never_: bool) {
+        fix leaves = match callee {
+            C(c) -> self.m.leaves(c)
+            _ -> false
+        }
+        fix unwind: BlockId? = if leaves { self.unwind() } else { none }
         fix target: BlockId? = if never_ { none } else { self.new_block() }
         self.term(Terminator.Call(c: CallTerm(
             callee: callee,
             args: shared own args,
             dest: dest,
             target: target,
-            unwind: none,
+            unwind: unwind,
         )))
         if target != none { self.switch_to(target) }
     }
@@ -2584,6 +2729,15 @@ pub type Lower {
         fix never_ = self.is_never_ty(ret)
         self.call(callee, own args, at_local(d), never_)
         d
+    }
+
+    /// Calls the `lib/` function with the `@lang` name `name`, which returns nothing.
+    fc call_named(mut self, name: str, tys: Tys, args: [Operand], void: TyId) {
+        fix d = self.lib_fn(name) else {
+            self.err("no `{name}` in `lib/`")
+            return
+        }
+        fix _ = self.lib_call(d, name, tys, args, void)
     }
 
     fc lib_call(mut self, d: DefId, name: str, tys: Tys, args: [Operand], ret: TyId): LocalId {
@@ -2968,7 +3122,7 @@ pub type Lower {
                 match def.kind {
                     Static(item) if asks -> {
                         fix n = check.lang_name(mods[def.module].ast.items[item].annotations, true)
-                        if (n else "") == "block.at" { self.line_at = self.global(d) }
+                        if (n else "") == "ctx.at" { self.line_at = self.global(d) }
                     }
                     // Called by the runtime and the library through C.
                     Fn(_) -> { if is_exported(p.fn_decl(d)) { fix _ = self.c_func(d) } }
@@ -2979,7 +3133,7 @@ pub type Lower {
             match def.kind {
                 Fn(_) -> {
                     fix f = p.fn_decl(d)
-                    if f.generics.is_empty() && f.body != none {
+                    if f.generics.is_empty() && f.body.exists() {
                         fix _ = self.inst(d, shared [], none)
                         if is_exported(f) { fix _ = self.c_func(d) }
                     }
@@ -2987,7 +3141,7 @@ pub type Lower {
                 Method(of, _, _) -> {
                     fix f = p.fn_decl(d)
                     if p.type_decl(of).generics.is_empty() && f.generics.is_empty() &&
-                            f.body != none {
+                            f.body.exists() {
                         fix _ = self.inst(d, shared [], none)
                     }
                 }
@@ -3021,6 +3175,7 @@ pub type Lower {
     pub fc run(mut self) {
         loop {
             self.drain_queue()
+            if self.unchecked != none { return }
             if !self.complete_glue() { break }
         }
         // The only function that has to know every type in the program.
@@ -3033,12 +3188,34 @@ pub type Lower {
         // An interface value or a closure may hold a value of any of these.
         loop self.moves {
             fix n = self.m.glue.len()
-            var ts = self.envs.clone()
-            loop v in self.m.vtables { ts.push(v.ty) }
-            loop t in ts { fix _ = self.glue(t, GlueKind.Move) }
+            self.move_glue()
             if self.m.glue.len() == n { break }
             self.run()
         }
+    }
+
+    /// Requests, for each closure and each interface value, the function that moves its data to the
+    /// memory of another allocator.
+    ///
+    /// Data that contains a view is skipped. The function takes a `*V`, and ZIR has no raw pointers
+    /// to views, so a program with `show(view)` would be rejected just for having a task somewhere.
+    /// Nothing would call the function either: `rehome` gets what an owner holds, and an owned
+    /// interface value is built from a box, where `views.owners` rejects a view (E0726); one that
+    /// only borrows is a temporary or a `Ptr`, where `rehome` stops. The full proof is at
+    /// `L::move_glue` in `jobs.rs`. If it were wrong, the program would stop: the vtable of a
+    /// skipped type has `zx_view_moved` in this slot, and `verify` rejects a box with such a table.
+    fc move_glue(mut self) {
+        var memo: {TyId: TyId} = {}
+        var ts = self.envs.clone()
+        loop i in 0..self.m.vtables.len() {
+            fix t = self.m.vtables[i].ty
+            if views.view_in(self.m, t, mut memo) != views.NO_TYPE {
+                self.m.vtables[i].lent = true
+            } else {
+                ts.push(t)
+            }
+        }
+        loop t in ts { fix _ = self.glue(t, GlueKind.Move) }
     }
 
     /// Sets `block.records`: whether some function of the program creates a record.
@@ -3067,7 +3244,7 @@ pub type Lower {
     }
 
     fc drain_queue(mut self) {
-        loop self.next_job < self.queue.len() {
+        loop self.unchecked == none && self.next_job < self.queue.len() {
             fix job = self.queue[self.next_job]
             self.next_job += 1
             self.lowering = match job {
@@ -3097,8 +3274,13 @@ pub type Lower {
         fix d = key.def
         fix fr = Frame.of(key)
         fix decl = p.fn_decl(d)
-        fix body = decl.body else {
+        if !decl.body.exists() {
             self.err("unsupported: function `{p.def(d).name}` without a body")
+            return
+        }
+        // From the ownership check and nowhere else: a body it did not see is not lowered.
+        fix body = self.facts.bodies.get(decl.id) else {
+            self.unchecked = d
             return
         }
         fix sig = self.sig(d, fr)
@@ -3112,7 +3294,7 @@ pub type Lower {
             fix local = LocalId(n: i + 1)
             self.f.locals[local.n].name = decl.params[i].name.name
             fix place = self.param_place(local, mode, t)
-            self.f.vars[decl.params[i].id] = place
+            self.name_place(decl.params[i].id, place)
             self.f.var_cty[decl.params[i].id] = t
         }
         fix called_at = self.at_caller(d)
@@ -3155,7 +3337,7 @@ pub type Lower {
             fix (mode, t) = sig.params[i]
             fix local = LocalId(n: i + 1)
             fix place = self.param_place(local, mode, t)
-            self.f.vars[decl.params[i].id] = place
+            self.name_place(decl.params[i].id, place)
             self.f.var_cty[decl.params[i].id] = t
             args.push(if mode == Mode.Own { move_of(at_local(local)) } else { val(local) })
         }
@@ -4545,6 +4727,10 @@ pub type Lower {
     }
 
     fc repeat_lit(mut self, e: shared Expr, elem: shared Expr, rt: CTy): V {
+        // Taken first, because a literal inside `elem` is not the one meant.
+        fix fill = self.f.fill_into
+        fix into = if fill != none && fill.0 == e.id { fill } else { none }
+        if into != none { self.f.fill_into = none }
         fix t = self.lit_ty(e, rt)
         fix et = self.elem_ty(t) else {
             return self.unsupported("`[x; n]` of a type that is not a list", e)
@@ -4588,8 +4774,15 @@ pub type Lower {
         }
         if len > 16 {
             fix xr = self.read(x2)
-            // On failure, `array.fill` drops what it has created.
-            fix r = self.temp(zt)
+            // `array.fill` drops what it has created if it fails. It fills the variable directly if
+            // there is one (`fill_into`): a temporary would put the array in the frame twice.
+            fix r = if into != none && into.2 == t {
+                fix r = self.var_local(zt, into.1)
+                self.f.filled = r
+                r
+            } else {
+                self.temp(zt)
+            }
             fix to = self.elems(at_local(r), ez, true)
             fix it = self.int_t()
             fix n = of_const(int_const(len, IntK.Int), it)
@@ -5678,6 +5871,11 @@ pub type Lower {
                 fix home = self.f.homes.remove(e.id) else here
                 self.block_in(b, rt, home)
             }
+            Group(b) -> {
+                fix here = (self.f.scopes.len() - 1).max(0)
+                fix home = self.f.homes.remove(e.id) else here
+                self.group_in(e, b, rt, home)
+            }
             With(none, x, body) -> self.with_expr(e, false, x, body, rt)
             With(_, x, body) -> self.with_expr(e, true, x, body, rt)
             Return(_) if self.f.gen != none -> {
@@ -5732,7 +5930,6 @@ pub type Lower {
             ConstIf(..) -> self.unsupported("expression ConstIf", e)
             Spawn(_) -> self.unsupported("expression Spawn", e)
             Select(_) -> self.unsupported("expression Select", e)
-            Group(_) -> self.unsupported("expression Group", e)
             Error -> self.unsupported("expression Error", e)
         }
     }
@@ -6923,6 +7120,61 @@ pub type Lower {
         self.sel_end(sel)
     }
 
+    /// `group { ... }`, which the parser turned into a block: a variable for the tasks, then the
+    /// block with the value. Once the value is there, the tasks are waited for. If the block is
+    /// left any other way, the end of the variable cancels them.
+    fc group_in(mut self, e: shared Expr, b: shared ast.Block, rt: CTy, home: int): V {
+        if b.stmts.len() != 2 { return self.unsupported("a group of another form", e) }
+        fix begin = b.stmts[0]
+        fix body = match b.stmts[1].kind {
+            Expr(x) -> x
+            _ -> return self.unsupported("a group of another form", e)
+        }
+        fix tasks = match begin.kind {
+            Let(_, pat, _, _) -> pat.id
+            _ -> return self.unsupported("a group without its tasks", e)
+        }
+        var sel = self.sel_in(home, rt)
+        self.push_scope(ScopeK.Block)
+        self.push_scope(ScopeK.Temps)
+        fix _ = self.stmt(begin)
+        self.pop_scope()
+        self.push_scope(ScopeK.Temps)
+        fix v = self.expr(body)
+        self.sel_put(mut sel, v)
+        self.pop_scope()
+        if self.is_dead() {
+            self.pop_scope()
+            return self.v_never(rt)
+        }
+        fix place = self.f.vars.get(tasks) else {
+            return self.unsupported("a group without its tasks", e)
+        }
+        self.mark(e.span)
+        fix gt = self.place_ty(place)
+        fix g = self.ref_of(place, gt, true)
+        fix void = self.void()
+        if self.p.group_fails.contains(e.id) {
+            fix zt = self.zty(rt)
+            fix good = match self.m.ty(zt) {
+                Res(good, _) -> good
+                _ -> return self.unsupported("a group that fails without an error", e)
+            }
+            fix r = sel.owned() else {
+                return self.unsupported("a group that gives a borrowed result", e)
+            }
+            fix rr = self.ref_of(at_local(r), zt, true)
+            self.call_named("task.end", shared [], [g], void)
+            // The first field is all the runtime needs, and it contains no borrow.
+            self.call_named("task.end_error", shared [good], [copy_of(place.field(0)), rr], void)
+        } else {
+            self.call_named("task.end", shared [], [g], void)
+        }
+        self.pop_scope()
+        if self.is_dead() { return self.v_never(rt) }
+        self.sel_end(sel)
+    }
+
     /// Whether `s`, just lowered, is a `fix` whose value is never produced, as in
     /// `fix x = panic("...")`. Its names refer to nothing, and the rest of the block is
     /// unreachable.
@@ -7000,14 +7252,31 @@ pub type Lower {
 
     /// Name `id` stands for this place.
     fc name_is(mut self, id: NodeId, p: Place, t: CTy) {
-        self.f.vars[id] = p
+        self.name_place(id, p)
         self.f.var_cty[id] = t
+    }
+
+    /// The same, for a name whose type is set elsewhere.
+    fc name_place(mut self, id: NodeId, p: Place) { self.f.vars[id] = self.in_its_thread(p, false) }
+
+    /// `pl`, or if that is in a `@thread_local static`, the same place behind a pointer to it.
+    /// Such a static is a different variable after a pause of the task (spec §25.2), so whatever
+    /// outlives the expression that names it has to hold a borrow: only then does the check of
+    /// pauses see it.
+    fc in_its_thread(mut self, pl: Place, mutable: bool): Place {
+        fix per_thread = match pl.root {
+            Global(g) -> self.m.globals[g.n].per_thread
+            _ -> false
+        }
+        if !per_thread { return pl }
+        fix t = self.place_ty(pl)
+        at_local(self.ref_local(pl, t, mutable)).deref()
     }
 
     /// The place of `v`, made immune to later changes of an index or pointer on the path to it.
     pub fc fixed_place(mut self, v: V): Place {
         fix pl = self.to_place(v)
-        if pl.proj.is_empty() { return pl }
+        if pl.proj.is_empty() { return self.in_its_thread(pl, false) }
         at_local(self.ref_local(pl, v.ty, false)).deref()
     }
 
@@ -7058,7 +7327,8 @@ pub type Lower {
                 return
             }
             if pl.proj.is_empty() {
-                self.name_is(pat.id, pl, t)
+                fix at = self.in_its_thread(pl, !read_borrow)
+                self.name_is(pat.id, at, t)
             } else {
                 fix zt = self.zty(t)
                 fix r = self.ref_local(pl, zt, !read_borrow)
@@ -7088,8 +7358,20 @@ pub type Lower {
             Name(n) if !p.pat_variant.contains(pat.id) -> {
                 fix other = if p.local_tys.contains(pat.id) { types.VOID } else { self.ety(x) }
                 fix t = self.bound_ty(pat.id, other)
+                // `[x; n]` fills the variable directly (`repeat_lit`).
+                match x.kind {
+                    RepeatList(..) -> { self.f.fill_into = (x.id, n.name, t) }
+                    _ -> {}
+                }
                 fix v = self.expr(x)
+                self.f.fill_into = none
+                fix r = self.f.filled
+                self.f.filled = none
                 if v.is_never() || self.is_never(v.cty) { return }
+                if r != none && v.cty == t && v.k == VK.Place(p: at_local(r), owned: true) {
+                    self.name_is(pat.id, at_local(r), t)
+                    return
+                }
                 self.bind_value(pat.id, n.name, v, t)
             }
             Tuple(_) | Ctor(..) -> {
@@ -7602,7 +7884,9 @@ pub type Lower {
             }
             self.to_place(v)
         }
-        fix base2 = plus_all(base, proj)
+        fix from = plus_all(base, proj)
+        fix moves = !mt && self.may_change(from)
+        fix base2 = self.in_its_thread(from, mt)
         fix walk = self.walk_start(base2, t)
         fix head = self.new_block()
         fix bodyb = self.new_block()
@@ -7614,6 +7898,8 @@ pub type Lower {
         fix go = self.walk_more(walk)
         self.branch(go, bodyb, brk)
         self.switch_to(bodyb)
+        // `break` and `continue` also leave the scope with the copies of the names.
+        fix _ = self.new_loop(label, brk, cont)
         self.push_scope(ScopeK.Temps)
         // The places the names stand for, with their checker types.
         var parts: [(Place, CTy)] = []
@@ -7662,8 +7948,8 @@ pub type Lower {
             fix bt = self.bound_ty(b.id, et)
             fix pl2 = self.narrow_place(pl, bt)
             self.name_is(b.id, pl2, bt)
+            if moves { self.keep_binds([bind_of(b, pl2, bt)], true, true) }
         }
-        fix _ = self.new_loop(label, brk, cont)
         fix v = self.block_value(body, types.VOID)
         self.discard(v)
         self.pop_scope()
@@ -8154,9 +8440,35 @@ pub type Lower {
         }
     }
 
+    /// Whether `pl` is in a `static var`. Any function called while a name is in use may change
+    /// that, so a name of a Copy type needs its own copy.
+    fc may_change(self, pl: Place): bool {
+        match pl.root {
+            Global(g) -> self.m.globals[g.n].mutable
+            _ -> false
+        }
+    }
+
+    /// The value at `pl`, which a `match` looks at. A value of a Copy type in a `static var` is
+    /// copied first: a guard may change the variable, and then the arms after it would see another
+    /// value than the arms before it, or none of them would match. For a `@thread_local static`, a
+    /// pause of the task in a guard or an arm does the same.
+    fc read_once(mut self, pl: Place, t: CTy): Place {
+        fix changes = match pl.root {
+            Global(g) -> self.m.globals[g.n].mutable || self.m.globals[g.n].per_thread
+            _ -> return pl
+        }
+        if !changes || !self.is_copy(t) { return self.in_its_thread(pl, false) }
+        fix zt = self.zty(t)
+        fix l = self.temp(zt)
+        self.set(l, if self.m.needs_drop(zt) { Rvalue.Retain(p: pl) } else { use_of(copy_of(pl)) })
+        at_local(l)
+    }
+
     /// Gives a copied name one of its own if the matched value changes while the name is in use
-    /// (`keep`), or does so for `all` of them.
-    fc keep_binds(mut self, bs: [Bind], all: bool) {
+    /// (`keep`), or does so for `all` of them. The copies are dropped at the end of the scope of an
+    /// arm or a pass (`temps`), or of the block.
+    fc keep_binds(mut self, bs: [Bind], all: bool, temps: bool) {
         loop b in bs {
             if !self.is_copy(b.cty) || (!all && !self.facts.keep.contains(b.id)) { continue }
             fix zt = self.zty(b.cty)
@@ -8168,8 +8480,8 @@ pub type Lower {
                 b.name,
             )
             self.set(l, if drops { Rvalue.Retain(p: from) } else { use_of(copy_of(from)) })
-            if drops { self.add_owner_at(l, !all) }
-            self.f.vars[b.id] = at_local(l)
+            if drops { self.add_owner_at(l, temps) }
+            self.name_place(b.id, at_local(l))
         }
     }
 
@@ -8180,7 +8492,8 @@ pub type Lower {
         fix (root, sc) = if mode == UseMode.Mut {
             fix pl = self.place_expr(scrut) else { return self.v_never(rt) }
             fix t = self.ety(scrut)
-            (self.narrow_place(pl, t), t)
+            fix at = self.narrow_place(pl, t)
+            (at, t)
         } else {
             fix v = self.expr(scrut)
             if v.is_never() { return self.v_never(rt) }
@@ -8194,6 +8507,15 @@ pub type Lower {
                 (self.to_place(v), v.cty)
             }
         }
+        fix root2 = if own_ {
+            root
+        } else if mode == UseMode.Plain {
+            self.read_once(root, sc)
+        } else {
+            self.in_its_thread(root, true)
+        }
+        // A copy stays the same.
+        fix moves = self.may_change(root) && root2.as_local() == none
         var sel = self.sel_start(e, rt)
         fix join = self.new_block()
         match e.kind {
@@ -8202,17 +8524,31 @@ pub type Lower {
                     fix next = self.new_block()
                     self.push_scope(ScopeK.Temps)
                     if arm.pats.len() == 1 {
-                        self.one_way(arm, mode, root, sc, own_, next, mut sel, join)
+                        self.one_way(arm, mode, root2, sc, own_, moves, next, mut sel, join)
                     } else {
-                        self.many_ways(arm, mode, root, sc, own_, next, mut sel, join)
+                        self.many_ways(arm, mode, root2, sc, own_, moves, next, mut sel, join)
                     }
                     self.switch_to(next)
                 }
             }
             _ -> {}
         }
-        // No arm matched, which the checker has proven impossible.
-        if !self.is_dead() { self.term(Terminator.Unreachable) }
+        // No arm matched. The checker has proven that impossible, but not if a guard changes the
+        // value. That can happen if it's borrowed from a `static var`, and a pointer may lead to one.
+        if !self.is_dead() {
+            fix guarded = match e.kind {
+                Match(_, _, arms) -> arms.each().any(fc(a) { a.guard != none })
+                _ -> false
+            }
+            fix elsewhere = root2.root_local() == none ||
+                root2.proj.each().any(fc(p) { p == Proj.Deref })
+            if elsewhere && guarded {
+                fix loc = self.loc(e.span)
+                self.panic_const("the value changed during the `match`", loc)
+            } else {
+                self.term(Terminator.Unreachable)
+            }
+        }
         self.switch_to(join)
         if self.is_never(rt) {
             self.term(Terminator.Unreachable)
@@ -8229,6 +8565,7 @@ pub type Lower {
         root: Place,
         sc: CTy,
         own_: bool,
+        moves: bool,
         next: BlockId,
         mut sel: Sel,
         join: BlockId,
@@ -8236,17 +8573,17 @@ pub type Lower {
         var bs: [Bind] = []
         self.pat_test(arm.pats[0], root, sc, true, next, mut bs)
         self.alias_binds(bs, mode != UseMode.Mut)
-        if self.guard(arm, next) { self.names_of(bs, mode, root, own_) }
+        if self.guard(arm, next) { self.names_of(bs, mode, root, own_, moves) }
         self.arm_body(arm, mut sel, join)
     }
 
     /// The names of an arm whose pattern matched, starting from the last alternative.
-    fc names_of(mut self, bs: [Bind], mode: UseMode, root: Place, own_: bool) {
+    fc names_of(mut self, bs: [Bind], mode: UseMode, root: Place, own_: bool, moves: bool) {
         if own_ {
             var made: [NameAt] = []
             self.own_binds(root.as_local() else { return }, bs, true, mut made)
         } else if mode == UseMode.Plain {
-            self.keep_binds(bs, false)
+            self.keep_binds(bs, moves, true)
         }
     }
 
@@ -8259,6 +8596,7 @@ pub type Lower {
         root: Place,
         sc: CTy,
         own_: bool,
+        moves: bool,
         next: BlockId,
         mut sel: Sel,
         join: BlockId,
@@ -8293,7 +8631,7 @@ pub type Lower {
         fix goes_on = self.guard(arm, next)
         if !own_ {
             if goes_on && mode == UseMode.Plain && !alts.is_empty() {
-                self.keep_binds(alts[alts.len() - 1], false)
+                self.keep_binds(alts[alts.len() - 1], moves, true)
             }
             self.arm_body(arm, mut sel, join)
             return
@@ -8400,10 +8738,11 @@ pub type Lower {
     }
 
     fc let_alias_of(mut self, pat: Pattern, pl: Place, t: CTy) {
-        fix bs = self.sure_test(pat, pl, t)
+        fix at = self.in_its_thread(pl, false)
+        fix bs = self.sure_test(pat, at, t)
         self.alias_binds(bs, true)
         // The value may change while the names are in use.
-        self.keep_binds(bs, true)
+        self.keep_binds(bs, true, false)
     }
 
     // ----------------------------------------------------------- T? and T!
@@ -8477,12 +8816,14 @@ pub type Lower {
                 fix l = self.new_local(ev.ty, LocalKind.Owner, "err")
                 self.add_owner(l)
                 self.store(at_local(l), ev)
-                self.f.vars[e.id] = at_local(l)
+                self.name_place(e.id, at_local(l))
             } else if self.is_borrowed(ev) && !self.is_copy(ev.cty) {
-                self.f.vars[e.id] = self.fixed_place(ev)
+                fix at = self.fixed_place(ev)
+                self.name_place(e.id, at)
             } else {
                 fix ev = self.own_temp(ev)
-                self.f.vars[e.id] = self.to_place(ev)
+                fix at = self.to_place(ev)
+                self.name_place(e.id, at)
             }
             self.f.var_cty[e.id] = err_cty
         }
@@ -8842,11 +9183,18 @@ pub type Lower {
             // In `lib/` the result stays inside the block, which `ptr.within` tells the C compiler.
             // Applies only if both the code and the function belong to the library.
             fix lib = self.p.sm.is_lib(e.span.file) && self.m.funcs[self.f.fid.n].is_lib()
+            if CLAIMS.contains(lang) && !all.is_empty() {
+                fix from = match all[0] {
+                    Copy(p) | Move(p) -> self.place_ty(p)
+                    Const(_, t) -> t
+                }
+                self.claim(Claim(from: from, to: self.zty(sig.ret), lib: lib))
+            }
             fix name = if lib && lang == "ptr.offset" { "ptr.within" } else { lang }
             return self.lang_call(name, shared own tys, all, sig.ret)
         }
         fix decl = self.p.fn_decl(d)
-        if decl.is_extern && decl.body == none {
+        if decl.is_extern && !decl.body.exists() {
             fix c = self.c_func(d)
             var ps: [CTy] = []
             loop x in sig.params.each() { ps.push(x.1) }
@@ -9342,7 +9690,13 @@ pub type Lower {
         }
         fix zt = self.zty(rt)
         fix r = self.temp(zt)
-        fix bp = self.to_place(recv)
+        // The arguments may pause the task after this test.
+        fix at = self.to_place(recv)
+        fix bp = self.in_its_thread(at, mode == Mode.Mut)
+        fix recv2 = match recv.k {
+            Place(_, owned) -> V(k: VK.Place(p: bp, owned: owned), ty: recv.ty, cty: recv.cty)
+            _ -> recv
+        }
         fix it = self.int_t()
         fix d = self.plain_of(it, Rvalue.Discriminant(p: bp))
         fix some = self.new_block()
@@ -9354,7 +9708,7 @@ pub type Lower {
         var iv = if mode == Mode.Mut {
             self.v_place(plus_all(bp, in_variant(1)), false, inner)
         } else {
-            self.part(recv, in_variant(1), inner)
+            self.part(recv2, in_variant(1), inner)
         }
         // A copied receiver is read before the arguments, which may modify it.
         if mode != Mode.Mut && self.is_copy(iv.cty) && !args.is_empty() { iv = self.own_temp(iv) }
@@ -9517,7 +9871,9 @@ pub type Lower {
             }
         }
         fix ti = p.type_info.get(d) else { return Target.Builtin }
-        fix m = ti.methods.get(name) else { return Target.Builtin }
+        // The methods that the parser calls for a `select` have a `$` before their name.
+        fix plain = if name.starts_with("$") { name.slice(1, name.len()) } else { name }
+        fix m = ti.methods.get(plain) else { return Target.Builtin }
         fix (first, st) = self.of_type(m, d, targs, t)
         fix (given, _) = self.call_subs(e)
         var cs: [(NodeId, CTy)] = []
@@ -10468,7 +10824,7 @@ pub type Lower {
         fix v = self.expr(base)
         if v.is_never() { return none }
         fix pl = self.to_place(v)
-        fix pl2 = plus_all(pl, proj)
+        fix pl2 = self.in_its_thread(plus_all(pl, proj), false)
         match self.ct(dt) {
             List(_) if name == "enumerate" -> SeqP.Coll(base: pl2, t: dt, part: Part.Indexed)
             Map(..) if name == "keys" -> SeqP.Coll(base: pl2, t: dt, part: Part.Keys)
@@ -10557,7 +10913,7 @@ pub type Lower {
         fix v = self.expr(x)
         if v.is_never() { return none }
         fix p = self.to_place(v)
-        FnV(at: p, t: v.cty)
+        FnV(at: self.in_its_thread(p, false), t: v.cty)
     }
 
     fc int_arg(mut self, args: [Arg]): LocalId? {
@@ -11566,6 +11922,7 @@ pub type Lower {
             fix pl = self.to_place(x)
             fix pl2 = self.narrow_place(pl, t)
             self.name_is(binding[i].id, pl2, t)
+            if self.may_change(pl2) { self.keep_binds([bind_of(binding[i], pl2, t)], true, true) }
         }
         fix next = self.new_block()
         fix cont = self.jump_here(next)
@@ -11800,11 +12157,15 @@ pub type Lower {
         var ops: [Operand] = []
         var muts: [bool] = []
         var changes = false
+        fix lent: shared [bool?] = self.facts.lent.get(e.id) else shared []
         loop (i, c) in caps.each().enumerate() {
             fix zt = self.zty(ctys[i])
-            fix mt = owner.mutates(p, body, c)
-            if mt { changes = true }
-            if is_own {
+            fix changed = owner.mutates(p, body, c)
+            if changed { changes = true }
+            // In a task of a `group`: whether it borrows this one, and if so, whether to modify it.
+            fix by: bool? = if i < lent.len() { lent[i] } else { none }
+            fix mt = by else changed
+            if is_own && by == none {
                 env_tys.push(zt)
                 fix v = self.v_place(places[i], !self.is_copy(ctys[i]), ctys[i])
                 ops.push(self.take(v))
@@ -11824,7 +12185,8 @@ pub type Lower {
             if x.0 == Mode.Own && self.reaches_fn(x.1, mut seen) { own_reach = true }
         }
         var busy: int? = none
-        if changes && (own_reach || self.calls_unknown(body)) {
+        fix once = p.once.contains(e.id)
+        if changes && !once && (own_reach || self.calls_unknown(body)) {
             fix bt = self.bool_t()
             fix no = of_const(Const.Bool(b: false), bt)
             if is_own {
@@ -11854,6 +12216,7 @@ pub type Lower {
         )
         // Written inside this function, so it is library code if this function is.
         self.m.funcs[func.n].lib = self.m.funcs[me].lib
+        self.m.funcs[func.n].grouped = p.lent_to_group.contains(e.id)
         self.exprs[e.id] = e
         self.queue.push(Job.Closure(j: ClosureJob(
             func: func,
@@ -11864,6 +12227,8 @@ pub type Lower {
             muts: shared own muts,
             env_ty: env_ty,
             is_own: is_own,
+            once: once,
+            lent: lent,
             busy: busy,
         )))
         fix fpt = self.m.intern(Ty.FnPtr(ps: shared own code_ps, r: zr))
@@ -12023,9 +12388,13 @@ pub type Lower {
                 self.f.ret_cty = r
                 self.push_scope(ScopeK.Fn)
                 fix env = at_local(LocalId(n: 1)).deref()
-                loop (i, c) in j.caps.each().enumerate() {
-                    fix f = env.field(i)
-                    self.name_is(c, if j.is_own { f } else { f.deref() }, j.cap_tys[i])
+                if j.once {
+                    self.take_env(j)
+                } else {
+                    loop (i, c) in j.caps.each().enumerate() {
+                        fix f = env.field(i)
+                        self.name_is(c, if j.is_own { f } else { f.deref() }, j.cap_tys[i])
+                    }
                 }
                 loop i in 0..params.len().min(ps.len()) {
                     fix (mode, t) = ps[i]
@@ -12043,6 +12412,34 @@ pub type Lower {
             }
             _ -> self.err("a closure job for something not a closure")
         }
+    }
+
+    /// In a closure that runs once, the captured variables are locals of its code from here on, and
+    /// the memory of the environment is freed.
+    fc take_env(mut self, j: ClosureJob) {
+        fix rt = self.m.intern(Ty.Raw(t: j.env_ty))
+        fix p = self.plain(rt)
+        self.assign(at_local(p), Rvalue.Cast(o: val(LocalId(n: 1)), t: rt))
+        fix all = at_local(p).deref()
+        loop (i, c) in j.caps.each().enumerate() {
+            fix zt = self.zty(j.cap_tys[i])
+            fix from = all.field(i)
+            fix by: bool? = if i < j.lent.len() { j.lent[i] } else { none }
+            if by != none {
+                // This is its address, which needs no drop.
+                fix t = self.place_ty(from)
+                fix l = self.plain(t)
+                self.assign(at_local(l), use_of(copy_of(from)))
+                self.name_is(c, at_local(l).deref(), j.cap_tys[i])
+                continue
+            }
+            fix o = if self.m.needs_drop(zt) { move_of(from) } else { copy_of(from) }
+            fix l = self.var_local(zt, "captured")
+            self.assign(at_local(l), use_of(o))
+            self.name_is(c, at_local(l), j.cap_tys[i])
+        }
+        fix size = self.m.layout(j.env_ty)
+        self.free_memory(val(p), size)
     }
 
     /// The code of a function used as a value: forwards its parameters.
@@ -12395,7 +12792,7 @@ pub type Lower {
         fix p = self.p
         fix ti = p.type_info.get(d) else { return none }
         fix md = ti.methods.get(name) else { return none }
-        if p.fn_decl(md).body == none { return none }
+        if !p.fn_decl(md).body.exists() { return none }
         fix ct = self.tys.intern(CT.Adt(d: d, ts: args))
         fix (subs, st) = self.of_type(md, d, args, ct)
         fix f = self.inst(md, subs, st)
@@ -12577,7 +12974,7 @@ pub type Lower {
         fix decl = self.decl_of(t) else { return false }
         fix ti = self.p.type_info.get(decl.0) else { return false }
         fix m = ti.methods.get("hash") else { return false }
-        if self.p.fn_decl(m).body == none { return false }
+        if !self.p.fn_decl(m).body.exists() { return false }
         fix vt = self.void()
         fix o = self.ref_of(p, t, false)
         fix to = self.hasher(h)
@@ -13432,6 +13829,7 @@ pub type Lower {
             fresh: false,
             pure: false,
             cleaning: false,
+            grouped: false,
             hint: Hint.None,
         )
     }
@@ -13474,11 +13872,11 @@ pub type Lower {
             }
         }
         fix slots = flow.Slots.some(asked)
-        fix fl = flow.analyze(f, slots)
+        var fl = flow.analyze(f, slots)
         loop r in 0..self.f.regions.len() {
             fix entry = self.f.regions[r].entry.n
             fix item = self.f.regions[r].item.n
-            if !fl.reached[entry] { continue }
+            if !fl.reached(entry) { continue }
             pay(1 + members[r].len())
             // The locals used in the region, and in how many of its blocks.
             var inside: {int: int} = {}
@@ -13496,11 +13894,11 @@ pub type Lower {
             held.sort()
             // Owners that may already be gone.
             loop l in held {
-                if flow.get(fl.states[entry], slots.of(LocalId(n: l))) == MAYBE { found[l] = true }
+                if fl.get(entry, slots.of(LocalId(n: l))) == MAYBE { found[l] = true }
             }
             loop b in members[r] {
-                if !fl.reached[b] { continue }
-                fix st = flow.before_term(f, b, fl.states[b], slots)
+                fix begins = fl.start(b) else { continue }
+                fix st = flow.before_term(f, b, own begins, slots)
                 pay(1 + held.len() / 2)
                 fix t = f.blocks[b].term
                 // Owners the region empties and refills: where its paths join, they may or may not
@@ -13508,8 +13906,7 @@ pub type Lower {
                 match t {
                     Drop(d) -> {
                         fix l = d.place.as_local()
-                        if l != none && held.contains(l.n) &&
-                                flow.get(st, slots.of(l)) != flow.INIT {
+                        if l != none && held.contains(l.n) && st.get(slots.of(l)) != flow.INIT {
                             found[l.n] = true
                         }
                     }
@@ -13520,9 +13917,9 @@ pub type Lower {
                     fix e = flow.edge_effect(t, unwind)
                     loop l in held {
                         fix at = slots.of(LocalId(n: l))
-                        var now = flow.get(st, at)
+                        var now = st.get(at)
                         if e != none && e.0.n == l { now = e.1 }
-                        if now != flow.get(fl.states[entry], at) { found[l] = true }
+                        if now != fl.get(entry, at) { found[l] = true }
                     }
                 }
             }
@@ -13550,10 +13947,10 @@ pub type Lower {
         loop s in mem.replace(mut self.f.blocks[b].stmts, []) {
             match s {
                 Assign(p, r) -> {
-                    loop o in flow.rvalue_operands(r) {
+                    flow.each_operand(r, fc(o) {
                         fix c = carried(flow.moved(o), all)
                         if c != none { stmts.push(self.bool_is(c.flag, false)) }
-                    }
+                    })
                     fix to = carried(p.as_local(), all)
                     fix after: Stmt? = if to != none { self.bool_is(to.flag, true) } else { none }
                     stmts.push(places.map_stmt(s, fc(q) { carried_place(q, all) }))
@@ -13578,14 +13975,14 @@ pub type Lower {
                     }
                     stmts.push(self.bool_is(c.flag, true))
                 }
-                Line(..) -> stmts.push(s)
+                Line(..) | Tidy(_) -> stmts.push(s)
             }
         }
         var t = self.f.blocks[b].term
-        loop o in flow.term_operands(t) {
+        flow.each_term_operand(t, fc(o) {
             fix c = carried(flow.moved(o), all)
             if c != none { stmts.push(self.bool_is(c.flag, false)) }
-        }
+        })
         match t {
             Drop(d) -> {
                 fix c = carried(d.place.as_local(), all)
@@ -13658,7 +14055,8 @@ pub type Lower {
                 }
             }
             fix l = p.as_local()
-            if l != none && self.f.locals[l.n].name == none {
+            fix is_temp = l != none && self.f.locals[l.n].name == none
+            if is_temp || switches.now().late {
                 out.push(o)
                 continue
             }
@@ -13819,11 +14217,7 @@ pub type Lower {
         // later.
         var asked: [bool] = []
         loop i in 0..nl { asked.push(i <= params) }
-        var o = Outlining(
-            fl: flow.Flow(reached: [], states: []),
-            slots: flow.Slots.all(0),
-            known: nl,
-        )
+        var o = Outlining(fl: flow.Flow(states: []), slots: flow.Slots.all(0), known: nl)
         loop b in 0..f.blocks.len() {
             o.uses.push([])
             o.set_uses(b, f.blocks[b], self.f.block_tag[b], nl)
@@ -13861,8 +14255,7 @@ pub type Lower {
     fc state_at_end(self, mut o: Outlining, b: int): flow.State? {
         o.follow_new(self.f.locals.len())
         pay(1 + o.slots.count / 64 + self.f.blocks[b].stmts.len())
-        if b >= o.fl.reached.len() || !o.fl.reached[b] { return none }
-        var st = o.grown(b)
+        var st = o.grown(b) else { return none }
         loop s in self.f.blocks[b].stmts { flow.stmt_effect(s, mut st, o.slots) }
         flow.term_pre(self.f.blocks[b].term, mut st, o.slots)
         st
@@ -13878,13 +14271,12 @@ pub type Lower {
         pay(1 + (self.f.blocks.len() + self.f.locals.len()) / 64)
         fix inr = self.f.block_tag.map(fc(t) { t != none && t == r })
         o.follow_new(self.f.locals.len())
-        if !o.fl.reached[rg.entry.n] {
+        fix entry_st = o.grown(rg.entry.n) else {
             // Unreachable: nothing to outline.
             self.clear_region(inr)
             self.f.blocks[rg.pred.n].term = Terminator.Unreachable
             return
         }
-        fix entry_st = o.grown(rg.entry.n)
         fix nl = self.f.locals.len()
         var times: [int] = []
         loop _i in 0..nl { times.push(0) }
@@ -13952,24 +14344,24 @@ pub type Lower {
         var at_code: [flow.State?] = []
         loop _i in 0..ncodes { at_code.push(none) }
         loop b in order {
-            fix st = self.state_at_end(mut o, b) else { continue }
+            var st = self.state_at_end(mut o, b) else { continue }
             fix t = self.f.blocks[b].term
             loop (to, unw) in flow.edges(t) {
                 if inr[to.n] { continue }
                 fix c = code_of(rg, to) else { continue }
                 pay(1 + o.slots.count / 256)
-                var out = st.clone()
+                var out = st.copy()
                 fix e = flow.edge_effect(t, unw)
                 if e != none {
                     fix at = o.slots.of(e.0)
-                    if at >= 0 { flow.set(mut out, at, e.1) }
+                    if at >= 0 { out.set(at, e.1) }
                 }
                 fix had = mem.replace(mut at_code[c], none)
                 if had == none {
                     at_code[c] = own out
                 } else {
                     var both = own had
-                    fix _ = flow.join(mut both, out)
+                    fix _ = both.join(mut out)
                     at_code[c] = own both
                 }
             }
@@ -13981,7 +14373,7 @@ pub type Lower {
             loop l in caps {
                 fix at = o.at(l)
                 fix now = code_state(at_code, c, at) else { continue }
-                if flow.get(entry_st, at) == now { continue }
+                if entry_st.get(at) == now { continue }
                 if self.f.locals[l.n].kind == LocalKind.Owner {
                     self.err("internal: a body changed an owner around it")
                 } else if !seq0 && now == flow.INIT {
@@ -14016,7 +14408,7 @@ pub type Lower {
                             stmts.push(Stmt.Init(l: rw.local(l)))
                         }
                     }
-                    Line(..) -> stmts.push(s)
+                    Line(..) | Tidy(_) -> stmts.push(s)
                 }
             }
             var t = self.f.blocks[b].term
@@ -14028,7 +14420,7 @@ pub type Lower {
                         fix i = rw.caps.get(l)
                         if i != none {
                             done = true
-                            if flow.get(st, o.at(l)) != flow.INIT {
+                            if st.get(o.at(l)) != flow.INIT {
                                 self.err("internal: a body drops an owner that may be gone")
                             }
                             fix tl = rw.new_local(rw.cap_tys[i], LocalKind.Owner)
@@ -14278,8 +14670,7 @@ pub type Lower {
             _ -> {}
         }
         loop b in first..self.f.blocks.len() {
-            o.fl.reached.push(false)
-            o.fl.states.push([])
+            o.fl.states.push(none)
             o.uses.push([])
             o.set_uses(b, self.f.blocks[b], self.f.block_tag[b], nl)
         }
@@ -14290,18 +14681,14 @@ pub type Lower {
         fix e = flow.edge_effect(self.f.blocks[pred].term, false)
         if e != none {
             fix at = o.slots.of(e.0)
-            if at >= 0 { flow.set(mut st, at, e.1) }
+            if at >= 0 { st.set(at, e.1) }
         }
         loop b in first..self.f.blocks.len() {
             pay(1 + o.slots.count / 64)
-            o.fl.reached[b] = true
-            o.fl.states[b] = st.clone()
+            o.fl.states[b] = st.copy()
         }
         loop b in self.f.blocks[pred].term.successors() {
-            if b.n < first && !o.fl.reached[b.n] {
-                o.fl.reached[b.n] = true
-                o.fl.states[b.n] = st.clone()
-            }
+            if b.n < first && !o.fl.reached(b.n) { o.fl.states[b.n] = st.copy() }
         }
     }
 
@@ -14915,7 +15302,7 @@ fc lib_fns(p: shared Program): {str: DefId} {
         }
         fix d = DefId(n: i)
         fix f = p.fn_decl(d)
-        if f.body == none { continue }
+        if !f.body.exists() { continue }
         fix n = check.lang_name(f.annotations, true)
         if n != none { out[n] = d }
     }
@@ -15171,6 +15558,9 @@ pub type Sel {
     pub ptr: LocalId? = none
     /// Where to point the pointer at `r`: after the new value has been stored.
     pub made: [(BlockId, int)] = []
+
+    /// The local that holds the value, if every branch produces a new one.
+    pub fc owned(self): LocalId? { if self.ptr == none { self.r } else { none } }
 }
 
 /// The nested expressions of `e` from which its value is chosen.
@@ -15273,6 +15663,10 @@ pub type Bind: Copy {
     pub name: str
     pub place: Place
     pub cty: CTy
+}
+
+fc bind_of(b: BindName, place: Place, cty: CTy): Bind {
+    Bind(id: b.id, name: b.name.name, place: place, cty: cty)
 }
 
 /// The local for a name shared by the alternatives of an arm.
@@ -15451,7 +15845,7 @@ fc proj_is(path: Projs, i: int, want: Proj): bool {
 fc code_state(at_code: [flow.State?], c: int, at: int): int? {
     match at_code[c] {
         none -> none
-        s -> flow.get(s, at)
+        s -> s.get(at)
     }
 }
 
@@ -15503,19 +15897,14 @@ pub type Outlining {
         }
     }
 
-    /// The state at the start of block `b`. It was computed before outlining added locals; those
-    /// are still empty.
-    pub fc grown(self, b: int): flow.State {
+    /// The state at the start of block `b`, if it is reachable. It was computed before outlining
+    /// added locals; those are still empty.
+    pub fc grown(mut self, b: int): flow.State? {
+        if !self.fl.reached(b) { return none }
         fix n = self.slots.count
         pay(1 + n / 64)
-        var out = self.fl.states[b].clone()
-        loop out.len() < (n + 31) / 32 { out.push(0) }
-        // Every tracked local has at least one state bit set; if both are clear, it is a new local.
-        var i = n - 1
-        loop i >= 0 && flow.get(out, i) == 0 {
-            flow.set(mut out, i, flow.UNINIT)
-            i -= 1
-        }
+        var out = self.fl.start(b) else { return none }
+        out.grow(n, flow.UNINIT)
         out
     }
 }
@@ -15636,14 +16025,40 @@ pub type Raw {
     pub bugs: [str] = []
     /// Errors in the program that only show up with concrete types.
     pub refused: [Diagnostic] = []
+    pub starts: Starts
+    pub names: Names
+}
+
+/// What a message needs to name a ZIR type (`lw::written`).
+pub type Names {
+    tys: Types
+    ct_of: {TyId: CTy}
+
+    /// As written in the program. A type that comes from no type of the program, such as a box,
+    /// only has its ZIR name.
+    pub fc of(self, p: shared Program, m: Module, t: TyId): str {
+        fix c = self.ct_of.get(t) else { return m.ty_name(t) }
+        if c.n < p.types.len() {
+            program.ty_name(p.types, p.defs, c)
+        } else {
+            program.ty_name(self.tys, p.defs, c)
+        }
+    }
 }
 
 /// Lowers a checked program to ZIR. Steps count against the caller's budget (`limits.within`).
-pub fc raw(p: shared Program, facts: shared OwnFacts): Raw {
+/// `none` if it needs a function that was not checked.
+pub fc raw(p: shared Program, facts: shared OwnFacts): Raw? {
+    fix at = sys.clock()
     limits.at(zir_span(types.here()))
     var l = Lower.new(p, facts)
     l.roots()
     l.run()
+    fix missing = l.unchecked
+    if missing != none {
+        times.say("  in vain: `{p.def(missing).name}` of the library was not checked", at)
+        return none
+    }
     l.say_records()
     l.m.bytes = p.sm.code()
     var refused: [Diagnostic] = []
@@ -15651,20 +16066,26 @@ pub fc raw(p: shared Program, facts: shared OwnFacts): Raw {
         fix adts = l.adt_src.map(fc(x) { p.def(x.0).span })
         var statics = l.m.globals.map(fc(_g) { no_span() })
         loop (d, g) in l.statics { if g.n < statics.len() { statics[g.n] = p.def(d).span } }
-        refused = views.check(l.m, adts, statics)
+        refused = views.check(l.m, adts, statics, fc(t) {
+            fix c = l.ct_of.get(t)
+            if c != none { l.said_name(c) } else { l.m.ty_name(t) }
+        })
         var more = check_statics(l.m, statics)
         loop d in own more { refused.push(own d) }
+        if refused.is_empty() { l.promised() }
     }
     var files: [FileId?] = []
     loop _f in l.m.files { files.push(none) }
     loop (f, i) in l.files { if i < files.len() { files[i] = FileId(n: f) } }
     match own l {
-        Lower(m: m, sure: sure, errors: errors, ..) -> Raw(
+        Lower(m: m, sure: sure, errors: errors, starts: starts, tys: tys, ct_of: ct_of, ..) -> Raw(
             m: own m,
             sure: own sure,
             files: own files,
             bugs: own errors,
             refused: own refused,
+            starts: own starts,
+            names: Names(tys: own tys, ct_of: own ct_of),
         )
     }
 }

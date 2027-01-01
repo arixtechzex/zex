@@ -16,7 +16,7 @@ for Linux on ARM64; build `zex` from source there, following the `README.md` in 
 
 The Linux package needs glibc 2.34 or newer, which Ubuntu 22.04, Debian 12 and RHEL 9 have (`ldd --version` prints
 yours). That number comes from the symbols `zex` links against. The package was built on Ubuntu 24.04 and passed its
-checks on Ubuntu 22.04; Debian 12, RHEL 9 and other systems are untested. It doesn't start on systems that use musl
+checks there; it was not run on Ubuntu 22.04, Debian 12, RHEL 9 or other systems. It doesn't start on systems that use musl
 instead of glibc, such as Alpine.
 
 ## 1. Install
@@ -55,15 +55,13 @@ export PATH="$(cd zex-*/ && pwd):$PATH"
 
 There should be only one `zex-*` folder there, so delete or move any older version first.
 
-If you downloaded the package with a browser on macOS, the system marks the file and will block `zex`, because this
+If you downloaded the package with a browser on macOS, the system marks the files and will block `zex`, because this
 preview is not signed with Apple. If you trust the place where you got the package, and the check above said `OK`,
-remove the mark from `zex` alone:
+remove the mark:
 
 ```bash os=macos
-xattr -d com.apple.quarantine zex-*/zex
+xattr -dr com.apple.quarantine zex-*/
 ```
-
-`No such xattr` means the file isn't marked and there is nothing to do.
 
 The `export` only affects the current terminal. To make it permanent, add an `export` line with the full path to
 `~/.zshrc` or `~/.bashrc`. Don't copy the line above, which only works from this folder; this command prints the line
@@ -148,6 +146,7 @@ Bob: 6.5, good
 - `[int]` is a list of integers. `{str: [int]}` is a map from strings to lists of integers.
 - The return type comes after the `:`. The last expression of a function is its result.
 - `f64` is a floating-point number. `{avg:.1}` prints one digit after the decimal point.
+- `{` in a string starts a value to print. Write `\{` for the brace itself: `print("\{ok}")` prints `{ok}`.
 - `xs.push(7)` appends to a list `xs` declared with `var`. `loop i in 1..=3` counts from 1 to 3.
 - Comments start with `//`.
 
@@ -328,8 +327,8 @@ one: 2
 two: 1
 ```
 
-The interpreter can't run programs with `unsafe` or `extern`, or some parts of the standard library such as buffered
-file reading. When it meets one it stops and says why.
+The interpreter can't run programs with `unsafe` or `extern`, tasks or threads (`spawn`, `group`, `select`,
+`thread.spawn`), or some parts of the standard library. When it meets one it stops and says why.
 
 ## 8. Where to go next
 
@@ -344,7 +343,6 @@ git. `zex explain E0906` lists the standard library modules. The known limits of
 Not in this version: an HTTP server or client, TLS, cryptography and database drivers. When a program uses something
 that isn't there yet, the compiler mostly reports an `E09xx` error.
 
-Zex's license is in `LICENSE`. A package also has `THIRD-PARTY.md` and `licenses/`, with the notices of what is inside its
-`zex` program.
+Zex's license is in `LICENSE`. A package also has `THIRD-PARTY.md`, with the notices of what is inside its programs.
 
 To uninstall Zex, delete the folder you unpacked, `~/.zex` (the cache), and the `export` line if you added one.

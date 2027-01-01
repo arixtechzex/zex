@@ -1,0 +1,289 @@
+// Which bodies of the built-in library the program can need.
+//
+// A program uses a small part of the library. The rest gives no code, and it is the same text for
+// every program, which the tests check whole. So the parser passes over the bodies of the library,
+// and the ones that are found here are read and checked (`Checker.check_lib_fn`). What a program
+// says about its functions, types and constants outside of bodies is always read and checked.
+//
+// What is lowered is checked with this program, whatever is missing here. The lowering takes the body
+// of a function from the result of the ownership check (`OwnFacts.bodies`), which has it only if it
+// was checked as part of this program. If it is not there, all of them are checked and the lowering
+// starts again (`backend.lowered`). The sizes of types do the same (`Checker.owes`).
+//
+// A generic function of the program that nobody calls is not lowered. An error in it can depend on a
+// body of the library, so every function that a body names has to be found here, along with the
+// methods it can call without naming them. A test compares the messages (`test/borrow`, `left`).
+
+import app.ast.{Expr, FnQual}
+import app.check
+import app.check.{Checker}
+import app.owner.{Walk}
+import app.types.{DefId, Lang, TyId}
+
+/// Checks the bodies of the library that the program can need. The rest of the program must have
+/// been checked.
+pub fc pick(mut c: Checker) {
+    var r = Reach(
+        seen: c.defs.map(fc(_d) { false }),
+        held: c.defs.map(fc(_d) { false }),
+        w: Walk.plain(),
+        methods: Map.trusted_keys(),
+        asked: Set(),
+    )
+    r.start(c)
+    r.follow(mut c)
+}
+
+/// Methods that are called without being named in the program, or through an operator.
+const OWN_ACCORD: [str] = ["drop", "rehome", "clone", "eq", "to_str", "contains"]
+
+type Reach {
+    /// By the number of the definition: whether the program can need the function.
+    seen: [bool]
+    /// The same for types: whether it can have a value of it.
+    held: [bool]
+    /// By the number of the type: whether `meet` has looked at it.
+    met: [bool] = []
+    /// The functions whose bodies have not been looked at.
+    todo: [DefId] = []
+    w: Walk
+    /// The methods of the library by type.
+    methods: {DefId: [DefId]}
+    held_types: [DefId] = []
+    /// The names of methods that are called on a value whose type is not known here.
+    asked: Set<str>
+    /// The types of the library that stand for built-in ones.
+    built_in: [(DefId, Lang)] = []
+
+    fc is_fn(self, c: Checker, i: int): bool {
+        match c.defs[i].kind {
+            Fn(_) | Method(..) | IfaceMethod(..) -> true
+            _ -> false
+        }
+    }
+
+    /// Whether this is a function of the built-in library with a body.
+    fc is_ours(self, c: Checker, i: int): bool {
+        c.mods[c.defs[i].module].is_lib && self.is_fn(c, i) && c.fn_decl(DefId(n: i)).body.exists()
+    }
+
+    fc add(mut self, c: Checker, d: DefId) {
+        if self.seen[d.n] || !self.is_fn(c, d.n) { return }
+        self.seen[d.n] = true
+        self.todo.push(d)
+        // A call of a method of an interface runs that of the type.
+        match c.defs[d.n].kind {
+            IfaceMethod(..) -> self.ask(c, c.defs[d.n].name)
+            _ -> {}
+        }
+    }
+
+    /// The types that the body of `d`, or what is outside of functions, passes as type arguments.
+    fc given(mut self, c: Checker, d: DefId?) {
+        fix calls = c.sizes.calls.get(d) else { return }
+        loop x in calls { loop (_, t) in x.sub.each() { self.meet(c, t) } }
+    }
+
+    /// Everything outside the library, and what can be used without being named.
+    fc start(mut self, c: Checker) {
+        loop (d, l) in c.types.lang { self.built_in.push((d, l)) }
+        loop i in 0..c.defs.len() {
+            if !self.is_fn(c, i) { continue }
+            fix d = DefId(n: i)
+            if !self.is_ours(c, i) {
+                self.add(c, d)
+                continue
+            }
+            fix f = c.fn_decl(d)
+            var free = f.is_extern || f.qual == FnQual.Const ||
+                f.annotations.each().any(fc(a) { a.is("export") })
+            match c.defs[i].kind {
+                Method(owner, _, _) -> {
+                    if !self.methods.contains(owner) { self.methods[owner] = [] }
+                    self.methods[owner].push(d)
+                }
+                // Default bodies: few, and the type that uses one may not have it in its list.
+                IfaceMethod(..) -> { free = true }
+                // A function that the compiler calls by itself.
+                _ -> { free = free || check.lang_name(f.annotations, true) != none }
+            }
+            if free { self.add(c, d) }
+        }
+        // Values of these also come from places without an expression of their own.
+        loop l in [Lang.List, Lang.Map, Lang.Set, Lang.Str] { self.hold_lang(c, l) }
+        // Defaults, constants and statics.
+        loop m in c.mods.each() {
+            loop it in m.ast.items {
+                self.w.values(it.kind)
+                match it.kind {
+                    // Checked in every build, run or not.
+                    Test(t) -> self.w.block(t.body)
+                    _ -> {}
+                }
+            }
+        }
+    }
+
+    fc follow(mut self, mut c: Checker) {
+        self.given(c, none)
+        loop {
+            loop e in self.w.take() { self.use_(c, e) }
+            fix d = self.todo.pop() else { return }
+            if c.is_lib(d) { c.check_lib_fn(d) }
+            fix b = c.body_of(c.fn_decl(d), c.def(d).module)
+            if b != none { self.w.block(b) }
+            self.given(c, d)
+            fix sig = c.fn_sigs.get(d) else { continue }
+            loop x in sig.params.each() { self.meet(c, x.ty) }
+            self.meet(c, sig.ret)
+        }
+    }
+
+    fc use_(mut self, c: Checker, e: shared Expr) {
+        fix t = c.expr_ty.get(e.id)
+        if t != none { self.meet(c, t) }
+        fix raw = c.raw_tys.get(e.id)
+        if raw != none { self.meet(c, raw) }
+        fix r = c.res.get(e.id)
+        if r != none {
+            match r {
+                Def(d) -> self.add(c, d)
+                _ -> {}
+            }
+        }
+        fix call = c.calls.get(e.id)
+        if call != none {
+            match call.kind {
+                Fn(d) | Method(d) | Check(d) -> self.add(c, d)
+                Dyn(name) | BuiltinFn(name) -> {
+                    self.ask(c, name)
+                    // These put the items into the collection one by one.
+                    if name == "to_set" { self.ask(c, "add") }
+                    if name == "to_map" { self.ask(c, "insert") }
+                }
+                _ -> {}
+            }
+        }
+        fix o = c.lend.ops.get(e.id)
+        if o != none { self.add(c, o.def) }
+        fix i = c.lend.index_calls.get(e.id)
+        if i != none {
+            self.add(c, i.method)
+            fix n = i.len
+            if n != none { self.add(c, n) }
+        }
+        fix l = c.lend.loop_methods.get(e.id)
+        if l != none { self.add(c, l.0) }
+    }
+
+    /// The program may call method `name` of any type it has values of.
+    fc ask(mut self, c: Checker, name: str) {
+        if self.asked.contains(name) { return }
+        self.asked.add(name)
+        loop owner in self.held_types.clone() {
+            if !self.methods.contains(owner) { continue }
+            loop d in self.methods[owner].clone() {
+                if c.def(d).name == name { self.add(c, d) }
+            }
+        }
+    }
+
+    /// The program can have a value of type `t`.
+    fc meet(mut self, c: Checker, t: TyId) {
+        // The bodies that are checked on the way add types.
+        loop self.met.len() <= t.n { self.met.push(false) }
+        if self.met[t.n] { return }
+        self.met[t.n] = true
+        match c.types.get(t) {
+            List(a) -> {
+                self.hold_lang(c, Lang.List)
+                self.meet(c, a)
+            }
+            Map(a, b) -> {
+                self.hold_lang(c, Lang.Map)
+                self.meet(c, a)
+                self.meet(c, b)
+            }
+            Set(a) -> {
+                self.hold_lang(c, Lang.Set)
+                self.hold_lang(c, Lang.Map)
+                self.meet(c, a)
+            }
+            Res(a, b) -> {
+                self.meet(c, a)
+                self.meet(c, b)
+            }
+            Range(a) | Seq(a, _) | Lend(a, _) | Opt(a) | Shared(a) | Weak(a) | Cell(a) |
+                    Array(a, _) -> self.meet(c, a)
+            Raw(a) -> {
+                self.hold_lang(c, Lang.Raw)
+                self.meet(c, a)
+            }
+            Tuple(ts) -> { loop a in ts.each() { self.meet(c, a) } }
+            Fn(ps, r) -> {
+                loop a in ps.each() { self.meet(c, a.1) }
+                self.meet(c, r)
+            }
+            Adt(d, ts) | Iface(d, ts) -> {
+                self.hold(c, d)
+                loop a in ts.each() { self.meet(c, a) }
+            }
+            Bool -> self.hold_lang(c, Lang.Bool)
+            Char -> self.hold_lang(c, Lang.Char)
+            Str -> self.hold_lang(c, Lang.Str)
+            Bytes -> self.hold_lang(c, Lang.Bytes)
+            Duration -> self.hold_lang(c, Lang.Duration)
+            Size -> self.hold_lang(c, Lang.Size)
+            F32 -> self.hold_lang(c, Lang.F32)
+            F64 -> self.hold_lang(c, Lang.F64)
+            Int(k) -> self.hold_lang(c, Lang.Int(k: k))
+            Error | Void | Never | Param(_) | SelfTy | CFn(..) | Val(_) | Poly(_) -> {}
+        }
+    }
+
+    fc hold_lang(mut self, c: Checker, l: Lang) {
+        loop (d, x) in self.built_in.clone() { if x == l { self.hold(c, d) } }
+    }
+
+    /// The program can have a value of a type declared as `d`. That value may be dropped, and used
+    /// through every interface of its type. Its parts are values too.
+    fc hold(mut self, c: Checker, d: DefId) {
+        if self.held[d.n] { return }
+        self.held[d.n] = true
+        self.held_types.push(d)
+        if self.methods.contains(d) {
+            loop m in self.methods[d].clone() {
+                fix name = c.def(m).name
+                // What a user cannot call is called by the compiler.
+                fix f = c.fn_decl(m)
+                fix by_compiler = (!c.def(m).is_pub || f.qual == FnQual.Unsafe) &&
+                    check.lang_name(f.annotations, true) != none
+                if by_compiler || OWN_ACCORD.contains(name) || self.asked.contains(name) ||
+                        self.of_interface(c, d, name) {
+                    self.add(c, m)
+                }
+            }
+        }
+        fix ti = c.type_info.get(d) else { return }
+        match ti.shape {
+            Record(fs) -> { loop f in fs.each() { self.meet(c, f.ty) } }
+            Choice(vs) -> {
+                loop v in vs.each() {
+                    fix fs = v.fields
+                    if fs != none { loop f in fs.each() { self.meet(c, f.ty) } }
+                }
+            }
+            Refined(t) -> self.meet(c, t)
+            Opaque | Pending -> {}
+        }
+    }
+
+    /// Whether an interface of type `owner` has a method with this name.
+    fc of_interface(self, c: Checker, owner: DefId, name: str): bool {
+        fix ti = c.type_info.get(owner) else { return true }
+        ti.impls.each().any(fc(i) {
+            fix info = c.iface_info.get(i) else { return true }
+            info.methods.each().any(fc(m) { m.0 == name })
+        })
+    }
+}

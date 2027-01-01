@@ -1,0 +1,278 @@
+// The file or package a command is about, and the phases up to the ownership check. Port of
+// `Target`, `open`, `compile`, `target_dir` in zex_cli's `main.rs`.
+
+import back.ir.{Module}
+import compiler.backend
+import compiler.backend.{Checked, Want}
+import compiler.build.{BuildCfg}
+import compiler.check
+import compiler.diag.{Diags}
+import compiler.facts.{OwnFacts}
+import compiler.loader
+import compiler.loader.{LoadMode, Package}
+import compiler.owner
+import compiler.paths
+import compiler.program
+import compiler.program.{Program, Task}
+import compiler.reach
+import compiler.said
+import compiler.said.{Ended}
+import compiler.span.{FileId, SourceFile}
+import compiler.times
+import pkg.{Options, Resolved}
+import sys
+
+import app.deps.{needs}
+import app.order.{sort_diags}
+
+/// Prints the errors in order, followed by their number.
+fc show_all(file: fc(FileId): shared SourceFile, own all: Diags) {
+    var diags = own all
+    sort_diags(mut diags)
+    said.show(file, diags)
+    said.count(diags)
+}
+
+// ------------------------------------------------------------------ targets
+
+/// The file or package a command is about.
+pub type Target {
+    pub path: str
+    pub package: Package?
+    /// The packages it needs, if any.
+    pub needs: Resolved?
+
+    /// Its name: a package's own, or a file's from its file name.
+    pub fc name(self): str {
+        fix p = self.package
+        if p != none && sys.is_dir(self.path) { return p.manifest.name }
+        // It names files too. Without `path_of`, `sys` would take a character of the range it uses for
+        // marks as a byte that is no text.
+        sys.path_of(sys.shown(paths.file_stem(self.path) else "").to_bytes())
+    }
+
+    /// Each program: its name and its entry file.
+    pub fc programs(self): [(str, str)] {
+        fix p = self.package
+        fix all: [(str, str)] = if p == none { [] } else { p.programs() }
+        if sys.is_dir(self.path) { return all }
+        // Its name within the package, if it is one of the package's programs.
+        fix full = sys.canonicalize(self.path) else ""
+        loop x in all { if paths.same(x.1, full) { return [(x.0, self.path)] } }
+        [(self.name(), self.path)]
+    }
+
+    /// The selected program: the one named `bin`, or `src/main.zex`, or the only one.
+    pub fc one(self, bin: str?): (str, str) ! Ended {
+        fix all = self.programs()
+        loop p in all {
+            fix is_it = match bin {
+                none -> all.len() == 1 || is_main(p.1)
+                b -> p.0 == b
+            }
+            if is_it { return p }
+        }
+        fix names = all.map(fc(p) { "`{said.name(p.0)}`" }).join(", ")
+        if all.is_empty() {
+            eprint("error: the package has no program: no src/main.zex and no src/bin/")
+        } else if bin != none {
+            eprint("error: there is no program `{sys.shown(bin)}`; there are {names}")
+        } else {
+            eprint("error: choose a program with `--bin <name>`: {names}")
+        }
+        fail Ended(code: 2)
+    }
+}
+
+/// `ends_with("src/main.zex")` for a path.
+fc is_main(p: str): bool {
+    (paths.file_name(p) else "") == "main.zex" &&
+        (paths.file_name(paths.parent(p) else "") else "") == "src"
+}
+
+/// Opens it. If that fails, the errors have been shown.
+pub fc open(path: str, mode: LoadMode, pkgs: Options): Target ! Ended {
+    fix package = loader.open_package(path) else {
+        match own err {
+            Msg(m) -> said.fault(none, m, help_for(m))
+            Said(sm, own_diags) -> show_all(fc(f) { sm.file(f) }, own own_diags)
+        }
+        fail Ended(code: 2)
+    }
+    fix more: Resolved? = if package != none { try needs(path, package, mode, pkgs) } else { none }
+    Target(path: path, package: own package, needs: own more)
+}
+
+fc help_for(message: str): str? {
+    if !message.ends_with(loader.NOT_A_PACKAGE) { return none }
+    "name a `.zex` file instead, or make a package with `zex new <name>`"
+}
+
+/// Where a program is built: a package in its own `target/`, a single file in `target/` in the
+/// current directory. `ZEX_TARGET_DIR` overrides this (`not_an_option`).
+pub fc target_dir(target: str): str {
+    fix d = sys.variable("ZEX_TARGET_DIR") else ""
+    fix t = if d != "" {
+        d
+    } else if sys.is_dir(target) && !paths.same(target, ".") {
+        paths.join(target, "target")
+    } else {
+        "target"
+    }
+    not_an_option(t)
+}
+
+/// Prefixes a relative path that starts with `-` or `@` (`ZEX_TARGET_DIR=-t`) with `./`. Every path
+/// that zex derives from it is passed to the C compiler, the linker and other programs, which would
+/// take it for an option or a response file.
+fc not_an_option(p: str): str {
+    if p.starts_with("-") || p.starts_with("@") { paths.join(".", p) } else { p }
+}
+
+// ------------------------------------------------------------------- phases
+
+/// The result of the phases up to the ownership check.
+pub type Compiled {
+    pub program: shared Program
+    pub facts: shared OwnFacts
+    /// The output that was shown.
+    pub said: str
+}
+
+/// Loads and checks the program starting in `main`, or the whole package, printing all diagnostics
+/// to stderr. Also returns what was printed, or on a compile error the exit code (2).
+///
+/// Only the part of the library that the program can need is read and checked (`reach.zex`). This is
+/// the one place where that is asked for. The interpreter, the formatter, the language server and
+/// whoever shows a tree or a table never do: they look at bodies that the program does not use.
+///
+/// The budgets (E0439) are the same as with the whole library, but what is not read costs nothing. A
+/// program that only just exceeds one with the whole library can therefore pass.
+pub fc compile(target: Target, main: str, mode: LoadMode, cfg: BuildCfg): Compiled ! Ended {
+    compiled(target, main, mode, cfg, !cfg.interp)
+}
+
+/// The same with the whole library.
+pub fc compile_all(target: Target, main: str, mode: LoadMode, cfg: BuildCfg): Compiled ! Ended {
+    compiled(target, main, mode, cfg, false)
+}
+
+fc compiled(
+    target: Target,
+    main: str,
+    mode: LoadMode,
+    cfg: BuildCfg,
+    some: bool,
+): Compiled ! Ended {
+    var at = sys.clock()
+    var from = loader.from_disk()
+    fix more = target.needs
+    if more != none { from.graph = more.graph.clone() }
+    var how = cfg
+    how.later = some
+    fix (loaded, first) = loader.load_program(main, target.package, own from, mode, how) else {
+        times.say("load and parse, with lib/", at)
+        said.fault(none, err.msg, none)
+        fail Ended(code: 2)
+    }
+    times.say("load and parse, with lib/", at)
+    var diags = own first
+    if diags.has_errors() {
+        sort_diags(mut diags)
+        said.show(fc(f) { loaded.sm.file(f) }, diags)
+        said.count(diags)
+        fail Ended(code: 2)
+    }
+    check.only_ours(mut diags, loaded.theirs)
+    fix all = for_check(own loaded)
+    at = sys.clock()
+    fix task = task_of(mode)
+    fix (res, cdiags) = if some {
+        check.check_picked(all, task, reach.pick)
+    } else {
+        check.check(all, task)
+    }
+    times.say("check: collect and bodies", at)
+    diags.extend(own cdiags)
+    sort_diags(mut diags)
+    var shown = said.show(fc(f) { all.sm.file(f) }, diags)
+    fix found = own res else {
+        said.count(diags)
+        fail Ended(code: 2)
+    }
+    fix p = shared own found
+    // Ownership and borrows: an error here ends the compilation.
+    at = sys.clock()
+    fix (found_facts, own_said) = owner.check(p)
+    fix facts = shared own found_facts
+    times.say("zex_own", at)
+    var odiags = own own_said
+    check.only_ours(mut odiags, all.theirs)
+    sort_diags(mut odiags)
+    shown = "{shown}{said.show(fc(f) { all.sm.file(f) }, odiags)}"
+    if odiags.has_errors() {
+        said.count(odiags)
+        fail Ended(code: 2)
+    }
+    // Whatever `zex build` rejects, `zex check` and the interpreter must reject too. The
+    // second borrow check and the checks on concrete types run on the program's ZIR
+    // (E0737, E0726, E0727), as does the verifier. A build does this itself on the ZIR it
+    // creates.
+    fix c = Compiled(program: own p, facts: own facts, said: own shown)
+    if mode != LoadMode.Check && !cfg.interp { return c }
+    fix (_, done) = try to_zir(own c, Want.Check)
+    done
+}
+
+/// The ZIR of a program (`backend.whole`), and the program that it is of.
+pub fc to_zir(own c: Compiled, want: Want): (Module, Compiled) ! Ended {
+    fix Compiled(program: p, facts: facts, said: text) = own c
+    fix (m, done) = try backend.whole(Checked(program: own p, facts: own facts), want)
+    fix Checked(program: all, facts: found) = own done
+    (own m, Compiled(program: own all, facts: own found, said: own text))
+}
+
+pub fc task_of(mode: LoadMode): Task {
+    match mode {
+        Run -> Task.Run
+        Check -> Task.Check
+        Test -> Task.Test
+    }
+}
+
+/// Converts the loader's result to what the checker takes.
+pub fc for_check(own l: loader.Loaded): program.Loaded {
+    match own l {
+        loader.Loaded(
+            sm: sm,
+            modules: modules,
+            roots: roots,
+            next_id: next_id,
+            imports: imports,
+            test_modules: test_modules,
+            theirs: theirs,
+            c_char_unsigned: c_char_unsigned,
+        ) -> program.Loaded(
+            sm: shared own sm,
+            modules: modules,
+            roots: own roots,
+            next_id: next_id,
+            imports: imports,
+            test_modules: own test_modules,
+            theirs: own theirs,
+            c_char_unsigned: c_char_unsigned,
+        )
+    }
+}
+
+test "a place that is no option" {
+    assert_eq(not_an_option("-t"), "./-t")
+    assert_eq(not_an_option("@t/x"), "./@t/x")
+    assert_eq(not_an_option("/-t"), "/-t")
+    assert_eq(not_an_option("target"), "target")
+}
+
+test "the main program" {
+    assert(is_main("/a/src/main.zex") && is_main("src/main.zex"))
+    assert(!is_main("/a/src/bin/main.zex") && !is_main("main.zex"))
+}

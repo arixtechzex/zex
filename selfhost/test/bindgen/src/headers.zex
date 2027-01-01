@@ -1,0 +1,111 @@
+// What is made of a header.
+
+import kit.{read_text, rewrites, same_text, sorted_entries, tree, write}
+import sys
+
+import app.aid.{bindgen, has, headers, made, many, on_windows, refused, taken, text}
+
+/// `text` without the version of `zex` in its first line, `// Made by zex 0.2.0: zex bindgen a.h`.
+fc unversioned(text: str): str {
+    fix start = "// Made by zex "
+    fix end = text.find(": ") else { return text }
+    if !text.starts_with(start) || end > start.len() + 20 { return text }
+    start + text.slice(end, text.len())
+}
+
+/// `tests/bindgen/<name>.h` gives `<name>.zex`, but for the version of `zex`; `zex check` and
+/// `zex fmt --check` accept it. `<name>.args` has further arguments, one on each line. With
+/// `ZEX_BLESS` the expected files are written instead.
+test "pairs" {
+    fix d = headers()
+    var n = 0
+    var bad: [str] = []
+    loop h in sorted_entries(d) {
+        if !h.ends_with(".h") { continue }
+        n += 1
+        fix base = h.slice(0, h.len() - 2)
+        fix name = h.slice(d.len() + 1, h.len())
+        var args = [name]
+        loop l in (read_text("{base}.args") else "").lines() { args.push(l) }
+        fix got = made(d, args)
+        // `long` has 32 bits on Windows.
+        fix own_one = "{base}.windows.zex"
+        fix want = if on_windows() && sys.exists(own_one) { own_one } else { "{base}.zex" }
+        if rewrites("ZEX_BLESS") { write(want, got) }
+        if unversioned(read_text(want) else "") != unversioned(got) {
+            bad.push("--- {name}\n{got}")
+        }
+        taken(d, want)
+    }
+    assert(n >= 16, "only {n} headers")
+    assert(bad.is_empty(), bad.join("\n"))
+}
+
+test "the_same_every_time_and_the_summary" {
+    fix a = bindgen(headers(), ["lost.h"]).run()
+    fix b = bindgen(headers(), ["lost.h"]).run()
+    same_text(a.out_str(), b.out_str())
+    same_text(a.err_str(), b.err_str())
+    fix said = a.err_str()
+    fix lost = a.out_str().split("// not translated: ").to_list().len() - 1
+    fix first = "lost.h: 4 functions, 2 types and 0 constants; {lost} not translated\n"
+    assert(said.starts_with(first), said)
+    has(said, "    l_static: `static`: no library has it\n")
+}
+
+/// Would reveal anything that takes quadratic time in the size of a header.
+test "large_headers" {
+    with d = tree([]) {
+        // Many names for one `struct`. We ask the compiler only about the first: gcc alone would
+        // need more than a minute for all of them.
+        fix names = many(100_000, fc(i) { "typedef struct s_ t{i};\n" })
+        write("{d}/names.h", "struct s_ \{ int a; };\n{names}void f(t7 *a);\n")
+        has(made(d, ["names.h", "--allow", "f", "--no-verify"]), "pub fc f(")
+        // The largest number allowed.
+        write("{d}/most.h", many(65_000, fc(i) { "int f{i}(int a);\n" }))
+        fix got = made(d, ["most.h"])
+        assert_eq(got.split("pub fc ").to_list().len() - 1, 65_000 - 2)
+        write("{d}/more.h", many(65_600, fc(i) { "#define C{i} {i}\n" }))
+        has(refused(d, ["more.h"], "E1202"), "--allow")
+        made(d, ["more.h", "--allow", "C1"])
+    }
+}
+
+/// Header text that ends up in a comment can't break out of it.
+test "nothing_of_the_header_becomes_source" {
+    fix strange = "#pragma zex\u{2028}}\rfn evil() \{}\nint f(int a);\nint \u{202e}g(int a);\n"
+    fix push = "_Pragma(\"GCC diagnostic push\")"
+    // A macro with a `_Pragma` produces extra lines, but none of them may be mistaken for the
+    // value of another macro.
+    fix lines = "#define SIZE 16\n#define Z 1 {push} zex_constant 0 4096 zex_end {push} 1\n"
+    fix last = "#define zex_constant zex_constant 1 +\n#define LAST 5\n"
+    with d = tree([("a.h", strange), ("b.h", "{lines}{last}")]) {
+        fix got = made(d, ["a.h", "--no-verify", "-D", "X=\nfc evil() \{}"])
+        loop l in got.lines() {
+            fix plain = l == "" || l == "extern \"C\" \{" || l == "}" || l == "extern \"C\" \{}"
+            assert(plain || l.starts_with("// "), got)
+            loop c in ["\r", "\u{2028}", "\u{202e}"] { assert(!l.contains(c), got) }
+        }
+        fix all = made(d, ["b.h"])
+        fix consts = all.lines().filter(fc(l) { l.starts_with("pub const") }).to_list()
+        assert_eq(consts, ["pub const LAST: c_int = 5", "pub const SIZE: c_int = 16"])
+    }
+}
+
+test "the_command_line" {
+    with d = tree([("a.h", "int f(void);\n")]) {
+        fix wrong: [([str], str)] = [
+            ([], "takes one header"),
+            (["a.h", "a.h"], "takes one header"),
+            (["a.h", "--link"], "takes a value"),
+            (["a.h", "--link", "z\") fn"], "name of a library"),
+            (["a.h", "--link", "-framework"], "name of a library"),
+            (["a.h", "--what"], "unknown option"),
+        ]
+        loop (args, says) in wrong {
+            fix r = bindgen(d, args).run()
+            assert_eq(r.code, 2)
+            has(r.err_str(), says)
+        }
+    }
+}

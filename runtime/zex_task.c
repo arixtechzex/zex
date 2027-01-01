@@ -6,6 +6,9 @@
 #endif
 
 #define ZX_RUNTIME
+#if defined(_WIN32)
+#include "zex_win.h"
+#endif
 #include "zex_ctx.h"
 #include "zex_rt.h"
 #include "zex_switch.h"
@@ -16,10 +19,12 @@
 #include <sched.h>
 #include <fcntl.h>
 #include <stdio.h>
+#if !defined(_WIN32)
 #include <sys/mman.h>
+#endif
 #include <time.h>
 #include <unistd.h>
-#if !defined(__APPLE__)
+#if !defined(__APPLE__) && !defined(_WIN32)
 #include <sys/syscall.h>
 #endif
 #if defined(__GLIBC__)
@@ -56,6 +61,40 @@
 #define WORKER_STACK ((size_t)8 << 20)
 /* This many stacks are requested from the system at once. */
 #define BATCH 64
+
+#if defined(_WIN32)
+/* A stack begins with this much memory and grows page by page: Windows does that when the guard
+ * page below is touched. Most tasks need no more, and each page more costs about 2.5 us, once. */
+#define STACK_START ((size_t)16 << 10)
+/* Once the stack is used up, Windows gives this much more to whoever reports it (`on_fault` in
+ * zex_rt.c). It lies in the guard, together with two pages that Windows wants for itself; what
+ * is left below is still more than one probe reaches. */
+#define STACK_SPARED ((size_t)32 << 10)
+#define STACK_BELOW (STACK_SPARED + 8192)
+
+/* Only `pack` asks for these, and on Windows no stack is put away so far. */
+enum { PROT_NONE = 0, PROT_READ = 1, PROT_WRITE = 2, MADV_DONTNEED = 4 };
+static int mprotect(void *at, size_t n, int how) {
+    (void)at;
+    (void)n;
+    (void)how;
+    zx_set_errno(EINVAL);
+    return -1;
+}
+static int madvise(void *at, size_t n, int how) { return mprotect(at, n, how); }
+
+/* A worker comes from `_aligned_malloc`, and that isn't for `free`. */
+#define free(p) _Generic((p), struct worker *: _aligned_free, default: free)(p)
+/* The pause between two looks of `seek`, the only one that sleeps here. The shortest sleep of
+ * Windows takes half a millisecond and nobody can end it, so this only lets others run. The
+ * worker looks again soon in any case (`left` in `look_around`), and a poke ends that wait. */
+static int let_run(void) {
+    SwitchToThread();
+    return 0;
+}
+#undef nanosleep
+#define nanosleep(t, left) ((void)(t), (void)(left), let_run())
+#endif
 
 /* A stack and where it was left. */
 typedef struct side {
@@ -254,12 +293,34 @@ static pthread_t watch_thread;
 /* How long a worker is stuck before another thread takes it, and how
  * often the watcher looks, in ns. */
 static int64_t slice = 1000000, watch_every = 1000000;
+/* Set once in each thread that has one. */
 static _Thread_local exec *ex_tl;
+#if defined(_WIN32)
+/* gcc's thread variables are looked up by a function there that takes 20 ns, and this one is
+ * asked for several times in each switch. So the system's own kind keeps a copy. Without a
+ * slot `TlsGetValue` gives NULL, and the variable itself is read each time. */
+static DWORD ex_slot = TLS_OUT_OF_INDEXES;
+__attribute__((constructor)) static void reserve_slot(void) { ex_slot = TlsAlloc(); }
+/* Not part of the caller, who may be on another thread after a switch. */
+__attribute__((noinline)) static exec *ex_first(void) {
+    __asm__ volatile("" ::: "memory");
+    exec *e = ex_tl;
+    if (e != NULL) {
+        TlsSetValue(ex_slot, e);
+    }
+    return e;
+}
+static exec *ex_now(void) {
+    exec *e = TlsGetValue(ex_slot);
+    return e != NULL ? e : ex_first();
+}
+#else
 /* What a task asks of the thread: read each time, as a task may move to another one. */
 __attribute__((noinline)) static exec *ex_now(void) {
     __asm__ volatile("" ::: "memory");
     return ex_tl;
 }
+#endif
 static zx_task main_task;
 /* `main` waits here for all tasks once it is done (`zx_ends`). */
 static zx_waitq all_ended;
@@ -1106,6 +1167,35 @@ static void make_side(side *s, char *low, void *arg) {
 #endif
 }
 
+#if defined(_WIN32)
+/* Only addresses: `ready_stack` gives each stack its memory. */
+static char *map_stacks(void) {
+    return VirtualAlloc(NULL, (GUARD + zx_set.stack) * BATCH, MEM_RESERVE, PAGE_NOACCESS);
+}
+
+/* The memory a stack begins with, and the page that makes it grow. False: there is none. */
+static bool ready_stack(char *low) {
+    char *top = low + zx_set.stack, *limit = top - STACK_START;
+    if (VirtualAlloc(limit, STACK_START, MEM_COMMIT, PAGE_READWRITE) == NULL) {
+        return false;
+    }
+    if (VirtualAlloc(limit - 4096, 4096, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD) == NULL) {
+        VirtualFree(limit, STACK_START, MEM_DECOMMIT);
+        return false;
+    }
+    *zx_top_of((uintptr_t)top) = (zx_top){.limit = (uintptr_t)limit,
+                                          .bottom = (uintptr_t)(low - STACK_BELOW),
+                                          .spared = STACK_SPARED};
+    return true;
+}
+
+static void cool_one(spare *f) {
+    if (f->warm) {
+        VirtualFree(f->low - STACK_BELOW, STACK_BELOW + zx_set.stack, MEM_DECOMMIT);
+        f->warm = false;
+    }
+}
+#else
 static char *map_stacks(void) {
     size_t one = GUARD + zx_set.stack;
     int flags = MAP_PRIVATE | MAP_ANON;
@@ -1137,6 +1227,7 @@ static void cool_one(spare *f) {
         f->warm = false;
     }
 }
+#endif
 
 static void cool(worker *w) {
     for (size_t i = 0; i + 4 < w->spares_n && w->spares_warm > 4; i += 1) {
@@ -1150,6 +1241,12 @@ static char *take_stack(worker *w) {
         w->spares_n -= 1;
         spare *f = &w->spares[w->spares_n];
         w->spares_warm -= f->warm;
+#if defined(_WIN32)
+        if (!f->warm && !ready_stack(f->low)) {
+            w->spares_n += 1;
+            return NULL;
+        }
+#endif
 #if defined(FOR_ASAN)
         /* What was around the variables of the previous task. */
         __asan_unpoison_memory_region(f->low, zx_set.stack);
@@ -1164,6 +1261,11 @@ static char *take_stack(worker *w) {
         w->fresh_left = BATCH;
     }
     char *low = w->fresh + GUARD;
+#if defined(_WIN32)
+    if (!ready_stack(low)) {
+        return NULL;
+    }
+#endif
     w->fresh += GUARD + zx_set.stack;
     w->fresh_left -= 1;
     return low;
@@ -1172,6 +1274,9 @@ static char *take_stack(worker *w) {
 static void give_stack(worker *w, side *s) {
 #if defined(FOR_TSAN)
     __tsan_destroy_fiber(s->fiber);
+#endif
+#if defined(_WIN32)
+    zx_stack_left((uintptr_t)s->low + zx_set.stack, s->sp);
 #endif
     if (w->spares_n == w->spares_room) {
         size_t room = w->spares_room > 0 ? w->spares_room * 2 : 64;
@@ -1309,7 +1414,12 @@ static void live_remove(worker *w, zx_task **list, zx_task *t) {
 /* `ZEX_RT_NOPACK`: for measuring with and without, not for programs. Any worker turns
  * it off for good if the system doesn't take the memory of a stack back (`pack`). */
 static bool packs;
+#if defined(_WIN32)
+/* No stack is put away there so far. */
+static bool may_pack(void) { return false; }
+#else
 static bool may_pack(void) { return __atomic_load_n(&packs, __ATOMIC_RELAXED); }
+#endif
 /* A round looks at all tasks of a worker, a few at a time. A task whose wait began
  * before the last round started is put away, so after one to two times this. */
 #define PACK_EVERY ((int64_t)1000000000)
@@ -2138,6 +2248,9 @@ static void own_stack(side *s) {
 static bool is_first_thread(void) {
 #if defined(__APPLE__)
     return pthread_main_np() != 0;
+#elif defined(_WIN32)
+    /* No other thread without a number belongs to the program (zex_ctx.h). */
+    return zx_run_here()->id == 0 && zx_run_here()->counted;
 #else
     return getpid() == (pid_t)syscall(SYS_gettid);
 #endif
@@ -2145,9 +2258,16 @@ static bool is_first_thread(void) {
 
 static worker *new_worker(void) {
     void *p;
+#if defined(_WIN32)
+    p = _aligned_malloc(sizeof(worker), 64);
+    if (p == NULL) {
+        return NULL;
+    }
+#else
     if (posix_memalign(&p, 64, sizeof(worker)) != 0) {
         return NULL;
     }
+#endif
     worker *w = memset(p, 0, sizeof *w);
     if (!zx_poll_open(&w->poll)) {
         free(w);
@@ -2389,10 +2509,12 @@ static void after_main(void) {
     end_spares();
 }
 
+/* 0, which is as if it were not set, for text that is no number; a number too large is the
+ * largest one, and `most_workers` has its own limit. */
 static int64_t number(const char *name) {
     zx_env_lock(true);
     const char *s = getenv(name);
-    int64_t n = s != NULL ? strtoll(s, NULL, 10) : 0;
+    int64_t n = s != NULL ? zx_decimal(s) : 0;
     zx_env_lock(false);
     return n;
 }

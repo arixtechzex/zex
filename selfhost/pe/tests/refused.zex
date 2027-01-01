@@ -1,0 +1,152 @@
+// What is no program for Windows is an error, and never a file.
+
+import pe
+import pe.{Dll, Program, Section, Span}
+
+const CODE: int = 0x1000
+const DATA: int = 0x2000
+
+fc text(at: int): Section { Section(name: ".text", at: at, data: [0xc3], runs: true) }
+fc data(at: int): Section {
+    Section(
+        name: ".data",
+        at: at,
+        data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        writes: true,
+    )
+}
+
+fc of(sections: [Section]): Program { Program(entry: CODE, sections: sections.clone()) }
+
+/// The message for a program that has to be refused.
+fc why(p: Program): str {
+    pe.write(p) else { return err.message() }
+    "it was written"
+}
+
+test "a small program is written" {
+    assert((try pe.write(of([text(CODE), data(DATA)]))).len() > 0)
+}
+
+test "sections" {
+    assert_eq(why(of([])), "no sections")
+    loop (want, sections) in [
+        ("`.data` begins at 0x1000, inside of `.text`", [text(CODE), data(CODE)]),
+        ("`.data` begins at 0x1000, inside of `.data`", [text(CODE), data(DATA), data(CODE)]),
+        ("`.text` begins at 0x0, inside of the headers", [text(0)]),
+        ("`.data` begins at 0x3000, and not at 0x2000", [text(CODE), data(0x3000)]),
+        ("`.text` begins at 0x1001, which isn't a multiple of 4096 below 2 GB", [text(0x1001)]),
+        ("`.text` begins at 0x-1000, which isn't a multiple of 4096 below 2 GB", [text(-0x1000)]),
+        ("a section without a name", [Section(name: "", at: CODE, data: [0xc3], runs: true)]),
+        (
+            "the name `.123456789` is longer than 8 characters",
+            [Section(name: ".123456789", at: CODE, data: [0xc3], runs: true)]
+        ),
+        ("`.text` is empty", [Section(name: ".text", at: CODE, data: [], runs: true)]),
+        (
+            "`.text` could be written and run",
+            [Section(name: ".text", at: CODE, data: [0xc3], runs: true, writes: true)]
+        ),
+        (
+            "`.text` has 1 bytes, in -1 of memory",
+            [Section(name: ".text", at: CODE, data: [0xc3], size: -1, runs: true)]
+        ),
+    ] {
+        assert_eq(why(of(sections)), want)
+    }
+}
+
+test "2 GB" {
+    fix big = fc(size: int): Program {
+        of([text(CODE), Section(name: ".bss", at: DATA, data: [], size: size, writes: true)])
+    }
+    assert_eq(why(big(0x8000_0000)), "`.bss` has 2147483648 bytes: at most 2 GB")
+    assert_eq(why(big(0x7fff_ffff)), "`.bss` ends after 2 GB")
+    assert_eq(why(big(0x7fff_dfff)), "the program ends after 2 GB")
+    assert_eq(why(big(0x7fff_d000)), "it was written")
+}
+
+test "where it starts" {
+    loop (want, entry) in [
+        ("the entry at 0x500 is in no section", 0x500),
+        ("the entry at 0x9000 is in no section", 0x9000),
+        ("the entry at 0x1001 is in no section", 0x1001),
+        ("the entry at 0x-1 is in no section", -1),
+        ("the entry 0x2000 is in `.data`, which has no code", DATA),
+    ] {
+        fix p = Program(entry: entry, sections: [text(CODE), data(DATA)])
+        assert_eq(why(p), want)
+    }
+    fix long = Section(name: ".text", at: CODE, data: [0xc3], size: 16, runs: true)
+    fix p = Program(entry: 0x1008, sections: [own long])
+    assert_eq(why(p), "the entry at 0x1008 goes past the data of `.text`")
+}
+
+test "pointers" {
+    loop (want, pointers) in [
+        ("a pointer at 0x2009 goes past the data of `.data`", [DATA + 9]),
+        ("a pointer at 0x3000 is in no section", [0x3000]),
+        ("the pointers at 0x2000 and 0x2000 overlap", [DATA, DATA]),
+        ("the pointers at 0x2000 and 0x2007 overlap", [DATA + 7, DATA]),
+        ("it was written", [DATA + 8, DATA]),
+    ] {
+        fix p = Program(entry: CODE, sections: [text(CODE), data(DATA)], pointers: pointers.clone())
+        assert_eq(why(p), want)
+    }
+}
+
+test "tables and the stack" {
+    fix with_table = fc(s: Span): Program {
+        Program(entry: CODE, sections: [text(CODE), data(DATA)], unwind: s)
+    }
+    assert_eq(
+        why(with_table(Span(at: DATA, len: 13))),
+        "the table for the unwinder has 13 bytes: each row has 12",
+    )
+    assert_eq(
+        why(with_table(Span(at: DATA, len: -12))),
+        "the table for the unwinder has -12 bytes: each row has 12",
+    )
+    assert_eq(
+        why(with_table(Span(at: DATA, len: 24))),
+        "the table for the unwinder at 0x2000 goes past the data of `.data`",
+    )
+    assert_eq(why(with_table(Span(at: DATA, len: 12))), "it was written")
+    fix p = Program(entry: CODE, sections: [text(CODE)], stack: 0x1000, stack_ready: 0x2000)
+    assert_eq(why(p), "a stack of 4096 bytes, 8192 of them ready")
+}
+
+fc no_imports(dlls: [Dll]): str {
+    pe.imports(DATA, dlls) else { return err.message() }
+    "it was written"
+}
+
+test "names of imports" {
+    fix f = fc(name: str): [Dll] { [Dll(name: "a.dll", functions: ["fine", name])] }
+    assert_eq(
+        no_imports(f("Exit\0Process")),
+        "a function of `a.dll` has a name of 12 bytes: only letters, digits and marks of ASCII",
+    )
+    assert_eq(
+        no_imports(f("đi")),
+        "a function of `a.dll` has a name of 3 bytes: only letters, digits and marks of ASCII",
+    )
+    assert_eq(no_imports(f("")), "a function of `a.dll` without a name")
+    assert_eq(no_imports(f("good")), "it was written")
+    assert_eq(
+        no_imports([Dll(name: "a\0.dll", functions: ["f"])]),
+        "a DLL has a name of 6 bytes: only letters, digits and marks of ASCII",
+    )
+    assert_eq(no_imports([Dll(name: "a.dll", functions: [])]), "no function to import from `a.dll`")
+    assert_eq(no_imports([]), "no DLL to import from")
+}
+
+test "too many sections" {
+    fix n = fc(count: int): Program {
+        var all: [Section] = [text(CODE)]
+        loop k in 1..count { all.push(data(CODE + k * 0x1000)) }
+        of(all)
+    }
+    assert_eq(why(n(94)), "it was written")
+    assert_eq(why(n(95)), "95 sections: at most 94 fit")
+}

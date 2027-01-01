@@ -1,0 +1,633 @@
+// `zex add`, `zex remove`, `zex update` and `zex vendor`, the only commands that
+// change `zex.toml` and `zex.lock`.
+
+import std.mem
+import std.text.{StrBuilder}
+
+import compiler.diag
+import compiler.manifest
+import compiler.manifest.{Manifest, Version, valid_name}
+import compiler.paths
+import compiler.span
+import compiler.span.{FileId}
+import compiler.toml
+import compiler.toml.{quote}
+import sys
+import sys.{IoError}
+
+import app.address
+import app.edit
+import app.git
+import app.lock
+import app.lock.{Id, Lock, Locked, name_of}
+import app.resolve.{
+    How,
+    Pick,
+    Walk,
+    new_pick,
+    real,
+    shown,
+    take_store,
+    version_of,
+    walk,
+    walk_all,
+    way,
+}
+import app.scan
+import app.store
+import app.store.{MAX_TOML, Store, manifest_in, new_store, read_small}
+import app.tree
+import app.tree.{Prepared, prepare}
+import app.types.{Can, Fail, Options, Problem, failure, problem, problem_at}
+
+/// Packages request others, which request others. No real graph is this deep.
+const MAX_ROUNDS: int = 100
+
+/// Prints text for the user of a command.
+pub type Out = fc(str)
+
+/// Arguments of `zex add`.
+pub type Add {
+    /// A git address or, with `is_path`, a directory.
+    pub from: str = ""
+    pub is_path: bool = false
+    pub tag: str? = none
+    pub rev: str? = none
+    /// `sha256:...`: expected hash of the content.
+    pub hash: str? = none
+    pub features: [str] = []
+    pub dev: bool = false
+    /// Packages in `zex.lock` that are allowed to start using `unsafe`,
+    /// `extern` or C code.
+    pub allow: [str] = []
+}
+
+/// The package a command is run in.
+type Project {
+    store: Store
+    dir: str
+    /// Its `zex.toml`.
+    text: str
+    root: Manifest
+    /// Its `zex.lock`, if it has one.
+    lock: Lock?
+
+    /// The packages for this `zex.toml`: the ones in the old `zex.lock` where it has
+    /// them, otherwise as requested.
+    fc choose(mut self, text: str, root: Manifest, mut pick: Pick): Lock ! Problem {
+        pick.old = self.lock?.clone() else Lock()
+        loop _ in 0..MAX_ROUNDS {
+            fix mine = mem.replace(mut pick, new_pick())
+            var w = walk_all(take_store(mut self.store), self.dir, root, text, How.Pick, own mine)
+            if w.store.full() { try w.ok() }
+            // This can be an error about a version that isn't used in the end.
+            fix more = w.pick.next()
+            mem.swap(mut pick, mut w.pick)
+            if more {
+                self.store = w.end()
+                continue
+            }
+            try w.ok()
+            fix lock = w.to_lock(false)
+            self.store = w.end()
+            if reads_back(lock) { return lock }
+            // Only the name of a directory can contain something we can't read back.
+            fail problem(failure(
+                "E1129",
+                "a directory of a package has a name that cannot be in `zex.lock`",
+            ))
+        }
+        fail problem(failure("E1109", "packages ask for others more than 100 deep"))
+    }
+
+    /// Where `zex.lock` and `zex.toml` are written. E1121 if one of them is a link out
+    /// of the package. Call this before announcing a change, so that we don't announce
+    /// something and then not do it.
+    fc files(self): (str, str) ! Problem {
+        fix lock_file = tree.in_package(self.dir, paths.join(self.dir, "zex.lock")) else {
+            fail problem(err)
+        }
+        fix toml_file = tree.in_package(self.dir, paths.join(self.dir, "zex.toml")) else {
+            fail problem(err)
+        }
+        (lock_file, toml_file)
+    }
+
+    fc has_vendor(self): bool { self.lock?.vendor else false }
+
+    /// Writes both files or neither. If `vendor/` is in use, it's fixed up first.
+    fc write(mut self, text: str, own new: Lock, out: Out) ! Problem {
+        var lock = own new
+        lock.vendor = self.has_vendor()
+        // Write nothing if one of them is a link out of the package.
+        fix (lock_file, toml_file) = try self.files()
+        if lock.vendor { try self.fill_vendor(lock) }
+        fix bad = fc(f: str, e: IoError): Problem {
+            problem(failure("E1120", "cannot write `{f}`: {e.message()}"))
+        }
+        var ready: [(str, Prepared)] = []
+        fix now = lock.write()
+        fix before = self.lock?.write() else if lock.packages.is_empty() { now } else { "" }
+        if before != now {
+            fix p = prepare(lock_file, now) else { fail bad("zex.lock", err) }
+            ready.push(("zex.lock", own p))
+        }
+        if text != self.text {
+            fix p = prepare(toml_file, text) else { fail bad("zex.toml", err) }
+            ready.push(("zex.toml", own p))
+        }
+        // `zex.lock` goes first. If it has more in it than requested the project still
+        // builds, but not the other way round.
+        loop (name, p) in own ready { p.done() else { fail bad(name, err) } }
+        if lock.vendor { self.empty_vendor(lock) }
+        self.notes(out)
+    }
+
+    fc notes(mut self, out: Out) {
+        loop n in self.store.notes { out("note: {n}\n") }
+        self.store.notes.clear()
+    }
+
+    fc in_vendor(self, id: Id, p: Locked): str {
+        paths.join(paths.join(self.dir, "vendor"), in_vendor(id, p))
+    }
+
+    /// Copies the packages in `lock` that are missing from `vendor/` or differ there.
+    fc fill_vendor(mut self, lock: Lock): int ! Problem {
+        fix o = self.store.o
+        fix vendor = paths.join(self.dir, "vendor")
+        // `vendor/` came with the project, so it mustn't lead outside of it.
+        if is_other(vendor) { fail problem(failure("E1108", "`vendor` is not a directory")) }
+        var n = 0
+        loop (id, p) in lock.packages {
+            fix g = git_of(p) else { continue }
+            n += 1
+            fix to = self.in_vendor(id, p)
+            if is_real_dir(to) {
+                fix is = tree.hash_dir(to, o) else ""
+                if is == g.hash { continue }
+            }
+            fix got = self.store.get(g.url, g.commit, g.hash, none) else { fail problem(err) }
+            remove_there(to) else {
+                fail problem(failure("E1120", "cannot remove {sys.shown(to)}: {err.message()}"))
+            }
+            tree.copy(got.dir, to, g.hash, o) else { fail problem(err) }
+        }
+        self.ignored(lock)
+        n
+    }
+
+    /// Leaves a note about files in `vendor/` that won't get into the project's
+    /// repository, because a package can have its own `.gitignore`. Anyone who clones
+    /// the project would get incomplete packages.
+    fc ignored(mut self, lock: Lock) {
+        var found: str? = none
+        loop d in paths.ancestors(self.dir) {
+            fix _ = sys.link_metadata(paths.join(d, ".git")) else { continue }
+            found = d
+            break
+        }
+        fix top = found else { return }
+        fix o = self.store.o
+        var files: [str] = []
+        loop (id, p) in lock.packages {
+            fix dir = self.in_vendor(id, p)
+            fix at = paths.strip_prefix(dir, top) else { continue }
+            fix text = sys.raw(at).to_str() else { continue }
+            loop f in tree.paths_in(dir, o) else [] { files.push("{text}/{f}") }
+        }
+        if files.is_empty() { return }
+        // The packages are complete here either way, so this is not an error.
+        fix out = git.ignored(o, top, files) else {
+            self.store.notes.push(err.msg)
+            return
+        }
+        if out.is_empty() { return }
+        self.store.notes.push("git leaves out {out.len()} of the files in `vendor/`, such as `{out[0]}`; `git add --force vendor` takes them")
+    }
+
+    /// Removes packages from `vendor/` that used to be in `zex.lock` but aren't any
+    /// more. Everything else in there isn't ours.
+    fc empty_vendor(self, lock: Lock) {
+        var now: Set<str> = Set()
+        loop (id, p) in lock.packages { now.add(in_vendor(id, p)) }
+        fix old = self.lock?.clone() else { return }
+        loop (id, p) in old.packages {
+            if !p.from.is_git() || now.contains(in_vendor(id, p)) { continue }
+            fix dir = self.in_vendor(id, p)
+            fix full = sys.canonicalize(dir) else { continue }
+            if full == dir { sys.remove_all(dir) else {} }
+        }
+    }
+}
+
+fc open(at: str, o: Options): Project ! Problem {
+    fix dir = try real(at)
+    fix file = paths.join(dir, "zex.toml")
+    fix text = match read_small(file, 16 * MAX_TOML) {
+        Text(t) -> t
+        Nothing -> { fail problem(failure("E1116", "there is no `zex.toml` here")) }
+        Bad(why) -> { fail problem(failure("E1116", "`zex.toml` {why}")) }
+    }
+    fix root = try read(file, text)
+    var w = walk(new_store(o), dir, root, none, How.Lock(vendor: false), new_pick())
+    w.lock() else { fail w.problem_with(err.d.clone()) }
+    Project(store: new_store(o), dir: dir, text: text, root: own root, lock: mem.take(mut w.found))
+}
+
+fc reads_back(l: Lock): bool {
+    fix r = lock.read(l.write(), FileId(n: 0)) else { return false }
+    r == l
+}
+
+/// What comes from a repository.
+type Origin: Copy {
+    url: str
+    commit: str
+    hash: str
+    tag: str?
+}
+
+fc git_of(p: Locked): Origin? {
+    match p.from {
+        Git(url: u, at: Tag(t), commit: c, hash: h) -> Origin(url: u, commit: c, hash: h, tag: t)
+        Git(url: u, commit: c, hash: h, ..) -> Origin(url: u, commit: c, hash: h, tag: none)
+        Path(_) -> none
+    }
+}
+
+/// Whether there is something that is no directory. A link is none.
+fc is_other(p: str): bool {
+    fix m = sys.link_metadata(p) else { return false }
+    !m.is_dir()
+}
+
+fc is_real_dir(p: str): bool {
+    fix m = sys.link_metadata(p) else { return false }
+    m.is_dir()
+}
+
+fc remove_there(p: str) ! IoError {
+    fix m = sys.link_metadata(p) else { return }
+    if m.is_dir() { try sys.remove_all(p) } else { try sys.remove(p) }
+}
+
+fc in_vendor(id: Id, p: Locked): str { "{id.name}-{p.version.to_str()}" }
+
+/// Parses the text of a `zex.toml`.
+fc read(file: str, text: str): Manifest ! Problem {
+    var sm = span.source_map()
+    var d = diag.no_diags()
+    fix id = sm.add(shown(file), toml.stars(text))
+    fix m = manifest.read(text, id, mut d)
+    if d.has_errors() { fail problem_at(own sm, own d) }
+    m
+}
+
+// ---- add
+
+/// `zex add`: prints to `out` which packages come in and what they can do, then
+/// changes `zex.toml` and `zex.lock`.
+pub fc add(dir: str, a: Add, o: Options, out: Out) ! Problem {
+    var p = try open(dir, o)
+    var pick = new_pick()
+    fix (name, found) = if a.is_path {
+        in_dir(p, a) else { fail problem(err) }
+    } else {
+        in_git(mut p, a, mut pick) else { fail problem(err) }
+    }
+    var value = found
+    if !a.features.is_empty() {
+        value = "{value}, features = [{a.features.map(quote).join(", ")}]"
+    }
+    fix text = edit.insert(p.text, a.dev, name, "\{ {value} }") else { fail problem(err) }
+    fix root = try read(paths.join(p.dir, "zex.toml"), text)
+    fix lock = try p.choose(text, root, mut pick)
+    try p.files()
+    try tell(p, lock, a.allow, false, out)
+    try p.write(text, own lock, out)
+}
+
+/// Prints the changes, and refuses those that need permission.
+fc tell(p: Project, new: Lock, allow: [str], update: bool, out: Out) ! Problem {
+    fix old = p.lock?.clone()
+    changes(old else Lock(), new, out)
+    if old != none { can_more(old, new, allow, update) else { fail problem(err) } }
+}
+
+/// The name of the package to add, and what `zex.toml` says about it.
+fc in_dir(p: Project, a: Add): (str, str) ! Fail {
+    fix bad = fc(why: str): Fail { failure("E1116", "`{address.scrub(a.from)}` {why}") }
+    fix dir = sys.canonicalize(sys.path_of(a.from.to_bytes())) else { fail bad("is no directory") }
+    if !sys.is_file(paths.join(dir, "zex.toml")) { fail bad("has no `zex.toml`") }
+    fix path = way(p.dir, dir)
+    fix why = address.check_path(path)
+    if why != none { fail failure("E1129", why) }
+    fix name = manifest_in(dir).name
+    if !valid_name(name) { fail bad("has a `zex.toml` without a name of a package") }
+    (name, "path = {quote(path)}")
+}
+
+fc in_git(mut p: Project, a: Add, mut pick: Pick): (str, str) ! Fail {
+    fix (url, o) = (a.from, p.store.o)
+    fix why = address.check_url(url)
+    if why != none {
+        fix f = failure("E1129", why)
+        if !sys.is_dir(sys.path_of(url.to_bytes())) { fail f }
+        fail failure("E1129", why).with_help("a package in a directory is added with `--path`")
+    }
+    if a.tag != none && a.rev != none {
+        fail failure("E1129", "there is either `--tag` or `--rev`")
+    }
+    fix rev = a.rev
+    if rev != none {
+        fix no = address.check_rev(rev)
+        if no != none { fail failure("E1129", no) }
+        fix got = try p.store.get(url, rev, a.hash, none)
+        return (try named(got.dir), "git = {quote(url)}, rev = {quote(rev)}")
+    }
+    fix asked = a.tag
+    fix version = if asked != none {
+        fix no = address.check_tag(asked)
+        if no != none { fail failure("E1129", no) }
+        version_of(asked) else {
+            fail failure("E1104", "a tag is `v` and the version, as `v1.4.0`")
+        }
+    } else {
+        try p.store.no_network("the tags are not known")
+        fix last = (try store.releases(o, url)).last() else {
+            fail failure("E1117", "{address.shown(url)} has no tag as `v1.4.0`").with_help(
+                "`--rev <commit>` takes one without a tag",
+            )
+        }
+        last.0
+    }
+    fix tag = "v{version.to_str()}"
+    try p.store.no_network("the commits of tags are not known")
+    fix commit = try git.commit_of_tag(o, url, tag)
+    fix got = try p.store.get(url, commit, a.hash, none)
+    fix name = try named(got.dir)
+    // Use exactly what we've looked at.
+    pick.commits[(url, version.to_str())] = commit
+    (name, "git = {quote(url)}, tag = {quote(tag)}")
+}
+
+fc named(dir: str): str ! Fail {
+    fix name = manifest_in(dir).name
+    if !valid_name(name) {
+        fail failure("E1116", "it has no `zex.toml` with the name of a package")
+    }
+    name
+}
+
+/// Prints what's different in `new`.
+fc changes(old: Lock, new: Lock, out: Out) {
+    var lines: [[str]] = []
+    loop (id, p) in new.packages {
+        fix (can, from) = match p.from {
+            Git(url: u, ..) -> (p.can.to_str(), address.shown(u))
+            Path(d) -> ("in a directory", d)
+        }
+        fix q = old.packages.get(id)
+        if q == none {
+            lines.push(["+ {id.name}", p.version.to_str(), can, from])
+        } else if q.version != p.version || q.from != p.from {
+            fix v = "{q.version.to_str()} -> {p.version.to_str()}"
+            lines.push(["  {id.name}", v, can, from])
+        }
+    }
+    loop (id, p) in old.packages {
+        if !new.packages.contains(id) {
+            lines.push(["- {id.name}", p.version.to_str(), "", ""])
+        }
+    }
+    var wide = [0, 0, 0]
+    loop l in lines { loop i in 0..3 { wide[i] = wide[i].max(l[i].chars().count()) } }
+    loop l in lines {
+        var s = StrBuilder()
+        loop i in 0..3 {
+            s.add(l[i])
+            s.add(" ".repeat(wide[i] - l[i].chars().count() + 2))
+        }
+        s.add(l[3])
+        out("{tree.trim_end(s.to_str())}\n")
+    }
+}
+
+// ---- remove
+
+/// `zex remove`. `allow` works as in `Add`: other packages can change version when
+/// this one goes, or because `zex.toml` was edited by hand.
+pub fc remove(dir: str, name: str, allow: [str], o: Options, out: Out) ! Problem {
+    var p = try open(dir, o)
+    fix text = edit.remove(p.text, name) else { fail problem(err) }
+    fix root = try read(paths.join(p.dir, "zex.toml"), text)
+    var pick = new_pick()
+    fix lock = try p.choose(text, root, mut pick)
+    try p.files()
+    try tell(p, lock, allow, false, out)
+    try p.write(text, own lock, out)
+}
+
+// ---- update
+
+/// `zex update`: brings `zex.lock` in line with `zex.toml`. Packages with a
+/// tag that already were in line go to the newest one with the same major
+/// number: all of them, or just `name`. Doesn't touch `zex.toml`, where a tag
+/// is the minimum version. Packages in `allow` may start using `unsafe`,
+/// `extern` or C code.
+pub fc update(dir: str, name: str?, allow: [str], o: Options, out: Out) ! Problem {
+    var p = try open(dir, o)
+    fix (text, root) = (p.text, p.root.copied())
+    var first = new_pick()
+    // First whatever `zex.toml` asks for, then newer versions of the ones that match.
+    var lock = try p.choose(text, root, mut first)
+    if name != none && !lock.packages.keys().any(fc(id) { id.name == name }) {
+        fail problem(failure("E1116", "this build has no package `{name}`"))
+    }
+    var pick = new_pick()
+    mem.swap(mut pick.commits, mut first.commits)
+    newer(p, lock, name, mut pick) else { fail problem(err) }
+    if !pick.raised.is_empty() { lock = try p.choose(text, root, mut pick) }
+    try p.files()
+    try tell(p, lock, allow, true, out)
+    fix old = p.lock?.clone()
+    if old != none && old.packages == lock.packages { out("nothing is newer\n") }
+    try p.write(text, own lock, out)
+}
+
+/// Raises the packages that are as in the old `zex.lock` to their newest versions.
+fc newer(p: Project, fits: Lock, name: str?, mut pick: Pick) ! Fail {
+    fix lock = p.lock?.clone() else { return }
+    loop (id, new) in fits.packages {
+        fix old = lock.packages.get(id) else { continue }
+        if old.from != new.from || name != none && name != id.name { continue }
+        fix g = git_of(old) else { continue }
+        fix tag = g.tag else { continue }
+        try p.store.no_network("the tags are not known")
+        var best: (Version, str)? = none
+        fix all = try store.releases(p.store.o, g.url)
+        loop (v, c) in all {
+            if v == old.version && c != g.commit { fail moved(id.name, tag, g.commit, c) }
+        }
+        loop (v, c) in all {
+            if v.major == id.major && v.compare(old.version) > 0 { best = (v, c) }
+        }
+        fix (v, c) = best else { continue }
+        pick.raised.set(id, v)
+        pick.commits[(g.url, v.to_str())] = c
+    }
+}
+
+/// Releases never change. If you know why this one did, remove the
+/// package and add it again.
+fc moved(name: str, tag: str, was: str, now: str): Fail {
+    failure("E1105", "the tag `{tag}` of `{name}` was moved")
+        .with_note("`zex.lock` has commit {was}")
+        .with_note("the tag is now for commit {now}")
+        .with_help("when that is meant to be, `zex remove {name}` and `zex add` take it as new")
+}
+
+/// Asserts that no package gains abilities unless that's allowed. With `update`, a
+/// package that wasn't there before counts as having none. With the other commands
+/// the user asks for new packages, and gets to see what they can do.
+fc can_more(old: Lock, new: Lock, allow: [str], update: bool) ! Fail {
+    var more: [str] = []
+    var names: [str] = []
+    loop (id, p) in new.packages {
+        fix had = old.packages.get(id)
+        if had == none && !update { continue }
+        fix could = had?.can else Can()
+        fix now = Can(
+            unsafe_code: p.can.unsafe_code && !could.unsafe_code,
+            extern_fns: p.can.extern_fns && !could.extern_fns,
+            c_code: p.can.c_code && !could.c_code,
+        )
+        if now == Can() || allow.contains(id.name) { continue }
+        fix what = "{id.name} {p.version.to_str()}"
+        more.push(if had != none {
+            "{what} has {now.to_str()}, and {had.version.to_str()} has not"
+        } else {
+            "{what} is new and has {now.to_str()}"
+        })
+        names.push("--allow {id.name}")
+    }
+    if more.is_empty() { return }
+    var f = failure("E1113", "nothing was changed")
+    f.notes = own more
+    fix all = names.join(" ")
+    f.help = if update {
+        "look at what it is for, then `zex update {all}`"
+    } else {
+        "look at what it is for, then the same again with `{all}`"
+    }
+    fail f
+}
+
+// ---- vendor
+
+/// `zex vendor`: copies all packages into `vendor/`. With `verify`, only compares
+/// `zex.lock` with what's there, in the cache and at the source.
+pub fc vendor(dir: str, verify: bool, o: Options, out: Out) ! Problem {
+    var p = try open(dir, o)
+    if verify { return try same(mut p, out) }
+    // From the cache or fetched, because `vendor/` may be the very
+    // thing we're fixing.
+    fix how = How.Lock(vendor: false)
+    var w = walk_all(take_store(mut p.store), p.dir, p.root, none, how, new_pick())
+    try w.ok()
+    fix used = w.nodes.each().filter(fc(n) { n.from.is_git() }).count()
+    p.store = w.end()
+    var lock = p.lock?.clone() else {
+        out("there are no packages to copy\n")
+        return
+    }
+    lock.vendor = true
+    fix file = tree.in_package(p.dir, paths.join(p.dir, "zex.lock")) else { fail problem(err) }
+    fix n = try p.fill_vendor(lock)
+    // Like `zex add`: writes a new file with the modes of the
+    // one it replaces.
+    replace(file, lock.write()) else {
+        fail problem(failure("E1120", "cannot write `zex.lock`: {err.message()}"))
+    }
+    out("{n} packages are in `vendor/`, and builds take them from there\n")
+    if n > used {
+        out("note: `zex.lock` has more than is needed; `zex update` takes it out\n")
+    }
+    p.notes(out)
+}
+
+fc replace(file: str, text: str) ! IoError {
+    fix p = try prepare(file, text)
+    try p.done()
+}
+
+/// Compares `zex.lock` with the files in `vendor/`, in the cache and at the
+/// source. Builds don't ask the source. This is for reviewing a change to
+/// `zex.lock` sent by someone else.
+fc same(mut p: Project, out: Out) ! Problem {
+    fix o = p.store.o
+    var w = walk(new_store(o), p.dir, p.root, none, How.Lock(vendor: false), new_pick())
+    w.lock() else { fail w.problem_with(err.d.clone()) }
+    fix lock = mem.take(mut w.found) else Lock()
+    var (good, away) = (0, 0)
+    loop (id, l) in lock.packages {
+        fix g = git_of(l) else { continue }
+        fix before = w.diags.list.len()
+        if !o.offline {
+            at_source(mut p, id, l, g) else {
+                fix help = "take `zex.lock` from the version control, or look at who changed it"
+                complain(mut w, id, l, err, "at the source", help)
+            }
+        }
+        var places: [(str, str)] = []
+        if lock.vendor { places.push((p.in_vendor(id, l), "zex vendor")) }
+        fix cache = p.store.place(g.hash) else { fail problem(err) }
+        if sys.is_dir(cache) {
+            places.push((cache, "remove the directory: it is fetched again"))
+        } else if !lock.vendor {
+            if w.diags.list.len() == before { away += 1 }
+            continue
+        }
+        loop (dir, help) in places {
+            as_locked(dir, l, g.hash, o) else {
+                complain(mut w, id, l, err, "in {shown(dir)}", help)
+            }
+        }
+        if w.diags.list.len() == before { good += 1 }
+    }
+    try w.ok()
+    out("{good} packages are as `zex.lock` has them\n")
+    if away > 0 { out("{away} are not at hand\n") }
+    if o.offline { out("with `--offline` the sources were not asked\n") }
+}
+
+fc complain(mut w: Walk, id: Id, l: Locked, f: Fail, at: str, help: str) {
+    var e = diag.an_error(f.code, l.span.at, "`{name_of(id)}`: {f.msg}")
+    e.notes = f.notes.clone()
+    e.notes.push(at)
+    e.help = f.help else help
+    w.diags.push(own e)
+}
+
+/// Asserts that `dir` has the files with this hash, which can do what `zex.lock` says.
+fc as_locked(dir: str, l: Locked, hash: str, o: Options) ! Fail {
+    if !is_real_dir(dir) { fail failure("E1111", "there is no such directory") }
+    fix is = try tree.hash_dir(dir, o)
+    if is != hash { fail tree.changed(hash, is) }
+    fix can = scan.scan(dir, manifest_in(dir))
+    if can != l.can { fail l.can.but(can) }
+}
+
+/// Asserts that a package matches what its address has at that commit, and that the
+/// tag points to it. Without a tag the commit might not be a release at all: some
+/// servers also deliver commits that were sent in by others.
+fc at_source(mut p: Project, id: Id, l: Locked, g: Origin) ! Fail {
+    fix tag = g.tag
+    if tag != none {
+        fix now = try git.commit_of_tag(p.store.o, g.url, tag)
+        if now != g.commit { fail moved(id.name, tag, g.commit, now) }
+    }
+    fix got = try p.store.get(g.url, g.commit, g.hash, none)
+    if got.can != l.can { fail l.can.but(got.can) }
+}

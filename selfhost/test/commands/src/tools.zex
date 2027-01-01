@@ -1,0 +1,228 @@
+// The scripts in tools/, and what else in the repository nothing would look at. Some scripts contain a Zex
+// program of their own, which nothing else reads. A change to the language syntax can break such a program
+// unnoticed, and the script then stops before it has checked anything.
+
+import std.path
+
+import kit
+import kit.{in_shard, mode, ok, program, read_text, root, shard_of, sorted_entries, stderr_has}
+import kit.{tree, write, zex}
+import sys
+
+import app.common.{ext_of, gave, name_of, write_bytes}
+
+test "the programs inside the scripts are programs" {
+    var seen: [str] = []
+    with d = tree([]) {
+        loop p in sorted_entries("{root()}/tools") {
+            if ext_of(p) != "sh" { continue }
+            fix script = name_of(p)
+            fix text = read_text(p) else panic("{p} cannot be read")
+            // `cat > "….zex" <<'END'`, the program, `END`.
+            var inside = false
+            var lines: [str] = []
+            loop line in text.lines() {
+                if !inside {
+                    inside = line.contains(".zex\" <<'END'")
+                    lines = []
+                } else if line != "END" {
+                    lines.push(line)
+                } else {
+                    inside = false
+                    check_inside(d, script, "p{seen.len()}.zex", lines)
+                    seen.push(script)
+                }
+            }
+            if inside { check_inside(d, script, "p{seen.len()}.zex", lines) }
+        }
+    }
+    assert(seen.contains("ubsan.sh"), "found in {seen}")
+}
+
+fc check_inside(d: str, script: str, name: str, lines: [str]) {
+    write("{d}/{name}", "{lines.join("\n")}\n")
+    var c = zex(["check", "{d}/{name}"])
+    c.env("ZEX_HOME", "{d}/home")
+    fix r = c.run()
+    if r.code != 0 { panic("the program in {script}: exit {r.code}\n{r.text()}") }
+}
+
+test "the parts of the programs are apart and the whole" {
+    fix cases: [(str, (int, int)?)] = [
+        ("0/1", (0, 1)),
+        ("3/4", (3, 4)),
+        ("63/64", (63, 64)),
+        ("4/4", none),
+        ("0/0", none),
+        ("0/65", none),
+        ("-1/4", none),
+        ("+1/4", none),
+        (" 1/4", none),
+        ("1/4/4", none),
+        ("1", none),
+        ("/", none),
+        ("99999999999999999999/4", none),
+    ]
+    loop (said, is) in cases { assert(shard_of(said) == is, "`{said}`") }
+    // The names of the programs in tests/attack.
+    var found: Set<str> = Set()
+    loop p in sorted_entries("{root()}/tests/attack") {
+        fix group = path.stem(p) else ""
+        fix text = read_text(p) else panic("{p} cannot be read")
+        loop part in text.split("//# ").skip(1) {
+            fix name = part.slice(0, part.find("\n") else part.len())
+            found.add("{group}/{name}")
+        }
+    }
+    assert(found.len() > 1200, "{found.len()}")
+    loop n in 1..=16 {
+        var of: [int] = []
+        loop _ in 0..n { of.push(0) }
+        loop name in found {
+            var parts: [int] = []
+            loop i in 0..n { if in_shard(name, (i, n)) { parts.push(i) } }
+            if parts.len() != 1 { panic("{name} is in the parts {parts} of {n}") }
+            of[parts[0]] += 1
+        }
+        // Every part must be near its fair share: the largest one sets the total time.
+        fix share = found.len() / n
+        loop k in of { assert(k * 4 > share * 3 && k * 3 < share * 4, "{n}: {of}") }
+    }
+}
+
+/// The text as a literal of several lines, raw unless it has three quotes in it.
+fc literal(t: str): str {
+    fix quotes = "\"\"\""
+    if !t.contains(quotes) { return "r{quotes}\n{t}\n{quotes}\n" }
+    fix plain = t.replace("\\", "\\\\").replace("\{", "\\\{").replace(quotes, "\\\"\\\"\\\"")
+    "{quotes}\n{plain}\n{quotes}\n"
+}
+
+/// The modules of the library: the name and the file.
+fc modules(dir: str, start: str, mut out: [(str, str)]) {
+    loop p in sorted_entries(dir) {
+        if sys.is_dir(p) {
+            modules(p, "{start}{name_of(p)}.", mut out)
+        } else if ext_of(p) == "zex" {
+            out.push(("{start}{path.stem(p) else ""}", p))
+        }
+    }
+}
+
+/// `src/embed.zex` as `selfhost/cmd/embed` would write it, without building that program. The
+/// modules are in another order, which means nothing for a check.
+fc embedded(top: str): str {
+    var lib: [(str, str)] = []
+    modules("{top}/lib", "", mut lib)
+    var out = ["pub const LIB: [(str, str); {lib.len()}] = [\n"]
+    loop i in 0..lib.len() { out.push("    (\"{lib[i].0}\", LIB_{i}),\n") }
+    out.push("]\n")
+    loop i in 0..lib.len() { out.push("const LIB_{i}: str = {literal(text_of(lib[i].1))}") }
+    // If one is missing here, the compiler refers to an unknown name.
+    loop (name, p) in [
+        ("RT_H", "runtime/zex_rt.h"),
+        ("CTX_H", "runtime/zex_ctx.h"),
+        ("RT_C", "runtime/zex_rt.c"),
+        ("WAIT_H", "runtime/zex_wait.h"),
+        ("SWITCH_H", "runtime/zex_switch.h"),
+        ("WAIT_C", "runtime/zex_wait.c"),
+        ("CHAN_C", "runtime/zex_chan.c"),
+        ("THREAD_C", "runtime/zex_thread.c"),
+        ("NET_C", "runtime/zex_net.c"),
+        ("TASK_C", "runtime/zex_task.c"),
+        ("POLL_C", "runtime/zex_poll.c"),
+        ("OS_C", "runtime/zex_os.c"),
+        ("WV_H", "runtime/zex_wv.h"),
+        ("WV_MACOS_M", "runtime/zex_wv_macos.m"),
+        ("ERRORS_MD", "docs/ERRORS.md"),
+    ] {
+        out.push("pub const {name}: str = {literal(text_of("{top}/{p}"))}")
+    }
+    out.join("")
+}
+
+fc text_of(p: str): str { read_text(p) else panic("{p} cannot be read") }
+
+/// The compiler written in Zex must remain a program that this compiler accepts.
+test "the compiler in zex is a program" {
+    fix top = root()
+    with d = tree([]) {
+        var files = 0
+        loop part in [
+            "",
+            "base",
+            "back",
+            "sys",
+            "cmd/bindgen",
+            "cmd/fmt",
+            "cmd/guard",
+            "cmd/lsp",
+            "cmd/pkg",
+            "cmd/zex",
+        ] {
+            fix (from, to) = (path.join("{top}/selfhost", part), path.join(d, part))
+            var all = sorted_entries(from)
+            loop inner in ["src", "c"] {
+                loop p in sorted_entries("{from}/{inner}") { all.push(p) }
+            }
+            loop p in all {
+                if !sys.is_file(p) || name_of(p) == "embed.zex" { continue }
+                fix rest = kit.after(p, from) else ""
+                write_bytes("{to}{rest}", try sys.read(p))
+                if ext_of(p) == "zex" { files += 1 }
+            }
+        }
+        assert(files > 80, "only {files} files of the compiler in Zex")
+        write("{d}/src/embed.zex", embedded(top))
+        var c = zex(["check", "{d}/cmd/zex"])
+        c.env("ZEX_HOME", "{d}/home")
+        ok(c)
+    }
+}
+
+/// Before running tests, `tools/run-tests.py` checks by zex's own rule whether zex would use the folders they
+/// are in. If others can write a parent folder, as easily happens on Linux with umask 002, about 140 tests
+/// fail without saying why.
+test "a folder that others can write stops the script" {
+    fix top = root()
+    // The script runs the tests of the compiler in Rust, and isn't in the public tree.
+    if !sys.exists("{top}/tools/run-tests.py") { return }
+    with d = tree([]) {
+        loop (name, m) in [
+            ("own", 0o755),
+            // Like `/tmp`: everybody can write there, but not to other people's files.
+            ("shared", 0o1777),
+            ("group", 0o775),
+            ("all", 0o757),
+        ] {
+            kit.make_dirs("{d}/{name}/below")
+            mode("{d}/{name}", m)
+        }
+        fix ways = fc(folders: [str]) {
+            var c = program(
+                "python3",
+                ["-I", "{top}/tools/run-tests.py", "--ways", folders.join(",")],
+            )
+            c.dir(top)
+            // The script stops at one that is outside of the build folder. Nothing is written there.
+            c.env("ZEX_HOME", "{top}/target/zex-home")
+            const if build.mode == "debug" { c.arg("--debug") }
+            c.run()
+        }
+        fix own_ = "{d}/own"
+        // A folder that doesn't exist yet is fine if its parent is.
+        fix r = ways([own_, "{own_}/below", "{own_}/new/newer", "{d}/shared", "{d}/shared/below"])
+        gave(r, 0, r.out_str(), "")
+        fix (group, all) = ("{d}/group", "{d}/all")
+        loop (bad, line) in [
+            (group, "the group of `{group}` can write to it (mode 0775)"),
+            (all, "anybody can write to `{all}` (mode 0757)"),
+        ] {
+            loop asked in [bad, "{bad}/below", "{bad}/new"] {
+                fix no = ways([own_, asked])
+                gave(no, 2, no.out_str(), "RED {asked}: {line}\n")
+                stderr_has(no, "only you can write")
+            }
+        }
+    }
+}

@@ -1,0 +1,207 @@
+// Which files a header may read. The preprocessor opens anything a header names, but only
+// headers may contribute to the result.
+
+import compiler.kept
+import compiler.paths
+import sys
+
+import app.lex
+import app.limits
+import app.options.{Options, Problem, problem, shown}
+
+/// The absolute path without links, or `none` if there is nothing at `p`.
+fc real(p: str): str? {
+    fix at = sys.canonicalize(p) else { return none }
+    at
+}
+
+fc real_parent(p: str): str? {
+    fix d = paths.parent(p) else ""
+    real(if d == "" { "." } else { d })
+}
+
+/// Checks every file the preprocessor opened, for what `cc.expand` got from it; `refused` if it
+/// rejected the header. It has to be clear which ones those are: a list that isn't complete is an
+/// error, never a shorter list.
+pub fc check_all(o: Options, search: [str], text: bytes, refused: bool) ! Problem {
+    // It gave up before it opened anything, for example because of an option.
+    if refused && text.is_empty() { return }
+    try check_text(o, search, text)
+}
+
+/// Checks every file that `text`, which the preprocessor wrote, comes from.
+pub fc check_text(o: Options, search: [str], text: bytes) ! Problem {
+    fix (seen, odd) = lex.entered(text)
+    // A file outside is told first: what is in it can be the reason for the odd line.
+    try check(o, search, seen)
+    if odd != none { fail odd_line(o, odd) }
+    fix asked = real(o.header)
+    if asked != none {
+        loop f in seen { if (real(f) else "") == asked { return } }
+    }
+    fail unclear(o, "it does not say that it read the header")
+}
+
+fc unclear(o: Options, why: str): Problem {
+    problem(
+        "E1205",
+        "what `{o.cc}` wrote is not understood: {why}",
+        "`CC` names the C compiler; `zex bindgen` knows what gcc and clang write",
+    )
+}
+
+/// Only the number of the line: it can be from a file that isn't ours to show.
+pub fc odd_line(o: Options, n: int): Problem {
+    unclear(o, "line {n} is not one that says which file it reads")
+}
+
+/// Checks every file that was entered. It has to be in an include directory, or below the
+/// directory of the header we were asked for.
+pub fc check(o: Options, search: [str], entered: [str]) ! Problem {
+    var dirs: [str] = []
+    loop d in search {
+        fix at = real(d) else { continue }
+        dirs.push(at)
+    }
+    fix near = real_parent(o.header)
+    if near != none { dirs.push(near) }
+    fix header = real(o.header)
+    if header != none {
+        fix below = real_parent(header)
+        if below != none { dirs.push(below) }
+    }
+    var left = limits.BYTES
+    loop f in entered {
+        fix name = shown(sys.shown(f), 1000)
+        fix path = real(f) else ""
+        if path == "" || !sys.is_file(path) ||
+                !dirs.each().any(fc(d) { paths.starts_with(path, d) }) {
+            fail problem(
+                "E1201",
+                "it names `{name}` in an `#include` or a `#line`, and that is in no directory for headers",
+                "`-I <directory>` names another directory for headers",
+            )
+        }
+        fix text = sys.read(path) else {
+            fail problem("E1201", "cannot read `{name}`: {err.message()}")
+        }
+        left -= text.len()
+        if left <= 0 { fail problem("E1202", "its files have more than 256 MB") }
+        // Never in a real header, and compilers disagree on what they mean.
+        if has_odd(text) {
+            fail problem("E1201", "`{name}` has a zero byte or a vertical tab in it")
+        }
+        if embeds(text) {
+            fail problem("E1201", "`{name}` has an `#embed`, which reads any file of the machine")
+        }
+    }
+}
+
+fc has_odd(b: bytes): bool {
+    loop i in 0..b.len() { if b[i] == 0 || b[i] == 0x0b { return true } }
+    false
+}
+
+/// `text` without the places where a line continues on the next. Compilers disagree on
+/// what may stand between the `\` and the end of the line, and on what ends a line.
+fc unfolded(text: bytes): bytes {
+    var out: [u8] = []
+    var i = 0
+    loop i < text.len() {
+        fix n = if text[i] == 92 { 1 } else if lex.starts_with(text, i, "??/") { 3 } else { 0 }
+        if n == 0 {
+            out.push(text[i])
+            i += 1
+            continue
+        }
+        i += n
+        loop i < text.len() && text[i] <= 32 { i += 1 }
+    }
+    sys.of_list(own out)
+}
+
+/// Whether there's an `#embed`. The preprocessor replaces it with numbers and leaves no
+/// trace of where they came from, so look for it beforehand. Macros can't produce
+/// directives. Things that merely look like one count as well.
+pub fc embeds(text: bytes): bool {
+    fix s = unfolded(text)
+    // The next `*/`, and the next stretch without a word. Later positions reuse them, so
+    // that the time stays linear.
+    var close = 0
+    var (gap, gap_end) = (0, 0)
+    var at = 0
+    loop at < s.len() {
+        fix from = at
+        at += 1
+        fix n = match s[from] {
+            35 -> 1
+            37 if lex.starts_with(s, from, "%:") -> 2
+            63 if lex.starts_with(s, from, "??=") -> 3
+            _ -> continue
+        }
+        var i = from + n
+        var round = 0
+        loop {
+            if i < gap || i >= gap_end {
+                gap = i
+                gap_end = i
+            }
+            // Whatever stands in between, keep looking.
+            loop gap_end < s.len() && !is_word(s[gap_end]) && !lex.starts_with(s, gap_end, "/*") {
+                gap_end += 1
+            }
+            i = gap_end
+            if !lex.starts_with(s, i, "/*") { break }
+            // Nobody writes this except to hide something.
+            if round == 16 { return true }
+            round += 1
+            if close < i + 2 {
+                close = i + 2
+                loop close < s.len() && !lex.starts_with(s, close, "*/") { close += 1 }
+            }
+            i = (close + 2).min(s.len())
+        }
+        if lex.starts_with(s, i, "embed") { return true }
+    }
+    false
+}
+
+fc is_word(c: u8): bool { lex.is_alnum(c) || c == 95 || c == 34 }
+
+/// Whether `path`, or the rest of it starting at any directory, matches `pattern`. `*`
+/// stands for any text and `?` for one byte.
+pub fc matches(pattern: str, path: str): bool { matches_on(pattern, path, kept.on_windows()) }
+
+pub fc matches_on(pattern: str, path: str, windows: bool): bool {
+    // Windows takes both, and the compiler writes them as it was given them.
+    fix same = fc(t: str): bytes { (if windows { t.replace("\\", "/") } else { t }).to_bytes() }
+    fix (p, s) = (same(pattern), same(path))
+    if glob(p, s, 0) { return true }
+    loop i in 0..s.len() { if s[i] == 47 && glob(p, s, i + 1) { return true } }
+    false
+}
+
+/// Whether what stands in `s` from `from` on matches `p`.
+fc glob(p: bytes, s: bytes, from: int): bool {
+    var (i, k) = (0, from)
+    // Position of the last `*`, and where the text after what it covers starts so far.
+    var (star, after) = (-1, 0)
+    loop k < s.len() {
+        if i < p.len() && p[i] == 42 {
+            star = i
+            after = k
+            i += 1
+        } else if i < p.len() && (p[i] == 63 || p[i] == s[k]) {
+            i += 1
+            k += 1
+        } else if star >= 0 {
+            after += 1
+            i = star + 1
+            k = after
+        } else {
+            return false
+        }
+    }
+    loop i < p.len() && p[i] == 42 { i += 1 }
+    i == p.len()
+}

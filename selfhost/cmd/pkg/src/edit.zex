@@ -1,0 +1,259 @@
+// Edits `zex.toml` for a command: adds or removes one entry and leaves every other
+// byte as the user wrote it.
+
+import base.lists
+import compiler.span.{FileId}
+import compiler.toml
+import compiler.toml.{Table, Value}
+
+import app.types.{Fail, failure}
+
+fc table(dev: bool): str { if dev { "dev-dependencies" } else { "dependencies" } }
+
+fc cannot(msg: str, help: str): Fail { failure("E1120", msg).with_help(help) }
+
+fc parse(text: str): [Table] ! Fail {
+    // The file has been parsed before, so nobody gets to see this.
+    toml.parse(text, FileId(n: 0)) else { fail failure("E1120", err.msg) }
+}
+
+fc named(t: Table, path: [str]): bool {
+    if t.path.len() != path.len() { return false }
+    loop (k, n) in path.enumerate() { if t.path[k].text != n { return false } }
+    true
+}
+
+/// The text with `name = <value>` added to one of the two tables.
+pub fc insert(text: str, dev: bool, name: str, value: str): str ! Fail {
+    fix before = try parse(text)
+    fix list = table(dev)
+    fix has_own = before.each().any(fc(t) { named(t, [list, name]) })
+    fix at = lists.position(before, fc(t) { named(t, [list]) })
+    fix there = if at != none {
+        before[at].entries.each().any(fc(e) { e.key.text == name })
+    } else {
+        false
+    }
+    if has_own || there {
+        fail cannot(
+            "`{name}` is in `[{list}]` already",
+            "`zex update {name}` takes a newer one; `zex remove {name}` takes it out",
+        )
+    }
+    fix nl = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    fix line = "{name} = {value}{nl}"
+    fix out = if at != none {
+        fix t = before[at]
+        // After the last entry, or after the header if there are none.
+        fix n = t.entries.len()
+        fix last = if n == 0 { t.span } else { t.entries[n - 1].value.span }
+        fix end = end_of_line(text, last.hi)
+        fix front = text.slice(0, end)
+        fix between = if front.ends_with("\n") { "" } else { nl }
+        "{front}{between}{line}{text.slice(end, text.len())}"
+    } else {
+        fix between = if text.ends_with("\n") { "" } else { nl }
+        "{text}{between}{nl}[{list}]{nl}{line}"
+    }
+    var want = flat(before)
+    fix v = try parse("v = {value}")
+    fix one = v.first()
+    fix what = if one != none && !one.entries.is_empty() {
+        plain(one.entries[0].value)
+    } else {
+        ""
+    }
+    want.push(Said(path: [list], key: name, value: what))
+    try check(out, own want)
+}
+
+/// A key and its value: which table, and the bytes from the start of the one to the end of
+/// the other.
+type Gone {
+    list: str
+    lo: int
+    hi: int
+}
+
+/// The text without the entry, whichever table it's in.
+pub fc remove(text: str, name: str): str ! Fail {
+    fix before = try parse(text)
+    var gone: [Gone] = []
+    loop dev in [false, true] {
+        fix list = table(dev)
+        if before.each().any(fc(t) { named(t, [list, name]) }) {
+            fail cannot(
+                "`{name}` is a table of its own, `[{list}.{name}]`",
+                "remove the table from `zex.toml`, then run `zex update`",
+            )
+        }
+        loop t in before {
+            if !named(t, [list]) { continue }
+            loop e in t.entries {
+                if e.key.text != name { continue }
+                gone.push(Gone(list: list, lo: e.key.span.lo, hi: e.value.span.hi))
+            }
+        }
+    }
+    if gone.is_empty() {
+        var has: [str] = []
+        loop t in before {
+            if !named(t, ["dependencies"]) && !named(t, ["dev-dependencies"]) { continue }
+            loop e in t.entries { if has.len() < 20 { has.push(e.key.text) } }
+        }
+        fail cannot(
+            "there is no `{name}` in `[dependencies]` or `[dev-dependencies]`",
+            if has.is_empty() {
+                "there are no packages to remove"
+            } else {
+                "there is `{has.join("`, `")}`"
+            },
+        )
+    }
+    var want = flat(before)
+    lists.keep(mut want, fc(w) {
+        w.key != name || !gone.each().any(fc(g) { w.path.len() == 1 && w.path[0] == g.list })
+    })
+    // Last one first, so that the other positions stay valid.
+    lists.sort_by_key(mut gone, fc(g) { -g.lo })
+    var out = text
+    loop g in gone {
+        fix from = start_of_line(text, g.lo)
+        fix end = end_of_line(text, g.hi)
+        out = "{out.slice(0, from)}{out.slice(end, out.len())}"
+    }
+    try check(out, own want)
+}
+
+fc start_of_line(text: str, at: int): int {
+    fix b = text.to_bytes()
+    var i = at
+    loop i > 0 && b[i - 1] != 10 { i -= 1 }
+    i
+}
+
+/// Position after the end of the line containing `at`.
+fc end_of_line(text: str, at: int): int {
+    fix b = text.to_bytes()
+    loop i in at..b.len() { if b[i] == 10 { return i + 1 } }
+    b.len()
+}
+
+/// One entry: its table, its key and what it says.
+type Said {
+    path: [str]
+    key: str
+    value: str
+
+    fc compare(self, o: Said): int {
+        fix by_path = self.path.compare(o.path)
+        if by_path != 0 { return by_path }
+        fix by_key = self.key.compare(o.key)
+        if by_key != 0 { by_key } else { self.value.compare(o.value) }
+    }
+}
+
+/// What a file says, ignoring positions and order.
+fc flat(tables: [Table]): [Said] {
+    var out: [Said] = []
+    loop t in tables {
+        loop e in t.entries {
+            out.push(Said(
+                path: t.path.map(fc(k) { k.text }),
+                key: e.key.text,
+                value: plain(e.value),
+            ))
+        }
+    }
+    out
+}
+
+fc plain(v: Value): str {
+    match v.val {
+        Str(s) -> toml.quote(s)
+        Int(n) -> "{n}"
+        Bool(b) -> "{b}"
+        Array(xs) -> "[{xs.map(plain).join(",")}]"
+        Table(es) -> {
+            fix all = es.map(fc(e) { "{toml.quote(e.key.text)}={plain(e.value)}" })
+            "\{{all.join(",")}}"
+        }
+    }
+}
+
+/// Parses the result. It must say what was intended and nothing else.
+fc check(text: str, own want: [Said]): str ! Fail {
+    var (is, should) = (flat(try parse(text)), own want)
+    is.sort_by(fc(a, b) { a.compare(b) })
+    should.sort_by(fc(a, b) { a.compare(b) })
+    if is != should {
+        fail cannot(
+            "the file is written in a way that this command does not know",
+            "change the entry in `zex.toml`, then run `zex update`",
+        )
+    }
+    text
+}
+
+const V: str = "\{ path = \"../b\" }"
+
+test "an_entry_comes" {
+    loop (text, want) in [
+        ("[package]\nname = \"a\"\n", "[package]\nname = \"a\"\n\n[dependencies]\nb = V\n"),
+        ("[package]", "[package]\n\n[dependencies]\nb = V\n"),
+        ("[dependencies]\n# none yet\n\n[link]\n", "[dependencies]\nb = V\n# none yet\n\n[link]\n"),
+        ("[dependencies]", "[dependencies]\nb = V\n"),
+        (
+            "# top\n[dependencies] # they\na = \{ path = \"a\" }   # why\n\n# the rest\n[link]\n",
+            "# top\n[dependencies] # they\na = \{ path = \"a\" }   # why\nb = V\n\n# the rest\n[link]\n"
+        ),
+        (
+            "[dependencies]\nz = \{ path = \"z\", features = [\n  \"x\",\n] }\n",
+            "[dependencies]\nz = \{ path = \"z\", features = [\n  \"x\",\n] }\nb = V\n"
+        ),
+        (
+            "[dependencies.a]\npath = \"a\"",
+            "[dependencies.a]\npath = \"a\"\n\n[dependencies]\nb = V\n"
+        ),
+        (
+            "[dependencies]\r\na = \{ path = \"a\" }\r\n",
+            "[dependencies]\r\na = \{ path = \"a\" }\r\nb = V\r\n"
+        ),
+    ] {
+        fix got = try insert(text, false, "b", V)
+        assert_eq(got, want.replace("V", V))
+        if text.ends_with("\n") && text.contains("[dependencies]") {
+            assert_eq(try remove(got, "b"), text)
+        }
+    }
+    loop text in ["[dependencies]\nb = \{ git = 1 }", "[dependencies.b]\n"] {
+        fix got = insert(text, false, "b", V) else err.code
+        assert_eq(got, "E1120")
+        fix _ = try insert(text, true, "b", V)
+    }
+}
+
+test "an_entry_goes" {
+    loop (text, want) in [
+        (
+            "[dependencies]\n# b is good\nb = \{ path = \"b\" } # yes\nc = 1\n",
+            "[dependencies]\n# b is good\nc = 1\n"
+        ),
+        (
+            "[dependencies]\n  \"b\" = [\n 1,\n]\n[dev-dependencies]\nb = 2\nbb = 3",
+            "[dependencies]\n[dev-dependencies]\nbb = 3"
+        ),
+        ("[dependencies]\na = 1\nb = 2", "[dependencies]\na = 1\n"),
+        ("[x]\nb = 1\n[dependencies]\nb = 2", "[x]\nb = 1\n[dependencies]\n"),
+    ] {
+        assert_eq(try remove(text, "b"), want)
+    }
+    loop (text, has) in [
+        ("[dependencies]\na = 1\n", "there is `a`"),
+        ("[x]\nb = 1\n", "no packages"),
+        ("[dependencies.b]\npath = \"b\"\n", "then run"),
+    ] {
+        fix got = remove(text, "b") else "{err.code} {err.help else ""}"
+        assert(got.starts_with("E1120") && got.contains(has), text)
+    }
+}

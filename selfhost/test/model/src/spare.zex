@@ -1,0 +1,279 @@
+// Steps of the spare threads and of the watcher that offers them a worker: `spare_wait`, `let_go`,
+// `scan` and `offer` of runtime/zex_task.c.
+
+import app.program.{M}
+import app.state.{How, NO, P, S, St, bit}
+import app.thread.{X}
+
+/// `spare_wait`.
+pub fc at_spare_mu(mut x: X) {
+    fix me = x.me
+    fix e = x.e
+    if x.s.mu != NO {
+        return
+    }
+    x.s.mu = me
+    fix find = if x.c.first && e == 0 { P.SpareFirst } else { P.SpareFind }
+    x.fr().go(find, 0, 0)
+    x.ok("is spare")
+}
+
+/// `find_worker` for the first thread, which only takes W0. a: 1 when it has looked at the offer.
+pub fc at_spare_first(mut x: X) {
+    fix f = x.f
+    fix k = mut x.s.w[0]
+    if k.st.how == How.Free && f.a == 0 {
+        k.st.how = How.Active
+        k.st.who = 0
+        k.recall = false
+        x.s.e[0].w = 0
+        x.s.mu = NO
+        x.fr().pop()
+        return x.ok("takes W0 for main")
+    }
+    fix o = k.offered
+    if o != none && f.a == 0 && x.c.m != M.FirstNoOffer {
+        x.fr().go(P.SpareTake, 0, 0)
+        x.fr().top().s = o
+        return x.ok("W0 is offered to the first thread")
+    }
+    if !x.s.w[0].recall {
+        x.s.w[0].recall = true
+        x.fr().go(P.SparePoke, 0, 0)
+        return x.ok("wants W0")
+    }
+    x.fr().go(P.SpareSleep, 0, 0)
+    x.s.first_asleep = true
+    x.s.mu = NO
+    x.ok("waits for W0")
+}
+
+/// `find_worker` asks for W0, then `spare_wait`.
+pub fc at_spare_poke(mut x: X) {
+    if x.c.m != M.RecallNoPoke {
+        x.s.w[0].poked = true
+    }
+    x.fr().go(P.SpareSleep, 0, 0)
+    x.s.first_asleep = true
+    x.s.mu = NO
+    x.ok("pokes W0 and waits for it")
+}
+
+/// `find_worker`, one worker a step.
+pub fc at_spare_find(mut x: X) {
+    fix f = x.f
+    fix me = x.me
+    fix e = x.e
+    fix i = f.a
+    if i == x.s.wn {
+        fix n = x.s.spares.n.to_int()
+        x.s.spares.a[n] = me
+        x.s.spares.n += 1
+        x.s.mu = NO
+        x.fr().go(P.SpareSleep, 0, 0)
+        return x.ok("sleeps as a spare one")
+    }
+    if x.s.w[i.to_int()].st.how == How.Free && !(i == 0 && x.c.first) {
+        fix k = mut x.s.w[i.to_int()]
+        k.st.how = How.Active
+        k.st.who = me
+        x.s.e[e].w = i
+        x.s.mu = NO
+        x.fr().pop()
+        return x.ok("takes W{i}, which is free")
+    }
+    x.fr().go(P.SpareOffered, i, 0)
+    x.ok("W{i} is not free")
+}
+
+/// `find_worker`.
+pub fc at_spare_offered(mut x: X) {
+    fix f = x.f
+    match x.s.w[f.a.to_int()].offered {
+        none -> {
+            x.fr().go(P.SpareFind, f.a + 1, 0)
+            return x.ok("W{f.a} is not offered")
+        }
+        o -> {
+            x.fr().go(P.SpareTake, f.a, 0)
+            x.fr().top().s = o
+            return x.ok("W{f.a} is offered")
+        }
+    }
+}
+
+/// `take_offered`.
+pub fc at_spare_take(mut x: X) {
+    fix f = x.f
+    fix me = x.me
+    fix k = mut x.s.w[f.a.to_int()]
+    if k.st == f.s {
+        k.st.how = How.Active
+        k.st.who = me
+        x.fr().go(P.SpareOver, f.a, 0)
+        return x.ok("takes W{f.a} from its task")
+    }
+    // What the failed compare-exchange leaves in its `expected`.
+    fix now = x.s.w[f.a.to_int()].st
+    x.fr().go(P.SpareClear, f.a, 0)
+    x.fr().top().s = if x.c.m == M.ClearsNew { now } else { f.s }
+    x.ok("the task of W{f.a} went on")
+}
+
+/// `take_over`.
+pub fc at_spare_over(mut x: X) {
+    fix f = x.f
+    fix e = x.e
+    fix k = mut x.s.w[f.a.to_int()]
+    k.offered = none
+    fix t = k.cur
+    x.s.t[t.to_int()].away = 1
+    x.s.e[e].w = f.a
+    x.s.mu = NO
+    x.fr().pop()
+    if x.c.first && e == 0 {
+        // Who had W0 may have put `main` aside for the first thread, which has W0 itself now.
+        fix k = mut x.s.w[0]
+        if x.c.m != M.RecallLeft {
+            k.recall = false
+        }
+        if k.held && x.c.m != M.HeldLeft {
+            k.held = false
+            k.ready.put_first(0)
+        }
+    }
+    x.ok("t{t} is away")
+}
+
+/// `take_offered`: takes the old offer away.
+pub fc at_spare_clear(mut x: X) {
+    fix f = x.f
+    fix e = x.e
+    fix k = mut x.s.w[f.a.to_int()]
+    if is_offer(k.offered, f.s) {
+        k.offered = none
+    }
+    if x.c.first && e == 0 {
+        x.fr().go(P.SpareFirst, 1, 0)
+    } else {
+        x.fr().go(P.SpareFind, f.a + 1, 0)
+    }
+    x.ok("the offer of W{f.a} is old")
+}
+
+/// `spare_wait`.
+pub fc at_spare_sleep(mut x: X) {
+    fix me = x.me
+    fix e = x.e
+    if !x.s.e[e].told || x.s.mu != NO {
+        return
+    }
+    x.s.e[e].told = false
+    x.s.mu = me
+    if x.c.first && e == 0 {
+        x.s.first_asleep = false
+    }
+    fix find = if x.c.first && e == 0 { P.SpareFirst } else { P.SpareFind }
+    x.fr().go(find, 0, 0)
+    x.ok("was told")
+}
+
+/// `let_go`.
+pub fc at_go_mu(mut x: X) {
+    fix f = x.f
+    if x.s.mu != NO {
+        return
+    }
+    x.fr().pop()
+    if x.c.m == M.LetGoNoWake {
+        return x.ok("tells nobody")
+    }
+    if f.a == 0 && x.c.first {
+        if x.s.first_asleep {
+            x.s.e[0].told = true
+        }
+    } else {
+        wake_spare(mut x.s)
+    }
+    x.ok("tells who waits for W{f.a}")
+}
+
+/// `scan`, called by `watch_main`.
+pub fc at_watch(mut x: X) {
+    loop v in 0..x.s.wn.to_int() {
+        fix k = x.s.w[v]
+        if k.st.how != How.InTask {
+            continue
+        }
+        var others = k.live.to_i8() - bit(!(x.c.first && k.cur == 0)).to_i8()
+        if v == 0 && x.c.first && k.st.who != 0 {
+            others += 1
+        }
+        if others <= 0 && k.inbox.n + k.back.n == 0 {
+            continue
+        }
+        // The same offer once more changes nothing unless somebody can come for it.
+        fix first = v == 0 && x.s.first_asleep && !x.s.e[0].told && x.c.m != M.OfferNoFirst
+        fix none_comes = x.s.spares.n == 0 && x.s.made & 0x7f >= x.c.spares
+        if is_offer(k.offered, k.st) && !first && none_comes { continue }
+        var y = x.again()
+        y.fr().push(P.OfferSet, v.to_u8(), 0)
+        y.fr().top().s = k.st
+        x.more(y.s, "sees W{v} stand still")
+    }
+}
+
+/// `offer`; `zx_task_give_up` begins here too.
+pub fc at_offer_set(mut x: X) {
+    fix f = x.f
+    x.s.w[f.a.to_int()].offered = f.s
+    x.fr().go(P.OfferMu, f.a, 0)
+    x.ok("offers W{f.a}")
+}
+
+/// `offer`, with `wake_spare`.
+pub fc at_offer_mu(mut x: X) {
+    fix f = x.f
+    if x.s.mu != NO {
+        return
+    }
+    fix first = f.a == 0 && x.c.first && x.s.first_asleep
+    if first && x.c.m != M.OfferNoFirst && x.c.m != M.FirstNoOffer {
+        x.s.e[0].told = true
+        x.fr().pop()
+        return x.ok("tells the first thread")
+    }
+    fix woken = wake_spare(mut x.s)
+    if woken {
+        x.fr().pop()
+    } else {
+        x.fr().go(P.NewSpare, 0, 0)
+    }
+    x.ok("wakes a spare one: {woken}")
+}
+
+/// `start_spare`.
+pub fc at_new_spare(mut x: X) {
+    x.fr().pop()
+    if x.s.made & 0x7f < x.c.spares {
+        fix k = x.new_ex() else panic("the model has too few threads")
+        x.s.made += 1
+        x.s.e[k].made = true
+        x.s.e[k].fr.push(P.Loop, 0, 0)
+        return x.ok("starts the spare E{k}")
+    }
+    x.ok("has no spare one more")
+}
+
+/// `wake_spare`: whether there was one.
+fc wake_spare(mut s: S): bool {
+    if s.spares.n == 0 { return false }
+    s.spares.n -= 1
+    fix n = s.spares.n.to_int()
+    fix k = s.spares.a[n]
+    s.spares.a[n] = 0
+    s.e[k.to_int()].told = true
+    true
+}
+
+fc is_offer(o: St?, s: St): bool { o != none && o == s }

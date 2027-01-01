@@ -1,0 +1,272 @@
+// `compiler.manifest`: what a `zex.toml` says, and the errors in one.
+
+import compiler.diag
+import compiler.manifest.{GitRef, Manifest, Source, Turned, parse_version, read}
+import compiler.manifest.{valid_name}
+import compiler.span
+import kit.{read_text, root}
+
+import app.aid.{same}
+
+fc go(text: str): (Manifest, [str]) {
+    var sm = span.source_map()
+    fix f = sm.add("zex.toml", text)
+    var d = diag.no_diags()
+    fix m = read(text, f, mut d)
+    fix said = d.list.map(fc(e) {
+        fix (l, c) = sm.file(f).line_col(e.span.lo)
+        "{e.code} {l}:{c} {e.label}"
+    })
+    (own m, own said)
+}
+
+/// The example of a `zex.toml` from the spec, §38.2, without its comments.
+const EXAMPLE: str = r"""
+    [package]
+    name = "shop"
+    version = "0.3.1"
+    zex = "1.0"
+    description = "API bán hàng"
+    license = "MIT"
+
+    tier = "std"
+    unsafe = "allow"
+    panic = "unwind"
+    const_steps = 10000000
+
+    [dependencies]
+    markdown = { git = "https://example.com/zex/markdown", tag = "v1.4.0" }
+    shared_models = { path = "../shared_models" }
+    imaging = { git = "https://example.com/zex/imaging", tag = "v0.9.2", features = ["webp"] }
+
+    [dev-dependencies]
+    fake_data = { git = "https://example.com/zex/fake_data", tag = "v0.2.0" }
+
+    [features]
+    default = ["tzdata"]
+    tzdata = []
+    metrics = ["dep:statsd"]
+
+    [runtime]
+    workers = 4
+    blocking_threads = 64
+    stack = "256kb"
+    exit_grace = "5s"
+
+    [link]
+    libs = ["sqlite3"]
+    c_sources = ["vendor/tiny.c"]
+    c_include = ["vendor/include"]
+
+    [target.thumbv7m-none-eabi]
+    memory = { flash = "0x08000000:64kb", ram = "0x20000000:20kb" }
+    runner = "probe-rs run --chip STM32F103C8"
+
+    [bundle]
+    id = "com.example.shop"
+    name = "Shop"
+    icon = "assets/icon.png"
+
+    [deploy.cpanel]
+    host = "example.com"
+    user = "tenuser"
+    domain = "api.example.com"
+    """
+
+/// `EXAMPLE` is a copy, because the spec isn't in every copy of the source tree.
+test "the example is the one of the spec" {
+    fix md = read_text("{root()}/docs/LANGUAGE.md") else {
+        print("not compared: docs/LANGUAGE.md is not in this tree")
+        return
+    }
+    fix from = (md.find("```toml\n[package]") else panic("no example")) + 8
+    fix rest = md.slice(from, md.len())
+    fix text = rest.slice(0, rest.find("```") else panic("no end of the example"))
+    fix lines = text.lines().map(without_comment).to_list()
+    assert_eq(lines, EXAMPLE.lines().to_list())
+    read_the_example(text)
+}
+
+fc without_comment(l: str): str {
+    fix bare = l.slice(0, l.find("#") else l.len())
+    // Only the end: the example has no indented lines.
+    bare.trim()
+}
+
+test "the example of the language" { read_the_example(EXAMPLE) }
+
+fc read_the_example(example: str) {
+    // With a language version we know, and the `statsd` package that one of the features refers to.
+    fix text = example.replace(
+        "[dependencies]\n",
+        "[dependencies]\nstatsd = \{ path = \"../statsd\", optional = true }\n",
+    )
+    fix (m, said) = go(text.replace("zex = \"1.0\"", "zex = \"0.2\""))
+    assert_eq(said, [])
+    assert_eq(m.name, "shop")
+    assert_eq(m.libs, ["sqlite3"])
+    assert_eq(m.c_sources[0].text, "vendor/tiny.c")
+    assert_eq(m.features[1], ("tzdata", true))
+    assert_eq(m.features[2], ("metrics", false))
+    assert_eq(go(text).1, ["E1003 4:7 this package needs Zex 1.0"])
+}
+
+/// A C source whose name starts with `@` is an error at its own position in the list. A directory,
+/// or any other part of the path, may start with `@`.
+test "a c source named at is wrong" {
+    fix p = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nzex = \"0.2\"\n\n[link]\n"
+    fix (m, said) = go("{p}c_sources = [\"ok.c\", \"@x.c\", \"@d/y.c\", \"d/@z.c\"]\n")
+    assert_eq(
+        said,
+        [
+            "E1003 7:22 the name of a C source cannot start with `@`, which clang reads as a file of arguments",
+            "E1003 7:40 the name of a C source cannot start with `@`, which clang reads as a file of arguments",
+        ],
+    )
+    assert_eq(m.c_sources.len(), 4)
+}
+
+test "names have 1 to 64 characters" {
+    fix named = fc(n: int): [str] { go("[package]\nname = '{"a".repeat(n)}'").1 }
+    assert_eq(named(1), [])
+    assert_eq(named(64), [])
+    fix long = ["E1003 2:8 the name of a package has 1 to 64 characters"]
+    assert_eq(named(65), long)
+    assert_eq(named(5000), long)
+    fix dep = fc(n: int): [str] {
+        go("[package]\nname = 'a'\n[dependencies]\n{"b".repeat(n)} = \{ path = '../b' }").1
+    }
+    assert_eq(dep(64), [])
+    assert_eq(dep(65), ["E1003 4:1 the name of a package has 1 to 64 characters"])
+    assert(valid_name("a") && valid_name("a".repeat(64)))
+    assert(!valid_name("") && !valid_name("a".repeat(65)))
+}
+
+test "what is wrong" {
+    fix p = "[package]\nname = \"a\"\n"
+    loop (text, want) in [
+        ("", "E1003 1:1 there is no `[package]` table"),
+        ("name = 'a'\n[package]\nname = 'a'", "E1002 1:1 `name` stands before every table"),
+        ("[package]", "E1003 1:1 `[package]` needs a `name`"),
+        ("[package]\nname = a", "E1001 2:8 `a` is not a value; a text needs quotes"),
+        ("[package]\nname = 'a' x", "E1001 2:12 expected the end of the line"),
+        ("[package]\nname = 'a\n", "E1001 2:8 this text has no closing quote"),
+        ("[package]\nname = 'My-app'", "E1003 2:8 `My-app` cannot be the name of a package"),
+        // Names that are empty or too long.
+        ("[package]\nname = ''", "E1003 2:8 the name of a package has 1 to 64 characters"),
+        ("[package]\nname = \"\"", "E1003 2:8 the name of a package has 1 to 64 characters"),
+        ("[package]\nname = 1", "E1003 2:8 `name` is a text in quotes"),
+        ("[package]\nname = 'a'\nname = 'b'", "E1001 3:1 the key `name` is written twice"),
+        (
+            "[package]\nname = 'a'\n[link]\nlibs = ['z', '-lz']",
+            "E1003 4:14 `-lz` is not the name of a C library: letters, digits, `_`, `+`, `.`, `-`, and it does not start with `-`"
+        ),
+        (
+            "[package]\nname = 'a'\ntier = 'os'",
+            "E1003 3:8 `tier` is \"core\" or \"alloc\" or \"std\""
+        ),
+        ("[package]\nname = 'a'\nversoin = '1'", "E1002 3:1 `[package]` has no key `versoin`"),
+        ("[package]\nname = 'a'\nversion = '1'", "E1003 3:11 a version is three numbers: \"1.0.0\""),
+    ] {
+        same(go(text).1, [want], text)
+    }
+    loop (text, want) in [
+        ("[packages]", "E1002 3:1 there is no table `[packages]`"),
+        ("[package]", "E1001 3:1 the table `[package]` is written twice"),
+        ("[[bin]]", "E1001 3:2 lists of tables (`[[name]]`) are not used in `zex.toml`"),
+        ("[dependencies]\nx = '1.0'", "E1003 4:5 where `x` comes from is a table"),
+        (
+            "[dependencies]\nx = \{ git = 'u', branch = 'b' }",
+            "E1003 4:18 a branch is not the same at each build"
+        ),
+        (
+            "[dependencies]\nx = \{ git = 'u' }",
+            "E1003 4:5 a dependency with `git` has either `tag` or `rev`"
+        ),
+        ("[dependencies.x]\npath = '../x'\nfoo = 1", "E1002 5:1 a dependency has no key `foo`"),
+        ("[features]\ndefault = ['y']", "E1003 4:12 there is no feature or dependency `y`"),
+        ("[link]\nlibs = 'm'", "E1003 4:8 `libs` is a list of texts: [\"...\"]"),
+        ("[link]\nlibs = [\n  'm', # comment\n  3,\n]", "E1003 6:3 `libs` is a text in quotes"),
+        (
+            "[link]\nlibs = ['a', ':b/c']",
+            "E1003 4:14 `...` is not the name of a C library: letters, digits, `_`, `+`, `.`, `-`, and it does not start with `-`"
+        ),
+        (
+            "[link]\nlibs = ['']",
+            "E1003 4:9 `` is not the name of a C library: letters, digits, `_`, `+`, `.`, `-`, and it does not start with `-`"
+        ),
+        ("[runtime]\nworkers = 0", "E1003 4:11 `workers` is a number above 0"),
+        ("[runtime]\nworkers = 5000", "E1003 4:11 `workers` is at most 1024"),
+        ("[runtime]\nstack = '4kb'", "E1003 4:9 `stack` is a size from \"64kb\" to \"256mb\""),
+        (
+            "[runtime]\nstack = '99999999999999999999mb'",
+            "E1003 4:9 `stack` is a size from \"64kb\" to \"256mb\""
+        ),
+        (
+            "[runtime]\nexit_grace = 5",
+            "E1003 4:14 `exit_grace` is a time from \"0s\" to \"60m\", such as \"500ms\""
+        ),
+        ("[workspace]\nmembers = ['a']", "E1004 3:1 several packages in one repository"),
+    ] {
+        same(go("{p}{text}").1, [want], text)
+    }
+}
+
+fc is_on(t: Turned, name: str): bool { t.features.contains((name, true)) }
+
+test "dependencies" {
+    fix (m, said) = go("[package]\nname = 'a'\nversion = '1.2.3'\n[dependencies]\nb = \{ git = 'u', tag = 'v1.0.0', features = ['x'] }\n[dev-dependencies.c]\npath = '../c'\noptional = true\n[features]\ndefault = ['f']\nf = ['g', 'b/y']\ng = ['f']\nh = ['dep:c']\n")
+    assert_eq(said, [])
+    assert_eq(m.version.to_str(), "1.2.3")
+    assert_eq(m.dependencies.len(), 2)
+    fix (b, c) = (m.dependencies[0].clone(), m.dependencies[1].clone())
+    assert_eq(b.source, Source.Git(url: "u", at: GitRef.Tag(name: "v1.0.0")))
+    assert_eq(b.features, ["x"])
+    assert(!b.dev)
+    assert_eq(c.source, Source.Path(path: "../c"))
+    assert(c.dev && c.optional)
+    fix t = m.turn_on([])
+    assert(is_on(t, "f") && is_on(t, "g") && !is_on(t, "h"))
+    assert_eq(t.of_deps, [("b", "y")])
+    fix t2 = m.turn_on(["h", "z"])
+    assert(is_on(t2, "h") && t2.optional.contains("c"))
+    assert_eq(t2.unknown, ["z"])
+}
+
+test "the pages of an app" {
+    fix (m, said) = go("[package]\nname = 'a'\n[ui]\ndir = 'ui'\nopen = ['https://example.com/docs/']\nconnect = ['https://api.example.com']\n[bundle]\nid = 'com.example.a'\n")
+    assert_eq(said, [])
+    fix ui = m.ui else panic("no [ui]")
+    assert_eq(ui.dir.text, "ui")
+    assert_eq(ui.open[0].text, "https://example.com/docs/")
+    assert_eq(ui.connect[0].text, "https://api.example.com")
+    assert(ui.img.is_empty())
+    assert_eq(m.bundle[0].0, "id")
+    assert_eq(m.bundle[0].1.text, "com.example.a")
+    fix (m2, said2) = go("[package]\nname = 'a'\n[ui]\nopen = []\nwhere = 1\n")
+    assert(
+        said2.each().any(fc(s) { s.contains("E1003") && s.contains("needs a `dir`") }),
+        "{said2}",
+    )
+    assert(said2.each().any(fc(s) { s.contains("where") }), "{said2}")
+    assert(m2.ui != none)
+}
+
+test "versions" {
+    loop s in ["1.2", "1.2.3.x", "01.0.0", "+1.0.0", "1.0.0-a", "", "1..0"] {
+        assert(parse_version(s) == none, s)
+    }
+    fix (a, b) = (
+        parse_version("1.10.0") else panic("1.10.0"),
+        parse_version("1.9.9") else panic("1.9.9")
+    )
+    assert(a.compare(b) > 0)
+}
+
+test "never panics" {
+    fix text = "[package]\nname = \"a\\u00e9\"\nx = [1, \{ a = 'b' }]\n"
+    loop i in 0..text.len() {
+        go(text.slice(0, i))
+        go("{text.slice(0, i)}é{text.slice(i, text.len())}")
+    }
+}

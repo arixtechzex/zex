@@ -1,0 +1,350 @@
+// Every form of `ZEX_CFLAGS` that is allowed, and what it does to the flags for safety.
+
+import std.sync.{Atomic, Mutex, Once}
+import std.thread
+
+import kit.{Ran, note, ok, program, tree, write}
+import sys
+
+import app.aid.{cc, ending, exe_of, gone, is_linux, none_of, zex_out}
+import app.alone.{Alone, Seen, empty_alone, first_error, left_out, start, told}
+import app.given.{links, logged_runs, logging_cc, no_probe_flag, of_program, plain_args}
+import app.given.{probe_flag, safety_flags}
+import app.probes.{frame_probes, machine_code}
+
+/// A program that writes past its stack if a frame has no probes, based on
+/// `tests/stack/overwrite_320mb.zex`. The function `frame` has a 320 MB frame because of a branch
+/// that isn't taken. `small` is used before and after that branch, which stops gcc from moving the
+/// branch into a function of its own from `-O2` on. The arguments are the length of the List, 0,
+/// and an index into `small`.
+///
+/// To show that it detects missing probes, we built it with gcc 13.3 and clang 18, debug and
+/// release, with no `-O` flag and with each of 7 (32 builds), and ran it on Linux ARM64 with fixed
+/// addresses (`setarch -R`) and a List of 150000000. With probes, all stop with 101. Without them,
+/// 31 run on to exit 0, and in all 16 gcc builds the List was changed. The exception is clang,
+/// debug, `-O3`, which gives 101 either way.
+const OVERWRITE: str = r"""
+    import std.env
+
+    @noinline fc frame(skip: int, i: int): int {
+        var small: [int; 4] = [0; 4]
+        small[i] = 99
+        if skip == 1 {
+            var big: [int; 40000000] = [0; 40000000]
+            big[i] = 1
+            small[0] = big[0] + big[i]
+            small[i] = big[i + 1]
+        }
+        small[0] + small[i]
+    }
+
+    fc main() {
+        fix args = env.args()
+        fix n = int.parse(args[0]) else 0
+        fix skip = int.parse(args[1]) else 0
+        fix i = int.parse(args[2]) else 0
+        var xs = List<int>.try_with_capacity(n) else panic("no memory")
+        loop k in 0..n {
+            xs.push(k)
+        }
+        print("frame: {frame(skip, i)}")
+        var bad = 0
+        var first = -1
+        loop k in 0..n {
+            if xs[k] != k {
+                if first < 0 {
+                    first = k
+                }
+                bad += 1
+            }
+        }
+        print("changed: {bad}, the first at {first}")
+    }
+
+    """
+
+const FORMS: [str; 42] = [
+    "",
+    "-O0",
+    "-O1",
+    "-O2",
+    "-O3",
+    "-Os",
+    "-Oz",
+    "-Og",
+    "-g",
+    "-g0",
+    "-g1",
+    "-g2",
+    "-g3",
+    "-ggdb",
+    "-ggdb0",
+    "-ggdb1",
+    "-ggdb2",
+    "-ggdb3",
+    "-gdwarf-2",
+    "-gdwarf-3",
+    "-gdwarf-4",
+    "-gdwarf-5",
+    "-gline-tables-only",
+    "-gz",
+    "-fsanitize=address",
+    "-fsanitize=undefined",
+    "-fsanitize=leak",
+    "-fsanitize=thread",
+    "-fsanitize=address,undefined",
+    "-march=native",
+    "-mcpu=native",
+    "-mtune=native",
+    "-fno-omit-frame-pointer",
+    "-fPIC",
+    "-fPIE",
+    "-pie",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-Wno-unused",
+    "-Werror=format",
+    "-O1 -g -Wall",
+]
+
+/// The result of one build.
+type Form {
+    /// The C compiler lacks the sanitizer or its library. Holds the message from `zex`.
+    | NotBuilt(why: str)
+    /// The frame has probes, and the program stopped with 101.
+    | Stopped
+    /// The frame has probes, but no C program runs with this sanitizer here. Says how one ends.
+    | CannotRun(why: str)
+}
+
+/// Whether C programs run with a sanitizer.
+type Asked {
+    flag: str
+    how: Once<Alone>
+}
+
+/// Builds and runs `d/p.zex`, which is `OVERWRITE`.
+type Tried {
+    d: str
+    asked: [Asked]
+    /// How often a compiler was asked about a sanitizer.
+    times: Atomic<int>
+    /// One program at a time, because each holds a List of 1.2 GB.
+    running: Mutex<int>
+
+    fc ask(self, a: Asked): Alone {
+        a.how.get(fc() {
+            self.times.add(1)
+            empty_alone(self.d, a.flag)
+        }).clone()
+    }
+
+    fc one(self, n: int, value: str, release: bool): Form! {
+        fix name = "{n}-{if release { "release" } else { "debug" }}"
+        fix (cc_sh, log) = logging_cc(self.d, name)
+        // A new directory, since nothing would be compiled if the build came from the cache.
+        fix into = "{self.d}/out-{name}"
+        gone(into)
+        fix args = if release { ["build", "--release", "p.zex"] } else { ["build", "p.zex"] }
+        fix vars = [("ZEX_CFLAGS", value), ("CC", cc_sh), ("ZEX_TARGET_DIR", into)]
+        var c = zex_out(self.d, args, vars)
+        // Take no library objects from `ZEX_HOME`: `without_probes` needs every file.
+        if value == "" { c.env("ZEX_HOME", "{self.d}/home-{name}") }
+        fix built = c.run()
+        fix err = built.err_str()
+        fix sanitizer = value.starts_with("-fsanitize=")
+        // gcc before 14 lacks `-gline-tables-only`, and macOS on arm64 lacks `leak`.
+        fix may_miss = sanitizer || value == "-gline-tables-only"
+        if may_miss && built.code == 2 && err.contains("error[E0805]") {
+            return Form.NotBuilt(why: first_error(err))
+        }
+        fix runs = logged_runs(log)
+        try plain_args(runs)
+        try in_their_places(runs, value, err)
+        if built.code != 0 {
+            if sanitizer { return Form.NotBuilt(why: first_error(err)) }
+            fail error("not built: {ending(built)}\n{err}")
+        }
+        fix exe = exe_of(self.d, built)
+        fix probes = frame_probes(machine_code(exe)) else {
+            fail error("no function `zx_f_p_frame` in the program")
+        }
+        if probes == 0 { fail error("the frame of `zx_f_p_frame` has no probe") }
+        if value == "" { try has_none(without_probes("{self.d}/off-{name}", runs)) }
+        loop a in self.asked {
+            if a.flag != value { continue }
+            match self.ask(a) {
+                Runs -> {}
+                Fails(why) -> return Form.CannotRun(why: why)
+                NotBuilt(why) -> fail error("zex builds it, cc does not: {why}")
+            }
+        }
+        fix r = try self.ran(exe, value)
+        if r.code != 101 || !r.err_str().contains("panic: stack overflow") {
+            fail error("the program: {ending(r)}\n{r.text()}")
+        }
+        Form.Stopped
+    }
+
+    /// 1.2 GB, as described at `OVERWRITE`, so that the List lies below the stack. Smaller on
+    /// macOS, where the List is placed elsewhere, and for `thread`, which needs several bytes per
+    /// program byte. With `address` the run proves nothing, and a length of 1000000 took gcc about
+    /// a minute.
+    fc ran(self, exe: str, value: str): Ran! {
+        fix len = if value.contains("address") {
+            "1000"
+        } else if value.contains("thread") || !is_linux() {
+            "40000000"
+        } else {
+            "150000000"
+        }
+        var c = start(exe)
+        c.args([len, "0", "2"])
+        c.limits(180, 2048)
+        with n = self.running.lock() {
+            n += 1
+            try c.try_run()
+        }
+    }
+}
+
+/// Checks where the user's words are. In the compile of `program.c` they come right before zex's
+/// flags, which are the last ones before `-c <file> -o <object>`. When linking, the probe flag
+/// comes right after them (without any `-W…`), and only zex's `-lm` may follow.
+fc in_their_places(runs: [[str]], value: str, err: str) ! {
+    fix user = value.split(" ").filter(fc(w) { w != "" }).to_list()
+    fix compile = of_program(runs.filter(fc(r) { r.contains("-c") })) else {
+        fail error("no compile of program.c\n{err}")
+    }
+    var want = user.filter(fc(w) { w != "-pie" })
+    loop f in safety_flags() { want.push(f) }
+    fix k = compile.len()
+    if k < want.len() + 4 { fail error("too few arguments") }
+    fix tail = compile.slice(k - 4, k)
+    fix ends = tail[0] == "-c" && tail[1].ends_with("/program.c") && tail[2] == "-o"
+    if !ends || compile.slice(k - 4 - want.len(), k - 4) != want {
+        fail error("the compile of program.c: {compile}")
+    }
+    fix all = links(runs)
+    if all.is_empty() { fail error("no link\n{err}") }
+    fix link = all[0]
+    var o = 0
+    loop o < link.len() && link[o] != "-o" { o += 1 }
+    if o == link.len() { fail error("no -o") }
+    var last = user.filter(fc(w) { !w.starts_with("-W") })
+    last.push(probe_flag())
+    if is_linux() { last.push("-lm") }
+    if link.slice((o + 2).min(link.len()), link.len()) != last { fail error("the link: {link}") }
+}
+
+/// Compiles the C of a build again into `d`, using its logged compiler `runs`, but with zex's probe
+/// flag replaced by the one that turns probes off. Returns the program.
+fc without_probes(d: str, runs: [[str]]): str {
+    gone(d)
+    write("{d}/none", "")
+    var objects: [str] = []
+    loop run in runs {
+        if !run.contains("-c") { continue }
+        var args = run.map(fc(a) { if a == probe_flag() { no_probe_flag() } else { a } })
+        assert(args.contains(no_probe_flag()), "{run}")
+        fix o = "{d}/{objects.len()}.o"
+        args[args.len() - 1] = o
+        ok(program(cc(), args))
+        objects.push(o)
+    }
+    objects.push("-o")
+    objects.push("{d}/p")
+    objects.push(no_probe_flag())
+    objects.push("-lm")
+    ok(program(cc(), objects))
+    "{d}/p"
+}
+
+/// Shows that `frame_probes` is able to find nothing.
+fc has_none(exe: str) ! {
+    fix code = machine_code(exe)
+    fix n = frame_probes(code) else -1
+    if n == 0 { return }
+    fix lines = code.lines().to_list()
+    var at = 0
+    loop at < lines.len() && !(lines[at].ends_with(":") && lines[at].contains("zx_f_p_frame")) {
+        at += 1
+    }
+    fix frame = lines.slice(at, (at + 80).min(lines.len())).join("\n")
+    fail error("built without probes, the frame has {n}\n{frame}")
+}
+
+/// Every form of `ZEX_CFLAGS` that E0805 allows must leave the safety flags and stack probes
+/// intact. Each is built debug and release:
+/// - A `cc` wrapper logs its arguments, and we check their positions rather than just searching
+///   for them (`in_their_places`).
+/// - In every program that gets built, the function with the large frame has stack probes
+///   (`frame_probes`). Built from the same C without the probe flag it has none, which shows that
+///   this check is able to fail.
+/// - `OVERWRITE`, which writes past its stack if probes are missing, runs and must stop with exit
+///   101. Only one runs at a time, on Linux with fixed addresses. This would catch a newly allowed
+///   flag that spaces the probes too far apart. With `address` the run proves nothing, because the
+///   program reports "stack overflow" even without probes (measured with gcc at lengths 1000 and
+///   1000000), so there we rely on the probe found in the function.
+///
+/// Only a sanitizer may be missing from the compiler (E0805), lack its library when linking, or be
+/// unable to run even an empty C program on this machine. (With Apple clang 17 on macOS 26,
+/// `address` hangs and `thread` crashes; their code is still checked.) The test reports each such
+/// case, and it must be listed in `alone.may_be_left`.
+test "every allowed form keeps the safety flags" {
+    fix from = sys.clock()
+    with d = tree([("p.zex", OVERWRITE)]) {
+        var asked: [Asked] = []
+        loop f in FORMS {
+            if f.starts_with("-fsanitize=") { asked.push(Asked(flag: f, how: Once())) }
+        }
+        fix t = Tried(d: d, asked: own asked, times: Atomic(0), running: Mutex(0))
+        fix done: Mutex<[(int, bool, Form!)]> = Mutex([])
+        thread.scope(fc() {
+            // All start together right away, so that we wait for one that hangs only here.
+            loop a in t.asked { thread.spawn(fc() { fix _how = t.ask(a) }) }
+            loop release in [false, true] {
+                loop part in 0..4 {
+                    thread.spawn(fc() {
+                        loop n in (part * 11)..(part * 11 + 11).min(FORMS.len()) {
+                            fix r = t.one(n, FORMS[n], release)
+                            with l = done.lock() { l.push((n, release, own r)) }
+                        }
+                    })
+                }
+            }
+        })
+        var (bad, not_run, not_built): ([str], [str], [str]) = ([], [], [])
+        var seen: [Seen] = []
+        var ran = 0
+        with l = done.lock() {
+            assert_eq(l.len(), 2 * FORMS.len())
+            l.sort_by(fc(a, b) { a.0 - b.0 })
+            loop (n, release, r) in own l {
+                fix how = if release { "release" } else { "debug" }
+                fix what = "{FORMS[n]} ({how})"
+                fix form = own r else {
+                    bad.push("{what}: {err.message()}")
+                    continue
+                }
+                var stopped = false
+                match form {
+                    Stopped -> { stopped = true }
+                    CannotRun(why) -> not_run.push("{what}: {why}")
+                    NotBuilt(why) -> not_built.push("{what}: {why}")
+                }
+                if stopped { ran += 1 }
+                seen.push(Seen(flags: FORMS[n], how: how, ran: stopped))
+            }
+        }
+        note(told(ran, not_run, not_built))
+        fix os = const if build.os == "macos" { "macos" } else { "linux" }
+        fix (left, back) = left_out(os, seen)
+        loop b in back { note(b) }
+        loop b in left { bad.push(b) }
+        print("{(sys.clock() - from) / 1_000_000_000} s in all")
+        assert(t.times.load() == t.asked.len(), "asked more than once")
+        none_of(bad)
+    }
+}

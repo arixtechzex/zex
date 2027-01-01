@@ -1,0 +1,101 @@
+// Compares the C generated for every program with that of an older `zex`.
+//
+// `ZEX_BASE=<path to an older zex>` builds every program in tests/run, tests/native and bench/zex
+// with both compilers and compares the C byte for byte. Use it for changes that must not affect the
+// generated code. A fake C compiler, whose output is its arguments, keeps this short: `zex` refuses one
+// that makes the same code with and without the flag for the stack (E1101).
+// Without `ZEX_BASE` there is nothing to compare, and the test does nothing.
+
+import std.env
+import std.path
+
+import kit.{Work, parallel, program, root, script, sorted_entries, tree, zex_path}
+import sys
+
+import app.aid.{none_of}
+
+const FAKE_CC: str = r"""
+    #!/bin/sh
+    case "$*" in *--version*) echo 'clang version 1'; exit;; esac
+    all="$*"
+    while [ $# -gt 0 ]; do [ "$1" = -o ] && echo "$all" > "$2"; shift; done
+
+    """
+
+/// The C that `zex` generates for the program, by file, and its messages.
+fc c_of(zex: str, p: str, cc: str, dir: str): {str: bytes}! {
+    if sys.exists(dir) { try sys.remove_all(dir) }
+    var out: {str: bytes} = {}
+    loop mode in ["debug", "release"] {
+        var c = program(zex, if mode == "release" { ["build", "--release"] } else { ["build"] })
+        c.arg(p)
+        c.env("ZEX_TARGET_DIR", "{dir}/{mode}")
+        c.env("CC", cc)
+        c.limits(600, 2048)
+        out["{mode} stderr"] = (try c.try_run()).err
+        var dirs = ["{dir}/{mode}"]
+        loop {
+            fix d = dirs.pop() else { break }
+            // A package can have several programs. The number after the dot tells those with the
+            // same name apart.
+            fix whole = path.name(d) else ""
+            fix of = whole.slice(0, whole.find(".") else whole.len())
+            loop f in sorted_entries(d) {
+                fix name = path.name(f) else ""
+                if sys.is_dir(f) {
+                    dirs.push(f)
+                } else if name.ends_with(".c") || name.ends_with(".h") {
+                    fix k = "{mode} {of} {name}"
+                    assert(!out.contains(k), "{p}: {k} is there twice")
+                    out[k] = try sys.read(f)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Builds a program with both. The result is whether there was any C, and what differs.
+type Compared: Work<str, (bool, str)> {
+    base: str
+    cc: str
+    tmp: str
+
+    fc one(self, n: int, p: str): (bool, str) {
+        self.compared(p, "{self.tmp}/out{n}") else (false, "{p}: {err.message()}")
+    }
+
+    fc compared(self, p: str, dir: str): (bool, str)! {
+        fix old = try c_of(self.base, p, self.cc, dir)
+        fix new = try c_of(zex_path(), p, self.cc, dir)
+        var made = false
+        var differs = ""
+        loop (k, text) in new {
+            if k.ends_with("program.c") { made = true }
+            fix was = old.get(k)
+            if differs == "" && (was == none || was != text) { differs = "{p}: {k}" }
+        }
+        loop (k, _) in old { if differs == "" && !new.contains(k) { differs = "{p}: {k}" } }
+        (made, differs)
+    }
+}
+
+test "the c is the same" {
+    fix base = env.get("ZEX_BASE") else { return }
+    var programs: [str] = []
+    loop d in ["tests/run", "tests/native", "bench/zex"] {
+        loop p in sorted_entries("{root()}/{d}") {
+            if sys.is_dir(p) || p.ends_with(".zex") { programs.push(p) }
+        }
+    }
+    with tmp = tree([]) {
+        fix cc = "{tmp}/cc"
+        script(cc, FAKE_CC)
+        fix w = Compared(base: base, cc: cc, tmp: tmp)
+        fix results = parallel<str, (bool, str), Compared>(programs, w)
+        fix made = results.each().filter(fc(r) { r.0 }).count()
+        assert(made > 200, "only {made} programs were built")
+        none_of(results.filter(fc(r) { r.1 != "" }).map(fc(r) { r.1 }))
+        print("{made} programs, the same C")
+    }
+}

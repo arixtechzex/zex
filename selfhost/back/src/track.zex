@@ -5,6 +5,7 @@
 import app.asks.{
     Cx,
     How,
+    Paused,
     facts,
     has_cell,
     hands_nothing,
@@ -21,8 +22,9 @@ import app.asks.{
     type_of,
     ways,
 }
+import app.flow.{edges}
 import app.form.{form, named_fn}
-import app.ir.{Func, FuncId, FuncKind, LocalId, Operand, Place, Proj, Projs, Root, Ty, TyId}
+import app.ir.{Func, FuncId, FuncKind, LocalId, Module, Operand, Place, Proj, Projs, Root, Ty, TyId}
 import app.limits.{pay}
 import app.loans.{
     Acc,
@@ -53,6 +55,10 @@ import app.loans.{
     rest,
     whole,
 }
+import app.pause
+
+/// In `Paused`: unknown.
+const NO_LINE: (int, int) = (-1, 0)
 
 /// A place and an assumption about it (`items.zex`).
 pub type Item: Copy {
@@ -114,6 +120,8 @@ pub type Data {
     /// Loans that went into a function or interface value on creation, or that one returned by a
     /// call may hold: what a closure borrows, which its type does not say.
     pub fn_loans: Ids = Ids()
+    /// Whether a loan is `Loan.apart`.
+    pub apart: bool = false
     /// For loans created by `tamed` and `behind`, the loan they came from.
     from: {int: int} = {}
     /// Locals with a `shared` that contains a `Cell` or something opaque. Computed once per
@@ -221,6 +229,7 @@ pub view type Flow {
         l.kind = Kind.Read
         l.waits = false
         l.twin = NO_LOAN
+        l.apart = false
         fix id = self.push(l)
         self.d.read_of[x] = id
         self.d.from[id] = x
@@ -287,6 +296,78 @@ pub view type Flow {
             })
         }
         Place(root: q.root, proj: Projs.of(own ps))
+    }
+
+    // -------------------------------------------- thread-local variables
+
+    /// Whether the root is a thread-local variable.
+    pub fc per_thread(self, r: Root): bool {
+        match r {
+            Global(g) -> self.cx.m.globals[g.n].per_thread
+            Local(_) -> false
+        }
+    }
+
+    /// The loans of thread-local variables that `all` leads to, including through variables of the
+    /// function.
+    pub fc thread_loans(self, st: State, own all: [int]): [int] {
+        var todo = own all
+        var seen: Set<int> = Set()
+        var out: [int] = []
+        loop {
+            fix x = todo.pop() else { return out }
+            pay(1)
+            if x >= PARAM || seen.contains(x) { continue }
+            seen.add(x)
+            fix r = self.d.loans[x].place.root
+            match r {
+                Global(_) -> { if self.per_thread(r) { out.push(x) } }
+                Local(l) -> { loop y in self.held(l, st).v { todo.push(y) } }
+            }
+        }
+    }
+
+    /// Nothing passed to another task or thread may lead to a thread-local variable, not even
+    /// through a variable of this function (spec §25.2).
+    pub fc of_thread(self, at: At, st: State, brought: [Ids]) {
+        var all: [int] = []
+        loop b in brought { loop x in b.v { all.push(x) } }
+        fix x = self.thread_loans(st, own all).get(0) else { return }
+        self.error(at, "{self.what(x)}, which each thread has for itself, goes to another one", x)
+    }
+
+    /// A borrow of a thread-local variable must not be alive while the task may pause, since the
+    /// task may continue on another thread (spec §25.2, `pause.zex`). `during` has the loans that
+    /// are alive while the call or drop runs.
+    pub fc over_pause(self, step: Step, at: At, st: State, during: Ids) {
+        fix pauses = self.cx.k.pauses.get() else { return }
+        fix drops = step.drops
+        if !step.call && drops == none { return }
+        var all = during.v.clone()
+        // Dropping a value may look at what it holds.
+        if drops != none {
+            fix l = drops.place.root_local()
+            if l != none { loop x in self.held(l, st).v { all.push(x) } }
+        }
+        fix m = self.cx.m
+        var loans = self.thread_loans(st, own all)
+        if loans.is_empty() || !pause.may(pauses, m, self.id, at.0) { return }
+        loans.sort()
+        fix why = pause.why(pauses, m, self.id, at.0) else { return }
+        fix call = program_line(self.form, m, at)
+        loop x in loans {
+            fix from = program_line(self.form, m, self.d.loans[x].at)
+            fix line = if call != none { call } else { from }
+            self.cx.k.paused
+                .edit()
+                .push(Paused(
+                    func: self.id,
+                    what: self.what(x),
+                    call: line else NO_LINE,
+                    from: from else NO_LINE,
+                    why: why,
+                ))
+        }
     }
 
     // ----------------------------------------------- what goes into memory
@@ -397,6 +478,18 @@ pub view type Flow {
     /// copy of a `shared` one, so `l` itself then holds `h`; opaque memory counts as mutable. Loans
     /// in `skip` are not followed. Returns the parameters that lead to such a place too.
     pub fc fill_reached(mut self, l: LocalId, h: Ids, mut st: State, skip: Ids): [int] {
+        self.fill_reached_but(l, h, mut st, skip, true)
+    }
+
+    /// Like `fill_reached`. `cells` says whether to include the `Cell`s of `shared` values.
+    pub fc fill_reached_but(
+        mut self,
+        l: LocalId,
+        h: Ids,
+        mut st: State,
+        skip: Ids,
+        cells: bool,
+    ): [int] {
         fix form = self.form
         fix f = form.f
         if has_cell(self.cx, f.locals[l.n].ty) { self.give_kept(l, h, mut st) }
@@ -426,6 +519,7 @@ pub view type Flow {
                 }
             }
         }
+        if !cells { return params }
         // All values of a `shared` type containing a `Cell` may be the same memory; a copy of one
         // borrows nothing.
         var types: Set<TyId> = Set()
@@ -698,6 +792,46 @@ pub view type Flow {
             if x >= 0 && x < self.d.loans.len() { self.d.loans[x].at } else { none },
         )
     }
+}
+
+/// Line of the program at `at`. For inlined library code, that is the last program line before
+/// it.
+fc program_line(form: shared Form, m: Module, at: At): (int, int)? {
+    fix last = fc(b: int, n: int): (int, int)? {
+        var i = n
+        loop i > 0 {
+            i -= 1
+            match form.f.blocks[b].stmts[i] {
+                Line(f, l) if !m.lib_files.contains(f) -> return (f, l)
+                _ -> {}
+            }
+        }
+        none
+    }
+    fix here = last(at.0, at.1)
+    if here != none { return here }
+    var before: [[int]] = form.f.blocks.map(fc(_b): [int] { [] })
+    loop (b, blk) in form.f.blocks.enumerate() {
+        pay(1)
+        loop (to, _unwind) in edges(blk.term) { before[to.n].push(b) }
+    }
+    var seen: Set<int> = Set()
+    // The blocks to search backwards from, nearest first.
+    var work = [at.0]
+    var i = 0
+    loop i < work.len() {
+        fix b = work[i]
+        i += 1
+        loop p in before[b] {
+            pay(1)
+            if seen.contains(p) { continue }
+            seen.add(p)
+            fix there = last(p, form.f.blocks[p].stmts.len())
+            if there != none { return there }
+            work.push(p)
+        }
+    }
+    none
 }
 
 /// What `sum` found for a function that was already checked.

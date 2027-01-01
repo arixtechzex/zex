@@ -1,0 +1,251 @@
+// The editor's end of a language server.
+
+import std.env
+import std.io.{BufReader}
+import std.mem
+import std.thread
+
+import kit
+import lsp.json
+import lsp.json.{Value, map}
+import lsp.rpc
+import lsp.uri
+import sys
+
+/// Generous, since the machine may be busy.
+pub const WAIT: Duration = 60s
+
+/// The server's wait for further edits, and its wait before it checks the whole program.
+pub const QUIET: Duration = 150ms
+pub const CALM: Duration = 1s
+
+pub fc s(text: str): Value { Value.Str(s: text) }
+
+pub fc n(x: int): Value { Value.Int(n: x) }
+
+pub fc list(own xs: [Value]): Value { Value.List(xs: own xs) }
+
+pub fc is(a: Value, b: Value): bool { a.to_str() == b.to_str() }
+
+/// The text at the end of a path of names, or nothing.
+pub fc text_at(v: Value, path: [str]): str? {
+    fix x = v.at(path) else { return none }
+    x.str()
+}
+
+/// The list there, or nothing.
+pub fc list_at(v: Value, path: [str]): [Value]? {
+    fix x = v.at(path) else { return none }
+    x.list()
+}
+
+pub fc int_at(v: Value, path: [str]): int {
+    fix x = v.at(path) else panic("no {path} in {v.to_str()}")
+    x.int() else panic("{path} is no number in {v.to_str()}")
+}
+
+pub fc pos(line: int, character: int): Value {
+    map([("line", n(line)), ("character", n(character))])
+}
+
+pub fc range(from: Value, to: Value): Value { map([("start", from.clone()), ("end", to.clone())]) }
+
+pub fc doc(file: str): Value { map([("uri", s(uri.of_path(file)))]) }
+
+pub fc read(p: str): str { kit.read_text(p) else panic("{p} is not there or not UTF-8") }
+
+pub type Editor: Drop {
+    server: sys.Launched
+    from: Channel<Value>
+    readers: [thread.Thread<void>]
+    /// Ignore diagnostics.
+    pub deaf: bool = false
+
+    pub fc start(dir: str): Editor {
+        var vars = env.vars()
+        vars["ZEX_HOME"] = "{dir}/home"
+        vars.remove("ZEX_TARGET_DIR")
+        var server = sys.launch(kit.zex_path(), ["lsp", "--stdio"], vars, dir, true) else {
+            panic(err.message())
+        }
+        fix to: Channel<Value> = Channel(capacity: 1 << 16)
+        fix out = mem.take(mut server.out) else panic("no pipe")
+        fix said = mem.take(mut server.err) else panic("no pipe")
+        var readers = [thread.spawn(own fc() { forward(own out, to) })]
+        readers.push(thread.spawn(own fc() { passed_on(own said) }))
+        Editor(server: own server, from: to, readers: own readers)
+    }
+
+    pub fc id(self): int { self.server.id() }
+
+    pub fc raw(mut self, b: bytes) {
+        // The server may have exited already; the script notices that later.
+        fix _ = self.server.input?.write_all(b)
+    }
+
+    pub fc send(mut self, m: Value) {
+        fix body = m.to_str()
+        self.raw("Content-Length: {body.len()}\r\n\r\n{body}".to_bytes())
+    }
+
+    pub fc note(mut self, method: str, own params: Value) {
+        self.send(rpc.note(method, own params))
+    }
+
+    pub fc request(mut self, own id: Value, method: str, own params: Value) {
+        var m = rpc.note(method, own params)
+        match mut m {
+            Map(m) -> { m.set("id", own id) }
+            _ -> {}
+        }
+        self.send(m)
+    }
+
+    pub fc open(mut self, file: str) {
+        fix doc = map([
+            ("uri", s(uri.of_path(file))),
+            ("languageId", s("zex")),
+            ("version", n(1)),
+            ("text", s(read(file))),
+        ])
+        self.note("textDocument/didOpen", map([("textDocument", own doc)]))
+    }
+
+    pub fc close(mut self, file: str) {
+        self.note("textDocument/didClose", map([("textDocument", doc(file))]))
+    }
+
+    /// The next message; an error after `d` without one, or if there will be no more.
+    pub fc within(self, d: Duration): Value! {
+        select {
+            m = self.from.recv() -> m else { fail error("no message: the server is gone") }
+            after d -> { fail error("no message") }
+        }
+    }
+
+    pub fc next(self): Value! {
+        fix until = sys.clock() + WAIT.to_ns()
+        loop {
+            fix m = try self.within(1ns * (until - sys.clock()).max(0))
+            fix method = text_at(m, ["method"]) else ""
+            if !self.deaf || method != "textDocument/publishDiagnostics" { return m }
+        }
+    }
+
+    /// The next message, for a test that has nothing to do without it.
+    pub fc must(self): Value { self.next() else panic(err.message()) }
+
+    pub fc quiet(self, d: Duration) ! {
+        select {
+            m = self.from.recv() -> {
+                fix m = m else { fail error("the server is gone") }
+                fail error("not quiet: {m.to_str()}")
+            }
+            after d -> {}
+        }
+    }
+
+    /// The exit code after closing the input. No further messages are allowed.
+    pub fc end(mut self): int! {
+        self.server.input = none
+        select {
+            m = self.from.recv() -> {
+                if m != none { fail error("one more message: {m.to_str()}") }
+            }
+            after WAIT -> {}
+        }
+        fix e = try self.server.wait()
+        if e.signal != 0 { fail error("killed by a signal") }
+        e.code
+    }
+
+    /// `initialize` and `initialized`. Gives the answer.
+    pub fc initialize(mut self, root: str): Value {
+        fix p = map([
+            ("processId", Value.Null),
+            ("rootUri", s(uri.of_path(root))),
+            ("capabilities", map([])),
+        ])
+        self.request(n(0), "initialize", own p)
+        fix r = self.must()
+        self.note("initialized", map([]))
+        r
+    }
+
+    pub fc stop(mut self) ! {
+        self.request(n(-1), "shutdown", Value.Null)
+        fix m = try self.next()
+        if !is(m, rpc.answer(n(-1), own Value.Null)) { fail error("to `shutdown`: {m.to_str()}") }
+        self.note("exit", Value.Null)
+        fix code = try self.end()
+        if code != 0 { fail error("exit code {code}") }
+    }
+
+    /// `stop`, for a test that has nothing to do when that fails.
+    pub fc stopped(mut self) { self.stop() else panic(err.message()) }
+
+    fc drop(mut self) {
+        self.server.kill()
+        fix _ = self.server.wait() else { return }
+        // Both pipes are at their end now, and `forward` doesn't wait for room in a closed channel.
+        // What the threads hold must be gone before the test is over.
+        self.from.close()
+        loop {
+            fix t = self.readers.pop() else { break }
+            t.join() else {}
+        }
+    }
+}
+
+/// Sends what the server writes to `to`, which is closed after the last message.
+fc forward(own out: sys.Pipe, to: Channel<Value>) {
+    var from = BufReader(own out)
+    loop {
+        fix body = rpc.read_frame(mut from) else none
+        fix text = body else { break }
+        fix m = json.parse(text) else panic("not JSON: {err.message()}")
+        to.send(own m) else { break }
+    }
+    to.close()
+}
+
+/// What the server says beside the protocol goes where the tests write.
+fc passed_on(own pipe: sys.Pipe) {
+    var from = own pipe
+    fix said = from.read_to_end() else { return }
+    fix text = said.to_str() else "stderr is not UTF-8"
+    if text != "" { eprint(text) }
+}
+
+/// Replaces `"@3:4"` and `"@3:4-5:6"` with positions and ranges.
+pub fc places(own v: Value): Value {
+    match own v {
+        Str(s) -> place(s) else Value.Str(s: s)
+        List(xs) -> {
+            var all: [Value] = []
+            loop x in own xs { all.push(places(own x)) }
+            list(own all)
+        }
+        Map(m) -> {
+            var all: [(str, Value)] = []
+            loop (k, x) in m { all.push((k, places(x.clone()))) }
+            map(own all)
+        }
+        v -> v
+    }
+}
+
+pub fc place(t: str): Value? {
+    if !t.starts_with("@") { return none }
+    fix p = t.slice(1, t.len())
+    fix dash = p.find("-") else { return at(p) }
+    fix (a, b) = (try at(p.slice(0, dash)), try at(p.slice(dash + 1, p.len())))
+    range(a, b)
+}
+
+fc at(t: str): Value? {
+    fix colon = try t.find(":")
+    fix line = int.parse(t.slice(0, colon)) else { return none }
+    fix character = int.parse(t.slice(colon + 1, t.len())) else { return none }
+    pos(line, character)
+}

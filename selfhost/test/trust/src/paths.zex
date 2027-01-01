@@ -1,0 +1,203 @@
+// Paths that end in `..` or have strange characters in them.
+
+import kit.{Cmd, mode, note, tree, write}
+import sys
+
+import app.aid.{add_gp, bytes_of, caches, folder, git_app, git_release, good, has, line_of, link}
+import app.aid.{CALLS_C, PROGRAM, is_plain_file, manifest, names, only_cache, printed}
+import app.aid.{project, refused, rename, with_git, zex}
+
+/// A `ZEX_TARGET_DIR` that ends with `..` is judged as the folder it resolves to. Here that is `S`,
+/// a sticky folder that anybody can write (1777, owned by the user), which isn't safe as a
+/// `target/`. `zex` builds in its cache as it would for any other unsafe one, rather than stopping
+/// with E1125, and writes nothing through the link `S/debug`, which anybody could have put there.
+test "a_target_that_ends_with_dot_dot_is_judged_where_it_lands" {
+    with d = tree([]) {
+        fix p = project(d, "p")
+        fix s = "{d}/S"
+        folder("{s}/m")
+        mode(s, 0o1777)
+        fix outside = folder("{d}/outside", 0o777)
+        link(outside, "{s}/debug")
+        var c = zex(p, ["run", "a.zex"])
+        c.env("ZEX_TARGET_DIR", "{s}/m/..")
+        fix r = good(c)
+        printed(r)
+        has(r.err_str(), "note: zex builds in")
+        assert_eq(names(outside), [])
+    }
+}
+
+/// `zex doctor` writes nothing in an unsafe `target/` or on the way to it. It tests the cache in
+/// `ZEX_HOME` instead, which is where `zex` would build, and says so.
+test "doctor_writes_nothing_where_zex_does_not_build" {
+    with d = tree([]) {
+        fix (p, open) = (folder("{d}/p"), folder("{d}/open", 0o777))
+        var c = zex(p, ["doctor"])
+        c.env("ZEX_TARGET_DIR", "{open}/t")
+        fix out = good(c).out_str()
+        fix line = line_of(out, "output directory")
+        assert(line.contains(" ok ") && line.contains("does not build in"), out)
+        assert(line.contains("cache"), out)
+        assert_eq(names(open), [])
+    }
+}
+
+/// A project whose `target/` anybody can write.
+fc open_project(p: str) {
+    write("{p}/a.zex", PROGRAM)
+    folder("{p}/target", 0o777)
+}
+
+/// How many lines the file has that says for which project a cache is.
+fc lines_in_record(cache: str): int {
+    fix b = bytes_of("{cache}/.zex-project")
+    var n = 0
+    loop i in 0..b.len() { if b[i] == 10 { n += 1 } }
+    n
+}
+
+/// A project whose path contains a newline gets a cache like any other. `zex clean` finds it, and
+/// it is trimmed once the project is gone. The first line of `.zex-project` must hold the whole
+/// path, not just the part before the newline.
+test "a_project_path_with_a_line_end_is_kept_whole" {
+    with d = tree([]) {
+        fix home = "{d}/home"
+        fix z = fc(p: str, args: [str]): Cmd {
+            var c = zex(p, args)
+            c.env("ZEX_HOME", home)
+            c
+        }
+        fix odd = "{d}/a\nb/p"
+        open_project(odd)
+        good(z(odd, ["run", "a.zex"]))
+        assert_eq(lines_in_record(only_cache(home)), 2)
+        has(good(z(odd, ["clean"])).out_str(), "removed")
+        assert_eq(caches(home), [])
+        good(z(odd, ["run", "a.zex"]))
+        fix mine = only_cache(home)
+        open_project("{d}/q")
+        good(z("{d}/q", ["run", "a.zex"]))
+        assert(sys.exists(mine), "its project is there")
+        rename("{d}/a\nb", "{d}/gone")
+        open_project("{d}/r")
+        good(z("{d}/r", ["run", "a.zex"]))
+        assert(!sys.exists(mine), "its project is gone")
+        assert_eq(caches(home).len(), 2)
+    }
+}
+
+/// Project paths with a space, tab, `\r`, newline, `é`, quotes and backslash, a byte that isn't
+/// UTF-8 (if the file system allows it), or a part starting with `-`. `ZEX_HOME` is next to the
+/// project, so its path has them too.
+test "odd_characters_in_the_path_of_a_project_are_handled" {
+    with d = tree([]) {
+        git_release(d)
+        loop name in [
+            "sp ace",
+            "t\tab",
+            "c\rr",
+            "n\nl",
+            "\u{e9}",
+            "q\"uo\\te",
+            sys.path_of(sys.of_list([0x6e, 0xff, 0xfe, 0x75])),
+            "-dash",
+        ] {
+            fix at = "{d}/{name}"
+            // macOS takes only names that are UTF-8.
+            sys.make_dir(at, 0o777) else {
+                note("not tested, the file system refuses {sys.shown(name)}: {err.message()}")
+                continue
+            }
+            odd_plain(at)
+            odd_c(at)
+            odd_git(d, at)
+            odd_cache(at)
+        }
+        starts_with_dash(d)
+    }
+}
+
+/// `zex run`, `zex test`, `zex build` and `zex clean` for a plain program.
+fc odd_plain(at: str) {
+    fix p = project(at, "p")
+    printed(good(zex(p, ["run", "a.zex"])))
+    good(zex(p, ["test", "a.zex"]))
+    assert_eq(good(zex(p, ["build", "a.zex"])).out_str().trim(), "target/debug/a")
+    good(zex(p, ["clean"]))
+    assert(!sys.exists("{p}/target"))
+}
+
+/// C code with a header: the preprocessor escapes file names in its output, and `zex` must decode
+/// them to notice when the header changes.
+fc odd_c(at: str) {
+    fix c = "{at}/c"
+    write("{c}/zex.toml", manifest("pc", "\n[link]\nc_sources = [\"c/x.c\"]\n"))
+    write("{c}/c/x.c", "#include \"x.h\"\nint c_val(void) \{ return V; }\n")
+    write("{c}/src/main.zex", CALLS_C)
+    loop v in ["7", "8"] {
+        write("{c}/c/x.h", "#define V {v}\n")
+        assert_eq(good(zex(c, ["run"])).out_str(), "{v}\n")
+    }
+}
+
+/// A package from git, stored in this `ZEX_HOME`.
+fc odd_git(d: str, at: str) {
+    fix g = git_app(at, "g")
+    var add = zex(g, add_gp())
+    with_git(mut add, d)
+    good(add)
+    var run = zex(g, ["run"])
+    with_git(mut run, d)
+    assert_eq(good(run).out_str(), "7\n")
+}
+
+/// With `target/` at 0777 the cache is in `ZEX_HOME/cache`: its `.zex-project` holds the path on
+/// one line, `zex clean` removes exactly that cache, and once the project is gone, trimming removes
+/// exactly that one. `--pgo` is rejected there with E1128 and names the path, and `zex doctor`
+/// writes nothing in the open `target/`.
+fc odd_cache(at: str) {
+    fix (home, p) = ("{at}/home", "{at}/p")
+    folder("{p}/target", 0o777)
+    fix before = caches(home)
+    good(zex(p, ["run", "a.zex"]))
+    fix mine = caches(home).filter(fc(c) { !before.contains(c) })
+    assert_eq(mine.len(), 1)
+    assert_eq(lines_in_record(mine[0]), 2)
+    has(refused(zex(p, ["build", "--release", "--pgo", "./x", "a.zex"]), "E1128"), "target")
+    var doctor = zex(p, ["doctor"])
+    doctor.env("ZEX_TARGET_DIR", "{p}/target/t")
+    has(good(doctor).out_str(), "does not build in")
+    assert(!sys.exists("{p}/target/t"))
+    has(good(zex(p, ["clean"])).out_str(), "removed")
+    // Exactly its cache.
+    assert_eq(caches(home), before)
+    good(zex(p, ["run", "a.zex"]))
+    fix kept = caches(home)
+    open_project("{at}/q")
+    good(zex("{at}/q", ["run", "a.zex"]))
+    loop c in kept { assert(sys.exists(c), "its project is there") }
+    rename(p, "{at}/p-gone")
+    open_project("{at}/r")
+    good(zex("{at}/r", ["run", "a.zex"]))
+    // Exactly the cache of the project that is gone.
+    assert_eq(kept.filter(fc(c) { !sys.exists(c) }).len(), 1)
+}
+
+/// The C compiler never mistakes a relative `ZEX_TARGET_DIR` or `TMPDIR` that starts with `-` for
+/// an option.
+fc starts_with_dash(d: str) {
+    fix p = project(d, "dash")
+    var c = zex(p, ["run", "a.zex"])
+    c.env("ZEX_TARGET_DIR", "-t")
+    printed(good(c))
+    assert(is_plain_file("{p}/-t/debug/a"))
+    folder("{p}/-tmp", 0o700)
+    folder("{p}/-t2", 0o777)
+    folder("{d}/home", 0o775)
+    c.env("ZEX_TARGET_DIR", "-t2")
+    c.env("TMPDIR", "-tmp")
+    fix r = good(c)
+    has(r.err_str(), "new temporary directory")
+    printed(r)
+}

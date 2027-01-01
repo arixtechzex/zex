@@ -1,0 +1,271 @@
+// The command: which files it takes, what it writes and what it says.
+
+import kit.{Ran, mode, mode_of, root, sorted_entries, tree, write, zex}
+import sys
+
+import app.aid.{QUIET, fmt, names, put, read, said, stdin, text}
+
+const UGLY: str = "fc  a( ) \{ }\n"
+const PRETTY: str = "fc a() \{}\n"
+
+/// Creates badly formatted files with the given names.
+fc ugly(d: str, files: [str]) { loop n in files { write("{d}/{n}", UGLY) } }
+
+fc is_pretty(p: str): bool { text(p) == PRETTY }
+
+/// Formatting `tests/fmt/x.zex` gives `x.fmt`, and formatting that again changes nothing.
+test "pairs" {
+    var n = 0
+    loop p in sorted_entries("{root()}/tests/fmt") {
+        if !p.ends_with(".zex") { continue }
+        n += 1
+        fix want = text("{p.slice(0, p.len() - 4)}.fmt")
+        fix (code, got, err) = stdin(text(p))
+        assert(code == 0 && err == "", "{p}: exit {code}\n{err}")
+        assert(got == want, "{p}: the result is\n{got}")
+        assert(stdin(text(p), ["--check"]).0 == 1, p)
+        assert(stdin(want, ["--check"]).0 == 0, p)
+    }
+    assert(n >= 19, "{n} pairs")
+}
+
+test "check_writes_nothing" {
+    with d = tree([("a.zex", UGLY), ("b.zex", "fc b() \{}\n")]) {
+        assert_eq(fmt(d, ["--check", "a.zex", "b.zex"]), (1, "a.zex\n", ""))
+        assert_eq(text("{d}/a.zex"), UGLY)
+        assert_eq(fmt(d, ["a.zex"]).0, 0)
+        assert_eq(text("{d}/a.zex"), PRETTY)
+    }
+}
+
+test "a_file_with_an_error_stays" {
+    with d = tree([("a.zex", "fc a( \{\n"), ("b.zex", "fc  b() \{ }\n")]) {
+        fix (code, _, err) = fmt(d, ["a.zex", "b.zex"])
+        assert_eq(code, 2)
+        assert(err.contains("error[E0201]") && err.contains("a.zex:1:"), err)
+        assert_eq((text("{d}/a.zex"), text("{d}/b.zex")), ("fc a( \{\n", "fc b() \{}\n"))
+    }
+}
+
+test "a_package_is_src_tests_and_benches" {
+    fix inside = ["src/main.zex", "src/a/b.zex", "tests/t.zex", "benches/b.zex"]
+    fix outside = [
+        "x.zex",
+        "src/target/x.zex",
+        "src/.x.zex",
+        "src/.git/x.zex",
+        "src/x.txt",
+        "other/x.zex",
+    ]
+    with d = tree([]) {
+        ugly(d, inside)
+        ugly(d, outside)
+        fix (code, _, err) = fmt(d, [])
+        assert(code == 2 && err.contains("there is no package here"), err)
+        write("{d}/zex.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\n")
+        fix (found, out, _) = fmt(d, ["--check"])
+        assert_eq(found, 1)
+        var all = out.lines().to_list()
+        all.sort()
+        assert_eq(all, ["benches/b.zex", "src/a/b.zex", "src/main.zex", "tests/t.zex"])
+        assert_eq(fmt(d, []), QUIET)
+        loop n in inside { assert(is_pretty("{d}/{n}"), n) }
+        loop n in outside { assert(!is_pretty("{d}/{n}"), n) }
+    }
+}
+
+test "what_is_not_there_is_an_error" {
+    with d = tree([]) {
+        ugly(d, ["a.zex"])
+        assert_eq(fmt(d, ["a.zex", "b.zex"]), (2, "", "error: `b.zex` does not exist\n"))
+        assert(!is_pretty("{d}/a.zex"))
+        assert_eq(fmt(d, ["--wrong"]).0, 2)
+        assert_eq(fmt(d, ["--stdin", "a.zex"]).0, 2)
+    }
+}
+
+/// `zex fmt` on a directory changes nothing outside it.
+test "links_are_not_followed_out_of_a_directory" {
+    with d = tree([]) {
+        ugly(d, ["out/a.zex", "out/d/b.zex", "in/c.zex", "p/zex.toml"])
+        loop (to, at) in [
+            ("../out/a.zex", "in/a.zex"),
+            ("../out/d", "in/d"),
+            (".", "in/again"),
+            ("nowhere", "in/n.zex"),
+            ("../out", "p/src"),
+        ] { try sys.symlink(to, "{d}/{at}") }
+        assert_eq(fmt(d, ["in", "p"]), QUIET)
+        assert(is_pretty("{d}/in/c.zex"))
+        assert(!is_pretty("{d}/out/a.zex"))
+        assert(!is_pretty("{d}/out/d/b.zex"))
+        // A link named explicitly stands for the file it points to, and remains a link.
+        fix (code, _, err) = fmt(d, ["in/a.zex", "out/a.zex"])
+        assert_eq((code, err), (0, ""))
+        assert(is_pretty("{d}/out/a.zex"))
+        assert((try sys.link_metadata("{d}/in/a.zex")).is_link())
+        assert_eq(names("{d}/out"), ["a.zex", "d"])
+    }
+}
+
+/// The result goes into a new file, which must not be more accessible than the old one.
+test "the_mode_of_a_file_stays" {
+    with d = tree([]) {
+        loop m in [0o600, 0o644, 0o755, 0o640, 0o666] {
+            ugly(d, ["a.zex"])
+            mode("{d}/a.zex", m)
+            assert_eq(fmt(d, ["a.zex"]).0, 0)
+            assert(is_pretty("{d}/a.zex"))
+            assert_eq(mode_of("{d}/a.zex"), m)
+        }
+        // Read-only, although a new file could replace it.
+        ugly(d, ["b.zex", "d/c.zex"])
+        mode("{d}/b.zex", 0o444)
+        mode("{d}/d", 0o555)
+        // Root can write anything.
+        if sys.uid() == 0 { return }
+        fix (code, _, err) = fmt(d, ["b.zex", "d"])
+        fix told = err.contains("cannot write `b.zex`") && err.contains("cannot write `d/c.zex`")
+        fix stayed = !is_pretty("{d}/b.zex") && !is_pretty("{d}/d/c.zex")
+        fix left = (names(d), names("{d}/d"))
+        fix checked = fmt(d, ["--check", "b.zex"]).0
+        mode("{d}/d", 0o755)
+        mode("{d}/d/c.zex", 0)
+        fix unread = fmt(d, ["d"])
+        mode("{d}/d/c.zex", 0o644)
+        assert(code == 2 && told && stayed, err)
+        assert_eq(left, (["a.zex", "b.zex", "d"], ["c.zex"]))
+        assert_eq(checked, 1)
+        assert(unread.0 == 2 && unread.2.contains("cannot read `d/c.zex`"), unread.2)
+    }
+}
+
+/// A pipe may never end, so it must not be read.
+test "only_files_are_read" {
+    with d = tree([]) {
+        ugly(d, ["a.zex"])
+        try sys.make_fifo("{d}/p.zex", 0o644)
+        assert_eq(fmt(d, ["."]), QUIET)
+        assert(is_pretty("{d}/a.zex"))
+        assert_eq(fmt(d, ["p.zex"]), (2, "", "error: `p.zex` is not a file and not a directory\n"))
+    }
+}
+
+/// If somebody saves a file while it is being formatted, that change isn't lost: the file always
+/// holds either the one text or the other.
+test "a_file_that_changes_is_not_written_over" {
+    // Large enough for formatting to take a while.
+    fix long = UGLY.repeat(20_000)
+    fix (old, new) = ("const  A = 0\n{long}", "const  A = 1\n{long}")
+    with d = tree([]) {
+        fix p = "{d}/a.zex"
+        var refused = 0
+        loop n in 0..20 {
+            put(p, old.to_bytes())
+            var running = try zex(["fmt", p]).start()
+            sys.sleep(5_000_000 * n)
+            // Replace the file the way an editor does.
+            put("{d}/new", new.to_bytes())
+            try sys.rename("{d}/new", p)
+            fix (code, _, err) = said(try running.finish())
+            fix now = text(p)
+            // Either it read and formatted the new text, or it had finished before the save.
+            assert(now == new || now.starts_with("const A = 1\n"), "{n}")
+            if err.contains("was changed while it was formatted") {
+                assert_eq((code, now), (1, new))
+                refused += 1
+            } else {
+                assert_eq((code, err), (0, ""))
+            }
+            assert_eq(names(d), ["a.zex"])
+        }
+        print("{refused} of 20 refused")
+    }
+}
+
+test "what_is_in_a_file" {
+    fix bad = sys.joined(
+        [
+            "fc  a() \{\n}\n// ".to_bytes(),
+            // Is in no UTF-8 text.
+            sys.of_list([0xff]),
+            "\n".to_bytes(),
+        ],
+    )
+    fix zero = "fc  a() \{}\n\0"
+    with d = tree([
+        ("empty.zex", ""),
+        ("lines.zex", "\n\n"),
+        ("crlf.zex", "\u{feff}// a\r\nfc a() \{\r\n}\r\n"),
+        ("zero.zex", zero),
+    ]) {
+        put("{d}/bad.zex", bad)
+        fix (code, _, err) = fmt(d, ["."])
+        assert_eq(code, 2)
+        assert(err.contains("`./bad.zex` is not UTF-8: line 3 "), err)
+        assert(err.contains("./zero.zex:2:1"), err)
+        assert_eq(text("{d}/empty.zex"), "")
+        assert_eq(text("{d}/lines.zex"), "")
+        assert_eq(text("{d}/crlf.zex"), "// a\nfc a() \{}\n")
+        assert(read("{d}/bad.zex") == bad)
+        assert(text("{d}/zero.zex") == zero)
+    }
+}
+
+/// The output is complete or empty.
+test "stdin_with_an_error_gives_nothing" {
+    assert_eq(stdin("fc  a( ) \{ }"), (0, PRETTY, ""))
+    assert_eq(stdin(""), QUIET)
+    fix (code, out, err) = stdin("fc  a( ) \{ }\nfc")
+    assert_eq((code, out), (2, ""))
+    assert(err.contains("<stdin>:2:3"), err)
+}
+
+/// Every error quotes its source line, and here that line is as long as the file.
+test "many_errors_do_not_fill_the_memory" {
+    fix wrong = "$ "
+    fix (code, out, err) = stdin("const A = {wrong.repeat(100_000)}")
+    assert_eq((code, out), (2, ""))
+    assert(err.len() < 4 << 20, "{err.len()} bytes")
+    assert(err.contains("  = note: the first 100 of 10000 are shown\n"))
+    fix end = "error: 90001 more errors are not shown\nerror: could not compile: 100001 errors\n"
+    assert(err.ends_with(end))
+    fix (_, _, few) = stdin("const A = {wrong.repeat(200)}")
+    assert(few.contains("  = note: the first 100 of 200 are shown\n"))
+}
+
+/// At any moment, each file is either entirely old or entirely new.
+test "a_run_that_is_killed_leaves_whole_files" {
+    fix (old, new) = (UGLY.repeat(500), PRETTY.repeat(500))
+    with d = tree([]) {
+        var files: [str] = []
+        loop n in 0..100 { files.push("{d}/{n}.zex") }
+        fix fill = fc() { loop f in files { put(f, old.to_bytes()) } }
+        fix all = zex(["fmt", d])
+        fill()
+        fix from = sys.clock()
+        assert_eq(said(all.run()), QUIET)
+        fix whole = sys.clock() - from
+        var partly = 0
+        loop n in 0..20 {
+            fill()
+            var running = try all.start()
+            sys.sleep(whole * n / 20)
+            running.kill()
+            // How it ended is of no interest.
+            running.finish() else Ran(code: -1, signal: 9, out: "".to_bytes(), err: "".to_bytes())
+            var done = 0
+            loop f in files {
+                fix now = text(f)
+                assert(now == old || now == new, f)
+                if now == new { done += 1 }
+            }
+            if 0 < done && done < files.len() { partly += 1 }
+        }
+        // Leftover temporary files don't get in the way.
+        fill()
+        assert_eq(said(all.run()), QUIET)
+        loop f in files { assert(text(f) == new, f) }
+        print("{partly} of 20 were killed in the middle")
+    }
+}

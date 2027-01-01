@@ -1,0 +1,306 @@
+// The cache in `ZEX_HOME/cache`, or in a temporary folder, for a project whose `target/` isn't
+// safe.
+
+import std.env
+import std.mem
+import std.path
+
+import guard.child
+import guard.child.{BUILD}
+import kit.{mode, tree, write, zex_path}
+import sys
+import sys.{End, File}
+
+import app.aid.{MS, PROGRAM, REMOVED, SEC, SIGNATURE, caches, count, folder, good, has, helper}
+import app.aid.{hex_name, home_of, is_plain_file, lacks, link, mode_of, names, no_switches}
+import app.aid.{only_cache, printed, project, refused, remove_all, rename, text_of, until, zex}
+
+/// A project whose `target/` anybody can write.
+fc open_project(d: str, name: str): str {
+    fix p = project(d, name)
+    folder("{p}/target", 0o777)
+    p
+}
+
+/// The temporary folder that holds the program `<folder>/debug/a`.
+pub fc holder(program_: str): str { path.parent(path.parent(program_) else "") else "" }
+
+/// The lock file of a cache, held as a `zex` that builds there would, or alone.
+fc held_lock(cache: str, for_all: bool): File {
+    fix f = sys.open("{cache}/.zex-stamp.lock", sys.WRITE + sys.CREATE + sys.TRUNCATE)
+        else panic(err.message())
+    f.lock(for_all: for_all) else panic(err.message())
+    f
+}
+
+/// When `target/` isn't safe, `zex` builds in `ZEX_HOME/cache/<key>` and says so once per project.
+/// The cache records the path of the `target/` it stands in for, and `ZEX_HOME/cache` is tagged so
+/// that backup tools skip it. `zex build` prints the program's path there. `zex clean` removes that
+/// cache and no other project's. The cache of a project that has moved away is removed when a new
+/// one is created.
+test "a_moved_cache_is_said_once_kept_with_its_project_and_cleaned" {
+    with d = tree([]) {
+        fix home = "{d}/home"
+        fix p = open_project(d, "p")
+        var notes = 0
+        loop _ in 0..2 {
+            fix r = good(zex(p, ["run", "a.zex"]))
+            printed(r)
+            notes += count(r.err_str(), "note: zex builds in")
+        }
+        assert(notes == 1, "said {notes} times for the project")
+        assert(text_of("{home}/cache/CACHEDIR.TAG").starts_with(SIGNATURE))
+        fix mine = only_cache(home)
+        assert_eq(mode_of(mine), 0o700)
+        fix t = "{p}/target"
+        assert(text_of("{mine}/.zex-project").starts_with("{t}\n"))
+        assert_eq(good(zex(p, ["build", "a.zex"])).out_str().trim(), "{mine}/debug/a")
+        assert_eq(names(t), [])
+        // A second project, and one that is moved away.
+        fix q = open_project(d, "q")
+        good(zex(q, ["run", "a.zex"]))
+        assert_eq(caches(home).len(), 2)
+        fix out = good(zex(p, ["clean"])).out_str()
+        has(out, "zex removes nothing in target")
+        has(out, "removed {mine}")
+        fix theirs = only_cache(home)
+        lacks(good(zex(p, ["clean"])).out_str(), "removed")
+        rename(q, "{d}/q2")
+        good(zex(open_project(d, "r"), ["run", "a.zex"]))
+        assert(only_cache(home) != theirs, "the cache of a moved project stays")
+    }
+}
+
+/// If neither `target/` nor `ZEX_HOME` can be used, `zex` builds in a new temporary folder and
+/// removes it once the program is no longer needed. `zex build` leaves the program there if it
+/// can't be copied to `target/`. If no temporary folder can be made either, the error is E1125.
+test "without_zex_home_a_temporary_cache_is_used_and_removed" {
+    with d = tree([]) {
+        folder("{d}/home", 0o775)
+        fix tmp = folder("{d}/tmp", 0o700)
+        fix p = open_project(d, "p")
+        fix t = "{p}/target"
+        var run = zex(p, ["run", "a.zex"])
+        run.env("TMPDIR", tmp)
+        var build = zex(p, ["build", "a.zex"])
+        build.env("TMPDIR", tmp)
+        loop _ in 0..2 {
+            fix r = good(run)
+            printed(r)
+            has(r.err_str(), "new temporary directory")
+            assert_eq(names(tmp), [])
+        }
+        fix r = good(build)
+        fix shown = r.out_str().trim()
+        assert(shown.starts_with("{tmp}/") && sys.exists(shown), shown)
+        // The folder stays, and the output names it.
+        fix kept = holder(shown)
+        fix only = "note: the program is only in the temporary directory `{kept}`, and zex does"
+        fix advice = "not remove that directory: remove it yourself once the program is not needed"
+        has(r.err_str(), "{only} {advice}")
+        remove_all(kept)
+        // Only the group can write: the program is copied and the folder removed.
+        mode(t, 0o775)
+        fix copied = good(build)
+        assert_eq(copied.out_str().trim(), "target/debug/a")
+        assert(sys.exists("{t}/debug/a"))
+        lacks(copied.err_str(), "zex does not remove")
+        assert_eq(names(tmp), [])
+        run.env("TMPDIR", folder("{d}/bad", 0o777))
+        has(refused(run, "E1125"), "target")
+    }
+}
+
+/// `zex run a.zex` in `p`: how it ended, its stdout and its stderr, which go to files in `d`. Not
+/// by the kit, which doesn't tell whether a program dumped core.
+fc run_to_end(d: str, p: str, tmp: str): (End, str, str) {
+    var vars = env.vars()
+    loop v in REMOVED { vars.remove(v) }
+    vars["ZEX_HOME"] = home_of(p)
+    vars["TMPDIR"] = tmp
+    fix line = "exec \"$0\" run a.zex > '{d}/stdout' 2> '{d}/stderr'"
+    var c = sys.launch("/bin/sh", ["-c", line, zex_path()], vars, p, false)
+        else panic(err.message())
+    fix (end, _) = child.wait(mut c, BUILD) else panic(err.message())
+    (end, text_of("{d}/stdout"), text_of("{d}/stderr"))
+}
+
+/// If a signal ends the program, `zex run` ends with the same status, whether `zex` replaced itself
+/// with the program (cache in `target/`) or waited for it (a temporary cache that is removed
+/// afterwards). It must be that signal and never 101, which means a panic. After a signal that
+/// dumps core, here `SIGABRT`, the temporary folder is kept because the core file needs the
+/// program, and `zex` says so. After any other signal it is removed.
+test "a_signal_ends_zex_run_as_it_ends_the_program_in_every_cache" {
+    with d = tree([]) {
+        fix (home, tmp) = (folder("{d}/home"), folder("{d}/tmp", 0o700))
+        loop (name, n) in [("ABRT", 6), ("KILL", 9), ("TERM", 15)] {
+            fix p = "{d}/{name}"
+            fix call = "try proc.run(\"sh\", [\"-c\", \"kill -{name} $PPID; sleep 5\"])"
+            fix body = "    fix _ = {call}\n    print(\"not ended\")\n"
+            write("{p}/a.zex", "import std.proc\n\nfc main() ! \{\n{body}}\n")
+            var seen: [End] = []
+            loop temp in [false, true] {
+                fix what = "{name}, temporary: {temp}"
+                mode(home, if temp { 0o775 } else { 0o700 })
+                folder("{p}/target", if temp { 0o777 } else { 0o755 })
+                fix (end, out, said) = run_to_end(d, p, tmp)
+                assert(said.contains("new temporary directory") == temp, "{what}: {said}")
+                assert(!out.contains("not ended"), "{what}: {said}")
+                assert(end.signal != 0 || end.code != 101, "{what}: {said}")
+                assert(end.signal == n, "{what}: {end.message()} {said}")
+                seen.push(end)
+                fix left = names(tmp)
+                if temp && name == "ABRT" {
+                    assert(left.len() == 1, "{what}: {left}")
+                    fix kept = "{tmp}/{left[0]}"
+                    assert(is_plain_file("{kept}/debug/a"), kept)
+                    has(said, "zex does not remove the temporary directory `{kept}`")
+                    // Without this file it isn't swept later.
+                    assert(!sys.exists("{kept}/.zex-temp"), kept)
+                    remove_all(kept)
+                } else {
+                    assert(left.is_empty(), "{what}: {left}")
+                    lacks(said, "zex does not remove")
+                }
+            }
+            fix (a, b) = (seen[0], seen[1])
+            assert_eq((a.code, a.signal, a.core), (b.code, b.signal, b.core))
+        }
+    }
+}
+
+/// If `zex` is killed, its temporary cache is left behind. (The test sends `SIGKILL` to the `zex
+/// run` it started while the program is running.) A later `zex` that makes a temporary cache
+/// removes the old one, by the names `zex` uses. It must leave alone a cache kept by `zex build`,
+/// one locked by a live `zex`, one that others can write, a link with such a name, and a folder
+/// without the marker file.
+test "a_temporary_cache_that_a_stopped_zex_left_is_removed_later" {
+    with d = tree([]) {
+        folder("{d}/home", 0o775)
+        fix tmp = folder("{d}/tmp", 0o700)
+        fix p = open_project(d, "p")
+        fix waits = "while [ ! -e '{d}/go' ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"
+        fix call = "try proc.run(\"sh\", [\"-c\", \"touch '{d}/started'; n=0; {waits}\"])"
+        write("{p}/a.zex", "import std.proc\n\nfc main() ! \{\n    fix _ = {call}\n}\n")
+        var run = zex(p, ["run", "a.zex"])
+        run.env("TMPDIR", tmp)
+        var c = helper(run, "{d}/go")
+        until("the program of `zex run` runs", fc() { sys.exists("{d}/started") })
+        // The program is waiting for `go`, so the kill is what ends `zex`.
+        c.kill()
+        fix start = sys.clock()
+        loop !c.is_done() {
+            assert(sys.clock() - start < 120 * SEC, "it was not killed")
+            sys.sleep(10 * MS)
+        }
+        write("{d}/go", "")
+        fix r = c.finish()
+        assert(r.signal != 0, "zex ended by itself: exit {r.code}")
+        fix left = names(tmp)
+        assert(left.len() == 1, "{left}")
+        fix orphan = "{tmp}/{left[0]}"
+        assert(sys.exists("{orphan}/.zex-temp") && sys.exists("{orphan}/debug/a"))
+        // Kept by `zex build`, locked by a live `zex`, open to others, a link, no marker.
+        var build = zex(p, ["build", "a.zex"])
+        build.env("TMPDIR", tmp)
+        fix kept = good(build).out_str().trim()
+        fix fake = fc(n: str, m: int, mark: bool): str {
+            fix f = "{tmp}/zex-build-{hex_name(n)}"
+            write("{f}/debug/a", "mine\n")
+            if mark { write("{f}/.zex-temp", "") }
+            mode(f, m)
+            f
+        }
+        fix held = fake("a", 0o700, true)
+        fix lock = held_lock(held, true)
+        fix open = fake("b", 0o755, true)
+        fix unmarked = fake("c", 0o700, false)
+        fix elsewhere = folder("{d}/elsewhere", 0o700)
+        folder("{elsewhere}/debug")
+        write("{elsewhere}/.zex-temp", "")
+        link(elsewhere, "{tmp}/zex-build-{hex_name("d")}")
+        fix before = names(tmp)
+        // A later run with a temporary cache removes the orphan and nothing else.
+        write("{p}/a.zex", PROGRAM)
+        printed(good(run))
+        assert_eq(names(tmp), before.filter(fc(n) { n != left[0] }))
+        assert(sys.exists(kept))
+        loop f in [held, open, unmarked] { assert_eq(text_of("{f}/debug/a"), "mine\n") }
+        // Not even the files with `zex`'s own names in them are touched.
+        loop f in [held, open] { assert(sys.exists("{f}/.zex-temp"), f) }
+        assert(sys.exists("{elsewhere}/.zex-temp") && sys.exists("{elsewhere}/debug"))
+        mem.drop(own lock)
+        // Once the lock is free, `zex`'s own files in it are removed too. The program stays: with
+        // no folder for it in `gen.c/`, `zex` can't have made it.
+        good(run)
+        assert(!sys.exists("{held}/.zex-temp"))
+        assert(!sys.exists("{held}/.zex-stamp.lock"))
+        assert_eq(text_of("{held}/debug/a"), "mine\n")
+    }
+}
+
+/// When `zex` creates a new folder in `ZEX_HOME/cache`, it removes caches whose project no longer
+/// exists on this machine. It skips a cache that another `zex` has locked, rather than waiting a
+/// minute for the lock, and one whose project is back at the same path. That can happen when
+/// machines share a `ZEX_HOME`: each sees the others' projects as missing.
+test "trimming_waits_for_no_cache_and_removes_only_those_of_gone_projects" {
+    with d = tree([]) {
+        fix home = "{d}/home"
+        // The cache of a new project.
+        fix first = fc(name: str): str {
+            fix before = caches(home)
+            good(zex(open_project(d, name), ["run", "a.zex"]))
+            fix new = caches(home).filter(fc(c) { !before.contains(c) })
+            assert(new.len() == 1, "{name}: {new}")
+            new[0]
+        }
+        fix (held, again) = (first("held"), first("again"))
+        fix lock = held_lock(held, false)
+        rename("{d}/held", "{d}/held2")
+        remove_all("{d}/again")
+        project(d, "again")
+        fix start = sys.clock()
+        fix next = first("next")
+        fix took = sys.clock() - start
+        assert(took < 30 * SEC, "{took / MS} ms")
+        assert(sys.exists("{held}/debug/a"), "a held cache went")
+        assert(sys.exists("{again}/debug/a"), "its project is there again")
+        mem.drop(own lock)
+        first("last")
+        assert(!sys.exists(held), "its project is gone and nobody holds it")
+        assert(sys.exists(again) && sys.exists(next))
+    }
+}
+
+/// Another `zex` creates the project's cache in `ZEX_HOME` between this one's check and its
+/// `mkdir`. The race is forced with `ZEX_DEBUG_CACHE_RACE`, one of the switches for tests. `zex`
+/// must then build in a new temporary folder, say why, and leave the other's half-made cache alone.
+/// It must not wait for the lock on that folder, since it holds that lock itself and would time out
+/// after a minute. The next `zex` uses the cache in `ZEX_HOME`.
+test "a_cache_another_zex_is_making_is_not_waited_for" {
+    if no_switches("a_cache_another_zex_is_making_is_not_waited_for") { return }
+    with d = tree([]) {
+        fix tmp = folder("{d}/tmp", 0o700)
+        fix p = open_project(d, "p")
+        var c = zex(p, ["run", "a.zex"])
+        c.env("TMPDIR", tmp)
+        c.env("ZEX_DEBUG_CACHE_RACE", "1")
+        fix start = sys.clock()
+        fix r = good(c)
+        fix took = sys.clock() - start
+        fix said = r.err_str()
+        assert(took < 30 * SEC, "{took / MS} ms: {said}")
+        printed(r)
+        has(said, "another zex is making this project's cache in `ZEX_HOME` just now")
+        has(said, "new temporary directory")
+        lacks(said, "nor `ZEX_HOME` can be used")
+        lacks(said, "zex waits")
+        assert_eq(names(tmp), [])
+        // The next one uses the cache in `ZEX_HOME`.
+        c.env_remove("ZEX_DEBUG_CACHE_RACE")
+        fix next = good(c)
+        printed(next)
+        lacks(next.err_str(), "temporary directory")
+        assert_eq(caches("{d}/home").len(), 1)
+    }
+}

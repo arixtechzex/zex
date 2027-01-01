@@ -1,0 +1,105 @@
+// What a program is built with, and what `zex build` made of it. Apart from `programs`, since `known`
+// needs this too.
+
+import std.path
+
+import kit
+import kit.{Cmd, Ran, read_text, root, sorted_entries, zex}
+import sys
+
+/// `zex` for a program, started from the root of the repository. Panic messages contain the path,
+/// so a relative one makes every checkout build the same program.
+pub fc of_program(args: [str], p: str): Cmd {
+    fix top = root()
+    var c = zex(args)
+    c.arg(kit.after(p, "{top}/") else p)
+    c.dir(top)
+    c
+}
+
+/// The path of the program that `zex build` reports.
+pub fc exe_of(built: Ran): str { path.join(root(), built.out_str().trim()) }
+
+/// The folder with the C for an executable: in `gen.c`, named after the program plus a suffix that
+/// tells programs of the same name apart.
+pub fc c_of(exe: str): str! {
+    fix name = "{path.name(exe) else ""}."
+    var all: [str] = []
+    loop p in sorted_entries("{path.parent(exe) else "/"}/gen.c") {
+        fix rest = kit.after(path.name(p) else "", name) else { continue }
+        if rest.len() == 16 && sys.is_dir(p) { all.push(p) }
+    }
+    if all.len() != 1 { fail error("{exe}: {all.len()} folders with its C: {all}") }
+    all[0]
+}
+
+/// In the generated C, non-overlap may be promised to the C compiler only in the parameter lists of
+/// named functions.
+pub fc check_restrict(dir: str) ! {
+    loop p in sorted_entries(dir) {
+        fix name = path.name(p) else ""
+        if !name.ends_with(".c") || name == "zex_rt.c" { continue }
+        loop l in (read_text(p) else "").lines() {
+            // Most lines have none of the words.
+            if !l.contains("restrict") && !l.contains("ZX_MUT") && !l.contains("ZX_REF") {
+                continue
+            }
+            if misplaced(l) { fail error("{p}: `restrict` where it may not be: {l}") }
+        }
+    }
+}
+
+fc misplaced(line: str): bool {
+    var l = line
+    loop w in ["ZX_FRESH ", "ZX_PURE ", "ZX_SMALL ", "ZX_HINT ", "ZX_APART ", "ZX_COLD "] {
+        loop l.starts_with(w) { l = l.slice(w.len(), l.len()) }
+    }
+    // The body may start on the same line.
+    var body = ""
+    fix at = if l.starts_with("ZX_FN ") { l.find(" \{") } else { none }
+    if at != none {
+        body = l.slice(at + 2, l.len())
+        l = l.slice(0, at)
+    }
+    fix says = has_word(l, "ZX_MUT") || has_word(l, "ZX_REF")
+    // A function specialized for a closure argument has the closure's name appended to its own.
+    fix head = l.slice(0, l.find("(") else l.len())
+    fix own_name = head.slice(0, head.find("_with_") else head.len())
+    fix promised = body.contains("ZX_MUT(") || body.contains("ZX_REF(")
+    fix inner = own_name.contains("_closure_") || own_name.contains("_body_")
+    fix whole = l.ends_with(")") || l.ends_with(");")
+    fix named = l.starts_with("ZX_FN ") && whole && !promised && !inner
+    has_word(l, "restrict") || (says && !named)
+}
+
+/// Whether a text has a word, with no letter, digit or `_` beside it.
+fc has_word(s: str, w: str): bool {
+    fix b = s.to_bytes()
+    var from = 0
+    loop {
+        fix i = s.slice(from, s.len()).find(w) else { return false }
+        fix (a, e) = (from + i, from + i + w.len())
+        if (a == 0 || !in_word(b[a - 1])) && (e == b.len() || !in_word(b[e])) { return true }
+        from = e
+    }
+}
+
+pub fc in_word(c: u8): bool {
+    fix n = c.to_int()
+    (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122) || n == 95
+}
+
+test "where `restrict` may be" {
+    loop good in [
+        "ZX_FN void f(ZX_MUT(int) a, ZX_REF(int) b);",
+        "ZX_COLD ZX_FN int g(ZX_REF(int) b) \{ return 1; }",
+        "ZX_FN int g_with_closure_1(ZX_MUT(int) b)",
+        "int restricted;",
+    ] { assert(!misplaced(good)) }
+    loop bad in [
+        "int *restrict p;",
+        "ZX_FN int f(ZX_REF(int) a) \{ ZX_MUT(int) b; }",
+        "ZX_FN int f_closure_2(ZX_MUT(int) b);",
+        "ZX_MUT(int) x;",
+    ] { assert(misplaced(bad)) }
+}

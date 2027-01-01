@@ -1,0 +1,137 @@
+// A `static` that holds function or interface values wakes up a part of the borrow check that most
+// programs never see. So every program of tests/run and tests/native gets one that has nothing to do
+// with it: it has to be accepted as before, and the check may only take a little longer.
+
+import std.path
+
+import kit.{after, make_dirs, read_text, root, write, zex}
+import sys
+
+import app.found.{Found, in_folder, stem}
+import app.programs.{NOTHING}
+
+/// What is added at the end of a program, and what `main` does first. Nothing of it runs, the
+/// programs are only checked.
+type Added {
+    name: str
+    text: str
+    call: str = ""
+}
+
+fc keeps(name: str, of: str, value: str): Added {
+    Added(
+        name: name,
+        text: "\nstatic var ZZ_KEPT: [{of}] = []\nfc zz_keep(own f: {of}) \{\n    // SAFETY: nothing runs this.\n    unsafe \{ ZZ_KEPT.push(own f) }\n}\nfc zz_first() \{ zz_keep(own {value}) }\n",
+        call: "zz_first()",
+    )
+}
+
+fc all_added(): [Added] {
+    fix unused = keeps("unused", "fc()", "fc() \{ }")
+    [
+        Added(name: unused.name, text: unused.text),
+        keeps("functions", "fc()", "fc() \{ print(\"zz\") }"),
+        keeps(
+            "functions that fail",
+            "fc(int): int !",
+            "fc(x) \{ if x > 3 \{ fail error(\"zz\") } else \{ x } }",
+        ),
+        keeps("errors", "Error", "error(\"zz\")"),
+    ]
+}
+
+/// The steps that the borrow check may take on top of those for the program alone: the added code
+/// with what it uses of the library, and following the function values in every function. Another
+/// round over the whole program is more.
+const MORE: int = 60000
+const MORE_PERCENT: int = 25
+
+/// These sort or copy lists of values that hold functions. A function of the library that moves such
+/// values by raw pointers counts as taking them (`LEAVES_ALONE` in the borrow check), so there is
+/// more to follow, and some of what calls it is checked again.
+const MOVES: [str; 7] = [
+    "17_own_clone_with_cell",
+    "20_4_cell_sort",
+    "37_2_sort",
+    "37_4_collections_lend",
+    "37_7_par",
+    "s14_float_order",
+    "s14_sort_by_no_eq",
+]
+const MOVES_PERCENT: int = 125
+
+pub fc files(): [Found] {
+    var out = in_folder("tests/run", "/")
+    loop f in in_folder("tests/native") { out.push(f.clone()) }
+    out
+}
+
+/// Whether the program is accepted, with the steps of its borrow check; 0 if the compiler doesn't
+/// say.
+fc checked(p: str): (bool, int, str)! {
+    var c = zex(["check", p])
+    c.env("ZEX_WORK", "1")
+    fix r = try c.try_run()
+    fix err = r.err_str()
+    var before = 0
+    var steps = 0
+    loop l in err.lines() {
+        fix rest = after(l, "work: ") else { continue }
+        fix n = int.parse(rest.split(" ").first() else "") else { continue }
+        if rest.contains(" left after inline") { before = n }
+        if rest.contains(" left after borrows") { steps = before - n }
+    }
+    fix said = err.lines().filter(fc(l) { !l.starts_with("work: ") }).to_list()
+    (r.code == 0, steps, said.slice(0, said.len().min(6)).join("\n"))
+}
+
+/// `text` with `call` as the first thing `main` does.
+fc with_call(text: str, call: str): str? {
+    var out: [str] = []
+    var done = false
+    loop l in text.lines() {
+        if !done && l.starts_with("fc main()") {
+            fix at = l.find("\{") else { return none }
+            out.push("{l.slice(0, at + 1)} {call}; {l.slice(at + 1, l.len())}")
+            done = true
+        } else {
+            out.push(l)
+        }
+    }
+    if done { "{out.join("\n")}\n" } else { none }
+}
+
+/// A package has files of its own beside it, and a program that `check` refuses or that has no
+/// `main` says nothing.
+pub fc one(p: str): str! {
+    if sys.is_dir(p) { return NOTHING }
+    fix text = read_text(p) else { return NOTHING }
+    fix (good, alone, _) = try checked(p)
+    if !good { return NOTHING }
+    fix dir = path.join(root(), "target/unrelated/{path.name(p) else ""}")
+    make_dirs(dir)
+    fix percent = if MOVES.contains(path.name(stem(p)) else "") {
+        MOVES_PERCENT
+    } else {
+        MORE_PERCENT
+    }
+    var bad: [str] = []
+    loop (i, a) in all_added().enumerate() {
+        fix start = if a.call == "" {
+            text
+        } else {
+            with_call(text, a.call) else { return NOTHING }
+        }
+        fix file = path.join(dir, "with{i}.zex")
+        write(file, "{start}{a.text}")
+        fix (fine, steps, said) = try checked(file)
+        if !fine {
+            bad.push("with a static of {a.name}: refused\n{said}")
+        } else if steps > alone + alone * percent / 100 + MORE {
+            bad.push(
+                "with a static of {a.name}: {steps} steps of the borrow check instead of {alone}",
+            )
+        }
+    }
+    bad.join("\n")
+}

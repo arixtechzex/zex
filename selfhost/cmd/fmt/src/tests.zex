@@ -1,0 +1,846 @@
+// What holds for any file, tried on those of the repository.
+
+import std.env
+import std.test
+import std.text.{StrBuilder}
+
+import base.say
+import compiler.ast.{Item}
+import compiler.dump
+import compiler.paths
+import compiler.token.{Tok}
+import sys
+import sys.deep
+
+import app.check.{Meaning}
+import app.format.{Parsed, Refused, format, short_types}
+
+/// The folder with `tests/run` and `lib/core`: this one or the first above it.
+fc root(): str {
+    var at = env.cwd() else panic(err.message())
+    loop !sys.is_dir("{at}/tests/run") || !sys.is_dir("{at}/lib/core") {
+        at = paths.parent(at) else panic("this is not inside the repository of Zex")
+    }
+    at
+}
+
+fc read(p: str): str {
+    fix b = sys.read(p) else panic("{p}: {err.message()}")
+    b.to_str() else panic("{p}: {err.message()}")
+}
+
+fc zex_files(dir: str, mut out: [str]) {
+    loop n in sys.list(dir) else { return } {
+        fix p = paths.join(dir, n)
+        if sys.is_dir(p) {
+            if n != "target" { zex_files(p, mut out) }
+        } else if n.ends_with(".zex") {
+            out.push(p)
+        }
+    }
+}
+
+type Source: Copy {
+    name: str
+    text: str
+}
+
+/// The files that are there to be compiled, with their texts.
+fc corpus(): [Source] {
+    fix top = root()
+    var files: [str] = []
+    loop d in ["lib", "tests/run", "tests/native", "tests/zir_borrow", "bench/zex", "examples"] {
+        zex_files(paths.join(top, d), mut files)
+    }
+    files.sort()
+    assert(files.len() > 300, "{files.len()} files")
+    var all = files.map(fc(p) { Source(name: p, text: read(p)) })
+    loop a in attacks(paths.join(top, "tests/attack")) { all.push(a) }
+    all
+}
+
+/// The programs of `tests/attack`, many in one file, but for those that stop at the
+/// parser.
+fc attacks(dir: str): [Source] {
+    var all: [Source] = []
+    var count = 0
+    loop n in sys.list(dir) else panic(err.message()) {
+        fix p = paths.join(dir, n)
+        loop (i, part) in read(p).split("//# ").enumerate() {
+            if i == 0 { continue }
+            fix end = part.find("\n") else panic("{p}: {part}")
+            fix text = part.slice(end + 1, part.len())
+            count += 1
+            if Parsed.of(text).diags.has_errors() { continue }
+            all.push(Source(name: "{p}/{part.slice(0, end)}", text: text))
+        }
+    }
+    assert(all.len() > 1000 && all.len() + 20 > count, "{count} attacks")
+    all.sort_by(fc(a, b) { a.name.compare(b.name) })
+    all
+}
+
+/// The text after one round, without the checks.
+fc once(s: Source): str {
+    fix p = Parsed.of(s.text)
+    if p.diags.has_errors() { panic("{s.name} has an error") }
+    p.laid_out(s.text) else panic("{s.name}: {err.message()}")
+}
+
+/// The layout does not depend on the one before: the second round of `format` is only
+/// there to see that.
+test "one_round_is_enough" { try deep.run(one_round) }
+
+extern "C" fc one_round() {
+    loop s in corpus() {
+        fix first = once(s)
+        fix second = once(Source(name: s.name, text: first))
+        assert(first == second, s.name)
+    }
+}
+
+type Rng {
+    x: u64
+
+    fc below(mut self, n: int): int {
+        self.x ^= self.x.wrapping_mul(1 << 13)
+        self.x ^= self.x >> 7
+        self.x ^= self.x.wrapping_mul(1 << 17)
+        (self.x % n.max(1).to_u64()).to_int()
+    }
+}
+
+const PARTS: [str; 8] = [
+    " /* in */ ",
+    " // end\n",
+    "\n// alone\n",
+    "\n\n// after a blank\n\n",
+    "\n/* two\n   lines */\n",
+    "\n",
+    "\n\n\n",
+    " /* a */ /* b */ // c\n",
+]
+
+/// Lines and comments where nobody puts them. What still parses is formatted, and the
+/// checks find nothing. `ZEX_FMT_ROUNDS=20` tries each file so many times.
+test "comments_and_lines_anywhere" { try deep.run(comments_and_lines) }
+
+extern "C" fc comments_and_lines() {
+    var r = Rng(x: 88172645463325252)
+    fix rounds = from_env("ZEX_FMT_ROUNDS", 1)
+    var tried = 0
+    var bad: [Source] = []
+    loop s in corpus() {
+        // The big tables take long, and have nothing else in them.
+        if s.text.len() > 30_000 { continue }
+        fix p = Parsed.of(s.text)
+        loop _ in 0..rounds {
+            var at: [int] = []
+            loop _ in 0..1 + r.below(4) { at.push(r.below(p.toks.len())) }
+            at.sort()
+            var new = s.text
+            loop k in (0..at.len()).rev() {
+                fix part = PARTS[r.below(PARTS.len())]
+                fix i = p.toks[at[k]].span.lo
+                new = "{new.slice(0, i)}{part}{new.slice(i, new.len())}"
+            }
+            format(s.name, new) else {
+                match err {
+                    Syntax(..) -> {}
+                    Internal(why) -> bad.push(Source(name: "{s.name}: {why}", text: new))
+                }
+                continue
+            }
+            tried += 1
+        }
+    }
+    keep_bad(bad, "")
+    assert(bad.is_empty(), "{bad.len()} of {tried}:\n{names(bad)}")
+    assert(tried > 1000, "only {tried} texts")
+}
+
+/// Writes the texts that went wrong to the folder `ZEX_FMT_BAD`, if there is one.
+fc keep_bad(bad: [Source], prefix: str) {
+    fix dir = env.get("ZEX_FMT_BAD") else return
+    loop (i, b) in bad.enumerate() {
+        fix p = "{dir}/{prefix}{i}.zex"
+        var f = sys.open(p, sys.WRITE + sys.CREATE + sys.TRUNCATE) else panic(err.message())
+        f.write_all(b.text.to_bytes()) else panic(err.message())
+    }
+}
+
+fc names(bad: [Source]): str { bad.map(fc(b) { b.name }).join("\n") }
+
+fc from_env(name: str, otherwise: int): int {
+    fix n = env.get(name) else return otherwise
+    n.to_int() else otherwise
+}
+
+const BYTES: str = " \n\t\r\\\"'`\{}()[]<>/*+-=!?.,;:@#_0aZ~"
+
+/// One of `BYTES`, a byte that is not UTF-8 alone, or zero.
+fc any_byte(mut r: Rng): bytes {
+    fix i = r.below(BYTES.len() + 2)
+    if i < BYTES.len() { return BYTES.to_bytes().slice(i, i + 1) }
+    if i == BYTES.len() { "\u{c3}".to_bytes().slice(0, 1) } else { "\0".to_bytes() }
+}
+
+fc splice(b: bytes, lo: int, hi: int, with_: bytes): bytes {
+    sys.joined([b.slice(0, lo), with_, b.slice(hi, b.len())])
+}
+
+/// What kind of token it is, whatever its value.
+fc kind_of(t: Tok): str {
+    match t {
+        Ident(_) -> "name"
+        Int(_) -> "int"
+        Float(_) -> "float"
+        Duration(_) -> "duration"
+        Size(_) -> "size"
+        Char(_) -> "char"
+        Str(_) -> "string"
+        CStr(_) -> "c string"
+        Kw(_) -> "keyword"
+        Newline -> "newline"
+        Eof -> "end"
+        _ -> t.punct()
+    }
+}
+
+/// A text with a few things done to it that a person or an attacker might do.
+fc broken(mut r: Rng, text: str, other: str): str {
+    var b = text.to_bytes()
+    loop _ in 0..1 + r.below(2) * r.below(3) {
+        fix now = say.lossy(b)
+        b = now.to_bytes()
+        fix p = Parsed.of(now)
+        fix toks = p.toks
+        fix (i0, j0) = (r.below(toks.len()), r.below(toks.len()))
+        fix i = i0.min(j0)
+        var j = i0.max(j0)
+        // Near to one another, what is between them is more often a whole.
+        if r.below(2) != 0 { j = (i + 1 + r.below(12)).min(toks.len() - 1) }
+        // Something of the same kind often makes sense there too.
+        fix kind = kind_of(toks[i].tok)
+        var k = i + 1
+        loop k < toks.len() && kind_of(toks[k].tok) != kind { k += 1 }
+        if k < toks.len() && r.below(3) > 0 { j = k }
+        fix (lo, hi) = (toks[i].span.lo, toks[i].span.hi)
+        fix (lo2, hi2) = (toks[j].span.lo, toks[j].span.hi)
+        fix at = r.below(now.len())
+        fix (ti, tj) = (now.slice(lo, hi), now.slice(lo2, hi2))
+        b = match r.below(12) {
+            0 -> splice(b, lo, hi, "".to_bytes())
+            1 -> splice(b, lo, hi, "{ti} {ti}".to_bytes())
+            2 if i < j -> splice(b, lo, hi2, "{tj}{now.slice(hi, lo2)}{ti}".to_bytes())
+            3 -> splice(b, lo, hi, tj.to_bytes())
+            4 -> splice(b, lo, hi2.max(lo), "".to_bytes())
+            5 -> splice(b, lo, lo, "{now.slice(lo, hi2.max(lo))} ".to_bytes())
+            6 -> {
+                // Lines that end where they did not, or go on.
+                fix ends = toks.filter(fc(t) { t.tok == Tok.Newline })
+                fix n = r.below(ends.len())
+                if n < ends.len() {
+                    splice(b, ends[n].span.lo, ends[n].span.hi, " ".to_bytes())
+                } else {
+                    b
+                }
+            }
+            7 -> splice(b, lo, lo, "\n".to_bytes())
+            8 -> {
+                // Something of another file.
+                fix o = Parsed.of(other)
+                fix from = r.below(o.toks.len())
+                fix n = r.below(20)
+                fix end = o.toks[(from + n).min(o.toks.len() - 1)].span.hi
+                fix part = other.slice(o.toks[from].span.lo.min(end), end)
+                splice(b, lo, lo, " {part} ".to_bytes())
+            }
+            9 -> splice(b, at, at + 1, any_byte(mut r))
+            10 -> splice(b, at, at + 1, "".to_bytes())
+            _ -> {
+                fix end = (at + r.below(200)).min(b.len())
+                splice(b, at, at, b.slice(at, end))
+            }
+        }
+        if b.is_empty() { break }
+    }
+    say.lossy(b)
+}
+
+/// Whatever the text is: no panic, no other meaning, and the second time nothing changes.
+/// `ZEX_FMT_FUZZ=20000` is the whole of it.
+test "whatever_the_text_is" { try deep.run(whatever) }
+
+extern "C" fc whatever() {
+    fix all = from_env("ZEX_FMT_FUZZ", 500)
+    fix files = corpus().filter(fc(f) { f.text.len() < 12_000 && !f.text.is_empty() })
+    var (good, slow) = (0, 0)
+    var bad: [Source] = []
+    loop n in 0..all {
+        // The number alone says what is tried.
+        fix seed = (n + 1).to_u64().wrapping_mul(0x9E3779B97F4A7C15)
+        var r = Rng(x: 88172645463325252 ^ seed)
+        fix f = files[r.below(files.len())]
+        fix other = files[r.below(files.len())].text
+        var new = ""
+        var wrong = ""
+        var formatted = false
+        fix start = sys.clock()
+        // Every case ends in a panic, so that one of the formatter is told with its case.
+        fix end = test.expect_panic(fc() {
+            new = broken(mut r, f.text, other)
+            formatted = right(new) else {
+                wrong = err.message()
+                false
+            }
+            panic(NO_PANIC)
+        })
+        if end != NO_PANIC { wrong = "panic: {end}" }
+        if wrong != "" {
+            bad.push(Source(name: "{n} ({f.name}): {wrong}", text: new))
+            continue
+        }
+        if formatted { good += 1 }
+        slow = slow.max(sys.clock() - start)
+    }
+    keep_bad(bad, "fuzz")
+    print("{good} of {all} without an error of syntax, the slowest {slow / 1_000_000}ms")
+    assert(bad.is_empty(), "{bad.len()} of {all}:\n{names(bad)}")
+    assert(good > all / 20, "only {good} of {all} without an error")
+    assert(slow < 20_000_000_000, "{slow}ns")
+}
+
+/// The end of a case without a panic.
+const NO_PANIC: str = "no panic"
+
+/// Whether the text was formatted, and not refused for an error of its own.
+fc right(text: str): bool! {
+    fix new = format("t", text) else {
+        match err {
+            Syntax(..) -> return false
+            Internal(why) -> fail error(why)
+        }
+    }
+    // Not only because `format` says so. The types that are written short have other
+    // words, and the same tree.
+    fix short = short_types(text)
+    if short != none && tree(text) != tree(new) { fail error("a type is another one") }
+    fix what = differ(short else text, new)
+    if what != none { fail error(what) }
+    fix again = format("t", new) else fail error("it changes again")
+    if again != new { fail error("it changes again") }
+    true
+}
+
+/// The tree without its places and the numbers of its nodes.
+fc tree(text: str): [str] {
+    fix p = Parsed.of(text)
+    p.module.items.map(fc(it) { plain(it) })
+}
+
+fc plain(it: Item): str {
+    var o = StrBuilder()
+    dump.item(mut o, it)
+    fix all = o.to_str()
+    var spans = StrBuilder()
+    loop (i, p) in all.split("span: ").enumerate() {
+        spans.add(if i == 0 { p } else { after_digits(after_dots(after_digits(p))) })
+    }
+    var ids = StrBuilder()
+    loop p in spans.to_str().split("NodeId(") { ids.add(after_digits(p)) }
+    ids.to_str()
+}
+
+fc after_digits(s: str): str {
+    fix b = s.to_bytes()
+    var i = 0
+    loop i < b.len() && b[i] >= 48 && b[i] <= 57 { i += 1 }
+    s.slice(i, s.len())
+}
+
+fc after_dots(s: str): str { if s.starts_with("..") { s.slice(2, s.len()) } else { s } }
+
+/// `[T]` and `{K: V}` are written for the long forms, where they can be.
+test "types_are_written_short" {
+    loop (a, b) in [
+        ("type A = List< int >", "type A = [int]"),
+        ("type A = Map<str,List<Map<int, B<C, D>>>>", "type A = \{str: [\{int: B<C, D>}]}"),
+        ("type A = Map<fc(int), List<u8>>", "type A = Map<fc(int), [u8]>"),
+        ("type A = \{ (fc(int)) :str}", "type A = \{(fc(int)): str}"),
+        ("type A = (( fc(int) ))! E", "type A = ((fc(int))) ! E"),
+        ("fc f(a:List<int>) ! E\{}", "fc f(a: [int]) ! E \{}"),
+        ("fc f() !\{}", "fc f() ! \{}"),
+        ("fc f():Map<int,int>\{g()}", "fc f(): \{int: int} \{ g() }"),
+        ("fc f():int!\{g()}", "fc f(): int! \{ g() }"),
+        // Values have no short form, and what is in a text has one.
+        ("const A = List<int>()", "const A = List<int>()"),
+        (
+            "const A = \"\{f(x as List<int>)} List<int>\"",
+            "const A = \"\{f(x as [int])} List<int>\""
+        ),
+        // Comments stay where they are.
+        ("type A = List</* c */ int>", "type A = [/* c */ int]"),
+    ] {
+        fix got = format("t", a) else panic("{a}: {err.message()}")
+        assert(got == "{b}\n", "{a}: {got}")
+        assert(right(a) else panic("{a}: {err.message()}"), a)
+    }
+}
+
+/// What the checks would say if one text were the result for the other.
+fc differ(a: str, b: str): str? {
+    fix (pa, pb) = (Parsed.of(a), Parsed.of(b))
+    assert(!pa.diags.has_errors() && !pb.diags.has_errors(), "{a} {b}")
+    Meaning.of(pa.file(a)).differs(Meaning.of(pb.file(b)))
+}
+
+/// The checks must see what a formatter could do wrong.
+test "the_checks_see_a_change" {
+    fix same: str? = none
+    fix tree: str? = "the tree is another one"
+    fix words: str? = "the words are others"
+    fix comments: str? = "the comments are others"
+    loop (a, b, want) in [
+        ("fc f() \{ a(b, c) }", "fc f() \{\n    a(b, c,);\n}", same),
+        ("fc f() \{ a(b, c) }", "fc f() \{ a(c, b) }", tree),
+        ("fc f() \{ a }", "pub fc f() \{ a }", tree),
+        ("fc f() \{ a }", "@cold fc f() \{ a }", tree),
+        ("fc f<T: A>() \{ }", "fc f<T>() \{ }", tree),
+        ("const A = \"1..2\"", "const A = \"1..3\"", tree),
+        ("const A = \"\\\"1..2\"", "const A = \"\\\"1..3\"", tree),
+        ("const A = \"NodeId(1)\"", "const A = \"NodeId(2)\"", tree),
+        ("const A = ('\"', 1, '\"')", "const A = ('\"', 2, '\"')", tree),
+        ("const A = ('\\'', 1, '\\'')", "const A = ('\\'', 2, '\\'')", tree),
+        ("const A = \"\{a}\"", "const A = \"\{b}\"", tree),
+        ("const A = 1.5", "const A = 1.25", tree),
+        ("const A = 1..2", "const A = 1..3", tree),
+        ("const A = x.0.1", "const A = x.0.2", tree),
+        ("const A = 0xFF", "const A = 255", words),
+        ("const A = (1 * 2) + 3", "const A = 1 * 2 + 3", words),
+        ("const A = \"a\"", "const A = r\"a\"", words),
+        ("// a\nfc f() \{ }", "// b\nfc f() \{ }", comments),
+        ("// a\nfc f() \{ }", "fc f() \{ }", comments),
+        ("// a\n// b\nfc f() \{ }", "// b\n// a\nfc f() \{ }", comments),
+        ("import a\nimport b", "import b\nimport a", same),
+        ("import a\nimport b", "import b\nimport b", tree),
+        ("import a\nimport b", "import a", tree),
+        ("import a // a\nimport b", "import b\nimport a // a", same),
+        ("import a\nfc f() \{ }\nimport b", "import b\nfc f() \{ }\nimport a", tree),
+        ("fc f() \{ }\nfc g() \{ }", "fc g() \{ }\nfc f() \{ }", tree),
+        (
+            "extern \"C\" \{ fc f()\n fc g() }",
+            "extern \"C\" \{ fc f() }\nextern \"C\" \{ fc g() }",
+            words
+        ),
+    ] {
+        fix got = differ(a, b)
+        assert(got == want, "{a} | {b}: {got else "nothing"}")
+    }
+}
+
+/// The records of a dump and their fields, such as `Import \{path, kind}`.
+fc records(dumped: str): Set<str> {
+    fix b = dumped.to_bytes()
+    var found = Set<str>()
+    // The records that are open.
+    var open: [(str, [str])] = []
+    var (i, word) = (0, 0)
+    loop i < b.len() {
+        fix c = b[i]
+        if c == 34 || c == 39 {
+            i += 1
+            loop i < b.len() && b[i] != c { i += if b[i] == 92 { 2 } else { 1 } }
+        } else if c == 123 {
+            open.push((dumped.slice(word, i).trim(), []))
+        } else if c == 125 {
+            fix (name, fields) = open.pop() else panic("a brace too many")
+            found.add("{name} \{{fields.join(", ")}}")
+        } else if c == 58 && b[i + 1] == 32 {
+            fix last = open.len() - 1
+            open[last].1.push(dumped.slice(word, i))
+        }
+        i += 1
+        // A name may have one space after it.
+        fix in_name = c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || c >= 97 && c <= 122
+        if !in_name && !(c == 32 && i < b.len() && b[i] == 123) { word = i }
+    }
+    found
+}
+
+/// The records of the tree as its source declares them, and the variants with several
+/// fields.
+fc declared(file: str): [str] {
+    var all: [str] = []
+    fix p = Parsed.of(read("{root()}/selfhost/src/{file}"))
+    loop it in p.module.items {
+        fix d = match it.kind {
+            Type(d) -> d
+            _ -> continue
+        }
+        fix members = match d.body {
+            Members(m) -> m
+            _ -> continue
+        }
+        var fields: [str] = []
+        loop m in members {
+            match m {
+                Field(f) -> fields.push(f.name.name)
+                Variant(v) -> {
+                    fix of = v.fields else continue
+                    if of.len() > 1 {
+                        all.push("{v.name.name} \{{of.map(fc(f) { f.name.name }).join(", ")}}")
+                    }
+                }
+                Method(_) -> {}
+            }
+        }
+        if !fields.is_empty() { all.push("{d.name.name} \{{fields.join(", ")}}") }
+    }
+    all
+}
+
+/// What no file below has. `a.[1, 2]` is an error in this version, but it has a tree.
+const RARE: str = r"""
+fc f() {
+    select {
+        v = c.recv() -> g(v)
+    }
+    a.[1, 2]
+}
+"""
+
+/// `NodeId`, `Type` and `Shared` are written without these names, `Module` and `Member`
+/// aren't in the tree of an item, and the parser makes none of the others yet.
+const UNNAMED: str = "NodeId Module AnnotationDecl ConstAssert Type ConstLoop Shared Member"
+
+/// `dump.item` is written by hand, and the checks only compare what it writes.
+test "the_dump_has_every_field" {
+    var o = StrBuilder()
+    fix top = root()
+    var files: [str] = []
+    zex_files(paths.join(top, "tests/fmt"), mut files)
+    zex_files(paths.join(top, "lib"), mut files)
+    var texts = files.map(fc(f) { read(f) })
+    texts.push(RARE)
+    loop t in texts { loop it in Parsed.of(t).module.items { dump.item(mut o, it) } }
+    fix found = records(o.to_str())
+    var all = declared("ast.zex")
+    loop d in declared("token.zex") { if d.starts_with("FormatSpec ") { all.push(d) } }
+    fix missing = all.filter(fc(d) { !found.contains(d) })
+    fix unnamed = missing.map(fc(m) { m.split(" ").first() else "" })
+    assert(unnamed.join(" ") == UNNAMED, "not in the dump:\n{missing.join("\n")}")
+    assert(found.contains("Shared \{own, expr}"))
+}
+
+test "line_ends_and_the_mark_at_the_start" {
+    fix new = format("t", "\u{feff}// a\r\nfc f() \{\r\n  g(\"\"\"\r\n  x\r\r\n  \"\"\")\r\n}")
+        else panic("refused")
+    assert_eq(new, "// a\nfc f() \{\n    g(\"\"\"\n  x\n  \"\"\")\n}\n")
+    assert_eq(try format("t", ""), "")
+    assert_eq(try format("t", "\n\n"), "")
+}
+
+/// The first error of a text that has one.
+fc first_error(name: str, text: str): str {
+    format(name, text) else {
+        match err {
+            Syntax(sm, d) -> return d.list[0].render(sm)
+            Internal(why) -> panic(why)
+        }
+    }
+    panic("not refused")
+}
+
+test "an_error_of_syntax_is_the_one_of_the_compiler" {
+    fix said = first_error("a.zex", "fc f() \{\n  fix = 1\n}\n")
+    assert(said.contains("--> a.zex:2:7"), said)
+}
+
+/// A text that is as deep as one likes: `a`, so many `b`, `mid`, so many `c`, `d`.
+type Nested: Copy {
+    name: str
+    most: int
+    a: str
+    b: str
+    mid: str
+    c: str
+    d: str
+
+    fc make(self, n: int): str { "{self.a}{self.b.repeat(n)}{self.mid}{self.c.repeat(n)}{self.d}" }
+
+    fc parses(self, n: int): bool { !Parsed.of(self.make(n)).diags.has_errors() }
+}
+
+/// As deep and as long as the parser takes it.
+test "what_is_very_deep_or_long" { try deep.run(very_deep) }
+
+extern "C" fc very_deep() {
+    loop (name, most, a, b, mid, c, d) in [
+        ("blocks", 2500, "fc f() ", "\{\n", "a", "\n}", ""),
+        ("ifs", 2500, "fc f() \{", "if a \{\n", "a", "\n}", "}"),
+        ("loops", 2500, "fc f() \{", "loop x in y \{\n", "a", "\n}", "}"),
+        ("matches", 2500, "fc f() \{", "match a \{ b -> ", "a", "}", "}"),
+        ("closures", 2500, "fc f() \{", "g(fc(x) \{\n", "a", "\n})", "}"),
+        ("parentheses", 2500, "const A = ", "(", "1", ")", ""),
+        ("calls", 2500, "const A = ", "f(", "1", ")", ""),
+        ("lists", 2500, "const A = ", "[", "1", "]", ""),
+        ("indexes", 2500, "const A = ", "a[", "1", "]", ""),
+        ("values", 2500, "const A = ", "P(x: ", "1", ")", ""),
+        ("signs", 2500, "const A = ", "- ", "1", "", ""),
+        ("types", 2500, "type A = ", "List<", "int", ">", ""),
+        ("tuples", 2500, "type A = ", "(int, ", "int", ")", ""),
+        ("functions", 2500, "type A = ", "fc(", "int", ")", ""),
+        ("patterns", 2500, "fc f() \{ match a \{ ", "S(", "x", ")", " -> 1 } }"),
+        ("strings", 64, "const A = ", "\"\{f(", "1", ")}\"", ""),
+        ("sum", 10_010, "const A = 1", " + a", "", "", ""),
+        ("chain", 10_010, "const A = a", ".b()", "", "", ""),
+        ("fields", 10_010, "const A = a", ".b", "", "", ""),
+        ("else if", 10_010, "fc f() \{ if a \{ 1 }", " else if a \{ 1 }", "", "", "}"),
+    ] {
+        fix x = Nested(name: name, most: most, a: a, b: b, mid: mid, c: c, d: d)
+        // The parser may count a level more than once.
+        var (good, bad) = (0, most + 1)
+        assert(x.parses(1), "{name}: {x.make(1)}")
+        loop bad - good > 1 {
+            // Most often it is this one, and to try takes long.
+            fix n = if bad > most { most } else { (good + bad) / 2 }
+            if x.parses(n) { good = n } else { bad = n }
+        }
+        assert(good > most / 10, "{name}: only {good} deep")
+        fix start = sys.clock()
+        var n = good
+        var r = right(x.make(good)) else panic("{name}, {n} deep: {err.message()}")
+        loop !r && n > 200 {
+            // Each block is further in, and the result has a largest size.
+            n /= 2
+            r = right(x.make(n)) else panic("{name}, {n} deep: {err.message()}")
+        }
+        print("{name}: {n} deep, {(sys.clock() - start) / 1_000_000}ms")
+        assert(r, "{name}, {n} deep")
+        // One more is an error of syntax.
+        if good < most {
+            fix more = right(x.make(good + 1)) else panic("{name}: {err.message()}")
+            assert(!more, name)
+        }
+    }
+}
+
+/// A small text may have a result that is larger than any file should be.
+test "a_result_has_a_largest_size" { try deep.run(largest_size) }
+
+extern "C" fc largest_size() {
+    fix deep_text = fc(blocks: int, n: int): str {
+        "fc f() {"\{\n".repeat(blocks)}{"a\n".repeat(n)}{"}".repeat(blocks)}"
+    }
+    fix said = first_error("t", deep_text(2000, 10_000))
+    assert(said.contains("too much of this file is too deep"), said)
+    assert(right(deep_text(500, 100)) else panic(err.message()))
+}
+
+/// Two tokens that would be another one, or were one that is now two.
+test "tokens_stay_apart" {
+    loop (given, want) in [
+        ("0 .3", "0 .3"),
+        ("0x1. 2", "0x1 .2"),
+        ("a+0 .1", "a + 0 .1"),
+        ("(1) . 2", "(1).2"),
+        ("x.0 . 1", "x.0.1"),
+        ("2 . f()", "2.f()"),
+        ("0 .1().a().b()", "0 .1().a().b()"),
+        ("x as T? . f", "x as T? .f"),
+        ("x as T? .f().g()", "x as T? .f().g()"),
+        ("(x as T?).f", "(x as T?).f"),
+        ("a - -x", "a - -x"),
+    ] {
+        try formats_to("const A = {given}\n", "const A = {want}\n")
+    }
+    loop (given, want) in [
+        ("fc f() \{ var x: A<B>=c }", "fc f() \{ var x: A<B> = c }\n"),
+        ("fc f() \{ var x: A<B<C>>=c }", "fc f() \{ var x: A<B<C>> = c }\n"),
+        ("fc f() \{ var x: A<B<C> > =c }", "fc f() \{ var x: A<B<C>> = c }\n"),
+    ] {
+        try formats_to(given, want)
+    }
+}
+
+/// Formats `given` and says what is wrong if the result is not `want`.
+fc formats_to(given: str, want: str) ! {
+    fix new = format("t", given) else {
+        match err {
+            Internal(why) -> fail error("{say.quoted(given)}: {why}")
+            Syntax(..) -> fail error("{say.quoted(given)} has an error")
+        }
+    }
+    if new != want { fail error("{say.quoted(given)} gives {say.quoted(new)}") }
+}
+
+const MODE_HEAD: str = r"""
+fc mk(): [int] { [1, 2] }
+fc take(own xs: [int]): int { xs.len() }
+fc grow(mut xs: [int]) { xs.push(1) }
+fc call(f: fc(): int): int { f() }
+
+"""
+
+fc in_main(body: str): str { "{MODE_HEAD}fc main() \{\n    var xs = mk()\n    {body}\n}\n" }
+
+fc main_of(body: str): str { "fc main() \{\n    {body}\n}\n" }
+
+/// Inside `(...)` and `[...]` a line end after a mode word counts for nothing (rule 1 of
+/// §1.2): `own` + line end + `fc` is `own fc`, an `own` closure, as on one line.
+test "a_line_end_after_own_before_fn" {
+    var wrong: [str] = []
+    loop (given, want) in [
+        // An argument.
+        ("print(call(own \nfc(): int \{ 1 }))", "print(call(own fc(): int \{ 1 }))"),
+        // In parentheses.
+        (
+            "fix f = (own \nfc(): int \{ 1 })\n    print(f())",
+            "fix f = (own fc(): int \{ 1 })\n    print(f())"
+        ),
+        // In a list.
+        ("fix f = [own \nfc(): int \{ 1 }]", "fix f = [own fc(): int \{ 1 }]"),
+        // After `shared`.
+        ("fix f = (shared own \nfc(): int \{ 1 })", "fix f = (shared own fc(): int \{ 1 })"),
+        // `const` + line end + `if` is `const if` the same way.
+        ("print((const \nif true \{ 1 } else \{ 2 }))", "print((const if true \{ 1 } else \{ 2 }))"),
+    ] {
+        formats_to(in_main(given), in_main(want)) else wrong.push(err.message())
+    }
+    // A comment in between: the same tree and words as on one line.
+    fix a = in_main("print(call(own // c\nfc(): int \{ 1 }))")
+    fix b = in_main("print(call(own fc(): int \{ 1 }))")
+    fix what = differ(a, b) else ""
+    if what != "" && what != "the comments are others" { wrong.push("{say.quoted(a)}: {what}") }
+    assert(wrong.is_empty(), wrong.join("\n"))
+}
+
+/// Every other place of a mode word, with a line end after it: inside brackets it counts
+/// for nothing, in a block it ends the statement, and the value is missing.
+test "a_line_end_after_a_mode_word" {
+    var wrong: [str] = []
+    loop (given, want) in [
+        ("print(take(own \nxs))", "print(take(own xs))"),
+        ("grow(mut \nxs)", "grow(mut xs)"),
+        ("fix s = (shared own \nmk())", "fix s = (shared own mk())"),
+        (
+            "fix f = fc(own \nx: [int]): int \{ x.len() }",
+            "fix f = fc(own x: [int]): int \{ x.len() }"
+        ),
+        ("fix g = fc(mut \nx: [int]) \{ x.push(1) }", "fix g = fc(mut x: [int]) \{ x.push(1) }"),
+        ("print((match own \nxs \{ _ -> 1 }))", "print((match own xs \{ _ -> 1 }))"),
+        ("print((match mut \nxs \{ _ -> 1 }))", "print((match mut xs \{ _ -> 1 }))"),
+    ] {
+        formats_to(in_main(given), in_main(want)) else wrong.push(err.message())
+    }
+    loop (given, want) in [
+        ("fc t(own \nxs: [int]): int \{ xs.len() }\n", "fc t(own xs: [int]): int \{ xs.len() }\n"),
+        ("fc t(mut \nxs: [int]) \{ xs.push(1) }\n", "fc t(mut xs: [int]) \{ xs.push(1) }\n"),
+        (
+            "fc c(f: fc(own \n[int]): int): int \{ f([1]) }\n",
+            "fc c(f: fc(own [int]): int): int \{ f([1]) }\n"
+        ),
+        ("fc c(f: fc(mut \n[int])) \{}\n", "fc c(f: fc(mut [int])) \{}\n"),
+    ] {
+        formats_to(given, want) else wrong.push(err.message())
+    }
+    loop given in [
+        "fix v = own \nxs",
+        "fix v = mut \nxs",
+        "fix v = own \nfc(): int \{ 1 }",
+        "fix v = shared own \nfc(): int \{ 1 }",
+        "fix v = match own \nxs \{ _ -> 1 }",
+        "loop x in own \nxs \{ print(x) }",
+        "loop x in mut \nxs \{ print(x) }",
+    ] {
+        fix text = in_main(given)
+        if !has_error(text) { wrong.push("{say.quoted(text)} is taken") }
+        // Only the line end is wrong there.
+        fix one = in_main(given.replace(" \n", " "))
+        format("t", one) else {
+            wrong.push("{say.quoted(one)} is refused")
+            continue
+        }
+    }
+    assert(wrong.is_empty(), wrong.join("\n"))
+}
+
+fc has_error(text: str): bool {
+    format("t", text) else {
+        match err {
+            Syntax(..) -> return true
+            Internal(_) -> return false
+        }
+    }
+    false
+}
+
+/// `x as io.` + line end + `Failure` is the cast `x as io.Failure`: the line end after `.`
+/// does not count (rule 2 of §1.2), as for the one-line form and for `x as io` + line end
+/// + `.Failure` (rule 3).
+test "a_line_end_after_a_dot_in_a_cast" {
+    var wrong: [str] = []
+    loop (given, want) in [
+        ("fix f = err as io.\n        Failure", "fix f = err as io.Failure"),
+        ("g(err as io.\nFailure)", "g(err as io.Failure)"),
+    ] {
+        formats_to(main_of(given), main_of(want)) else wrong.push(err.message())
+    }
+    fix given = main_of("fix f = err as io.\n        Failure")
+    loop (other, want) in [
+        ("fix f = err as io.Failure", ""),
+        ("fix f = err as io\n        .Failure", ""),
+        ("fix f = (err as io).Failure", "the tree is another one"),
+    ] {
+        fix got = differ(given, main_of(other)) else ""
+        if got != want {
+            wrong.push("{say.quoted(given)} and {say.quoted(main_of(other))}: {got}")
+        }
+    }
+    assert(wrong.is_empty(), wrong.join("\n"))
+}
+
+/// The other look-aheads of the parser follow §1.2 too: a line end inside `(...)`, or
+/// after `.`, gives the tree of the one-line form.
+test "a_line_end_in_a_look_ahead" {
+    var wrong: [str] = []
+    loop (given, one) in [
+        // A named argument.
+        (main_of("f(a\n: 1)"), main_of("f(a: 1)")),
+        (main_of("f(fc() \{ h(x\n: 1) })"), main_of("f(fc() \{ h(x: 1) })")),
+        // A named sub-pattern.
+        (
+            main_of("f(match v \{ Some(x\n: p) -> 1, _ -> 2 })"),
+            main_of("f(match v \{ Some(x: p) -> 1, _ -> 2 })")
+        ),
+        // A path in a pattern.
+        (
+            main_of("f(match v \{ A.\nB(x) -> 1, _ -> 2 })"),
+            main_of("f(match v \{ A.B(x) -> 1, _ -> 2 })")
+        ),
+        // A value as a type argument.
+        (main_of("f(g<N\n+ 1>(x))"), main_of("f(g<N + 1>(x))")),
+        // `with x = ...` inside brackets.
+        (main_of("f(with x\n= y \{ 1 })"), main_of("f(with x = y \{ 1 })")),
+        // Paths in types and annotations.
+        (main_of("fix x: a.\nb = 1"), main_of("fix x: a.b = 1")),
+        (main_of("f(fc() \{ fix v: m.\nT = 1 })"), main_of("f(fc() \{ fix v: m.T = 1 })")),
+        ("fc f(x: a.\nb) \{}\n", "fc f(x: a.b) \{}\n"),
+        ("@a.\nb\nfc f() \{}\n", "@a.b\nfc f() \{}\n"),
+        // `group` or `select`, a line end and `{`.
+        (main_of("f(group\n\{ })"), main_of("f(group \{ })")),
+        (main_of("f(select\n\{ v = c.recv() -> v })"), main_of("f(select \{ v = c.recv() -> v })")),
+    ] {
+        format("t", given) else {
+            match err {
+                Internal(why) -> wrong.push("{say.quoted(given)}: {why}")
+                Syntax(..) -> wrong.push("{say.quoted(given)} has an error")
+            }
+            continue
+        }
+        fix what = differ(given, one) else ""
+        if what != "" { wrong.push("{say.quoted(given)}: {what}") }
+    }
+    assert(wrong.is_empty(), wrong.join("\n"))
+}

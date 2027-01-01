@@ -1,0 +1,783 @@
+// Produces what `zex check` says about a program, using the open files instead
+// of the ones on disk.
+
+import std.collections.{SortedMap}
+import std.hash.{Hasher}
+import std.mem
+
+import base.lists
+import compiler.ast.{Module}
+import compiler.backend
+import compiler.build.{BuildCfg}
+import compiler.check.{Tables, check_tables, only_ours}
+import compiler.codes
+import compiler.diag
+import compiler.diag.{Diagnostic, Diags}
+import compiler.facts.{OwnFacts}
+import compiler.graph.{PackageGraph}
+import compiler.loader
+import compiler.loader.{Files, LoadMode, Loaded, Package, Parsed, Sources}
+import compiler.owner
+import compiler.paths
+import compiler.program
+import compiler.program.{Imports, Program, Task}
+import compiler.span
+import compiler.span.{FileId, SourceMap, Span}
+import pkg
+import pkg.{Problem}
+import sys
+import sys.{IoError}
+
+import app.ask.{Path, Paths, pos}
+import app.env.{Env}
+import app.json.{Value, map}
+import app.text.{MAX_TEXT, Pos, Text}
+
+/// A file that's open in the editor.
+pub type Doc: Copy {
+    /// As written by the editor.
+    pub uri: str
+    pub version: int
+    /// `none` after a change that made no sense. We then use the file on disk until we
+    /// get the full text again.
+    pub text: (shared Text)?
+    /// There's no text because it's too large. The file can't be read in this case.
+    pub large: bool
+}
+
+/// By path, with links resolved. Cheap to copy because the texts are shared.
+pub type Docs = SortedMap<Path, Doc>
+
+/// The path with links resolved. Also works for files that aren't on disk yet.
+pub fc real(p: str): str {
+    fix full = sys.canonicalize(p) else {
+        fix up = paths.parent(p) else { return p }
+        fix name = paths.file_name(p) else { return p }
+        fix dir = sys.canonicalize(up) else { return p }
+        return paths.join(dir, name)
+    }
+    full
+}
+
+/// The hash of a text we read; `none` if there was none to read.
+pub type Read: Copy {
+    pub hash: u64? = none
+}
+
+/// Everything a program asked for: each path with the hash of the text we read. If
+/// one of these changes, so does the program.
+pub type Asked = SortedMap<Path, Read>
+
+/// A path with links resolved, if the file exists.
+pub type Where: Copy {
+    pub path: str? = none
+}
+
+/// By the path as written by the loader.
+pub type Found = {str: Where}
+
+/// By path, with links resolved.
+pub type Tried = SortedMap<Path, str>
+
+/// What was asked of an `Overlay`.
+pub type Log {
+    pub asked: Asked = SortedMap<Path, Read>()
+    pub found: Found = {}
+    /// The last file that was too large.
+    pub large: str? = none
+}
+
+/// The open files on top of those on disk.
+pub type Overlay: Files, Copy {
+    docs: shared Docs
+    /// Hypothetical texts of files, which take precedence over the real ones.
+    tried: shared Tried
+    pub log: shared Cell<Log>
+
+    pub fc new(docs: shared Docs, tried: shared Tried): Overlay {
+        Overlay(docs: docs, tried: tried, log: shared Cell(Log()))
+    }
+
+    /// The text, if the file is open or has a hypothetical one.
+    pub fc open(self, path: str): str? {
+        fix t = self.tried.get(Path(s: path))
+        if t != none { return t }
+        fix doc = self.docs.get(Path(s: path)) else { return none }
+        fix text = doc.text else { return none }
+        text.as_str()
+    }
+
+    fc is_large(self, path: str): bool {
+        fix doc = self.docs.get(Path(s: path)) else { return false }
+        doc.large
+    }
+
+    pub fc read(self, path: str): str ! IoError {
+        fix p = real(path)
+        var text = self.open(p)
+        if text == none && !self.is_large(p) {
+            text = read_disk(p) else {
+                self.was_read(path, p, none, false)
+                fail err
+            }
+        }
+        self.was_read(path, p, text, text == none)
+        text else { fail sys.other("file too large") }
+    }
+
+    fc was_read(self, path: str, p: str, text: str?, large: bool) {
+        with log = self.log.edit() {
+            if large { log.large = p }
+            if text == none {
+                log.found[path] = Where()
+                log.asked.set(Path(s: p), Read())
+            } else {
+                log.found[path] = Where(path: p)
+                log.asked.set(Path(s: p), Read(hash: hash(text)))
+            }
+        }
+    }
+
+    pub fc exists(self, path: str): bool {
+        fix p = real(path)
+        fix yes = self.open(p) != none || sys.is_file(p)
+        with log = self.log.edit() {
+            log.found[path] = if yes { Where(path: p) } else { Where() }
+        }
+        self.needs(p)
+        yes
+    }
+
+    /// For an open file, what's on disk doesn't matter. A file that's found to be too
+    /// large isn't read, but is still a dependency.
+    pub fc size(self, path: str): int {
+        fix p = real(path)
+        fix n = match self.open(p) {
+            _ if self.is_large(p) -> 0
+            none -> loader.Disk().size(p)
+            t -> t.len()
+        }
+        self.needs(p)
+        n
+    }
+
+    fc needs(self, p: str) {
+        with log = self.log.edit() {
+            if !log.asked.contains(Path(s: p)) { log.asked.set(Path(s: p), Read()) }
+        }
+    }
+}
+
+fc hash(text: str): u64 {
+    var h = Hasher()
+    h.add_bytes(text.to_bytes().view())
+    h.finish()
+}
+
+const PIECE: int = 16 << 10
+
+/// `none` if it's too large.
+fc read_disk(p: str): str? ! IoError {
+    // Opening a pipe would block until someone writes to it.
+    fix m = try sys.metadata(p)
+    if m.kind != sys.Kind.File { fail sys.other("not a file") }
+    var f = try sys.open(p, sys.READ)
+    // A file can grow while it's read, so its size isn't enough.
+    var all: [u8] = []
+    var piece: [u8; PIECE] = [0; PIECE]
+    loop all.len() <= MAX_TEXT {
+        fix most = PIECE.min(MAX_TEXT + 1 - all.len())
+        fix n = f.read(mut piece[..most]) else { fail sys.other(err.message()) }
+        if n == 0 { break }
+        loop i in 0..n { all.push(piece[i]) }
+    }
+    fix n = all.len()
+    fix s = sys.of_list(own all).to_str() else { fail sys.other(loader.NOT_TEXT) }
+    fix whole: str? = if n > MAX_TEXT { none } else { s }
+    whole
+}
+
+/// What a program would get if it read the file now.
+pub fc now(path: str, docs: shared Docs): Read {
+    fix o = Overlay.new(docs, shared SortedMap())
+    // Whether there is a text is in the log.
+    fix _ = o.read(path) else ""
+    with log = o.log.read() { log.asked.get(Path(s: path)) else Read() }
+}
+
+/// Something that's checked as a unit: a package, or a program made of a single
+/// file. Packages sort first.
+pub type Target: Copy, Ord {
+    pub is_file: bool
+    /// Check it like `zex test` does, not `zex check`.
+    pub tests: bool
+    pub path: str
+
+    /// What an open file is part of. `none` for one that isn't Zex. Agrees with
+    /// `open_package_from`, which doesn't say where the package is if its
+    /// `zex.toml` has errors.
+    pub fc of(path: str): Target? {
+        fix name = paths.file_name(path) else { return none }
+        if name == "zex.toml" {
+            fix dir = paths.parent(path) else { return none }
+            return if is_package(dir) { package(dir) } else { none }
+        }
+        if (paths.extension(path) else "") != "zex" { return none }
+        loop (i, d) in paths.ancestors(path).enumerate() {
+            if i == 0 || !is_package(d) { continue }
+            if paths.starts_with(path, paths.join(d, "src")) { return package(d) }
+            fix tests = paths.starts_with(path, paths.join(d, "tests"))
+            return Target(is_file: true, tests: tests, path: path)
+        }
+        Target.alone(path)
+    }
+
+    pub fc mode(self): LoadMode { if self.tests { LoadMode.Test } else { LoadMode.Check } }
+
+    /// Whether the file could be part of it. A file outside of any package
+    /// has no other files.
+    pub fc may_need(self, path: str): bool {
+        paths.same(self.path, path) ||
+            paths.ancestors(self.path).each().any(fc(d) {
+                sys.is_file(paths.join(d, "zex.toml"))
+            })
+    }
+
+    /// The program that starts in the file.
+    pub fc alone(path: str): Target { Target(is_file: true, tests: false, path: path) }
+
+    pub fc compare(self, o: Target): int {
+        if self.is_file != o.is_file { return if self.is_file { 1 } else { -1 } }
+        if self.tests != o.tests { return if self.tests { 1 } else { -1 } }
+        Path(s: self.path).compare(Path(s: o.path))
+    }
+}
+
+fc is_package(d: str): bool {
+    sys.is_file(paths.join(d, "zex.toml")) && sys.is_dir(paths.join(d, "src"))
+}
+
+fc package(d: str): Target { Target(is_file: false, tests: false, path: d) }
+
+/// The diagnostics of a file in the protocol's format.
+pub type Said {
+    /// Version of the open text they're about.
+    pub version: int? = none
+    pub list: [Value] = []
+}
+
+/// An error located in the library, such as E0737 in a method of `Map`, or one without a place,
+/// which has no code.
+pub type Inside: Copy {
+    pub code: str?
+    pub message: str
+}
+
+/// Everything we found out about a program.
+pub type Known {
+    | Nothing
+    /// It has syntax errors, so it wasn't checked.
+    | Loaded(l: program.Loaded)
+    /// There may be errors.
+    | Tables(p: shared Program, imports: Imports)
+}
+
+/// How far a check got.
+pub type Stage: Copy {
+    /// Not as far as types.
+    | Loaded
+    /// There are errors, so ownership and borrows weren't checked.
+    | Typed
+    | Whole
+}
+
+pub type Checked {
+    /// All of its files except those of the library.
+    pub files: SortedMap<Path, Said> = SortedMap<Path, Said>()
+    /// Everything it depends on, including files that don't exist.
+    pub asked: Asked = SortedMap<Path, Read>()
+    /// It was loaded, so `files` is complete.
+    pub whole: bool = false
+    /// The path of each module, except for those of the library.
+    pub paths: Paths
+    /// Which of them belong to other packages.
+    pub theirs: [bool] = []
+    pub known: Known = Known.Nothing
+    /// For `Kept`: the build, the files that had something wrong when they were loaded, and the
+    /// first free node id.
+    pub build: str = ""
+    pub unclean: Set<int>
+    pub next_id: int = 0
+    /// For `Base`: how far it got, all places with an error or warning from the
+    /// checker, and where the files were found.
+    pub stage: Stage = Stage.Loaded
+    pub said: [Span] = []
+    /// Some of it was only found in the program's ZIR (`in_zir`).
+    pub refused: bool = false
+    pub in_library: [Inside] = []
+    pub found: shared Found
+    pub opened: shared Opened
+
+    pub fc new(): Checked {
+        Checked(paths: shared [], unclean: Set(), found: shared {}, opened: shared Opened())
+    }
+
+    /// What we know about names, even if there are errors.
+    pub fc tables(mut self, mode: LoadMode): (shared Program, Imports)? {
+        fix made = match self.known {
+            Loaded(l) -> {
+                fix (t, _) = check_tables(l, task_of(mode))
+                known_of(own t)
+            }
+            _ -> none
+        }
+        if made != none { self.known = own made }
+        match self.known {
+            Tables(p, imports) -> (p, imports)
+            _ -> none
+        }
+    }
+
+    /// `paths` must be set already.
+    pub fc loaded(mut self, l: program.Loaded, diags: Diags) {
+        self.whole = true
+        self.next_id = l.next_id
+        self.unclean = diags.list.each().map(fc(d) { d.span.file.n }).to_set()
+        self.theirs = l.theirs.clone()
+        fix all = self.paths
+        loop p in all.each() {
+            if p != none && !self.files.contains(Path(s: p)) { self.files.set(Path(s: p), Said()) }
+        }
+    }
+
+    /// `of` has the path of each file in `sm`, except for the library.
+    pub fc add(mut self, sm: shared SourceMap, of: Paths, own diags: Diags) {
+        var left: {int: int} = {}
+        loop d in diags.list { left[d.span.file.n] = (left.get(d.span.file.n) else 0) + 1 }
+        var all = own diags
+        // If there are too many, leave out the warnings first.
+        fix last = fc(d: Diagnostic): int {
+            if (left.get(d.span.file.n) else 0) > MAX_SAID && !d.is_error() { 1 } else { 0 }
+        }
+        all.list.sort_by(fc(a, b) {
+            fix (x, y) = (a.span, b.span)
+            if x.file.n != y.file.n { return x.file.n - y.file.n }
+            fix late = last(a) - last(b)
+            if late != 0 { late } else { x.lo - y.lo }
+        })
+        var texts: {int: Text} = {}
+        var count: {int: int} = {}
+        loop d in all.list {
+            fix file = d.span.file
+            fix path = of.get(file.n) else {
+                if d.is_error() {
+                    fix f = sm.file(file)
+                    fix (line, col) = f.line_col(d.span.lo)
+                    fix at = "\nnote: the place is in the library, {f.name}:{line}:{col}"
+                    self.in_library.push(Inside(code: d.code, message: "{told(d)}{at}"))
+                }
+                continue
+            }
+            fix n = (count.get(file.n) else 0) + 1
+            count[file.n] = n
+            if n > MAX_SAID { continue }
+            if !texts.contains(file.n) {
+                texts[file.n] = Text.new(sm.file(file).text) else Text.empty()
+            }
+            fix (lo, hi) = (texts[file.n].pos(d.span.lo), texts[file.n].pos(d.span.hi))
+            var message = told(d)
+            fix more = (left.get(file.n) else 0) - n
+            if n == MAX_SAID && more > 0 { message = "{message}\nand {more} more in this file" }
+            fix v = said(lo, hi, if d.is_error() { 1 } else { 2 }, d.code, message)
+            if !self.files.contains(Path(s: path)) { self.files.set(Path(s: path), Said()) }
+            self.files[Path(s: path)].list.push(own v)
+        }
+    }
+}
+
+/// The package that a program belongs to, and its dependencies.
+pub type Opened {
+    package: Package? = none
+    graph: PackageGraph? = none
+
+    /// Equal for equal builds.
+    fc build(self): str {
+        fix p = match self.package {
+            none -> ""
+            p -> "{p.manifest}"
+        }
+        fix g = match self.graph {
+            none -> ""
+            g -> "{g}"
+        }
+        "{p} {g}"
+    }
+}
+
+/// The modules from the last time the program was loaded, so that we only
+/// parse what changed.
+pub type Kept: Parsed, Copy {
+    pub build: str
+    pub sm: shared SourceMap
+    /// By the path of the file.
+    pub modules: shared {str: Module}
+    pub first_id: int
+
+    pub fc take(self, key: str, text: str, file: FileId): Module? {
+        fix m = self.modules.get(key) else { return none }
+        if m.file != file || self.sm.file(file).text != text { return none }
+        m.clone()
+    }
+
+    pub fc next_id(self): int { self.first_id }
+}
+
+/// Node ids are 32 bits. Don't let them run out.
+pub const LAST_ID: int = 0x7FFF_FFFF
+
+/// `none` if nothing can be reused.
+fc kept_of(c: Checked): Kept? {
+    fix (sm, modules) = match c.known {
+        Nothing -> return none
+        Loaded(l) -> (l.sm, l.modules)
+        Tables(p, _) -> (p.sm, p.modules)
+    }
+    if c.next_id > LAST_ID { return none }
+    var all: {str: Module} = {}
+    loop m in modules.each() {
+        if !c.unclean.contains(m.ast.file.n) { all[m.path] = m.ast.clone() }
+    }
+    Kept(build: c.build, sm: sm, modules: shared own all, first_id: c.next_id)
+}
+
+/// Loads and checks a program like `compile` of `zex check`, and stops where that
+/// would stop. `last` is the previous result.
+pub fc check(target: Target, docs: shared Docs, own last: Checked?, env: shared Env): Checked {
+    fix doc = docs.get(Path(s: target.path))
+    fix text = doc?.text
+    fix stuck = env.stuck
+    if text != none && stuck != none && stuck.text == text.as_str() { stuck.until.recv() }
+    fix files = Overlay.new(docs, shared SortedMap())
+    var c = Checked.new()
+    // Errors without a place, or in the library, where no editor would show them. They
+    // go to the start of whatever was opened.
+    var nowhere: [Inside] = []
+    var at = if target.is_file { target.path } else { paths.join(target.path, "zex.toml") }
+    run(target, files, own last, env, mut c) else {
+        var message = err.message()
+        fix large = with log = files.log.read() { log.large }
+        if large != none {
+            at = large
+            message = too_large()
+        }
+        nowhere.push(Inside(code: none, message: message))
+    }
+    lists.append(mut nowhere, mem.replace(mut c.in_library, []))
+    fix start = Pos(line: 0, col: 0)
+    loop w in nowhere {
+        fix k = Path(s: at)
+        if !c.files.contains(k) { c.files.set(k, Said()) }
+        // Beyond that, `add` has already said how many more there are.
+        if c.files[k].list.len() < MAX_SAID {
+            c.files[k].list.push(said(start, start, 1, w.code, w.message))
+        }
+    }
+    with log = files.log.read() { loop (p, h) in log.asked { c.asked.set(p, h) } }
+    c
+}
+
+fc too_large(): str {
+    "the file is larger than {MAX_TEXT >> 20} MiB, so `zex lsp` checks nothing that needs it"
+}
+
+fc run(target: Target, files: Overlay, own last: Checked?, env: shared Env, mut c: Checked) ! {
+    fix start = sys.clock()
+    // The rest of the last check is given back before this one.
+    fix kept: Kept? = match own last {
+        none -> none
+        l -> kept_of(l)
+    }
+    fix got = try load(target, files, kept, env, mut c)
+    fix (loaded, first) = own got else { return }
+    var diags = own first
+    c.found = shared (with log = files.log.read() { log.found.clone() })
+    fix of = c.paths
+    if diags.has_errors() {
+        c.add(loaded.sm, of, own diags)
+        c.known = Known.Loaded(l: own loaded)
+        return
+    }
+    fix loading = sys.clock()
+    only_ours(mut diags, loaded.theirs)
+    fix (t, more) = check_tables(loaded, task_of(target.mode()))
+    fix bad = more.has_errors()
+    c.said = more.list.map(fc(d) { d.span })
+    c.stage = if bad { Stage.Typed } else { Stage.Whole }
+    diags.extend(own more)
+    fix checking = sys.clock()
+    c.add(loaded.sm, of, own diags)
+    fix Tables(program: found, imports: imports) = own t else { return }
+    fix p = shared own found
+    if !bad {
+        fix (facts, own_said) = owner.check(p)
+        var more = own own_said
+        only_ours(mut more, loaded.theirs)
+        fix owned = !more.has_errors()
+        loop d in more.list { c.said.push(d.span) }
+        c.add(p.sm, of, own more)
+        if owned {
+            fix found = try in_zir(p, shared own facts)
+            c.refused = found.has_errors()
+            loop d in found.list { c.said.push(d.span) }
+            c.add(p.sm, of, own found)
+        }
+    }
+    c.known = Known.Tables(p: p, imports: imports)
+    if env.times {
+        fix ms = fc(ns: int): str { "{ns.to_f64() / 1e6:.1}ms" }
+        fix (a, b) = (ms(loading - start), ms(checking - loading))
+        eprint("load {a}, check {b}, own {ms(sys.clock() - checking)}")
+    }
+}
+
+/// Errors that `zex check` only finds in the ZIR of the program, where types are
+/// concrete: E0726, E0727, E0737 and E0439.
+fc in_zir(p: shared Program, facts: shared OwnFacts): Diags! {
+    var diags = diag.no_diags()
+    zir_of(p, facts) else {
+        match err {
+            TooMuch(t) -> diags.push(backend.too_much(t))
+            Refused(all) -> { loop d in all { diags.push(d.clone()) } }
+            Bugs(all) -> fail error("internal error: {all.join("; ")}")
+        }
+    }
+    diags
+}
+
+fc zir_of(p: shared Program, facts: shared OwnFacts) ! backend.Failed {
+    fix (m, _) = try backend.lowered(backend.Checked(program: p, facts: facts))
+    try backend.verified(p.sm, m)
+}
+
+/// Reads and parses. `none` if there's nothing to check, in which case the
+/// errors have been reported.
+fc load(
+    target: Target,
+    files: Overlay,
+    kept: Kept?,
+    env: shared Env,
+    mut c: Checked,
+): (program.Loaded, Diags)?! {
+    fix got = try open(target, files, env, mut c)
+    fix opened = own got else { return none }
+    c.build = opened.build()
+    c.opened = shared own opened
+    fix same = if kept != none && kept.build == c.build { kept } else { none }
+    // Another handle to the same log.
+    fix from: Files = files
+    fix (parsed, diags) = try parse(target, own from, c.opened, same)
+    fix loaded = for_check(own parsed)
+    // The loader adds a file and its module at the same time, so they
+    // have the same index.
+    var all: [str?] = []
+    loop m in loaded.modules.each() { all.push(if m.is_lib { none } else { real(m.path) }) }
+    c.paths = shared own all
+    c.loaded(loaded, diags)
+    fix out: (program.Loaded, Diags)? = (own loaded, own diags)
+    out
+}
+
+/// `none` if there was an error, which has been reported.
+fc open(target: Target, files: Overlay, env: shared Env, mut c: Checked): Opened?! {
+    fix package = loader.open_package_from(target.path, files) else {
+        match own err {
+            Msg(m) -> fail error(m)
+            Said(sm, diags) -> {
+                var toml: str? = paths.join(target.path, "zex.toml")
+                if target.is_file {
+                    toml = none
+                    with log = files.log.read() {
+                        loop (p, _) in log.asked {
+                            if (paths.file_name(p.s) else "") == "zex.toml" {
+                                toml = p.s
+                                break
+                            }
+                        }
+                    }
+                }
+                c.add(shared own sm, shared [toml], own diags)
+                return none
+            }
+        }
+    }
+    var opened: Opened? = Opened()
+    if package == none { return opened }
+    if package.manifest.dependencies.is_empty() {
+        opened = Opened(package: own package)
+        return opened
+    }
+    fix r = pkg.resolve(package.dir, package.manifest, target.tests, env.packages) else {
+        no_packages(package, own err, files, mut c)
+        return none
+    }
+    loop f in r.files { c.asked.set(Path(s: real(f)), Read()) }
+    fix pkg.Resolved(graph: graph, ..) = own r
+    opened = Opened(package: own package, graph: own graph)
+    opened
+}
+
+pub fc parse(
+    target: Target,
+    own files: Files,
+    opened: shared Opened,
+    kept: Kept?,
+): (Loaded, Diags)! {
+    fix graph = match opened.graph {
+        none -> PackageGraph()
+        g -> g.clone()
+    }
+    var from = Sources(files: own files, graph: own graph)
+    if kept != none { from.parsed = kept }
+    try loader.load_program(target.path, opened.package, own from, target.mode(), BuildCfg())
+}
+
+/// What the loader made, for the checker.
+pub fc for_check(own l: Loaded): program.Loaded {
+    match own l {
+        Loaded(
+            sm: sm,
+            modules: modules,
+            roots: roots,
+            next_id: next_id,
+            imports: imports,
+            test_modules: test_modules,
+            theirs: theirs,
+            c_char_unsigned: c_char_unsigned,
+        ) -> program.Loaded(
+            sm: shared own sm,
+            modules: modules,
+            roots: own roots,
+            next_id: next_id,
+            imports: imports,
+            test_modules: own test_modules,
+            theirs: own theirs,
+            c_char_unsigned: c_char_unsigned,
+        )
+    }
+}
+
+pub fc task_of(mode: LoadMode): Task {
+    match mode {
+        Run -> Task.Run
+        Check -> Task.Check
+        Test -> Task.Test
+    }
+}
+
+fc known_of(own t: Tables?): Known {
+    fix Tables(program: p, imports: imports) = own t else { return Known.Nothing }
+    Known.Tables(p: shared own p, imports: imports)
+}
+
+/// What a program would be with some texts replaced.
+pub type Looked {
+    pub program: shared Program
+    pub imports: Imports
+    pub paths: Paths
+    pub theirs: [bool]
+    /// The code of each error, with its module and place.
+    pub errors: [(str, Span)]
+    /// It has syntax errors.
+    pub broken: bool
+}
+
+/// Checks a program to answer a request, not to report its errors.
+pub fc look(target: Target, docs: shared Docs, tried: shared Tried, env: shared Env): Looked? {
+    var c = Checked.new()
+    fix got = load(target, Overlay.new(docs, tried), none, env, mut c) else { return none }
+    fix (loaded, diags) = own got else { return none }
+    fix (t, more) = check_tables(loaded, task_of(target.mode()))
+    var errors: [(str, Span)] = []
+    loop d in diags.list { if d.is_error() { errors.push((d.code, d.span)) } }
+    loop d in more.list { if d.is_error() { errors.push((d.code, d.span)) } }
+    fix tables = own t else { return none }
+    fix Tables(program: program, imports: imports) = own tables
+    Looked(
+        program: shared own program,
+        imports: imports,
+        paths: c.paths,
+        theirs: c.theirs.clone(),
+        errors: own errors,
+        broken: diags.has_errors(),
+    )
+}
+
+/// The packages it needs aren't available, or `zex.lock` is wrong.
+fc no_packages(p: Package, own e: Problem, files: Overlay, mut c: Checked) {
+    fix toml = paths.join(p.dir, "zex.toml")
+    fix (code, message, help) = match own e {
+        At(sm, diags) -> {
+            // The files are `zex.toml` and `zex.lock`, in either order.
+            var last = 0
+            loop d in diags.list { last = last.max(d.span.file.n) }
+            var of: [str?] = []
+            loop i in 0..=last {
+                fix lock = sm.file(FileId(n: i)).name.ends_with("zex.lock")
+                of.push(if lock { paths.join(p.dir, "zex.lock") } else { toml })
+            }
+            c.add(shared own sm, shared own of, own diags)
+            return
+        }
+        Plain(code, msg, none) -> {
+            fix nothing: str? = none
+            (code, msg, nothing)
+        }
+        Plain(code, msg, help) -> {
+            fix given: str? = help
+            (code, msg, given)
+        }
+    }
+    // At the package mentioned in the message.
+    fix deps = p.manifest.dependencies.view()
+    var at = Span(file: FileId(n: 0), lo: 0, hi: 0)
+    if !deps.is_empty() { at = p.manifest.dependencies[0].name_span }
+    fix named = deps.each().find(fc(d) { message.contains("`{d.name}`") })
+    if named != none { at = named.name_span }
+    var sm = span.source_map()
+    sm.add("", files.read(toml) else "")
+    var diags = diag.no_diags()
+    diags.error(code, at, message)
+    diags.list[0].help = help
+    c.add(shared own sm, shared [toml], own diags)
+}
+
+/// More than anyone would read. A file can have an error in every place.
+const MAX_SAID: int = 1000
+
+/// The text of a diagnostic, including its notes and help.
+fc told(d: Diagnostic): str {
+    // `zex check` prints these on two lines, and some start the same way.
+    fix title = codes.title(d.code)
+    var message = if d.label == "" {
+        title
+    } else if d.label.starts_with(title) {
+        d.label
+    } else {
+        "{title}: {d.label}"
+    }
+    loop n in d.notes { message = "{message}\nnote: {n}" }
+    fix h = d.help
+    if h != none { message = "{message}\nhelp: {h}" }
+    message
+}
+
+fc said(lo: Pos, hi: Pos, severity: int, code: str?, message: str): Value {
+    var all: [(str, Value)] = [
+        ("range", map([("start", pos(lo)), ("end", pos(hi))])),
+        ("severity", Value.Int(n: severity)),
+        ("source", Value.Str(s: "zex")),
+        ("message", Value.Str(s: message)),
+    ]
+    if code != none { all.push(("code", Value.Str(s: code))) }
+    map(own all)
+}

@@ -1,0 +1,110 @@
+// Smaller subjects: loops for the vector unit, files without `main`, the list of errors, and names
+// that the library has too.
+
+import std.env
+import std.path
+
+import kit.{ok, program, read_text, root, sorted_entries, tree, write, zex}
+
+import app.aid.{c_dir, ending, none_of, parts, zex_in}
+
+/// clang must vectorize the loop in the function `kernel` of every `tests/native/vectorize_*`
+/// program. Other compilers don't have its remarks.
+test "vectorized" {
+    fix cc = env.get("CC") else "cc"
+    if !program(cc, ["--version"]).run().out_str().contains("clang") { return }
+    fix dir = "{root()}/target/vectorized"
+    loop p in sorted_entries("{root()}/tests/native") {
+        fix name = path.name(p) else ""
+        if !name.starts_with("vectorize_") || !name.ends_with(".zex") { continue }
+        var b = zex(["build", "--release", p])
+        b.env("ZEX_TARGET_DIR", dir)
+        fix c = "{c_dir(ok(b).trim())}/program.c"
+        var again = program(cc, ["-std=c11", "-O3", "-fexceptions", "-fno-strict-aliasing"])
+        again.args(["-mllvm", "-unroll-threshold=400"])
+        again.args(["-DZX_RELEASE", "-Rpass=loop-vectorize", "-c", "-o"])
+        again.args(["{dir}/vectorized.o", c])
+        fix remarks = again.run().err_str()
+        fix text = read_text(c) else panic("{c} cannot be read")
+        fix lines = text.lines().to_list()
+        var start = 0
+        loop !(lines[start].contains("_kernel(") && lines[start].ends_with("\{")) {
+            start += 1
+            assert(start < lines.len(), "{name}: no function named `kernel`")
+        }
+        var end = start
+        loop lines[end] != "}" { end += 1 }
+        fix found = remarks.lines().any(fc(l) {
+            fix at = l.split(":").to_list()
+            fix n = if at.len() > 1 { int.parse(at[1]) else 0 } else { 0 }
+            l.contains("vectorized loop") && start < n && n <= end
+        })
+        assert(found, "{name}: the loop is not vectorised\n{remarks}")
+    }
+}
+
+test "main only for run" {
+    fix file = "{root()}/tests/run/s09_no_main.zex"
+    var bad: [str] = []
+    with d = tree([]) {
+        loop cmd in ["check", "test"] {
+            fix r = zex_in(d, [cmd, file]).run()
+            fix err = r.err_str()
+            if r.code != 0 || err.contains("error") { bad.push("zex {cmd}: {ending(r)}\n{err}") }
+        }
+    }
+    none_of(bad)
+}
+
+test "errors md" {
+    fix md = read_text("{root()}/docs/ERRORS.md") else panic("no docs/ERRORS.md")
+    fix stale = "docs/ERRORS.md is stale: run `zex explain --markdown > docs/ERRORS.md`"
+    assert(md == zex(["explain", "--markdown"]).run().out_str(), stale)
+    fix codes = md
+        .lines()
+        .filter(fc(l) { l.starts_with("## ") })
+        .map(fc(l) {
+            l.slice(3, l.find(":") else l.len())
+        })
+        .to_list()
+    assert(codes.len() > 50)
+    loop code in codes {
+        fix r = zex(["explain", code]).run()
+        fix text = r.out_str()
+        assert(r.code == 0, "zex explain {code}")
+        // It's printed as plain text, without the marks of the heading.
+        assert(text.starts_with("{code}:"), "zex explain {code}")
+        fix past = codes.each().any(fc(c) { text.contains("\n{c}: ") })
+        assert(!past, "zex explain {code} ran past its section")
+    }
+    assert_eq(zex(["explain", "E9999"]).run().code, 2)
+}
+
+/// Whether code belongs to the library is a flag set by the loader, not a matter of names. A package
+/// whose folder and modules are named like library ones is an ordinary program: the interpreter and
+/// both builds call its own functions, and its panics show their position.
+test "library by flag not by name" {
+    fix want = "103\n8\n7\n5\n3\n1002 1001 true\n42\n6\n12\n"
+    fix base = "{root()}/target/lib-flag"
+    var bad: [str] = []
+    loop dir in ["<alloc.list>", "<alloc.block>"] {
+        loop (name, text) in parts("names.zexs") { write("{base}/{dir}/{name}", text) }
+        fix place = "at {dir}/src/alloc/block.zex:8:17"
+        loop args in [["run", "--interp"], ["build"], ["build", "--release"]] {
+            var c = zex(args)
+            c.arg(dir)
+            c.dir(base)
+            c.env("ZEX_TARGET_DIR", "{base}/target")
+            var r = c.run()
+            if args[0] == "build" && r.code == 0 {
+                var built = program(r.out_str().trim(), [])
+                built.dir(base)
+                r = built.run()
+            }
+            if r.code != 101 || r.out_str() != want || !r.err_str().contains(place) {
+                bad.push("{dir} {args.join(" ")}: {ending(r)}\n{r.text()}")
+            }
+        }
+    }
+    none_of(bad)
+}

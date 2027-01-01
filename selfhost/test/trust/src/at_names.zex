@@ -1,0 +1,178 @@
+// Names that start with `@`, which a C compiler takes for a file with more arguments.
+
+import kit.{Ran, mode, note, program, tree, write}
+import sys
+
+import app.aid.{
+    C_VAL,
+    CALLS_C,
+    add_gp,
+    folder,
+    git_app,
+    git_release,
+    good,
+    has,
+    is_link,
+    is_plain_file,
+}
+import app.aid.{manifest, names, refused, rename, text_of, with_git, zex}
+
+/// Writes a file of arguments that makes a program write to `d/planted.<tag>`.
+fc plant(d: str, p: str, tag: str) { write(p, "-o {d}/planted.{tag}\n") }
+
+/// Fails if a program read one of them.
+fc none_read(d: str) {
+    assert_eq(names(d).filter(fc(n) { n.starts_with("planted") }), [])
+}
+
+/// Plants a file at the same place under `to` for every file under `from`: any program that takes
+/// `@<from>/...` for a file of arguments reads it. Returns how many.
+fc plant_mirror(d: str, from: str, to: str, tag: str): int {
+    var n = 0
+    loop name in names(from) {
+        fix (a, b) = ("{from}/{name}", "{to}/{name}")
+        if sys.is_dir(a) && !is_link(a) {
+            n += plant_mirror(d, a, b, tag)
+        } else {
+            plant(d, b, tag)
+            n += 1
+        }
+    }
+    n
+}
+
+/// gcc and clang treat an argument `@file` as a file with more arguments, wherever it appears.
+/// `zex` must pass every path with a leading `./` or `/`, so the files of arguments planted next to
+/// them are never read. A C file called `@x.c` is rejected (E1003): clang's driver passes the bare
+/// name to its own compiler process, which reads it as such a file whatever path `zex` gave.
+test "a_name_that_starts_with_at_is_never_a_file_of_arguments" {
+    with d = tree([]) {
+        at_target(d)
+        at_source(d)
+        at_temporary(d)
+        at_package(d)
+        at_c_file(d)
+        at_home(d)
+    }
+}
+
+/// `ZEX_TARGET_DIR=@t`, with a file planted as `t/...` for each file in `@t`.
+fc at_target(d: str) {
+    fix p = "{d}/@p"
+    write("{p}/a.zex", "fc main() \{ print(3) }\n")
+    fix t = fc(args: [str]): Ran {
+        var c = zex(p, args)
+        c.env("ZEX_TARGET_DIR", "@t")
+        c.run()
+    }
+    fix fine = fc(args: [str]): str {
+        fix r = t(args)
+        assert(r.code == 0, "{args}: {r.text()}")
+        r.out_str()
+    }
+    assert_eq(fine(["run", "a.zex"]), "3\n")
+    fine(["build", "--release", "a.zex"])
+    assert(plant_mirror(d, "{p}/@t", "{p}/t", "t") > 10)
+    fine(["clean"])
+    assert_eq(fine(["run", "a.zex"]), "3\n")
+    fine(["build", "--release", "a.zex"])
+    fix exe = "{p}/@t/release/a"
+    assert(is_plain_file(exe))
+    none_read(d)
+    // `--pgo`, if this C compiler can do it.
+    fix r = t(["build", "--release", "--pgo", exe, "a.zex"])
+    if r.code == 0 {
+        assert_eq(program(exe, []).run().out_str(), "3\n")
+    } else {
+        fix said = r.err_str()
+        fix cannot = said.contains("llvm-profdata") ||
+            said.contains("cannot build a program that counts")
+        assert(cannot, said)
+        note("`--pgo` not tested, it does not work here: {said}")
+    }
+    none_read(d)
+}
+
+/// A source `@a.zex`, with `a.zex` planted.
+fc at_source(d: str) {
+    fix q = "{d}/q"
+    write("{q}/@a.zex", "fc main() \{ print(5) }\n")
+    plant(d, "{q}/a.zex", "q")
+    assert_eq(good(zex(q, ["run", "@a.zex"])).out_str(), "5\n")
+}
+
+/// A relative `TMPDIR` `@tmp`, with the cache in a new temporary folder.
+fc at_temporary(d: str) {
+    fix p = "{d}/@p"
+    fix home = folder("{d}/home", 0o775)
+    folder("{p}/@tmp", 0o700)
+    folder("{p}/@t2", 0o777)
+    var c = zex(p, ["run", "a.zex"])
+    c.env("ZEX_TARGET_DIR", "@t2")
+    c.env("TMPDIR", "@tmp")
+    fix r = good(c)
+    has(r.err_str(), "new temporary directory")
+    assert_eq(r.out_str(), "3\n")
+    mode(home, 0o700)
+}
+
+/// C code in `@c`, including from `@inc`, with a header `@h.h`, and a dependency in `@dep` with C
+/// code of its own. `inc` is planted next to each.
+fc at_package(d: str) {
+    fix (c, dep) = ("{d}/@c", "{d}/@dep")
+    fix needs = "\n[dependencies]\npd = \{ path = \"../@dep\" }\n"
+    fix include = "c_include = [\"@inc\"]\n"
+    write("{c}/zex.toml", manifest("pc", "{needs}\n[link]\nc_sources = [\"y.c\"]\n{include}"))
+    write("{c}/y.c", "#include \"@h.h\"\nint c_val(void) \{ return V; }\n")
+    write("{c}/@inc/@h.h", "#define V 7\n")
+    fix main = "fc main() \{ print(unsafe \{ c_val() } + pd.ten()) }\n"
+    write("{c}/src/main.zex", "import pd\n{C_VAL}{main}")
+    write("{dep}/zex.toml", manifest("pd", "\n[link]\nc_sources = [\"d.c\"]\n{include}"))
+    write("{dep}/d.c", "#include \"@d.h\"\nint d_val(void) \{ return D; }\n")
+    write("{dep}/@inc/@d.h", "#define D 10\n")
+    fix ten = "pub fc ten(): i32 \{ unsafe \{ d_val() } }\n"
+    write("{dep}/src/lib.zex", "extern \"C\" fc d_val(): i32\n{ten}")
+    plant(d, "{c}/inc", "c")
+    plant(d, "{dep}/inc", "dep")
+    assert_eq(good(zex(c, ["run"])).out_str(), "17\n")
+    // The header changes.
+    write("{c}/@inc/@h.h", "#define V 8\n")
+    assert_eq(good(zex(c, ["run"])).out_str(), "18\n")
+    none_read(d)
+}
+
+/// A C file `@x.c` is rejected, and `x.c` is never read.
+fc at_c_file(d: str) {
+    fix (x, dep) = ("{d}/x", "{d}/@dep")
+    write("{x}/zex.toml", manifest("px", "\n[link]\nc_sources = [\"@x.c\"]\n"))
+    write("{x}/@x.c", "int c_val(void) \{ return 7; }\n")
+    plant(d, "{x}/x.c", "x")
+    write("{x}/src/main.zex", CALLS_C)
+    has(refused(zex(x, ["run"]), "E1003"), "cannot start with `@`")
+    // The same name in a dependency.
+    write("{x}/zex.toml", manifest("px", "\n[dependencies]\npd = \{ path = \"../@dep\" }\n"))
+    write("{x}/src/main.zex", "import pd\nfc main() \{ print(pd.ten()) }\n")
+    rename("{dep}/d.c", "{dep}/@d.c")
+    fix toml = "{dep}/zex.toml"
+    write(toml, text_of(toml).replace("\"d.c\"", "\"@d.c\""))
+    plant(d, "{dep}/d.c", "d")
+    has(refused(zex(x, ["run"]), "E1003"), "cannot start with `@`")
+    none_read(d)
+}
+
+/// A git package, stored in a `ZEX_HOME` under `@home`.
+fc at_home(d: str) {
+    git_release(d)
+    fix g = git_app(d, "@g")
+    fix home = "{d}/@home"
+    var add = zex(g, add_gp())
+    with_git(mut add, d)
+    add.env("ZEX_HOME", home)
+    good(add)
+    var run = zex(g, ["run"])
+    with_git(mut run, d)
+    run.env("ZEX_HOME", home)
+    assert_eq(good(run).out_str(), "7\n")
+    assert(sys.is_dir("{home}/git"))
+    none_read(d)
+}

@@ -1,0 +1,495 @@
+// No program can make the compiler run forever or use up all memory. Small programs that would need
+// a huge amount of work end quickly, with or without an error.
+
+import std.env
+import std.fs
+
+import kit.{Cmd, after, gate_env, ok, program, tree, write, zex, zex_path}
+
+import app.aid.{each, ending, none_of, split_once, zex_in}
+
+/// CPU time a program may take, in seconds, for a release build of `zex`. We don't use wall-clock
+/// time, so a busy machine gives the same result.
+const SECONDS: int = 20
+
+type Case {
+    name: str
+    /// `check`, or `build` with its flags.
+    zex: [str]
+    /// The error code expected and, if it matters, its position. Without a code the program is
+    /// correct.
+    code: str = ""
+    at: str = ""
+    text: str
+}
+
+fc main_of(body: str): str { "fc main() \{\n{body}}\n" }
+
+fc check_(): [str] { ["check"] }
+fc build_(): [str] { ["build"] }
+
+/// Twice as much with every step.
+fc doubled(first: str, next: fc(int): str, n: int, last: str): str {
+    fix steps = each(n, fc(i) { "const A{i + 1} = {next(i)}\n" })
+    "const A0 = {first}\n{steps}{main_of("    print({last})\n")}"
+}
+
+/// `R0` to `R<n>`, where each has two of the one before.
+fc records(n: int, first: str, before: str = ""): str {
+    fix more = each(n, fc(i) { "{before}type R{i + 1} \{\n    a: R{i}\n    b: R{i}\n}\n" })
+    "{before}type R0 \{\n    a: {first}\n}\n{more}"
+}
+
+/// A `main` with an empty optional of this type.
+fc empty_of(ty: str): str {
+    main_of("    fix x: {ty}? = none\n    if x == none \{\n        print(1)\n    }\n")
+}
+
+/// A `main` that is long but valid.
+fc long_main(n: int): str {
+    main_of("    var acc = 0\n{each(n, fc(i) { "    acc += {i} * 3\n" })}    print(acc)\n")
+}
+
+fc types(): [Case] {
+    fix twice = each(40, fc(i) { "type T{i + 1}<T> = (T{i}<T>, T{i}<T>)\n" })
+    fix both = each(200, fc(i) {
+        "interface A{i + 1}: A{i}, B{i} \{\n}\ninterface B{i + 1}: A{i}, B{i} \{\n}\n"
+    })
+    [
+        Case(
+            name: "type_names",
+            zex: check_(),
+            code: "E0439",
+            text: "type T0<T> = (T, T)\n{twice}fc f(x: T40<int>) \{}\n{main_of("")}",
+        ),
+        Case(
+            name: "type_fields",
+            zex: build_(),
+            code: "E0439",
+            text: "{records(70, "int")}{empty_of("R70")}",
+        ),
+        // 2^24 numbers in 25 records. The second borrow check looks only at the parts that contain
+        // a `&mut`.
+        Case(name: "record_leaves", zex: build_(), text: "{records(24, "int")}{empty_of("R24")}"),
+        Case(
+            name: "type_layout",
+            zex: check_(),
+            text: "{records(40, "i32", "@layout(c)\n")}{main_of("")}",
+        ),
+        Case(
+            name: "interfaces",
+            zex: check_(),
+            text: "interface A0 \{\n    fc f(self)\n}\ninterface B0 \{\n    fc g(self)\n}\n{both}fc f<T: A200>(x: T) \{\n    x.f()\n}\n{main_of("")}",
+        ),
+    ]
+}
+
+fc constants(): [Case] {
+    fix text = doubled("\"0123456789\"", fc(i) { "A{i} + A{i}" }, 40, "A40.len()")
+    [
+        Case(name: "const_text", zex: check_(), code: "E0439", text: text),
+        Case(
+            name: "const_number",
+            zex: check_(),
+            text: doubled("1", fc(i) { "A{i} - A{i} + 1" }, 60, "1"),
+        ),
+        Case(
+            name: "const_list",
+            zex: check_(),
+            text: doubled("[1]", fc(i) { "[A{i}, A{i}]" }, 8, "1"),
+        ),
+    ]
+}
+
+fc code(): [Case] {
+    fix pairs = each(20_000, fc(i) { "        ({i}, {i}) -> {i}\n" })
+    fix variants = each(5000, fc(i) { "    | A{i}\n" })
+    fix arms = each(5000, fc(i) { "        A{i} -> {i}\n" })
+    [
+        Case(
+            name: "fields_of_fields",
+            zex: check_(),
+            code: "E0402",
+            text: main_of("    fix a = 1\n    print(a{".b".repeat(9000)})\n"),
+        ),
+        Case(
+            name: "match_of_tuples",
+            zex: check_(),
+            code: "E0439",
+            text: "fc f(a: int, b: int): int \{\n    match (a, b) \{\n{pairs}        _ -> 0\n    }\n}\n{main_of("    print(f(1, 1))\n")}",
+        ),
+        Case(
+            name: "match_of_variants",
+            zex: check_(),
+            text: "type T \{\n{variants}}\nfc f(t: T): int \{\n    match t \{\n{arms}    }\n}\n{main_of("    print(f(T.A1))\n")}",
+        ),
+    ]
+}
+
+fc ownership(): [Case] {
+    fix lent = each(1000, fc(i) {
+        "    fix x{i + 1} = if a.len() > {i} \{ x{i} } else \{ x{i} }\n"
+    })
+    fix made = each(1000, fc(i) { "    fix x{i} = [{i}]\n" })
+    fix moved = each(1000, fc(i) { "    if n == {i} \{\n        g(own x{i})\n    }\n" })
+    [
+        Case(
+            name: "lent_from_many",
+            zex: check_(),
+            text: "fc f(a: List<int>) \{\n    fix x0 = a[0..1]\n{lent}    print(x1000)\n}\n{main_of("")}",
+        ),
+        Case(
+            name: "moved_in_branches",
+            zex: check_(),
+            text: "fc g(own a: List<int>) \{}\nfc f(n: int) \{\n{made}{moved}}\n{main_of("")}",
+        ),
+    ]
+}
+
+fc generated(): [Case] {
+    fix instances = each(30, fc(i) {
+        "fc g{i + 1}<T>(a: T?): int \{\n    fix x: A<T>? = none\n    fix y: B<T>? = none\n    return g{i}(x) + g{i}(y)\n}\n"
+    })
+    fix tries = each(3000, fc(i) { "    fix x{i} = [a]\n    fix y{i} = try g()\n" })
+    fix generators = each(40, fc(i) {
+        "fc s{i + 1}(a: int): Seq<int> \{\n    loop x in s{i}(a) \{\n        yield x + 1\n    }\n}\n"
+    })
+    [
+        Case(
+            name: "endless_functions",
+            zex: check_(),
+            code: "E0439",
+            at: ":5:11",
+            text: "fc g<T>(own x: T): int \{\n    return g([own x])\n}\n{main_of("    print(g(1))\n")}",
+        ),
+        Case(
+            name: "endless_types",
+            zex: build_(),
+            code: "E0439",
+            text: "type P<A> \{\n    a: A\n    b: List<P<(A, A)>>\n}\n{main_of("    fix x = P(a: 1, b: [])\n    print(x.a)\n")}",
+        ),
+        Case(
+            name: "many_instances",
+            zex: build_(),
+            code: "E0439",
+            text: "type A<T> \{\n    a: T?\n}\ntype B<T> \{\n    a: T?\n}\nfc g0<T>(a: T?): int \{ 1 }\n{instances}{main_of("    fix x: int? = none\n    print(g30(x))\n")}",
+        ),
+        Case(
+            name: "errors_on_the_way",
+            zex: build_(),
+            code: "E0439",
+            text: "fc g(): int! \{ 1 }\nfc f(a: int) ! \{\n{tries}}\n{main_of("    f(1) else \{ print(1) }\n")}",
+        ),
+        Case(
+            name: "generators",
+            zex: ["build", "--release"],
+            text: "fc s0(a: int): Seq<int> \{\n    yield a\n}\n{generators}{main_of("    loop x in s40(1) \{\n        print(x)\n    }\n")}",
+        ),
+        Case(
+            name: "large_array",
+            zex: build_(),
+            code: "E0439",
+            text: empty_of("{"[".repeat(12)}int{"; 1000000]".repeat(12)}"),
+        ),
+    ]
+}
+
+/// Large but valid code, which has to build in time that grows with its size. 20,000 statements go
+/// as far as ZIR (about 1.5 s), and 2,000 also through the C compiler, which takes most of a build.
+/// Ubuntu's gcc takes 1.3, 3.7 and 23 to 37 s for 1,000, 2,000 and 4,000 of them (see the test `gcc
+/// and a long function`), and this test has to stay well below its limit.
+fc long(): [Case] {
+    fix repeat = "    fix s = \"ab\"\n    fix a = [s; 1000000]\n    print(a.len())\n"
+    fix ones = "{"1, ".repeat(299_999)}1"
+    [
+        Case(name: "long_main", zex: ["build", "--emit", "zir"], text: long_main(20_000)),
+        Case(name: "long_main_built", zex: build_(), text: long_main(2_000)),
+        Case(name: "long_repeat", zex: build_(), text: main_of(repeat)),
+        Case(
+            name: "long_file",
+            zex: check_(),
+            code: "E0215",
+            at: ":1:1",
+            text: "{"// nothing\n".repeat(400_000)}{main_of("")}",
+        ),
+        Case(
+            name: "long_list",
+            zex: check_(),
+            text: "const X = [{ones}]\n{main_of("    print(X.len())\n")}",
+        ),
+    ]
+}
+
+test "every program ends soon" {
+    gate_env()
+    var bad: [str] = []
+    with d = tree([]) {
+        loop cases in [types(), constants(), code(), ownership(), generated(), long()] {
+            loop c in cases {
+                fix file = "{d}/{c.name}.zex"
+                write(file, c.text)
+                // The shell kills anything that uses more CPU time than that.
+                var limited = program("sh", ["-c", "ulimit -t $0; exec \"$@\"", "{SECONDS}"])
+                limited.arg(zex_path())
+                limited.args(c.zex)
+                limited.arg(file)
+                limited.env("ZEX_TARGET_DIR", "{d}/out")
+                fix r = limited.run()
+                fix err = r.err_str()
+                fix fine = if c.code == "" {
+                    r.code == 0
+                } else {
+                    r.code == 2 && err.contains("error[{c.code}]") && err.contains(c.at)
+                }
+                if !fine { bad.push("{c.name}: {ending(r)}\n{start_of(err)}") }
+            }
+        }
+    }
+    none_of(bad)
+}
+
+/// The first 600 characters.
+fc start_of(s: str): str {
+    if s.char_count() <= 600 { return s }
+    s.chars().take(600).map(fc(c) { "{c}" }).to_list().join("")
+}
+
+/// Measures how long the C compiler takes for a function of 4,000 statements. The time grows with
+/// the square of the length, and faster with gcc and its stack protector, so we record it to notice
+/// when it gets worse. Runs only if `ZEX_TEST_TIMES` names a file for the result, and fails only if
+/// there is nothing to write.
+test "gcc and a long function" {
+    fix to = env.get("ZEX_TEST_TIMES") else ""
+    if to == "" { return }
+    with d = tree([("long_main_4000.zex", long_main(4_000))]) {
+        // `times` prints the shell's own times first and then those of its children, each as user
+        // and system time.
+        var c = program("sh", ["-c", "ulimit -t 300; \"$@\" >&2; r=$?; times; exit $r", "sh"])
+        c.args([zex_path(), "build", "{d}/long_main_4000.zex"])
+        c.env("ZEX_TARGET_DIR", "{d}/out")
+        fix r = c.run()
+        fix lines = r.out_str().lines().to_list()
+        fix took = if lines.len() > 1 { lines[1] } else { "no time" }
+        fix what = "a function of 4,000 statements, debug build: user and system"
+        try fs.append_str(to, "{what} {took}, {ending(r)}\n")
+    }
+}
+
+/// Each string is twice as long as the one before, and all are kept.
+const HUNGRY: str = r"""
+    fc main() {
+        var xs = ["y".repeat(4096)]
+        loop {
+            fix t = xs[xs.len() - 1]
+            xs.push(t + t)
+        }
+    }
+
+    """
+
+/// A program that allocates without end is stopped, by its pid, at the test suite's memory limit of
+/// 2 GB, well before it reaches 3 GB.
+test "the ceiling stops a hungry program" {
+    with d = tree([("hungry.zex", HUNGRY)]) {
+        fix exe = ok(zex_in(d, ["build", "--release", "hungry.zex"])).trim()
+        program(exe, []).try_run() else {
+            fix why = err.message()
+            fix (_, rest) = split_once(why, "used ") else panic("not stopped for its memory: {why}")
+            fix used = try int.parse(rest.slice(0, rest.find(" ") else rest.len()))
+            assert(used >= 2048 && used < 3072, why)
+            return
+        }
+        panic("it ended by itself")
+    }
+}
+
+/// `zex` in `d` that may use only so many MB.
+fc within(d: str, args: [str], mb: str): Cmd {
+    var c = zex_in(d, args)
+    c.env("ZEX_MEM_MB", mb)
+    c
+}
+
+/// `zex` counts its own memory use. Above `ZEX_MEM_MB` the compiler stops with E0439 (exit 2) and
+/// the interpreter panics (exit 101). It never aborts and never uses more than the limit.
+test "the compiler counts its memory" {
+    fix hello = "fc main() \{\n    print(\"hello\")\n}\n"
+    var bad: [str] = []
+    with d = tree([("hello.zex", hello), ("hungry.zex", HUNGRY)]) {
+        fix h = "{d}/hello.zex"
+        // Not even enough for the library: rejected, whichever phase it happens in.
+        loop mb in ["1", "4", "8", "12"] {
+            loop cmd in [["check", h], ["build", h], ["run", "--interp", h]] {
+                fix r = within(d, cmd, mb).run()
+                fix err = r.err_str()
+                if r.code != 2 || !err.contains("error[E0439]") || !err.contains("ZEX_MEM_MB") {
+                    bad.push("{cmd} with {mb} MB: {ending(r)}\n{err}")
+                }
+            }
+        }
+        loop (what, args, mb, code, says) in [
+            // Enough for the compiler, but the program in the interpreter wants more.
+            ("hungry", ["run", "--interp", "{d}/hungry.zex"], "256", 101, "out of memory"),
+            // The compiler itself has no problem with a small program at this limit.
+            ("hello", ["check", h], "256", 0, ""),
+            ("hello", ["check", h], "many", 2, "ZEX_MEM_MB must be"),
+        ] {
+            fix r = within(d, args, mb).run()
+            if r.code != code || !r.err_str().contains(says) {
+                bad.push("{what} with ZEX_MEM_MB={mb}: {ending(r)}\n{r.err_str()}")
+            }
+        }
+    }
+    none_of(bad)
+}
+
+/// How many steps each phase may take to build `text`, from the lines `work: <used> of <steps>`.
+fc steps(d: str, name: str, text: str): [str] {
+    write("{d}/{name}", text)
+    var c = zex_in(d, ["build", "{d}/{name}"])
+    c.env("ZEX_WORK", "1")
+    fix r = c.run()
+    fix err = r.err_str()
+    assert(r.code == 0, "{ending(r)}\n{err}")
+    var all: [str] = []
+    loop l in err.lines() {
+        fix work = after(l, "work: ") else { continue }
+        fix (_, n) = split_once(work, " of ") else { continue }
+        all.push(n)
+    }
+    assert(all.len() >= 3, err)
+    all
+}
+
+/// How many steps the longest phase of `zex check` takes for `text`.
+fc longest(d: str, name: str, text: str): int {
+    write("{d}/{name}", text)
+    var c = zex_in(d, ["check", "{d}/{name}"])
+    c.env("ZEX_WORK", "1")
+    fix r = c.run()
+    fix err = r.err_str()
+    assert(r.code == 0, "{ending(r)}\n{err}")
+    var most = 0
+    loop l in err.lines() {
+        fix work = after(l, "work: ") else { continue }
+        fix (n, _) = split_once(work, " of ") else { continue }
+        most = most.max(int.parse(n) else 0)
+    }
+    assert(most > 0, err)
+    most
+}
+
+/// If a function puts what it's given into a `static`, its callers have to be checked again, but
+/// not the rest of the program.
+test "a function kept in a static doesn't double the work" {
+    fix rest = each(300, fc(i) {
+        fix next = if i == 0 { "0" } else { "work{i - 1}(xs)" }
+        "fc work{i}(xs: [int]): int \{\n    var n = {next}\n    loop x in xs \{ n += x }\n    n\n}\n"
+    })
+    fix push = "    // SAFETY: there is one thread.\n    unsafe \{ JOBS.push(own f) }\n"
+    fix put = "static var JOBS: [fc()] = []\nfc put(own f: fc()) \{\n{push}}\n"
+    fix go = "fc go(own f: fc()) \{ f() }\n"
+    fix body = "(own fc() \{ print(\"a\") })\n    print(work299([1]))\n"
+    with d = tree([]) {
+        fix with_ = longest(d, "with.zex", "{put}{main_of("    put{body}")}{rest}")
+        fix without = longest(d, "without.zex", "{go}{main_of("    go{body}")}{rest}")
+        assert(with_ * 10 < without * 12, "{with_} steps instead of {without}")
+    }
+}
+
+/// Comments and blank space don't raise a phase's step limit; only the tokens of the code do.
+test "comments give no steps" {
+    fix code = "fc f(x: int): int \{\n    x * 2\n}\nfc main() \{\n    print(f(3))\n}\n"
+    fix comments = "// a comment that says nothing at all, again and again\n".repeat(4000)
+    fix noise = "{comments}{"\n        \t\n".repeat(4000)}"
+    with d = tree([]) {
+        assert_eq(steps(d, "plain.zex", code), steps(d, "noisy.zex", "{noise}{code}{noise}"))
+    }
+}
+
+/// A list of a million records, one inside the other.
+const CHAIN: str = r"""
+    type Node {
+        v: int
+        next: Node?
+    }
+    fc main() {
+        var head: Node? = none
+        loop i in 0..1000000 {
+            head = Node(v: i, next: own head)
+        }
+        print("built")
+        head = none
+        print("dropped")
+    }
+
+    """
+
+/// The interpreter gets through a long chain of records without using up its stack. The native
+/// program finishes too, or panics with a stack overflow. Neither may abort. If the compiler runs
+/// out of its memory limit in any phase, it stops with E0439.
+test "long chains end cleanly" {
+    fix body = each(3000, fc(i) { "    acc += l[0][{i % 4}] + {i}\n" })
+    fix start = "    var l: List<List<int>> = [[1, 2, 3, 4]]\n    var acc = 0\n"
+    fix long_text = main_of("{start}{body}    print(acc)\n")
+    with d = tree([("chain.zex", CHAIN), ("long.zex", long_text)]) {
+        fix r = zex_in(d, ["run", "--interp", "{d}/chain.zex"]).run()
+        assert(r.code == 0 && r.out_str() == "built\ndropped\n", "{ending(r)}\n{r.text()}")
+        fix exe = ok(zex_in(d, ["build", "{d}/chain.zex"])).trim()
+        fix native = program(exe, []).run()
+        fix overflowed = native.code == 101 && native.err_str().contains("stack overflow")
+        assert(native.code == 0 || overflowed, "native: {ending(native)}\n{native.err_str()}")
+        // A long function with too little memory gives E0439 in some phase, never an abort.
+        fix l = within(d, ["build", "{d}/long.zex"], "64").run()
+        fix err = l.err_str()
+        fix refused = l.code == 2 && err.contains("error[E0439]") && err.contains("ZEX_MEM_MB")
+        assert(refused, "{ending(l)}\n{err}")
+    }
+}
+
+/// How many generic functions the compiler counts for a program that only prints an `int`. All of
+/// them are from the library, and only those that the program needs count. With `--release` it is
+/// one less.
+fc of_the_library(): int { 54 }
+
+/// How many generic functions a program may have.
+const INSTANCES: int = 16384
+
+/// `d<k><1>()` creates 2^(k+1) - 1 functions, and no two calls here share any.
+fc depths(): [int] { [12, 11, 10, 9, 8, 7, 5, 4, 3, 2] }
+
+fc made(): int { depths().fold(0, fc(sum, k) { sum + (2 << k) - 1 }) }
+
+/// Whether `zex check` accepts a program with `n` functions of its own.
+fc taken(d: str, n: int): bool {
+    fix more = each(12, fc(k) {
+        "fc d{k + 1}<const N: int>(): int \{\n    d{k}<2 * N>() + d{k}<2 * N + 1>()\n}\n"
+    })
+    fix deep = depths().map(fc(k) { " + d{k}<1>()" }).join("")
+    fix single = each(n - made(), fc(i) { " + d0<{100_000 + i}>()" })
+    fix first = "fc d0<const N: int>(): int \{\n    fix _a: [u8; N]? = none\n    1\n}\n"
+    write("{d}/own_{n}.zex", "{first}{more}{main_of("    print(0{deep}{single})\n")}")
+    fix r = zex_in(d, ["check", "{d}/own_{n}.zex"]).run()
+    fix err = r.err_str()
+    fix refused = r.code == 2 && err.contains("error[E0439]")
+    assert(refused || r.code == 0, "{n}: {ending(r)}\n{err}")
+    !refused
+}
+
+/// Library functions count towards the E0439 limit just like the program's own, so each one added to
+/// `lib/core` or `lib/alloc` leaves one less for every program. This test reports that directly.
+/// Otherwise only three programs of tests/attack would fail, without saying why.
+test "the library takes no more of the instances" {
+    fix known = of_the_library()
+    with d = tree([]) {
+        fix room = INSTANCES - known
+        if taken(d, room) && !taken(d, room + 1) { return }
+        // Only on failure: find the current number.
+        var (fits, not_) = (made(), INSTANCES + 1)
+        loop not_ - fits > 1 {
+            fix n = (fits + not_) / 2
+            if taken(d, n) { fits = n } else { not_ = n }
+        }
+        panic("the library takes {INSTANCES - fits} of the {INSTANCES} generic functions of a program (E0439), not {known}. Can the change in lib/core or lib/alloc do without a new one? If not, change `of_the_library` here, the calls of d0 and the text in `instances_16384_ok`, `instances_16385` and `instances_16384_last_bad` of tests/attack/h13j_limits.zexs, and the numbers in the text of E0439 in the table of error codes, which docs/ERRORS.md is made from.")
+    }
+}

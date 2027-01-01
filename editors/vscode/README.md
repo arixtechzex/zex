@@ -6,8 +6,8 @@ inlay hints, formatting, diagnostics.
 
 It is for Zex as it is written with `fc`, `fix` and `var`, results after `:`,
 `->` in `match`, and the types `[T]` and `{K: V}`, and needs a `zex` that knows
-them. `fn`, `let` and `=>` are coloured as errors: `zex fmt --migrate` rewrites
-files that have them.
+them. `fn`, `let` and `=>` are coloured as errors. `zex fmt --migrate` of Zex
+0.1.0 rewrites files that have them; later versions don't have it.
 
 ## Install
 

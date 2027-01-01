@@ -1,0 +1,172 @@
+// `zex test`: builds one program with all the tests, runs it, and reports what each test did.
+// Port of `test` in zex_cli's `native.rs`.
+
+import compiler.build.{BuildCfg}
+import compiler.exe.{Exe}
+import compiler.kept
+import compiler.loader.{LoadMode}
+import compiler.names
+import compiler.said
+import compiler.trust
+import guard.child
+import guard.child.{Limits}
+import sys
+import sys.{End, IoError}
+
+import app.cache.{Test}
+import app.front.{Target}
+import app.native
+
+/// How many tests passed, failed or were skipped, and what to print about them.
+type Count {
+    passed: int = 0
+    failed: int = 0
+    skipped: int = 0
+    /// The program ended, and not because the running test failed.
+    broke: bool = false
+    /// `out`: the tests that ended the program. `err`: why it ended while none was running.
+    out: str = ""
+    err: str = ""
+
+    /// Prints both, once.
+    fc say(mut self) {
+        said.put(self.out)
+        said.put_err(self.err)
+        self.out = ""
+        self.err = ""
+    }
+}
+
+/// Runs the tests that `wanted` selects by file and name. A test that ends the program (a stack
+/// overflow, a panic that would have to pass through C) has failed, and a new process runs the
+/// rest. Returns the exit code.
+pub fc run(t: Target, cfg: BuildCfg, wanted: fc(str, str): bool): int {
+    var b = native.build(t, "{t.name()}.test", t.path, LoadMode.Test, cfg, none) else {
+        return err.code
+    }
+    var left: [int] = []
+    loop (i, x) in b.tests.enumerate() { if wanted(x.file, x.name) { left.push(i) } }
+    var n = Count()
+    fix code: int? = if left.is_empty() { none } else { all(mut b.exe, b.tests, own left, mut n) }
+    b.exe.done()
+    if code != none { return code }
+    said.put("{n.passed} passed, {n.failed} failed, {n.skipped} skipped\n")
+    if n.failed > 0 || n.broke { 1 } else { 0 }
+}
+
+/// Runs the tests in `which`. Returns an exit code if it cannot continue.
+fc all(mut exe: Exe, tests: [Test], own which: [int], mut n: Count): int? {
+    // An unguessable name, new for each run, so it is never an existing file or link.
+    fix log = names.test_log(exe.path)
+    var left = own which
+    loop !left.is_empty() {
+        fix end = once(mut exe, log, left) else {
+            eprint("error: cannot run `{said.name(exe.path)}`: {err.message()}")
+            return 2
+        }
+        fix text = kept.lossy(sys.read(log) else "".to_bytes())
+        sys.remove(log) else {}
+        fix done = heard(text, end, tests, left, mut n)
+        n.say()
+        if done == 0 {
+            // A `static` panicked, and the reason was already shown.
+            eprint("error: the tests did not start")
+            return 1
+        }
+        left = left.slice(done, left.len())
+    }
+    none
+}
+
+/// Starts the program for the tests in `left`, and waits for it to end.
+fc once(mut exe: Exe, log: str, left: [int]): End ! IoError {
+    sys.remove(log) else {}
+    // Closed right away: the program opens it again.
+    fix _made = try trust.create_new(log, 0o600)
+    var args = [log]
+    loop i in left { args.push("{i}") }
+    fix program = try exe.start(args)
+    // Our own test suite limits everything it runs, and only we can watch this program.
+    fix limits = Limits.from_env() else { return try program.wait() }
+    var watched = program.watched()
+    (try child.wait(mut watched, limits)).0
+}
+
+/// Reads what the program logged, and counts. Returns how many of `left` are done, or 0 if none
+/// began.
+fc heard(text: str, end: End, tests: [Test], left: [int], mut n: Count): int {
+    var done = 0
+    // The location and the reason of a test that began and did not end.
+    var stop: (str, str)? = none
+    var at = 0
+    loop at < text.len() {
+        fix size = text.slice(at, text.len()).find("\n") else text.len() - at - 1
+        fix l = text.slice(at, at + size + 1).trim()
+        at += size + 1
+        match l {
+            "test" -> {
+                stop = ("", "")
+                continue
+            }
+            "ok" -> { n.passed += 1 }
+            "fail" -> { n.failed += 1 }
+            "skip" -> { n.skipped += 1 }
+            _ -> {
+                fix place = if l.starts_with("stop ") { l.slice(5, l.len()) } else { "" }
+                stop = (place, text.slice(at, text.len()))
+                break
+            }
+        }
+        done += 1
+        stop = none
+    }
+    fix (place, reason) = stop else {
+        if done > 0 && (done < left.len() || end.code != 0 || end.signal != 0) {
+            // The reason was already shown here too. A thread left behind by a test causes this,
+            // and there is no telling which test.
+            fix t = tests[left[done - 1]]
+            n.err = "error: the program ended after `{t.module} :: {t.name}`, while no test ran ({end.message()})\n"
+            n.broke = true
+        }
+        return done
+    }
+    if done == left.len() { return done }
+    fix t = tests[left[done]]
+    fix spot = if place == "" { t.loc } else { place }
+    fix why = if place == "" { "the test ended the program ({end.message()})" } else { reason }
+    n.out = "FAIL  {t.module} :: {t.name}\n      {why}\n      at {spot}\n"
+    n.failed += 1
+    done + 1
+}
+
+fc example(name: str): Test { Test(file: "a.zex", module: "a", name: name, loc: "a.zex:1:1") }
+
+test "what the program of the tests wrote down" {
+    fix tests = [example("x"), example("y"), example("z")]
+    fix good = End(code: 0, signal: 0, core: false)
+    fix all = [0, 1, 2]
+    var n = Count()
+    assert_eq(heard("test\nok\ntest\nfail\nskip\n", good, tests, all, mut n), 3)
+    assert(n.passed == 1 && n.failed == 1 && n.skipped == 1 && !n.broke)
+    // Nothing began.
+    n = Count()
+    assert_eq(heard("", End(code: 101, signal: 0, core: false), tests, all, mut n), 0)
+    assert(!n.broke)
+    // The second test ended the program, once with a reason and once without.
+    assert_eq(heard("test\nok\ntest\nstop a:1:2\nwhy\nmore", good, tests, all, mut n), 2)
+    assert_eq(n.out, "FAIL  a :: y\n      why\nmore\n      at a:1:2\n")
+    assert_eq(heard("test\nok\ntest\n", good, tests, all, mut n), 2)
+    assert_eq(
+        n.out,
+        "FAIL  a :: y\n      the test ended the program (exit status: 0)\n      at a.zex:1:1\n",
+    )
+    assert(n.passed == 2 && n.failed == 2 && !n.broke)
+    // It ended while no test was running.
+    fix bad = End(code: 0, signal: 6, core: false)
+    assert_eq(heard("test\nok\ntest\nok\ntest\nok\n", bad, tests, all, mut n), 3)
+    assert(n.passed == 5 && n.broke)
+    assert_eq(
+        n.err,
+        "error: the program ended after `a :: z`, while no test ran (signal: 6 (SIGABRT))\n",
+    )
+}

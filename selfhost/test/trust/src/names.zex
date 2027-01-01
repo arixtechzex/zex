@@ -1,0 +1,146 @@
+// `zex` removes only what has one of its own names, where it uses that name.
+
+import kit.{mode, tree, write}
+import sys
+
+import app.aid.{PROGRAM, bytes_of, c_folder, contents, fifo, files, folder, good, has, hex_name}
+import app.aid.{is_there, names, printed, project, refused, text_of, unchanged, zex}
+
+/// When the stamp doesn't match, and in `zex clean`, `zex` removes only entries whose names it uses
+/// itself, in the folders it uses. Other people's files stay wherever they are. A planted file with
+/// one of its own names is removed and never used.
+test "only_what_zex_names_is_removed" {
+    with d = tree([]) {
+        fix p = project(d, "p")
+        good(zex(p, ["build", "a.zex"]))
+        fix t = "{p}/target"
+        var mine = [
+            "{t}/debug/gen.c/notes.txt",
+            "{c_folder(t)}/notes.txt",
+            "{t}/debug/gen.o/notes.txt",
+            "{t}/debug/pgo/notes.txt",
+            "{t}/release/gen.o/notes.txt",
+            "{t}/debug/notes.txt",
+            "{t}/notes.txt",
+        ]
+        loop f in mine { write(f, "mine\n") }
+        // Planted objects and header records under names that `zex` would use.
+        fix objects = "{t}/debug/gen.o"
+        fix planted = "{objects}/{hex_name("f")}.o"
+        write(planted, "planted\n")
+        loop n in names(objects) {
+            if n.ends_with(".o") || n.ends_with(".h.txt") { write("{objects}/{n}", "planted\n") }
+        }
+        // With another `ZEX_HOME` the stamp doesn't match.
+        var c = zex(p, ["run", "a.zex"])
+        c.env("ZEX_HOME", "{d}/home2")
+        printed(good(c))
+        assert(!sys.exists(planted))
+        loop n in names(objects) {
+            if n != "notes.txt" {
+                assert(bytes_of("{objects}/{n}") != "planted\n".to_bytes(), n)
+            }
+        }
+        loop f in mine { assert_eq(text_of(f), "mine\n") }
+        var clean = zex(p, ["clean"])
+        clean.env("ZEX_HOME", "{d}/home2")
+        has(good(clean).out_str(), "stays")
+        mine.sort()
+        assert_eq(files(t), mine)
+    }
+}
+
+/// Files with names like those of `zex` in places where it doesn't write them survive `zex clean`:
+/// a temporary file name directly in `target/`, in a profile or in a target machine's folder, a
+/// lock in `gen.c/` that belongs to no program, and a file in a profile named like a folder in
+/// `gen.c/` that holds no such program. Everything `zex` did make for a program and its tests,
+/// debug and release, is removed.
+test "names_like_those_of_zex_stay" {
+    with d = tree([]) {
+        fix p = project(d, "p")
+        write("{p}/a.zex", "{PROGRAM}test \"one\" \{\n    assert(1 + 1 == 2)\n}\n")
+        loop args in [["run", "a.zex"], ["build", "--release", "a.zex"], ["test", "a.zex"]] {
+            good(zex(p, args))
+        }
+        fix t = "{p}/target"
+        fix r = good(zex(p, ["clean"]))
+        assert(!sys.exists(t), r.text())
+        good(zex(p, ["run", "a.zex"]))
+        fix hex = "0123456789abcdef01234567"
+        fix mine = [
+            "{t}/.backup.{hex}.tmp",
+            "{t}/debug/.notes.{hex}.tmp",
+            "{t}/debug/gen.c/notes.lock",
+            "{t}/macos-x64/.x.{hex}.tmp",
+            "{t}/release/README",
+        ]
+        loop f in mine { write(f, "mine\n") }
+        folder("{t}/release/gen.c/README.0123456789abcdef")
+        good(zex(p, ["clean"]))
+        loop f in mine { assert(text_of(f) == "mine\n", f) }
+        assert(!sys.exists("{t}/debug/a") && !sys.exists("{t}/.zex-stamp"))
+    }
+}
+
+/// If one of `zex`'s names is on something it can't have made (a folder where a file belongs, or a
+/// fifo), or on a file that can't be removed, that is an error (E1127). It is neither removed nor
+/// used.
+test "a_name_of_zex_that_cannot_be_removed_is_an_error" {
+    loop what in ["dir", "fifo", "stays"] {
+        with d = tree([]) {
+            fix p = project(d, "p")
+            good(zex(p, ["build", "a.zex"]))
+            fix objects = "{p}/target/debug/gen.o"
+            defer mode(objects, 0o700)
+            fix name = "target/debug/gen.o/{hex_name("e")}.o"
+            fix at = "{p}/{name}"
+            match what {
+                "dir" -> write("{at}/inside.txt", "mine\n")
+                "fifo" -> fifo(at)
+                _ -> {
+                    write(at, "planted\n")
+                    mode(objects, 0o500)
+                }
+            }
+            loop args in [["run", "a.zex"], ["clean"]] {
+                var c = zex(p, args)
+                c.env("ZEX_HOME", "{d}/home2")
+                fix stays = "is still there after zex removed it"
+                has(refused(c, "E1127"), if what == "stays" { stays } else { "{name}`" })
+                assert(is_there(at), what)
+            }
+            if what == "dir" { assert_eq(text_of("{at}/inside.txt"), "mine\n") }
+        }
+    }
+}
+
+/// Before removing anything, `zex` checks every folder it removes from, for all target machines and
+/// profiles and not just those of the current build. If others can write one of them, nothing is
+/// removed, either by a build (which then goes to `ZEX_HOME/cache`) or by `zex clean`.
+test "every_level_zex_removes_under_is_looked_at" {
+    loop level in ["release", "linux-x64", "linux-x64/debug"] {
+        with d = tree([]) {
+            fix p = project(d, "p")
+            good(zex(p, ["build", "a.zex"]))
+            fix t = "{p}/target"
+            fix theirs = "{t}/linux-x64/debug/gen.o/{hex_name("f")}.o"
+            write(theirs, "planted\n")
+            write("{t}/release/gen.o/notes.txt", "mine\n")
+            mode("{t}/{level}", 0o775)
+            // The program is the exception: only the group can write here, so it is copied.
+            fix exe = "{t}/debug/a"
+            fix before = contents(t)
+            var c = zex(p, ["run", "a.zex"])
+            c.env("ZEX_HOME", "{d}/home2")
+            has(good(c).err_str(), "target/{level}` can write to it")
+            unchanged(t, before, level, exe)
+            fix out = good(zex(p, ["clean"])).out_str()
+            has(out, "zex removes nothing in target")
+            has(out, "target/{level}`:")
+            unchanged(t, before, level, exe)
+            mode("{t}/{level}", 0o755)
+            good(c)
+            assert(!sys.exists(theirs))
+        }
+    }
+}

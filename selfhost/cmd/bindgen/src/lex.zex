@@ -1,0 +1,664 @@
+// Tokenizes the output of `cc -E` and splits it into top-level declarations.
+//
+// The split relies only on brackets, never on how the parser reads a declaration. So if
+// we don't understand one, we lose only that one.
+
+import base.say
+import compiler.chars
+import compiler.marker
+import compiler.marker.{Line}
+import compiler.num
+import sys
+
+import app.limits
+
+pub type Kind: Copy, Eq {
+    | Ident
+    | Num
+    | Str
+    | Char
+    | Punct
+}
+
+pub type Tok: Copy {
+    pub kind: Kind
+    pub raw: bytes
+    /// `raw`, or nothing if that isn't UTF-8. No token is empty.
+    pub text: str
+
+    pub fc is(self, s: str): bool {
+        self.text == s && (self.kind == Kind.Ident || self.kind == Kind.Punct)
+    }
+
+    /// The token for display: on one line, printable characters only.
+    pub fc shown(self): str { if self.text != "" { self.text } else { say.lossy(self.raw) } }
+
+    /// The text of a token that is UTF-8.
+    pub fc valid(self): str? { if self.text != "" { self.text } else { none } }
+}
+
+fc tok(kind: Kind, raw: bytes): Tok { Tok(kind: kind, raw: raw, text: raw.to_str() else "") }
+
+/// A top-level declaration, without its `;` and without any function body.
+pub type Decl {
+    pub toks: [Tok] = []
+    /// File it starts in, see `Reader.files`.
+    pub file: int = 0
+    /// Its position, counted from the start of the text.
+    pub pos: int
+    /// Whether its tokens come from different files.
+    pub mixed: bool = false
+    /// `#pragma pack(n)` in effect at its start.
+    pub pack: u64? = none
+    /// Set if it can't be read, no matter what's in it.
+    pub lost: str? = none
+    /// Whether it was a function with a body.
+    pub body: bool = false
+}
+
+/// The last `#define` of a name.
+pub type Macro: Copy {
+    pub file: int
+    /// Whether it takes parameters.
+    pub call: bool
+    /// Its replacement text.
+    pub text: bytes
+}
+
+/// A limit was exceeded, so the whole header is refused.
+pub type Limit: Error, Copy {
+    pub text: str
+
+    pub fc message(self): str { self.text }
+}
+
+/// `#pragma`s that don't change the meaning of any declaration.
+const HARMLESS: [str; 27] = [
+    "GCC diagnostic",
+    "GCC visibility",
+    "GCC system_header",
+    "GCC warning",
+    "GCC error",
+    "GCC poison",
+    "GCC dependency",
+    "GCC unroll",
+    "GCC ivdep",
+    "GCC push_options",
+    "GCC pop_options",
+    "GCC target",
+    "clang diagnostic",
+    "clang system_header",
+    "clang assume_nonnull",
+    "clang arc_cf_code_audited",
+    "clang loop",
+    "STDC",
+    "once",
+    "mark",
+    "message",
+    "region",
+    "endregion",
+    "warning",
+    "comment",
+    "omp",
+    "unused",
+]
+
+/// Where in `struct <attributes> <tag> {` the last token was.
+type Tag: Copy, Eq {
+    | No
+    | Kw
+    | Name
+    /// After the `:` of `enum E : unsigned char {`.
+    | Base
+}
+
+/// An entry of the stack of `#pragma pack`.
+type Pack: Copy { n: u64? }
+
+pub type Reader {
+    text: bytes
+    at: int = 0
+    /// Nothing but whitespace since the start of the line.
+    fresh: bool = true
+    file: int = 0
+    /// File names from the line markers.
+    pub files: [bytes]
+    by_name: {bytes: int}
+    /// First file entered after `watch` was set, i.e. the header we were asked for.
+    pub main: int? = none
+    pub watch: bool = false
+    /// Files that were actually entered, not just named by `#line`.
+    pub entered: [int] = []
+    pub macros: {bytes: Macro} = {}
+    /// Positions of the `#define` and `#undef` lines, which only the reader needs.
+    pub defines: [(int, int)] = []
+    pack: u64? = none
+    packs: [Pack] = []
+    /// Functions that a `#pragma` gives another name for the linker.
+    pub renamed: [str] = []
+    /// An unknown `#pragma` that might affect what comes after it.
+    strange: str? = none
+    decls: int = 0
+
+    /// The next declaration, or `none` at the end.
+    pub fc next(mut self): Decl? ! Limit {
+        var d = Decl(pos: self.decls)
+        var depth = 0
+        var tag = Tag.No
+        var init = false
+        var body = false
+        var any = false
+        var attr = false
+        loop {
+            fix t = self.token() else { break }
+            if !any {
+                any = true
+                d.file = self.file
+                d.pack = self.pack
+            }
+            // Text from other files mustn't show up in the output.
+            if d.file != self.file { d.mixed = true }
+            fix punct = t.kind == Kind.Punct
+            if punct && depth == 0 {
+                match t.text {
+                    ";" -> break
+                    "\{" if !init && tag == Tag.No -> { body = true }
+                    "=" -> { init = true }
+                    _ -> {}
+                }
+            }
+            if depth == 0 {
+                fix args = attr
+                attr = t.text == "__attribute__" || t.text == "__attribute" ||
+                    t.text == "__declspec"
+                fix word = t.kind == Kind.Ident
+                tag = if word && tag != Tag.Base && is_tag_word(t.text) {
+                    Tag.Kw
+                } else if word && attr {
+                    tag
+                } else if word && tag == Tag.Kw {
+                    Tag.Name
+                } else if punct && t.text == "(" && args {
+                    tag
+                } else if punct && t.text == "[" && tag == Tag.Kw {
+                    Tag.Kw
+                } else if punct && t.text == ":" && (tag == Tag.Name || tag == Tag.Kw) {
+                    Tag.Base
+                } else if tag == Tag.Base && t.text != "\{" {
+                    Tag.Base
+                } else {
+                    Tag.No
+                }
+            }
+            var end = false
+            if punct {
+                match t.text {
+                    "(" | "[" | "\{" -> {
+                        depth += 1
+                        if depth > limits.NESTING && !body {
+                            fail Limit(text: "brackets are nested more than {limits.NESTING} deep")
+                        }
+                    }
+                    ")" | "]" | "}" -> {
+                        fix last = depth <= 1
+                        depth = (depth - 1).max(0)
+                        end = last && t.text == "}" && (body || d.toks.is_empty())
+                    }
+                    _ -> {}
+                }
+            }
+            if end { break }
+            if body { continue }
+            if d.toks.len() < limits.TOKENS {
+                d.toks.push(t)
+            } else if d.lost == none {
+                d.lost = "it is too long"
+            }
+        }
+        if !any { return none }
+        if d.mixed {
+            d.lost = "a part of it is from another file"
+        } else if d.pack != self.pack {
+            d.lost = "there is a `#pragma pack` in it"
+        } else if d.lost == none {
+            d.lost = self.strange
+        }
+        d.body = body
+        self.decls += 1
+        if self.decls > limits.DECLS {
+            fail Limit(text: "it has more than {limits.DECLS} declarations")
+        }
+        fix read: Decl? = own d
+        read
+    }
+
+    fc peek(self, n: int): u8 {
+        fix i = self.at + n
+        if i < self.text.len() { self.text[i] } else { 0 }
+    }
+
+    pub fc token(mut self): Tok? {
+        fix text = self.text
+        loop {
+            if self.at >= text.len() { return none }
+            fix c = text[self.at]
+            if c == 10 {
+                self.at += 1
+                self.fresh = true
+            } else if c == 35 && self.fresh {
+                self.directive()
+            } else if c <= 32 {
+                self.at += 1
+            } else {
+                break
+            }
+        }
+        self.fresh = false
+        fix from = self.at
+        fix c = self.peek(0)
+        var kind = Kind.Ident
+        if is_digit(c) || (c == 46 && is_digit(self.peek(1))) {
+            loop {
+                fix c = self.peek(0)
+                fix exp = c == 101 || c == 69 || c == 112 || c == 80
+                fix next = self.peek(1)
+                if exp && (next == 43 || next == 45) {
+                    self.at += 2
+                } else if is_word(c) || c == 46 || (c == 39 && is_word(next)) {
+                    self.at += 1
+                } else {
+                    break
+                }
+            }
+            kind = Kind.Num
+        } else if is_word(c) {
+            loop is_word(self.peek(0)) { self.at += 1 }
+            if self.peek(0) == 34 && is_raw(text.slice(from, self.at)) {
+                self.skip_raw()
+                kind = Kind.Char
+            }
+        } else if c == 34 || c == 39 {
+            self.at += 1
+            loop {
+                fix x = self.peek(0)
+                if x == 92 {
+                    self.at += 2
+                } else if x == 10 || (x == 0 && self.at >= text.len()) {
+                    break
+                } else {
+                    self.at += 1
+                    if x == c { break }
+                }
+            }
+            kind = if c == 34 { Kind.Str } else { Kind.Char }
+        } else {
+            return self.punct()
+        }
+        self.at = self.at.min(text.len())
+        tok(kind, text.slice(from, self.at))
+    }
+
+    /// Skips `R"x(...)x"`, starting at the first `"`. It can span lines and contain
+    /// anything. We don't use it.
+    fc skip_raw(mut self) {
+        fix text = self.text
+        fix from = self.at + 1
+        var open = from
+        fix most = (from + 17).min(text.len())
+        loop open < most && text[open] != 40 { open += 1 }
+        if open == most {
+            self.at += 1
+            return
+        }
+        fix delimiter = text.slice(from, open)
+        fix n = delimiter.len()
+        // The `)`, the delimiter again and the `"`.
+        var i = open
+        loop i + n + 2 <= text.len() {
+            if text[i] == 41 && text[i + n + 1] == 34 && text.slice(i + 1, i + n + 1) == delimiter {
+                self.at = i + n + 2
+                return
+            }
+            i += 1
+        }
+        self.at = text.len()
+    }
+
+    fc punct(mut self): Tok {
+        fix from = self.at
+        // Digraphs for brackets; `%:` can't start a directive any more.
+        loop (a, b) in SAME {
+            if starts_with(self.text, from, a) {
+                self.at += a.len()
+                return Tok(kind: Kind.Punct, raw: b.to_bytes(), text: b)
+            }
+        }
+        loop x in LONG {
+            if starts_with(self.text, from, x) {
+                self.at += x.len()
+                return Tok(kind: Kind.Punct, raw: x.to_bytes(), text: x)
+            }
+        }
+        self.at += 1
+        tok(Kind.Punct, self.text.slice(from, self.at))
+    }
+
+    /// `# 12 "file" 1 3`, `#line 12 "file"`, `#pragma ...`, starting at the `#`.
+    fc directive(mut self) {
+        fix from = self.at
+        fix end = line_end(self.text, from + 1)
+        self.at = end
+        fix all = trimmed(self.text.slice(from + 1, end))
+        fix p = after(all, "pragma")
+        if p != none { return self.pragma(p) }
+        loop w in ["define ", "undef "] {
+            fix m = after(all, w) else { continue }
+            self.defines.push((from, self.at))
+            return self.define(m, w == "undef ")
+        }
+        // `files` makes an error of a line that can't be read.
+        fix read = marker.read(self.text.slice(from, end))
+        fix m = match read {
+            Marker(m) -> m
+            _ -> return
+        }
+        fix name = m.name
+        fix known = self.by_name.get(name)
+        if known != none {
+            self.file = known
+        } else {
+            self.file = self.files.len()
+            self.by_name[name] = self.file
+            self.files.push(name)
+        }
+        fix enters = m.flags[0]
+        if enters { self.entered.push(self.file) }
+        if self.watch && enters && self.main == none { self.main = self.file }
+    }
+
+    /// `NAME text` or `NAME(a, b) text`.
+    fc define(mut self, m: bytes, undef: bool) {
+        var n = 0
+        loop n < m.len() && (is_alnum(m[n]) || m[n] == 95) { n += 1 }
+        fix name = m.slice(0, n)
+        if undef {
+            self.macros.remove(name)
+            return
+        }
+        self.macros[name] = Macro(
+            file: self.file,
+            call: n < m.len() && m[n] == 40,
+            text: trimmed(m.slice(n, m.len())),
+        )
+    }
+
+    /// `pack(2)`, `pack(push, 2)`, `pack(pop)`, `pack()`.
+    fc set_pack(mut self, p: str) {
+        var inner = ""
+        fix open = p.find("(")
+        if open != none {
+            fix rest = p.slice(open + 1, p.len())
+            fix close = rest.find(")")
+            if close != none { inner = rest.slice(0, close) }
+        }
+        loop part in inner.split(",") {
+            fix w = part.trim()
+            match w {
+                "push" -> self.packs.push(Pack(n: self.pack))
+                "pop" -> {
+                    fix last = self.packs.pop()
+                    self.pack = if last != none { last.n } else { none }
+                }
+                "" | "0" -> { self.pack = none }
+                // A label for the stack entry, or a number.
+                _ -> {
+                    fix n = u64.parse(w) else { continue }
+                    self.pack = n
+                }
+            }
+        }
+    }
+
+    fc pragma(mut self, p: bytes) {
+        fix said = say.lossy(p)
+        fix t = chars.trim_start(said)
+        if t.starts_with("pack") && chars.trim_start(t.slice(4, t.len())).starts_with("(") {
+            return self.set_pack(t)
+        }
+        fix words = first_words(said, 3)
+        fix start = words.join(" ")
+        if words.len() > 1 && words[0] == "redefine_extname" { self.renamed.push(words[1]) }
+        if self.strange != none { return }
+        loop h in HARMLESS { if start.starts_with(h) { return } }
+        // Only quote it if it's from the header we were asked for.
+        fix ours = self.main
+        self.strange = if ours != none && ours == self.file {
+            "it comes after `#pragma {first_words(said, 2).join(" ")}`"
+        } else {
+            "it comes after a `#pragma` of another file"
+        }
+    }
+}
+
+pub fc reader(text: bytes): Reader {
+    fix nameless = "".to_bytes()
+    Reader(text: text, files: [nameless], by_name: {nameless: 0})
+}
+
+const LONG: [str; 15] = [
+    "...", "<<=", ">>=", "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "::",
+]
+const SAME: [(str, str); 4] = [("<:", "["), (":>", "]"), ("<%", "\{"), ("%>", "}")]
+
+pub fc is_tag_word(s: str): bool { s == "struct" || s == "union" || s == "enum" }
+
+fc is_raw(w: bytes): bool {
+    if w.len() > 3 || w[w.len() - 1] != 82 { return false }
+    fix s = w.to_str() else ""
+    s == "R" || s == "LR" || s == "uR" || s == "UR" || s == "u8R"
+}
+
+// ------------------------------------------------------------------ bytes
+
+pub fc is_digit(c: u8): bool { c >= 48 && c <= 57 }
+
+pub fc is_alnum(c: u8): bool {
+    is_digit(c) || (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+}
+
+fc is_word(c: u8): bool { is_alnum(c) || c == 95 || c == 36 || c >= 0x80 }
+
+/// Whitespace of ASCII, to which the vertical tab doesn't belong.
+pub fc is_blank(c: u8): bool { c == 32 || (c >= 9 && c <= 13 && c != 11) }
+
+/// Whether `s` stands at `i`.
+pub fc starts_with(b: bytes, i: int, s: str): bool {
+    fix w = s.to_bytes()
+    if i + w.len() > b.len() { return false }
+    loop k in 0..w.len() { if b[i + k] != w[k] { return false } }
+    true
+}
+
+/// What follows `s` at the start of `b`.
+pub fc after(b: bytes, s: str): bytes? {
+    if starts_with(b, 0, s) { b.slice(s.len(), b.len()) } else { none }
+}
+
+/// `b` without the whitespace of ASCII at both ends.
+pub fc trimmed(b: bytes): bytes {
+    var (lo, hi) = (0, b.len())
+    loop lo < hi && is_blank(b[lo]) { lo += 1 }
+    loop lo < hi && is_blank(b[hi - 1]) { hi -= 1 }
+    b.slice(lo, hi)
+}
+
+/// Where the line at `i` ends: its newline, or the end of the text.
+pub fc line_end(b: bytes, i: int): int {
+    var k = i
+    loop k < b.len() && b[k] != 10 { k += 1 }
+    k
+}
+
+fc digits_of(b: bytes): int {
+    var n = 0
+    loop n < b.len() && is_digit(b[n]) { n += 1 }
+    n
+}
+
+/// The first `most` words between whitespace.
+fc first_words(s: str, most: int): [str] {
+    var out: [str] = []
+    var rest = s
+    loop out.len() < most {
+        rest = chars.trim_start(rest)
+        if rest == "" { break }
+        var n = 0
+        loop c in rest.chars() {
+            if c.is_whitespace() { break }
+            n += chars.width(c)
+        }
+        out.push(rest.slice(0, n))
+        rest = rest.slice(n, rest.len())
+    }
+    out
+}
+
+// ---------------------------------------------------------------- letters
+
+/// Replaces `\u1ec7` and `\U00001ec7` in names by the actual letters. gcc writes them as
+/// escapes whatever the header has, clang doesn't. String literals are left alone.
+pub fc letters(text: bytes): bytes {
+    if !has_escape(text) { return text }
+    var out: [u8] = []
+    var at = 0
+    // The quote that is open, or 0.
+    var quote: u8 = 0
+    loop at < text.len() {
+        fix c = text[at]
+        if c == 92 {
+            if quote == 0 {
+                fix found = letter(text, at + 1)
+                if found != none {
+                    fix b = found.0.to_str().to_bytes()
+                    loop i in 0..b.len() { out.push(b[i]) }
+                    at += 1 + found.1
+                    continue
+                }
+            } else if at + 1 < text.len() && text[at + 1] != 10 {
+                // Take the next character along: `\"` doesn't end a string.
+                out.push(c)
+                out.push(text[at + 1])
+                at += 2
+                continue
+            }
+        }
+        if c == 10 {
+            quote = 0
+        } else if quote == 0 {
+            if c == 34 || c == 39 { quote = c }
+        } else if quote == c {
+            quote = 0
+        }
+        out.push(c)
+        at += 1
+    }
+    sys.of_list(own out)
+}
+
+fc has_escape(b: bytes): bool {
+    loop i in 1..b.len() { if (b[i] == 117 || b[i] == 85) && b[i - 1] == 92 { return true } }
+    false
+}
+
+/// For `u1ec7` or `U00001ec7` at `i`, the letter and the number of bytes used.
+fc letter(s: bytes, i: int): (char, int)? {
+    if i >= s.len() { return none }
+    fix n = if s[i] == 117 { 5 } else if s[i] == 85 { 9 } else { return none }
+    if i + n > s.len() { return none }
+    var v = 0
+    loop k in i + 1..i + n {
+        fix d = num.digit(s[k].to_int())
+        if d > 15 { return none }
+        v = v * 16 + d
+    }
+    if v < 128 { return none }
+    fix c = v.to_char() else { return none }
+    (c, n)
+}
+
+// ------------------------------------------------------------------ files
+
+/// Reads a line, one that macros made into a directive included.
+fc line_of(l: bytes): Line {
+    fix said = marker.read(l)
+    fix hidden = match said {
+        Text -> marker.hides_directive(l)
+        _ -> false
+    }
+    if hidden { Line.Odd } else { said }
+}
+
+/// The number of the first line that isn't what a preprocessor writes.
+pub fc odd(text: bytes): int? {
+    var (at, n) = (0, 0)
+    loop at <= text.len() {
+        fix end = line_end(text, at)
+        n += 1
+        match line_of(text.slice(at, end)) {
+            Odd -> return n
+            _ -> {}
+        }
+        at = end + 1
+    }
+    none
+}
+
+/// All files the preprocessor may have opened. That is every file a line marker names, whatever its
+/// flags say: they differ between compilers. A `#line` can name a file that isn't there, which then
+/// wasn't read either.
+///
+/// This looks at every single line, so a string that starts earlier can't hide one. The number is
+/// that of the first line that isn't what a preprocessor writes: what it said about a file would go
+/// unseen. The files of all other lines are returned as well, as a file that is no header is just
+/// what puts such lines there.
+pub fc entered(text: bytes): ([str], int?) {
+    var seen: Set<str> = Set<str>()
+    var out: [str] = []
+    var odd: int? = none
+    var (at, n) = (0, 0)
+    loop at <= text.len() {
+        fix end = line_end(text, at)
+        fix line = line_of(text.slice(at, end))
+        at = end + 1
+        n += 1
+        var path: str? = none
+        var sure = false
+        match line {
+            Text -> continue
+            Marker(m) -> {
+                path = m.path()
+                sure = m.flags[0] && !m.is_own()
+            }
+            Odd -> {}
+        }
+        fix p = path else {
+            if odd == none { odd = n }
+            continue
+        }
+        if seen.contains(p) || !(sure || is_there(p)) { continue }
+        seen.add(p)
+        out.push(p)
+    }
+    // As paths are ordered: what is in a directory comes right after it.
+    out.sort_by(fc(a, b) {
+        fix (x, y) = (a.replace("/", "\0"), b.replace("/", "\0"))
+        if x < y { -1 } else if x > y { 1 } else { 0 }
+    })
+    (own out, odd)
+}
+
+/// Whether there is something at `p` that can be read.
+fc is_there(p: str): bool {
+    fix m = sys.metadata(p) else { return false }
+    !m.is_dir()
+}

@@ -1,0 +1,686 @@
+// Finds the calls that may pause the running task, which may then continue on another thread
+// (spec §25.2, E0752). Derived from the call graph, starting from what the runtime does.
+// Port of `pause.rs`.
+
+import base.lists
+
+import app.inline.{code_of}
+import app.ir.{
+    CFuncId,
+    Callee,
+    Func,
+    FuncId,
+    GlueKind,
+    LocalId,
+    Module,
+    Operand,
+    Place,
+    Proj,
+    Rvalue,
+    Terminator,
+    Ty,
+    TyId,
+    Tys,
+    no_panic,
+}
+import app.limits.{pay}
+import app.loans.{Ids}
+
+const YIELDS: str = "lets other tasks run"
+const WAITS: str = "waits for another task"
+const IS_READY: str = "waits until a file or a connection is ready"
+const ELSEWHERE: str = "waits for an operation on another thread"
+const SLEEPS: str = "sleeps"
+const UNKNOWN: str = "calls code that is not known"
+
+/// The runtime functions that may pause the task that calls them, and why.
+const RESTS: [(str, str); 37] = [
+    // Lets other tasks run first.
+    ("zx_task_yield", YIELDS),
+    // Used by `Mutex`, `RwLock`, `Semaphore` and `Condition` to wait.
+    ("zx_wait_sleep", WAITS),
+    // Channels and `select`.
+    ("zx_chan_send", WAITS),
+    ("zx_chan_recv", WAITS),
+    ("zx_chan_select", WAITS),
+    // The end of a task, a thread or a group.
+    ("zx_job_wait", WAITS),
+    ("zx_job_group_wait", WAITS),
+    ("zx_job_group_stop", WAITS),
+    ("zx_job_group_end", WAITS),
+    // Sockets: until they are ready, and after many operations in a row (`io_turn`).
+    ("zx_io_connect", IS_READY),
+    ("zx_io_accept", IS_READY),
+    ("zx_io_read", IS_READY),
+    ("zx_io_write", IS_READY),
+    // Host names are looked up on another thread, and a server at a path sleeps until it
+    // gets its turn.
+    ("zx_io_listen", ELSEWHERE),
+    ("zx_io_resolve", ELSEWHERE),
+    // Files and standard input: on another thread, or for a pipe until it is ready.
+    ("zx_open", ELSEWHERE),
+    ("zx_read", ELSEWHERE),
+    ("zx_write", ELSEWHERE),
+    ("zx_read_stdin", IS_READY),
+    ("zx_read_line", IS_READY),
+    ("zx_os_open", ELSEWHERE),
+    ("zx_os_sync", ELSEWHERE),
+    ("zx_os_info", ELSEWHERE),
+    ("zx_os_real", ELSEWHERE),
+    ("zx_os_make_dir", ELSEWHERE),
+    ("zx_os_remove", ELSEWHERE),
+    ("zx_os_remove_all", ELSEWHERE),
+    ("zx_os_rename", ELSEWHERE),
+    ("zx_os_dir_open", ELSEWHERE),
+    ("zx_os_dir_next", ELSEWHERE),
+    // These retry in a loop and sleep in between.
+    ("zx_os_lock", SLEEPS),
+    ("zx_os_wait", SLEEPS),
+    // Processes.
+    ("zx_os_spawn", ELSEWHERE),
+    ("zx_os_ready", IS_READY),
+    ("zx_os_write_pipe", IS_READY),
+    // Not called by `lib/`, but a program can declare them.
+    ("zx_sleep", SLEEPS),
+    ("zx_wait_blocking", ELSEWHERE),
+]
+
+/// Something that a call runs, directly or indirectly.
+type Node: Copy {
+    | Func(f: FuncId)
+    /// The same function, but called by C or when a value is dropped, so nobody says what is in the
+    /// parameters that it asks for.
+    | Alone(f: FuncId)
+    /// Any value of this function type.
+    | Any(t: TyId)
+    /// Dropping a value of this function type.
+    | End(t: TyId)
+    /// Moving such a value to the memory of another allocator (`value.move`).
+    | Move(t: TyId)
+    /// What `lib/` exports to the runtime for allocating and freeing memory.
+    | Memory
+    /// Everything in the program and in `lib/` that C can call.
+    | FromC
+    /// The actual reason for a pause.
+    | Rest(why: str)
+}
+
+fc not_known(): Node { Node.Rest(why: UNKNOWN) }
+
+/// What is known about a function value.
+type Is: Copy {
+    | Code(f: FuncId)
+    | Param(n: int)
+    | Unknown
+}
+
+/// How a local of a function gets its value.
+type Def: Copy {
+    | None
+    | One(r: Rvalue)
+    /// In more than one way, or from a call.
+    | Other
+}
+
+/// The thing that may pause.
+pub type What: Copy {
+    /// A call, described in words.
+    | Words(s: str)
+    /// Dropping a value of this type.
+    | End(t: TyId?)
+}
+
+/// Why a call may pause.
+pub type Why: Copy {
+    pub what: What
+    /// The functions on the way to the pause, in call order.
+    pub steps: shared [str]
+    /// What the last of them does.
+    pub because: str
+}
+
+type Graph {
+    /// The functions that values of each type were made from.
+    made: {TyId: [FuncId]} = {}
+    /// Types that have a value whose code is unknown.
+    unknown: Set<TyId>
+    /// The drop glue of the environments owned by values of each type, `none` if unknown.
+    ends: {TyId: [FuncId?]} = {}
+    /// The glue that moves these environments to the memory of another allocator.
+    moves: {TyId: [FuncId]} = {}
+    /// For each function, the parameters whose function values it runs, or passes on to be run.
+    asks: [Ids]
+}
+
+pub type Pauses {
+    graph: Graph
+    /// For each node that may pause, the node it runs that causes it.
+    via: {Node: Node}
+    /// For each function asked about so far, which of its blocks may pause at the end.
+    known: Cell<{FuncId: [bool]}>
+}
+
+fc see(mut d: [Def], f: Func, p: Place, r: Def) {
+    fix l = p.root_local() else { return }
+    fix first = l.n > f.params && d[l.n] == Def.None && p.proj.is_empty()
+    d[l.n] = if first { r } else { Def.Other }
+}
+
+/// How each local of a function gets its value, if there is only one way.
+fc defs_of(f: Func): [Def] {
+    pay(f.weight())
+    var d = f.locals.map(fc(_l) { Def.None })
+    loop b in f.blocks {
+        loop s in b.stmts {
+            match s {
+                Assign(p, r) -> {
+                    see(mut d, f, p, Def.One(r: r))
+                    // Something else may be stored there through the pointer.
+                    match r {
+                        Ref(q, true) -> see(mut d, f, q, Def.Other)
+                        _ -> {}
+                    }
+                }
+                // These say who drops the value, not what it is.
+                Init(_) | Forget(_) | Line(..) | Tidy(_) -> {}
+            }
+        }
+        match b.term {
+            Call(c) -> see(mut d, f, c.dest, Def.Other)
+            _ -> {}
+        }
+    }
+    d
+}
+
+/// Resolves the function value `o`, or the one it points to.
+fc what_is(m: Module, f: Func, defs: [Def], o: Operand): Is {
+    var p: Place = match o {
+        Copy(p) | Move(p) -> p
+        Const(..) -> return Is.Unknown
+    }
+    // Each step leads to an earlier local, except for values that are passed around in a loop.
+    loop _i in 0..100 {
+        pay(1)
+        fix l = p.root_local() else { return Is.Unknown }
+        if p.proj.each().any(fc(x) { x != Proj.Deref }) { return Is.Unknown }
+        match defs[l.n] {
+            None -> {
+                if l.n < 1 || l.n > f.params { return Is.Unknown }
+                // Behind a `&mut` there may be a different value by now.
+                return match m.ty(f.locals[l.n].ty) {
+                    Ptr(_, true) -> Is.Unknown
+                    _ -> Is.Param(n: l.n)
+                }
+            }
+            One(r) -> match r {
+                Use(x) -> match x {
+                    Copy(q) | Move(q) -> { p = q }
+                    Const(..) -> return Is.Unknown
+                }
+                Ref(q, false) -> { p = q }
+                MakeFn(c, _, _) -> {
+                    fix g = code_of(c)
+                    return if g >= 0 { Is.Code(f: FuncId(n: g)) } else { Is.Unknown }
+                }
+                _ -> return Is.Unknown
+            }
+            Other -> return Is.Unknown
+        }
+    }
+    Is.Unknown
+}
+
+/// The type of an operand, `none` if it has none.
+fc op_ty(m: Module, f: Func, o: Operand): TyId? {
+    match o {
+        Copy(p) | Move(p) -> {
+            fix t = m.place_ty(f, p) else { return none }
+            t
+        }
+        Const(_, t) -> t
+    }
+}
+
+/// The function type of a value or of what a pointer leads to.
+fc fn_ty(m: Module, f: Func, o: Operand): TyId? {
+    var t = op_ty(m, f, o) else { return none }
+    loop {
+        match m.ty(t) {
+            Ptr(x, _) -> { t = x }
+            Fn(..) | Seq(..) -> return t
+            _ -> return none
+        }
+    }
+}
+
+/// The function values that the call runs, or passes to code that is only known by its type. Such
+/// code may run them, and does not tell which ones it asks for.
+fc values_run(m: Module, f: Func, t: Terminator): [Operand] {
+    var out: [Operand] = []
+    fix c = match t {
+        Call(c) -> c
+        _ -> return out
+    }
+    match c.callee {
+        // The first argument is what is called, whatever its type is.
+        Value -> {
+            loop (i, o) in c.args.enumerate() {
+                if i == 0 || fn_ty(m, f, o) != none { out.push(o) }
+            }
+        }
+        Virtual(..) -> { loop o in c.args.each() { if fn_ty(m, f, o) != none { out.push(o) } } }
+        // `time.timeout` and the catch of a test call the function they are passed.
+        Intrinsic(n, _) if n == "task.limited" || n == "test.catch" -> {
+            fix o = c.args.last()
+            if o != none { out.push(o) }
+        }
+        _ -> {}
+    }
+    out
+}
+
+fc put<T>(mut to: {TyId: [T]}, t: TyId, own x: T) {
+    if !to.contains(t) { to[t] = [] }
+    to[t].push(own x)
+}
+
+/// A function and one of its parameters.
+type Param: Copy {
+    f: FuncId
+    n: int
+}
+
+fc graph_of(m: Module): Graph {
+    var g = Graph(unknown: Set(), asks: m.funcs.map(fc(_f) { Ids() }))
+    // Calls that pass on a parameter: (callee, its parameter) -> (caller, its parameter).
+    var hands: {Param: [Param]} = {}
+    var todo: [Param] = []
+    loop (i, f) in m.funcs.enumerate() {
+        m.at(i)
+        fix id = FuncId(n: i)
+        loop b in f.blocks {
+            loop s in b.stmts {
+                fix (p, code, env, owned) = match s {
+                    Assign(p, MakeFn(code, env, owned)) -> (p, code, env, owned)
+                    _ -> continue
+                }
+                fix t = m.place_ty(f, p) else { continue }
+                fix c = code_of(code)
+                if c >= 0 { put(mut g.made, t, FuncId(n: c)) } else { g.unknown.add(t) }
+                if owned {
+                    fix e = op_ty(m, f, env)
+                    fix end = if e != none { m.drop_glue(e) } else { none }
+                    put(mut g.ends, t, end)
+                    if e != none {
+                        match m.ty(e) {
+                            Box(x) -> {
+                                fix mv = m.glue.get((x, GlueKind.Move))
+                                if mv != none { put(mut g.moves, t, mv) }
+                            }
+                            _ -> {}
+                        }
+                    }
+                }
+            }
+        }
+        fix defs = defs_of(f)
+        loop b in f.blocks {
+            loop o in values_run(m, f, b.term) {
+                match what_is(m, f, defs, o) {
+                    Param(l) -> todo.push(Param(f: id, n: l))
+                    _ -> {}
+                }
+            }
+            fix c = match b.term {
+                Call(c) -> c
+                _ -> continue
+            }
+            fix to = match c.callee {
+                Func(to) | Known(to) -> to
+                _ -> continue
+            }
+            loop (k, o) in c.args.enumerate() {
+                match what_is(m, f, defs, o) {
+                    Param(l) -> {
+                        fix key = Param(f: to, n: k + 1)
+                        if !hands.contains(key) { hands[key] = [] }
+                        hands[key].push(Param(f: id, n: l))
+                    }
+                    _ -> {}
+                }
+            }
+        }
+    }
+    loop {
+        fix x = todo.pop() else { break }
+        pay(1)
+        if g.asks[x.f.n].add(x.n) && hands.contains(x) { loop y in hands[x] { todo.push(y) } }
+    }
+    g
+}
+
+/// The node for a function value that is run (see `runs`).
+fc value_node(m: Module, f: Func, defs: [Def], o: Operand, inside: bool): Node? {
+    match what_is(m, f, defs, o) {
+        // A function that is called answers for the function values it is passed.
+        Code(g) -> Node.Func(f: g)
+        Param(_) if inside -> none
+        _ -> any_of(m, f, o)
+    }
+}
+
+fc any_of(m: Module, f: Func, o: Operand): Node {
+    fix t = fn_ty(m, f, o)
+    if t != none { Node.Any(t: t) } else { not_known() }
+}
+
+fc rests(name: str): str? {
+    loop (n, why) in RESTS { if n == name { return why } }
+    none
+}
+
+/// What a call of the C function `c` runs.
+fc of_c(m: Module, c: CFuncId): Node {
+    fix body = m.cfuncs[c.n].body
+    if body != none { return Node.Alone(f: body) }
+    fix name = m.cfuncs[c.n].name
+    fix why = rests(name)
+    if why != none { return Node.Rest(why: why) }
+    fix gets_code = m.cfuncs[c.n].params.each().any(fc(t) {
+        match m.ty(t) {
+            CFn(..) -> true
+            _ -> false
+        }
+    })
+    if m.cfuncs[c.n].lib && !gets_code && !name.starts_with("zx_wv_") {
+        Node.Memory
+    } else {
+        Node.FromC
+    }
+}
+
+/// What a runtime intrinsic runs, apart from the function values it is passed.
+fc intrinsic(m: Module, name: str, ts: Tys): [Node] {
+    fix why: str? = match name {
+        "time.sleep" -> SLEEPS
+        "task.blocking" -> ELSEWHERE
+        "task.limited" | "task.point" | "task.resume" | "task.group_panic" | "task.hold" |
+                "task.free" | "test.catch" | "test.failed" | "time.now_ms" -> none
+        _ -> if name.starts_with("task.") || name.starts_with("test.") ||
+                name.starts_with("time.") {
+            UNKNOWN
+        } else {
+            none
+        }
+    }
+    if why != none { return [Node.Rest(why: why)] }
+    if no_panic(name) { return [] }
+    var out = [Node.Memory]
+    fix moves = name == "value.move"
+    loop t in ts.each() {
+        match m.ty(t) {
+            Dyn(i) if moves -> {
+                loop v in m.vtables {
+                    if v.iface != i { continue }
+                    fix g = m.glue.get((v.ty, GlueKind.Move))
+                    if g != none { out.push(Node.Alone(f: g)) }
+                }
+            }
+            Fn(..) | Seq(..) if moves -> out.push(Node.Move(t: t))
+            // No other intrinsic is known to work on what is behind a vtable.
+            Dyn(_) | Fn(..) | Seq(..) -> out.push(not_known())
+            _ -> {
+                var glue: [int] = []
+                loop (k, g) in m.glue { if k.0 == t { glue.push(g.n) } }
+                glue.sort()
+                loop g in glue { out.push(Node.Alone(f: FuncId(n: g))) }
+            }
+        }
+    }
+    out
+}
+
+/// What the terminator runs. With `inside`, on behalf of `f` itself, whose callers say what its
+/// parameters are. Otherwise a parameter can be anything of its type.
+fc runs(g: Graph, m: Module, f: Func, defs: [Def], t: Terminator, inside: bool): [Node] {
+    var out: [Node] = []
+    loop o in values_run(m, f, t) {
+        fix n = value_node(m, f, defs, o, inside)
+        if n != none { out.push(n) }
+    }
+    match t {
+        Call(c) -> match c.callee {
+            Func(x) | Known(x) -> {
+                out.push(Node.Func(f: x))
+                loop l in g.asks[x.n].v {
+                    fix o = c.args.get(l - 1)
+                    fix n = if o != none {
+                        value_node(m, f, defs, o, inside)
+                    } else {
+                        not_known()
+                    }
+                    if n != none { out.push(n) }
+                }
+            }
+            Value -> {}
+            C(x) -> out.push(of_c(m, x))
+            CValue -> out.push(Node.FromC)
+            Virtual(i, k) -> {
+                loop v in m.vtables {
+                    if v.iface != i { continue }
+                    pay(1)
+                    fix x = v.methods.get(k)
+                    out.push(if x != none { Node.Func(f: x) } else { not_known() })
+                }
+            }
+            Intrinsic(n, ts) -> { loop x in intrinsic(m, n, ts) { out.push(x) } }
+        }
+        Drop(d) -> {
+            out.push(Node.Memory)
+            fix t = m.place_ty(f, d.place) else {
+                out.push(not_known())
+                return out
+            }
+            match m.ty(t) {
+                Str | Bytes -> {}
+                Fn(..) | Seq(..) -> out.push(Node.End(t: t))
+                Dyn(i) -> {
+                    loop v in m.vtables { if v.iface == i { out.push(Node.Alone(f: v.free)) } }
+                }
+                _ -> {
+                    fix x = m.drop_glue(t)
+                    if x != none {
+                        out.push(Node.Alone(f: x))
+                    } else if m.drop_runs_code(t) {
+                        out.push(not_known())
+                    }
+                }
+            }
+        }
+        Goto(_) | Branch(..) | Switch(..) | Return | Panic(_) | Resume | Unreachable -> {}
+    }
+    out
+}
+
+/// What a node runs.
+fc run_by(g: Graph, m: Module, n: Node): [Node] {
+    var out: [Node] = []
+    match n {
+        Rest(_) -> {}
+        Func(x) -> {
+            m.at(x.n)
+            if m.funcs[x.n].blocks.is_empty() { return [not_known()] }
+            fix defs = defs_of(m.funcs[x.n])
+            var seen: Set<Node> = Set()
+            loop b in m.funcs[x.n].blocks {
+                loop k in runs(g, m, m.funcs[x.n], defs, b.term, true) {
+                    if seen.contains(k) { continue }
+                    seen.add(k)
+                    out.push(k)
+                }
+            }
+        }
+        Alone(x) -> {
+            out.push(Node.Func(f: x))
+            loop l in g.asks[x.n].v {
+                fix o = Operand.Copy(p: Place.local(LocalId(n: l)))
+                out.push(any_of(m, m.funcs[x.n], o))
+            }
+        }
+        Any(t) -> if g.made.contains(t) && !g.unknown.contains(t) {
+            loop x in g.made[t] { out.push(Node.Func(f: x)) }
+        } else {
+            out.push(not_known())
+        }
+        End(t) -> {
+            if g.ends.contains(t) {
+                loop x in g.ends[t] {
+                    out.push(if x != none { Node.Alone(f: x) } else { not_known() })
+                }
+            }
+        }
+        Move(t) -> {
+            if g.moves.contains(t) { loop x in g.moves[t] { out.push(Node.Alone(f: x)) } }
+        }
+        Memory -> {
+            loop c in m.cfuncs {
+                fix x = c.body
+                if c.lib && c.link != none && x != none { out.push(Node.Alone(f: x)) }
+            }
+        }
+        FromC -> {
+            out.push(Node.Memory)
+            loop c in m.cfuncs {
+                fix x = c.body
+                if x != none { out.push(Node.Alone(f: x)) }
+            }
+            // C could also call these, using an address that it got from the program.
+            loop c in m.cfuncs {
+                if c.lib { continue }
+                fix why = rests(c.name)
+                if why != none { out.push(Node.Rest(why: why)) }
+            }
+        }
+    }
+    out
+}
+
+/// Returns `none` if pauses do not matter, because the program starts no tasks or has no
+/// thread-local variables. `Pauses.of` in Rust.
+pub fc pauses_of(m: Module): (shared Pauses)? {
+    if !m.has_tasks() || !m.globals.each().any(fc(g) { g.per_thread }) { return none }
+    fix graph = graph_of(m)
+    // Find everything that is run by something, starting from all functions.
+    var by: {Node: [Node]} = {}
+    var seen: Set<Node> = Set()
+    var todo: [Node] = []
+    loop (i, _f) in m.funcs.enumerate() { todo.push(Node.Func(f: FuncId(n: i))) }
+    // A call site may need these even if no function leads to them. Maps are not ordered, but the
+    // messages have to be the same every time.
+    var types: [int] = []
+    loop (t, _g) in graph.made { types.push(t.n) }
+    types.sort()
+    loop t in types { todo.push(Node.Any(t: TyId(n: t))) }
+    var ends: [Node] = []
+    loop {
+        fix n = todo.pop() else { break }
+        if seen.contains(n) { continue }
+        seen.add(n)
+        pay(1)
+        match n {
+            Rest(_) -> ends.push(n)
+            _ -> {}
+        }
+        loop x in run_by(graph, m, n) {
+            pay(1)
+            if !by.contains(x) { by[x] = [] }
+            by[x].push(n)
+            todo.push(x)
+        }
+    }
+    // Breadth-first from the reasons, to keep the explanations short.
+    var via: {Node: Node} = {}
+    var i = 0
+    loop i < ends.len() {
+        fix n = ends[i]
+        i += 1
+        if !by.contains(n) { continue }
+        loop x in by[n] {
+            pay(1)
+            if via.contains(x) { continue }
+            via[x] = n
+            ends.push(x)
+        }
+        by[n] = []
+    }
+    shared Pauses(graph: own graph, via: own via, known: Cell({}))
+}
+
+/// Whether the node `n` may pause.
+fc hit(ps: shared Pauses, n: Node): bool {
+    match n {
+        Rest(_) -> true
+        // The program never makes a value of this type.
+        Any(t) if !ps.graph.made.contains(t) -> true
+        _ -> ps.via.contains(n)
+    }
+}
+
+/// Whether the call or drop at the end of block `b` may pause.
+pub fc may(ps: shared Pauses, m: Module, id: FuncId, b: int): bool {
+    if !ps.known.read().contains(id) {
+        fix defs = defs_of(m.funcs[id.n])
+        var blocks: [bool] = []
+        loop x in m.funcs[id.n].blocks {
+            fix rs = runs(ps.graph, m, m.funcs[id.n], defs, x.term, false)
+            blocks.push(rs.each().any(fc(n) { hit(ps, n) }))
+        }
+        ps.known.edit()[id] = own blocks
+    }
+    ps.known.read()[id].get(b) else true
+}
+
+/// Explains why that call or drop may pause.
+pub fc why(ps: shared Pauses, m: Module, id: FuncId, b: int): Why? {
+    if b >= m.funcs[id.n].blocks.len() { return none }
+    fix t = m.funcs[id.n].blocks[b].term
+    fix rs = runs(ps.graph, m, m.funcs[id.n], defs_of(m.funcs[id.n]), t, false)
+    fix k = lists.position(rs, fc(n) { hit(ps, n) }) else { return none }
+    var steps: [str] = []
+    var n = rs[k]
+    var because = ""
+    loop {
+        match n {
+            Rest(why) -> {
+                because = why
+                break
+            }
+            Func(g) -> {
+                fix name = m.funcs[g.n].name
+                if (steps.last() else "") != name || steps.is_empty() { steps.push(name) }
+            }
+            _ -> {}
+        }
+        n = ps.via.get(n) else not_known()
+    }
+    fix what = match t {
+        Drop(d) -> What.End(t: op_ty(m, m.funcs[id.n], Operand.Copy(p: d.place)))
+        Call(c) -> What.Words(s: called(m, c.callee))
+        _ -> What.Words(s: "")
+    }
+    Why(what: what, steps: shared own steps, because: because)
+}
+
+fc called(m: Module, c: Callee): str {
+    match c {
+        Func(g) | Known(g) -> "`{m.funcs[g.n].name}`"
+        C(k) -> "`{m.cfuncs[k.n].name}`"
+        Intrinsic(n, _) -> "`{n}`"
+        Virtual(i, k) -> {
+            fix x = m.ifaces[i.n].methods.get(k)
+            "`{m.ifaces[i.n].name}.{if x != none { x.name } else { "?" }}`"
+        }
+        Value | CValue -> "the call of a function value"
+    }
+}

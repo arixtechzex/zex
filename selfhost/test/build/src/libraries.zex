@@ -1,0 +1,232 @@
+// C libraries: `[link] libs`, `@link` and `ZEX_LIB_DIRS`.
+
+import kit.{note, ok, program, script, tree, write}
+
+import app.aid.{cc, ending, gone, is_linux, is_macos, none_of, zex_out}
+import app.given.{links, logged_runs, logging_cc, plain_args}
+
+const HEAD: str = "[package]\nname = \"own\"\nversion = \"0.1.0\"\nzex = \"0.2\"\n\n[link]\n"
+
+/// Writes a package into `d` with the program `main`, and `link` as the lines of its `[link]`
+/// table.
+fc package(d: str, link: str, main: str, name: str = "own") {
+    write("{d}/zex.toml", "{HEAD.replace("own", name)}{link}\n")
+    write("{d}/src/main.zex", main)
+}
+
+/// A program that prints the result of the C call `call`, declared by `decl`.
+fc calls(before: str, decl: str, call: str): str {
+    """
+        import std.c.\{c_int, c_ulonglong}
+
+        {before}extern "C" \{
+            {decl}
+        }
+
+        fc main() \{
+            // SAFETY: the function changes no memory of the program
+            print(unsafe \{ {call} })
+        }
+
+        """
+}
+
+/// Builds the C library `libzxt` in `dir`, whose `zxt_value` returns `value`. Returns its path.
+fc c_library(dir: str, shared_: bool, value: int): str {
+    fix c = "{dir}/zxt.c"
+    write(c, "int zxt_value(void) \{ return {value}; }\n")
+    fix lib = "{dir}/{if !shared_ { "libzxt.a" } else if is_macos() { "libzxt.dylib" } else { "libzxt.so" }}"
+    gone(lib)
+    if shared_ {
+        // Without a separate install name, the program finds the library by its full path.
+        ok(program(cc(), ["-shared", "-fPIC", "-o", lib, c]))
+    } else {
+        ok(program(cc(), ["-c", "-fPIC", "-o", "{dir}/zxt.o", c]))
+        ok(program("ar", ["rcs", lib, "{dir}/zxt.o"]))
+    }
+    lib
+}
+
+/// Runs the package in `d`, which has to print `want`. Returns how often it was linked, each time
+/// with the file `lib`.
+fc linked(d: str, dirs: str, want: str, lib: str = ""): int {
+    fix (cc_sh, log) = logging_cc(d, "libs")
+    fix r = zex_out(d, ["run"], [("ZEX_LIB_DIRS", dirs), ("CC", cc_sh)]).run()
+    assert(r.out_str().trim() == want, "{dirs}: {ending(r)}\n{r.text()}")
+    fix runs = logged_runs(log)
+    plain_args(runs) else panic(err.message())
+    fix all = links(runs)
+    if lib != "" { assert(all.each().all(fc(r) { r.contains(lib) }), "{all}") }
+    all.len()
+}
+
+/// A system library, a function in it, a call of that, and how the printed number starts.
+fc of_system(): [(str, str, str, str)] {
+    // Linux may lack the development `libz.so`, so there we use the math library, which every C
+    // compiler has.
+    if !is_macos() { return [("m", "fc ilogb(x: f64): c_int", "ilogb(8.0)", "3")] }
+    fix version = "sqlite3_libversion_number()"
+    [
+        ("sqlite3", "fc {version}: c_int", version, "3"),
+        ("z", "fc zlibCompileFlags(): c_ulonglong", "zlibCompileFlags()", ""),
+        // The SDK ships this one only as `libl.a`.
+        ("l", "fc yywrap(): c_int", "yywrap()", "1"),
+    ]
+}
+
+/// zex locates each C library from `[link] libs` and `@link` itself and passes its absolute path to
+/// the C compiler, never `-l`, `-L`, a file of flags or a relative path. It searches the
+/// directories in `ZEX_LIB_DIRS` first, in order, preferring the shared library over the static
+/// one. It links again if a library changes, if one appears in an earlier directory, or if
+/// `ZEX_LIB_DIRS` changes.
+test "a library is given as a file" {
+    with d = tree([("a dir/none", ""), ("b/none", "")]) {
+        fix (a, b) = ("{d}/a dir", "{d}/b")
+        fix both = "{a}:{b}"
+        fix in_b = c_library(b, false, 1)
+        loop (name, link, before) in [
+            ("toml", "libs = [\"zxt\"]", ""),
+            ("at-link", "", "@link(\"zxt\")\n"),
+        ] {
+            fix p = "{d}/{name}"
+            package(p, link, calls(before, "fc zxt_value(): c_int", "zxt_value()"))
+            c_library(b, false, 1)
+            assert_eq(linked(p, both, "1", in_b), 1)
+            assert(linked(p, both, "1") == 0, "linked twice")
+            // The same file name with different code.
+            c_library(b, false, 2)
+            assert_eq(linked(p, both, "2", in_b), 1)
+            // A library in an earlier directory, then a shared one next to it.
+            fix in_a = c_library(a, false, 3)
+            assert_eq(linked(p, both, "3", in_a), 1)
+            fix shared_ = c_library(a, true, 4)
+            assert_eq(linked(p, both, "4", shared_), 1)
+            // A different `ZEX_LIB_DIRS`.
+            assert_eq(linked(p, b, "2", in_b), 1)
+            // With the library gone from there, the previous build must not be reused.
+            gone(shared_)
+            gone(in_a)
+            fix r = zex_out(p, ["run"], [("ZEX_LIB_DIRS", a)]).run()
+            fix err = r.err_str()
+            assert(err.contains("error[E1102]"), "{ending(r)}\n{err}")
+            assert(err.contains(a) && err.contains("`zxt`"), err)
+        }
+        loop (lib, decl, call, starts) in of_system() {
+            fix p = "{d}/{lib}"
+            package(p, "libs = [\"{lib}\"]", calls("", decl, call))
+            fix (cc_sh, log) = logging_cc(p, "libs")
+            fix r = zex_out(p, ["run"], [("CC", cc_sh)]).run()
+            fix said = r.out_str()
+            fix n = int.parse(said.trim()) else -1
+            assert(n >= 0 && said.starts_with(starts), "{lib}: {said}{ending(r)}\n{r.err_str()}")
+            fix runs = logged_runs(log)
+            try plain_args(runs)
+            fix given = runs
+                .each()
+                .any(fc(r) {
+                    r.each().any(fc(w) { w.starts_with("/") && w.contains("/lib{lib}.") })
+                })
+            assert(given, "{runs}")
+        }
+    }
+}
+
+const MAIN: str = "fc main() \{ print(1) }\n"
+
+/// What is wrong unless the package in `p` is refused with `code` and nothing was linked.
+fc unlinked(p: str, what: str, code: str, dirs: str? = none): str? {
+    write("{p}/rpath", "-w\n")
+    fix (cc_sh, log) = logging_cc(p, "names")
+    loop cmd in ["build", "run"] {
+        var c = zex_out(p, [cmd], [("CC", cc_sh)])
+        if dirs != none { c.env("ZEX_LIB_DIRS", dirs) }
+        fix r = c.run()
+        fix no = r.code == 2 && r.err_str().contains("error[{code}]")
+        if !no || logged_runs(log).each().any(fc(l) { l.contains("-o") }) {
+            return "{what}, zex {cmd} (want {code}): {ending(r)}\n{r.err_str()}"
+        }
+    }
+    none
+}
+
+/// A library name must never act as a linker option. After `-l`, the names here would: with
+/// `-ld_classic`, the macOS linker read `@rpath` as a file of options. Here they are just
+/// libraries that don't exist, given in `[link] libs`, in `@link` or in the `[link]` of a
+/// dependency, even with a file called `rpath` present. The link step is never reached.
+test "library names are never options" {
+    with d = tree([]) {
+        var bad: [str] = []
+        var n = 0
+        loop (name, toml, link) in [
+            ("d_classic", "E1102", "E1102"),
+            ("d_new", "E1102", "E1102"),
+            ("azy_framework", "E1102", "E1102"),
+            ("oad_hidden", "E1102", "E1102"),
+            ("to_library", "E1102", "E1102"),
+            ("ibrary-path", "E1102", "E1102"),
+            ("-lm", "E1003", "E0744"),
+            ("@rpath", "E1003", "E0744"),
+            (":libm.a", "E1003", "E0744"),
+            ("a,b", "E1003", "E0744"),
+            ("../m", "E1003", "E0744"),
+            ("", "E1003", "E0744"),
+        ] {
+            n += 1
+            fix libs = "libs = [\"{name}\"]"
+            package("{d}/{n}a", libs, MAIN)
+            fix empty = "@link(\"{name}\")\nextern \"C\" \{}\n"
+            package("{d}/{n}b", "", "{empty}{MAIN}")
+            // In another module of the package.
+            package("{d}/{n}c", "", "import app.sub\n{MAIN}")
+            write("{d}/{n}c/src/sub.zex", empty)
+            loop (p, what, code) in [
+                ("{d}/{n}a", libs, toml),
+                ("{d}/{n}b", "@link(\"{name}\")", link),
+                ("{d}/{n}c", "sub.zex, @link(\"{name}\")", link),
+            ] {
+                fix why = unlinked(p, what, code)
+                if why != none { bad.push(why) }
+            }
+        }
+        loop dirs in ["lib", "./lib", "@rpath", "-L/x", "/x:", ":/x", "/x:lib"] {
+            n += 1
+            package("{d}/{n}", "", MAIN)
+            fix why = unlinked("{d}/{n}", "ZEX_LIB_DIRS={dirs}", "E1102", dirs)
+            if why != none { bad.push(why) }
+        }
+        package("{d}/dep", "libs = [\"d_classic\"]", MAIN, "classic")
+        write("{d}/dep/src/lib.zex", "pub fc seven(): int \{ 7 }\n")
+        fix needs = "\n[dependencies]\nclassic = \{ path = \"../dep\" }"
+        fix main = "import classic\n\nfc main() \{\n    print(classic.seven())\n}\n"
+        package("{d}/user", needs, main)
+        fix why = unlinked("{d}/user", "a dependency with libs = [\"d_classic\"]", "E1102")
+        if why != none { bad.push(why) }
+        none_of(bad)
+    }
+}
+
+/// On Linux only, E1102 suggests the system package for a library that zex knows, and makes no
+/// guess for any other. The fake C compiler here doesn't find SQLite even if the machine has it.
+test "a library that is a package says which" {
+    if !is_linux() {
+        // macOS has it in its SDK, where the C compiler is not asked.
+        note("a library that is a package says which: not tested, this is not Linux")
+        return
+    }
+    with d = tree([]) {
+        fix sh = "{d}/cc-without.sh"
+        fix asks = "for a; do case \"$a\" in -print-file-name=libsqlite3.*) echo none; exit 0;; esac; done"
+        script(sh, "#!/bin/sh\n{asks}\nexec '{cc()}' \"$@\"\n")
+        loop (lib, named) in [("sqlite3", true), ("d_classic", false)] {
+            fix p = "{d}/{lib}"
+            package(p, "libs = [\"{lib}\"]", MAIN)
+            fix r = zex_out(p, ["build"], [("CC", sh)]).run()
+            fix err = r.err_str()
+            assert(r.code == 2, err)
+            assert(err.contains("error[E1102]"), err)
+            fix install = "help: install the development package of SQLite (apt: `libsqlite3-dev`, dnf: `sqlite-devel`, pacman: `sqlite`); `ZEX_LIB_DIRS`"
+            assert(err.contains(install) == named, err)
+            assert(err.contains("install") == named, err)
+        }
+    }
+}

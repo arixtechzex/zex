@@ -1,0 +1,260 @@
+// Renaming doesn't change what a program prints.
+
+import std.env
+import std.path
+import std.text.{StrBuilder}
+
+import compiler.diag
+import compiler.lexer
+import compiler.span
+import compiler.token.{Kw}
+import kit
+import kit.{Work, filter, note, parallel, program, root, sorted_entries, tree, zex}
+import lsp.json.{Value, map}
+import sys
+
+import app.editor.{Editor, doc, int_at, is, list_at, n, pos, read, s, text_at}
+import app.found.{units_of}
+
+/// What came of the renames in one program.
+type Renames {
+    done: int = 0
+    /// The C of these was read by the C compiler, and these were built and run.
+    c: int = 0
+    native: int = 0
+    refused: [str] = []
+    bad: [str] = []
+}
+
+/// Names are picked at random and renamed to a new name, or to one the program already uses, which
+/// must be rejected or change nothing.
+test "renamed_programs_do_the_same" {
+    fix files = sorted_entries("{root()}/tests/run").filter(fc(p) {
+        fix stem = p.slice(0, (p.len() - 4).max(0))
+        p.ends_with(".zex") && sys.is_file("{stem}.out") && !sys.is_file("{stem}.exit") &&
+            p.contains(filter())
+    })
+    with dir = tree([]) {
+        fix found: [Renames] = parallel(files, Tries(dir: dir))
+        var all = Renames()
+        var why: {str: int} = {}
+        loop r in found {
+            all.done += r.done
+            all.c += r.c
+            all.native += r.native
+            loop w in r.refused { why[w] = (why.get(w) else 0) + 1 }
+            loop b in r.bad { all.bad.push(b) }
+        }
+        print("{all.done} renamed, refused:")
+        loop (w, n) in why { print("    {n} times: {w}") }
+        note("m5_lsp: {all.done} renamed and run in the interpreter, the C of {all.c} read by the C compiler, {all.native} built and run")
+        assert(all.bad.is_empty(), all.bad.join("\n"))
+        assert(all.done > 200 || filter() != "", "only {all.done}")
+    }
+}
+
+type Tries: Work<str, Renames> {
+    dir: str
+
+    fc one(self, n: int, f: str): Renames {
+        // `target` there is used by no other thread.
+        fix at = "{self.dir}/{n}"
+        kit.make_dirs(at)
+        var r = Renames()
+        rename_in(at, f, mut r) else { r.bad.push("{f}: {err.message()}") }
+        r
+    }
+}
+
+/// Runs a program in `dir`: whether that went well, what it wrote and what it said.
+fc run(dir: str, how: [str], p: str): (bool, bytes, str)! {
+    var c = zex(["run"])
+    c.args(how)
+    c.arg(p)
+    c.dir(dir)
+    c.env_remove("ZEX_TARGET_DIR")
+    fix r = try c.try_run()
+    (r.code == 0, r.out, r.err_str())
+}
+
+/// Checks that the C compiler accepts the C for the program `p` without warnings, using the flags of
+/// a debug build that affect the meaning of C. No output is written. Gives what is wrong.
+fc c_is_read(dir: str, p: str): str! {
+    var c = zex(["build", "--emit", "c", p])
+    c.dir(dir)
+    fix r = try c.try_run()
+    if r.code != 0 { return r.err_str() }
+    fix at = "{dir}/c"
+    if sys.exists(at) { try sys.remove_all(at) }
+    kit.make_dirs(at)
+    fix head = "// file "
+    fix text = r.out_str()
+    assert(text.starts_with(head), text)
+    var files: [str] = []
+    loop file in text.slice(head.len(), text.len()).split("\n{head}") {
+        fix end = file.find("\n") else panic(file)
+        fix name = file.slice(0, end)
+        kit.write("{at}/{name}", "{file.slice(end + 1, file.len())}\n")
+        if name.ends_with(".c") { files.push(name) }
+    }
+    assert(!files.is_empty(), text)
+    fix named = env.get("CC") else ""
+    var cc = program(
+        if named == "" { "cc" } else { named },
+        ["-std=c11", "-fexceptions", "-fno-strict-aliasing", "-ffp-contract=off"],
+    )
+    cc.args(["-fsyntax-only", "-Werror", "-I", "{root()}/runtime"])
+    cc.args(files)
+    cc.dir(at)
+    fix said = try cc.try_run()
+    if said.code == 0 { "" } else { "{said.text()}exit code {said.code}" }
+}
+
+/// A line of the text and its UTF-16 column for the byte `at`.
+fc place(text: str, at: int): (int, int) {
+    fix before = text.slice(0, at).split("\n").to_list()
+    var column = 0
+    loop c in before[before.len() - 1].chars() { column += units_of(c) }
+    (before.len() - 1, column)
+}
+
+/// The byte of a UTF-16 column in a line.
+fc byte_of(line: str, column: int): int {
+    var (left, i) = (column, 0)
+    loop c in line.chars() {
+        if left <= 0 { break }
+        left -= units_of(c)
+        i += "{c}".len()
+    }
+    assert_eq(left, 0)
+    i
+}
+
+/// Applies the edits of a rename to the one file they affect.
+fc renamed(text: str, answer: Value): str {
+    var edits: [Value] = []
+    match answer.at(["result", "changes"]) else Value.Null {
+        Map(of) -> {
+            loop (_, l) in of {
+                fix list = l.list() else panic(answer.to_str())
+                loop e in list { edits.push(e.clone()) }
+            }
+        }
+        _ -> panic(answer.to_str())
+    }
+    var lines = text.split("\n").to_list()
+    // From the end, so that the places before an edit stay right.
+    var i = edits.len()
+    loop i > 0 {
+        i -= 1
+        fix e = edits[i].clone()
+        fix line = int_at(e, ["range", "start", "line"])
+        assert_eq(line, int_at(e, ["range", "end", "line"]))
+        fix l = lines[line]
+        fix lo = byte_of(l, int_at(e, ["range", "start", "character"]))
+        fix hi = byte_of(l, int_at(e, ["range", "end", "character"]))
+        fix new = text_at(e, ["newText"]) else panic(e.to_str())
+        lines[line] = "{l.slice(0, lo)}{new}{l.slice(hi, l.len())}"
+    }
+    lines.join("\n")
+}
+
+const PRIME: u64 = 0x100_0000_01b3
+
+/// The same numbers for the same name.
+type Random {
+    seed: u64
+
+    /// Seeded with the file name alone. Using the full path would pick different names in every
+    /// checkout.
+    fc of(name: str): Random {
+        fix b = name.to_bytes()
+        var h: u64 = 9
+        loop i in 0..b.len() { h = h.wrapping_mul(PRIME) ^ b[i].to_u64() }
+        Random(seed: h)
+    }
+
+    fc below(mut self, n: int): int {
+        self.seed ^= self.seed.wrapping_mul(1 << 13)
+        self.seed ^= self.seed >> 7
+        self.seed ^= self.seed.wrapping_mul(1 << 17)
+        (self.seed >> 11).to_int() % n
+    }
+}
+
+fc fnv(text: str): u64 {
+    fix b = text.to_bytes()
+    var h: u64 = 0xcbf2_9ce4_8422_2325
+    loop i in 0..b.len() { h = (h ^ b[i].to_u64()).wrapping_mul(PRIME) }
+    h
+}
+
+/// Tries some renames in one program.
+fc rename_in(dir: str, f: str, mut found: Renames) ! {
+    fix text = read(f)
+    fix name = path.name(f) else ""
+    fix file = "{dir}/{name}"
+    kit.write(file, text)
+    // Some programs need files or arguments that only the `tests/run` test provides.
+    fix want = try sys.read("{f.slice(0, f.len() - 4)}.out")
+    fix (good, before, _) = try run(dir, ["--interp"], file)
+    if !good || before != want { return }
+    var random = Random.of(name)
+    var names: [(int, int)] = []
+    var diags = diag.no_diags()
+    loop t in lexer.lex(text, span.FileId(n: 0), mut diags) {
+        fix (lo, hi) = (t.span.lo.to_int(), t.span.hi.to_int())
+        fix w = text.slice(lo, hi)
+        fix first = w.chars().first() else ' '
+        if first.is_alpha() && Kw.from_word(w) == none { names.push((lo, hi)) }
+    }
+    var e = Editor.start(dir)
+    e.initialize(dir)
+    e.deaf = true
+    e.open(file)
+    fix word = fc(at: (int, int)): str { text.slice(at.0, at.1) }
+    loop i in 0..4 {
+        fix at = names[random.below(names.len())]
+        fix old = word(at)
+        fix new = if i % 2 == 0 { "zz9" } else { word(names[random.below(names.len())]) }
+        if new == old { continue }
+        fix (line, column) = place(text, at.0)
+        fix ask = map([
+            ("textDocument", doc(file)),
+            ("position", pos(line, column)),
+            ("newName", s(new)),
+        ])
+        e.request(n(i), "textDocument/rename", own ask)
+        fix m = try e.next()
+        assert(is(m.get("id") else Value.Null, n(i)), m.to_str())
+        fix why = text_at(m, ["error", "message"])
+        if why != none {
+            found.refused.push(why.replace("`{old}`", "_").replace("`{new}`", "_"))
+            continue
+        }
+        fix to = "{dir}/after.zex"
+        kit.write(to, renamed(text, m))
+        fix (still, after, err) = try run(dir, ["--interp"], to)
+        fix here = "{f}:{line + 1}: {old} to {new}"
+        // Printing a value shows the names of its type and fields.
+        fix shown = (want.to_str() else "").contains(old)
+        found.done += 1
+        if !still || (after != want && !shown) { found.bad.push("{here}: {err}") }
+        if !still { continue }
+        // A new name may be a C keyword, clash with the runtime, or equal another name once both are
+        // C names. So the C compiler reads the C every time. One case in ten, always the same ones,
+        // is also built and run; with `ZEX_TEST_FULL=1` all are.
+        found.c += 1
+        fix wrong = try c_is_read(dir, to)
+        if wrong != "" { found.bad.push("{here}: the C: {wrong}") }
+        fix case = "{name} {at.0} {old} {new}"
+        if !kit.full() && (fnv(case) >> 32) % 10 != 0 { continue }
+        found.native += 1
+        fix (ok, out, told) = try run(dir, [], to)
+        if !ok || out != after {
+            found.bad.push("{here}: built: {ok} {out.to_str() else "not UTF-8"} {told}")
+        }
+    }
+    e.close(file)
+    try e.stop()
+}

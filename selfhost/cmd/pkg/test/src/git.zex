@@ -1,0 +1,737 @@
+// Fetching packages from git repositories. These tests need
+// `git` and fail without it.
+
+import compiler.manifest.{GitRef, parse_version}
+import compiler.sha256
+import kit
+import pkg
+import pkg.{Can, Fail, Options}
+import pkg.git
+import pkg.lock
+import pkg.lock.{From, Id, Lock, Locked}
+import pkg.store
+import pkg.tree
+import sys
+
+import app.common.{
+    Said,
+    commit,
+    count,
+    dir,
+    exists,
+    fails,
+    git_in,
+    git_with,
+    graph,
+    names,
+    options,
+    package,
+    read,
+    refused,
+    remove,
+    rename,
+    resolve,
+    save,
+    told,
+    url,
+    write,
+}
+
+/// Fetches the commit into the cache and returns the package's hash.
+fc get(repo: str, commit: str, o: Options): str ! Fail {
+    var s = store.new_store(o)
+    (try s.get(url(repo), commit, none, none)).hash
+}
+
+/// The error of `get`.
+fc wrong(repo: str, commit: str, o: Options): Fail {
+    get(repo, commit, o) else { return err.clone() }
+    panic("{commit} is fetched")
+}
+
+/// Where the cache keeps the package with that hash.
+fc place(o: Options, hash: str): str {
+    store.new_store(o).place(hash) else panic(err.msg)
+}
+
+fc entry(repo: str, version: str, commit: str, hash: str): Locked {
+    Locked(
+        version: parse_version(version) else panic(version),
+        from: From.Git(
+            url: url(repo),
+            at: GitRef.Tag(name: "v{version}"),
+            commit: commit,
+            hash: hash,
+        ),
+    )
+}
+
+fc keep(d: str, all: [(str, Locked)]) {
+    var l = Lock()
+    loop (n, p) in all { l.packages.set(Id(name: n, major: p.version.major), p.clone()) }
+    write("{d}/zex.lock", l.write())
+}
+
+fc files(d: str): [str] {
+    var out: [str] = []
+    var dirs = [("", d)]
+    loop {
+        fix (at, p) = dirs.pop() else { break }
+        loop n in names(p) {
+            if sys.is_dir("{p}/{n}") {
+                dirs.push(("{at}{n}/", "{p}/{n}"))
+            } else {
+                out.push("{at}{n}")
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+test "a_commit_is_unpacked_and_has_a_hash" {
+    with d = dir() {
+        fix (o, r) = (options(d), "{d}/markdown")
+        package(r, "markdown", "1.4.0", "")
+        // Attributes that make git alter files on checkout.
+        write("{r}/.gitattributes", "*.txt text eol=crlf ident\n*.zex filter=evil\n")
+        write("{r}/a.txt", "$Id$\nline\n")
+        write("{r}/src/a-b.zex", "")
+        write("{r}/src/a/b.zex", "fix a = 1\n")
+        write("{r}/src/a/big", "\u{7}".repeat(300_000))
+        write("{r}/run.sh", "#!/bin/sh\n")
+        git_in(d, ["init", "-q", "markdown"])
+        git_in(r, ["add", "-A"])
+        git_in(r, ["update-index", "--chmod=+x", "run.sh"])
+        fix c = commit(r, "v1.4.0")
+        assert_eq(try git.commit_of_tag(o, url(r), "v1.4.0"), c)
+        fix e = no_commit(o, url(r), "v1.4")
+        assert_eq(e.code, "E1117")
+        fix hash = try get(r, c, o)
+        fix at = place(o, hash)
+        assert_eq(
+            files(at),
+            [
+                ".gitattributes",
+                "a.txt",
+                "run.sh",
+                "src/a-b.zex",
+                "src/a/b.zex",
+                "src/a/big",
+                "src/lib.zex",
+                "zex.toml",
+            ],
+        )
+        assert_eq(read("{at}/a.txt"), "$Id$\nline\n")
+        assert(read("{at}/src/a/big") == "\u{7}".repeat(300_000))
+        // Only the owner may read it, whatever the umask.
+        assert_eq(kit.mode_of("{at}/run.sh"), 0o400)
+        // The hash is the same for the unpacked files, for the originals before they went
+        // into git, and when fetched again.
+        assert_eq(try tree.hash_dir(at, o), hash)
+        assert_eq(try get(r, c, o), hash)
+        rename("{r}/.git", "{d}/away")
+        assert_eq(try tree.hash_dir(r, o), hash)
+        // No temporary files remain.
+        assert_eq(names("{d}/zex-home/pkg").len(), 1)
+    }
+}
+
+/// Builds the hash by hand, following the documented format.
+test "the_hash_is_the_one_that_is_written_down" {
+    with d = dir() {
+        write("{d}/t/b", "xyz")
+        write("{d}/t/a/c", "")
+        write("{d}/t/a.c", "1")
+        var all: [u8] = []
+        loop (p, c) in [("a.c", "1"), ("a/c", ""), ("b", "xyz")] {
+            loop s in [p, c] {
+                loop _ in 0..7 { all.push(0) }
+                all.push(s.len().to_u8())
+                fix b = s.to_bytes()
+                loop i in 0..b.len() { all.push(b[i]) }
+            }
+        }
+        fix want = "sha256:{sha256.hex(sys.of_list(own all))}"
+        assert_eq(try tree.hash_dir("{d}/t", options(d)), want)
+    }
+}
+
+/// A tree entry: the mode, the name, and either a file's
+/// content or an object id.
+type Entry: Copy {
+    mode: str
+    name: bytes
+    what: str
+}
+
+/// Makes a tree, even one that git itself wouldn't create.
+fc raw(r: str, entries: [Entry]): str {
+    var parts: [bytes] = []
+    loop e in entries {
+        fix id = if e.mode == "40000" || e.mode == "160000" {
+            e.what
+        } else {
+            git_with(r, ["hash-object", "-w", "--stdin"], e.what.to_bytes())
+        }
+        parts.push("{e.mode} ".to_bytes())
+        parts.push(e.name)
+        parts.push("\0".to_bytes())
+        var raw_id: [u8] = []
+        loop i in 0..20 { raw_id.push(byte_of(id.to_bytes(), 2 * i)) }
+        parts.push(sys.of_list(own raw_id))
+    }
+    git_with(
+        r,
+        ["hash-object", "-t", "tree", "--literally", "-w", "--stdin"],
+        sys.joined(own parts),
+    )
+}
+
+/// The byte that two digits stand for.
+fc byte_of(b: bytes, i: int): u8 {
+    fix digit = fc(c: u8): int { if c < 58 { c.to_int() - 48 } else { (c | 32).to_int() - 87 } }
+    (digit(b[i]) * 16 + digit(b[i + 1])).to_u8()
+}
+
+/// The error code, a part of the message, and the files.
+type Case {
+    code: str
+    why: str
+    files: [Entry] = []
+}
+
+/// The cases in `tests/pkg/bad/trees.txt`.
+fc cases(): [Case] {
+    var out: [Case] = []
+    loop l in read("{kit.root()}/tests/pkg/bad/trees.txt").lines() {
+        if l.is_empty() || l.starts_with("#") { continue }
+        fix (first, rest) = cut(l.trim(), " ")
+        if !l.starts_with("  ") {
+            out.push(Case(code: first, why: rest))
+            continue
+        }
+        fix (path, what) = cut(rest, " ")
+        out[out.len() - 1].files.push(Entry(mode: first, name: path.to_bytes(), what: what))
+    }
+    assert(out.len() > 30)
+    out
+}
+
+/// What is before the first `at` and after it.
+fc cut(s: str, at: str): (str, str) {
+    fix i = s.find(at) else { return (s, "") }
+    (s.slice(0, i), s.slice(i + at.len(), s.len()))
+}
+
+/// `\x2f` is one byte, and `\\` is a backslash.
+fc unescape(s: bytes): bytes {
+    var out: [u8] = []
+    var i = 0
+    loop i < s.len() {
+        if s[i] == 92 && i + 3 < s.len() && s[i + 1] == 120 {
+            out.push(byte_of(s, i + 2))
+            i += 4
+        } else if s[i] == 92 && i + 1 < s.len() && s[i + 1] == 92 {
+            out.push(92)
+            i += 2
+        } else {
+            out.push(s[i])
+            i += 1
+        }
+    }
+    sys.of_list(own out)
+}
+
+/// Makes a tree from the files, in the given order.
+fc of_files(r: str, files: [Entry]): str {
+    var all: [Entry] = []
+    var i = 0
+    loop i < files.len() {
+        fix f = files[i]
+        fix n = slash(f.name)
+        if n == none {
+            all.push(Entry(mode: f.mode, name: unescape(f.name), what: f.what))
+            i += 1
+            continue
+        }
+        // The files after it in the same directory.
+        fix start = f.name.slice(0, n + 1)
+        var below: [Entry] = []
+        loop i < files.len() {
+            fix g = files[i]
+            if g.name.len() <= n || g.name.slice(0, n + 1) != start { break }
+            below.push(Entry(mode: g.mode, name: g.name.slice(n + 1, g.name.len()), what: g.what))
+            i += 1
+        }
+        all.push(Entry(mode: "40000", name: unescape(f.name.slice(0, n)), what: of_files(r, below)))
+    }
+    raw(r, all)
+}
+
+fc slash(b: bytes): int? {
+    loop i in 0..b.len() { if b[i] == 47 { return i } }
+    none
+}
+
+fc repository(r: str) {
+    kit.make_dirs(r)
+    git_in(r, ["init", "-q"])
+}
+
+test "trees_that_are_refused" {
+    with d = dir() {
+        fix (o, r) = (options(d), "{d}/bad")
+        repository(r)
+        git_in(r, ["config", "uploadpack.allowAnySHA1InWant", "true"])
+        loop case in cases() {
+            fix made = of_files(r, case.files)
+            fix c = git_in(r, ["commit-tree", "-m", "x", made])
+            fix e = wrong(r, c, o)
+            assert(e.code == case.code && e.msg.contains(case.why), "{case.why}: {e.code} {e.msg}")
+            assert(!e.msg.contains("\n") && !e.msg.contains("\u{1b}"), e.msg)
+        }
+        assert_eq(names("{d}/zex-home/pkg").len(), 0)
+    }
+}
+
+/// `é` can be one character or two, and some systems treat both as the same name. There, a
+/// package that contains both names is rejected.
+test "names_that_are_one_on_this_system" {
+    with d = dir() {
+        fix (o, r) = (options(d), "{d}/bad")
+        repository(r)
+        fix (one, two) = ("\u{e9}", "e\u{301}")
+        write("{d}/{one}", "")
+        fix same = exists("{d}/{two}")
+        loop files in [["{two}/b", "{one}/a"], [two, one], ["{two}/b", one]] {
+            fix made = of_files(
+                r,
+                files.map(fc(f) { Entry(mode: "100644", name: f.to_bytes(), what: "1") }),
+            )
+            fix c = git_in(r, ["commit-tree", "-m", "x", made])
+            git_in(r, ["update-ref", "refs/heads/main", c])
+            fix code = code_of(r, c, o)
+            assert_eq(code, if same { "E1108" } else { "" })
+        }
+    }
+}
+
+/// `sys` writes a byte that isn't UTF-8 as a character from U+10FF80 on. The same
+/// characters in a name are only themselves, in the cache and in `vendor/`.
+test "names_that_look_like_other_bytes" {
+    with d = dir() {
+        fix (o, r) = (options(d), "{d}/odd")
+        repository(r)
+        // As bytes, these would be `é.txt` a second time, a name that isn't UTF-8, and one
+        // with a character that isn't seen.
+        fix all = [
+            "a\u{10ff80}",
+            "src/lib.zex",
+            "src/\u{10ffe2}\u{10ff80}\u{10ff8c}.zex",
+            "zex.toml",
+            "\u{e9}.txt",
+            "\u{10ffc3}\u{10ffa9}.txt",
+        ]
+        fix toml = "[package]\nname = \"odd\"\nversion = \"1.0.0\"\n"
+        fix made = of_files(
+            r,
+            all.map(fc(f) {
+                fix what = if f == "zex.toml" { toml } else { "" }
+                Entry(mode: "100644", name: f.to_bytes(), what: what)
+            }),
+        )
+        fix c = git_in(r, ["commit-tree", "-m", "x", made])
+        git_in(r, ["update-ref", "refs/heads/main", c])
+        git_in(r, ["tag", "v1.0.0", c])
+        fix hash = try get(r, c, o)
+        fix at = place(o, hash)
+        assert_eq(files(at).map(sys.shown), all)
+        assert_eq(try tree.hash_dir(at, o), hash)
+        fix top = "{d}/top"
+        package(top, "top", "1.0.0", "")
+        fix a = pkg.Add(from: url(r))
+        fix _ = try told(fc(out): void ! pkg.Problem { try pkg.add(top, a, o, out) })
+        loop verify in [false, true] {
+            fix _ = try told(fc(out): void ! pkg.Problem { try pkg.vendor(top, verify, o, out) })
+        }
+        assert_eq(files("{top}/vendor/odd-1.0.0").map(sys.shown), all)
+    }
+}
+
+/// The code of the error, or nothing.
+fc code_of(r: str, c: str, o: Options): str {
+    get(r, c, o) else { return err.code }
+    ""
+}
+
+/// Trees that are small in the repository but huge when unpacked.
+test "trees_that_are_too_large" {
+    with d = dir() {
+        fix r = "{d}/bad"
+        var o = options(d)
+        repository(r)
+        fix check = fc(o: Options, made: str, code: str) {
+            fix c = git_in(r, ["commit-tree", "-m", "x", made])
+            fix start = sys.clock()
+            assert_eq(code_of(r, c, o), code)
+            // Seconds in a debug build; without the limits it would never end.
+            assert(sys.clock() - start < 60_000_000_000)
+        }
+        // 10 to the power of 20 files, then as many directories without any file.
+        loop with_file in [true, false] {
+            var first: [Entry] = []
+            if with_file { first.push(Entry(mode: "100644", name: "f".to_bytes(), what: "")) }
+            var made = raw(r, first)
+            loop _ in 0..20 {
+                var es: [Entry] = []
+                loop i in 0..10 {
+                    es.push(Entry(mode: "40000", name: "d{i}".to_bytes(), what: made))
+                }
+                made = raw(r, es)
+            }
+            check(o, made, "E1109")
+        }
+        var made = raw(r, [Entry(mode: "100644", name: "f".to_bytes(), what: "")])
+        loop _ in 0..200 {
+            made = raw(r, [Entry(mode: "40000", name: "d".to_bytes(), what: made)])
+        }
+        check(o, made, "E1108")
+        fix big = " ".repeat(10 << 20)
+        made = raw(r, [Entry(mode: "100644", name: "f".to_bytes(), what: big)])
+        o.max_bytes = (10 << 20) - 1
+        check(o, made, "E1109")
+        o.max_bytes += 1
+        check(o, made, "")
+    }
+}
+
+test "what_is_locked_is_fetched_once" {
+    with d = dir() {
+        var o = options(d)
+        fix (top, a, b) = ("{d}/top", "{d}/a", "{d}/b")
+        package(b, "b", "0.2.1", "[features]\nx = []\n")
+        fix b1 = commit(b, "v0.2.1")
+        fix dep = fc(r: str, n: str, v: str, more: str): str {
+            "{n} = \{ git = \"{url(r)}\", tag = \"v{v}\"{more} }\n"
+        }
+        package(a, "a", "1.0.0", "[dependencies]\n{dep(b, "b", "0.2.0", ", features = [\"x\"]")}")
+        write("{a}/src/x.zex", "fc g() \{ unsafe \{ h() } }\n")
+        fix a1 = commit(a, "v1.0.0")
+        package(top, "top", "1.0.0", "[dependencies]\n{dep(a, "a", "1.0.0", "")}")
+
+        refused(top, false, o, "E1106", ["no `zex.lock`", "zex update", "zex.toml:5:5"])
+        // The same hash, computed with another cache.
+        var other = o
+        other.home = "{d}/other"
+        fix (ha, hb) = (try get(a, a1, other), try get(b, b1, other))
+        var ea = entry(a, "1.0.0", a1, ha)
+        var eb = entry(b, "0.2.1", b1, hb)
+        // The capabilities listed in `zex.lock` are checked against the files.
+        keep(top, [("a", ea.clone()), ("b", eb.clone())])
+        refused(top, false, o, "E1105", ["says only safe Zex", "say `unsafe`"])
+        remove("{d}/zex-home")
+        ea.can.unsafe_code = true
+        keep(top, [("a", ea.clone())])
+        refused(
+            top,
+            false,
+            o,
+            "E1106",
+            ["no `b` from here with tag `v0.2.0`", "a-1.0.0/zex.toml:5:5"],
+        )
+        keep(top, [("a", ea.clone()), ("b", eb.clone())])
+        refused(top, false, o, "E1106", ["`b` without the feature `x`"])
+        eb.features = ["x"]
+        keep(top, [("a", ea.clone()), ("b", eb.clone())])
+        fix before = read("{top}/zex.lock")
+        o.offline = true
+        remove("{d}/zex-home")
+        refused(top, false, o, "E1111", ["not in the cache", "--offline"])
+        o.offline = false
+        fix r = try resolve(top, false, o)
+        fix want = ["top 1.0.0[] -> a 1.0.0", "a 1.0.0[] -> b 0.2.1", "b 0.2.1[x] -> "]
+        assert_eq(graph(r), want)
+        assert(r.can == [Can(), ea.can, Can()])
+        assert_eq(r.files, ["{top}/zex.toml", "{top}/zex.lock"])
+        assert(r.graph.packages[1].fetched && !r.graph.packages[0].fetched)
+        assert(r.graph.packages[1].dir.starts_with("{d}/zex-home/pkg/"))
+        assert_eq(read("{top}/zex.lock"), before)
+        // From here on, without the repositories.
+        o.offline = true
+        rename(a, "{d}/gone")
+        assert_eq(graph(try resolve(top, false, o)), want)
+
+        // Lock entries that don't match.
+        loop (e, code, has) in [
+            (entry(b, "1.0.0", a1, ha), "E1106", "no `a` from here"),
+            (entry(a, "1.0.1", a1, ha), "E1104", "is 1.0.0, not 1.0.1"),
+            // That hash is in the cache, but it came from a different repository.
+            (entry(a, "1.0.0", b1, hb), "E1111", "it is not in the cache"),
+        ] {
+            var it = e.clone()
+            it.can.unsafe_code = true
+            keep(top, [("a", own it), ("b", eb.clone())])
+            refused(top, false, o, code, [has])
+        }
+        keep(top, [("a", ea.clone()), ("b", eb.clone())])
+        package(top, "top", "1.0.0", "[dependencies]\n{dep(a, "a", "1.2.0", "")}")
+        refused(top, false, o, "E1106", ["`zex.lock` has `a` 1.0.0"])
+        write("{top}/zex.lock", "lock = 1\n[\"a 1\"]\nversion = 7\n")
+        refused(top, false, o, "E1114", ["zex.lock:3:11", "this is a text"])
+    }
+}
+
+/// A tag that was moved after the lock was written, and content that changed.
+test "the_commit_and_the_hash_are_what_counts" {
+    with d = dir() {
+        fix (o, top, a) = (options(d), "{d}/top", "{d}/a")
+        package(a, "a", "1.0.0", "")
+        fix first = commit(a, "v1.0.0")
+        var other = o
+        other.home = "{d}/other"
+        fix hash = try get(a, first, other)
+        write("{a}/src/lib.zex", "pub fc f(): int \{ 666 }\n")
+        git_in(a, ["tag", "-d", "v1.0.0"])
+        fix second = commit(a, "v1.0.0")
+        assert(first != second)
+        package(
+            top,
+            "top",
+            "1.0.0",
+            "[dependencies]\na = \{ git = \"{url(a)}\", tag = \"v1.0.0\" }\n",
+        )
+        keep(top, [("a", entry(a, "1.0.0", second, hash))])
+        fix said = refused(top, false, o, "E1105", [hash, second, "zex.toml:5:5"])
+        assert_eq(count(said, "sha256:"), 2)
+        assert_eq(names("{d}/zex-home/pkg").len(), 0)
+        keep(top, [("a", entry(a, "1.0.0", first, hash))])
+        fix r = try resolve(top, false, o)
+        // The tag now points to the other commit, and the user should know.
+        assert(r.notes.len() == 1 && r.notes[0].contains(second), r.notes.join("\n"))
+        assert(read("{r.graph.packages[1].dir}/src/lib.zex").contains("\{ 1 }"))
+        // A commit that doesn't exist.
+        fix nothing = "0123456789abcdef0123456789abcdef01234567"
+        keep(top, [("a", entry(a, "1.0.0", nothing, "sha256:{"0".repeat(64)}"))])
+        refused(top, false, o, "E1117", [nothing])
+    }
+}
+
+/// URLs that are rejected before git runs, and the parts that are never shown.
+test "addresses_in_zex_toml" {
+    with d = dir() {
+        fix (o, top) = (options(d), "{d}/top")
+        loop l in read("{kit.root()}/tests/pkg/bad/addresses.txt").lines() {
+            if l.is_empty() || l.starts_with("#") { continue }
+            fix (code, what) = cut(l, " ")
+            package(top, "top", "1.0.0", "[dependencies]\na = \{ {what} }\n")
+            fix said = refused(top, false, o, code, ["zex.toml:5:5"])
+            assert(!said.contains("hunter2") && !said.contains("me:"), said)
+        }
+        assert(!exists("{d}/zex-home"))
+        // A package from a repository can't refer to directories on this machine.
+        fix a = "{d}/a"
+        package(a, "a", "1.0.0", "[dependencies]\nb = \{ path = \"../../../b\" }\n")
+        fix c = commit(a, "v1.0.0")
+        fix hash = try get(a, c, o)
+        package(
+            top,
+            "top",
+            "1.0.0",
+            "[dependencies]\na = \{ git = \"{url(a)}\", tag = \"v1.0.0\" }\n",
+        )
+        keep(top, [("a", entry(a, "1.0.0", c, hash))])
+        refused(top, false, o, "E1129", ["a-1.0.0/zex.toml:5:5"])
+        // A cache in the current directory could have come with a project.
+        var here = o
+        here.home = ".zex"
+        refused(top, false, here, "E1111", ["ZEX_HOME"])
+    }
+}
+
+/// Eight tasks fetch from one repository into an empty cache.
+test "several_at_once" {
+    with d = dir() {
+        fix (o, r) = (options(d), "{d}/a")
+        package(r, "a", "1.0.0", "")
+        loop i in 0..200 { write("{r}/src/m{i}.zex", "fix a = 1\n") }
+        fix c1 = commit(r, "v1.0.0")
+        write("{r}/src/new.zex", "")
+        fix c2 = commit(r, "v1.1.0")
+        fix got: [str] = kit.parallel([c1, c2, c1, c2, c1, c2, c1, c2], Fetch(repo: r, o: o))
+        loop (i, h) in got.enumerate() {
+            assert_eq(h, got[i % 2])
+            assert_eq(try tree.hash_dir(place(o, h), o), h)
+        }
+        assert_eq(names("{d}/zex-home/pkg").len(), 2)
+    }
+}
+
+type Fetch: Copy, kit.Work<str, str> {
+    repo: str
+    o: Options
+
+    pub fc one(self, _: int, c: str): str { get(self.repo, c, self.o) else panic(err.msg) }
+}
+
+/// How long resolving takes when all packages are cached. With `vendor/`, each build looks at
+/// all of its 500 files: 48 ms without `--release` on a busy machine.
+test "ten_packages_at_hand" {
+    with d = dir() {
+        fix (o, top) = (options(d), "{d}/top")
+        var asks = "[dependencies]\n"
+        var all: [(str, Locked)] = []
+        loop k in 0..10 {
+            fix (n, r) = ("p{k}", "{d}/p{k}")
+            package(r, n, "1.0.0", "")
+            loop i in 0..49 {
+                fix line = "// {i}\n"
+                write("{r}/src/m{i}.zex", line.repeat(6000 / line.len()))
+            }
+            fix c = commit(r, "v1.0.0")
+            fix hash = try get(r, c, o)
+            asks = "{asks}{n} = \{ git = \"{url(r)}\", tag = \"v1.0.0\" }\n"
+            all.push((n, entry(r, "1.0.0", c, hash)))
+        }
+        package(top, "top", "1.0.0", asks)
+        keep(top, all)
+        fix time = fc(what: str, most: int) {
+            var times: [int] = []
+            loop _ in 0..52 {
+                fix start = sys.clock()
+                fix _ = resolve(top, false, o) else panic(err.text)
+                times.push((sys.clock() - start) / 1000)
+            }
+            fix first = times.remove(0)
+            times.sort()
+            print("{what}: first {first} us, then {times[0]}, median {times[25]}, most {times[50]}")
+            assert(times[25] < most * 1000)
+        }
+        time("cache", 20)
+        fix _ = try told(fc(out): void ! pkg.Problem { try pkg.vendor(top, false, o, out) })
+        time("vendor", 100)
+    }
+}
+
+/// The only directory in the cache of repositories.
+fc kept(d: str): str {
+    loop n in names("{d}/zex-home/git") {
+        if sys.is_dir("{d}/zex-home/git/{n}") { return "{d}/zex-home/git/{n}" }
+    }
+    panic("no repository is kept")
+}
+
+/// Some servers only provide commits that a branch or tag points to.
+test "a_server_that_gives_no_commits" {
+    with d = dir() {
+        fix (o, r) = (options(d), "{d}/a")
+        package(r, "a", "1.0.0", "")
+        fix first = commit(r, none)
+        write("{r}/src/more.zex", "")
+        fix last = commit(r, none)
+        fix _ = try get(r, last, o)
+        fix repo = try git.open(o, url(r), first)
+        assert(!(try repo.has(first)))
+        // Version 0 of the protocol can't request any other commit.
+        fix config = "{kept(d)}/config"
+        write(config, "{read(config)}[protocol]\n\tversion = 0\n")
+        var came = 0
+        try repo.fetch(first, o, mut came)
+        fix _ = try tree.unpack(repo, first, d, o)
+        fix nothing = "0123456789abcdef0123456789abcdef01234567"
+        repo.fetch(nothing, o, mut came) else {
+            assert_eq(err.code, "E1117")
+            return
+        }
+        panic("a commit that is not there was fetched")
+    }
+}
+
+/// Leftovers of an interrupted fetch don't block the next one. This repository uses SHA-256, so
+/// longer object names are covered too.
+test "after_a_fetch_that_was_stopped_and_long_names" {
+    with d = dir() {
+        fix (o, r) = (options(d), "{d}/a")
+        kit.make_dirs(r)
+        git_in(r, ["init", "-q", "--object-format=sha256"])
+        package(r, "a", "1.0.0", "")
+        fix c = commit(r, "v1.0.0")
+        assert_eq(c.len(), 64)
+        fix repo = try git.open(o, url(r), c)
+        fix mine = kept(d)
+        write("{mine}/shallow.lock", "")
+        write("{mine}/objects/pack/tmp_pack_x", "")
+        var came = 0
+        try repo.fetch(c, o, mut came)
+        assert(!exists("{mine}/objects/pack/tmp_pack_x"))
+        fix got = try tree.unpack(repo, c, d, o)
+        assert_eq(files(got.dir()), ["src/lib.zex", "zex.toml"])
+    }
+}
+
+/// Nothing gets executed from the current project, the
+/// environment or the repository.
+test "nothing_is_run" {
+    with d = dir() {
+        fix (o, r) = (options(d), "{d}/a")
+        package(r, "a", "1.0.0", "")
+        write("{r}/.gitattributes", "* filter=evil\n")
+        fix c = commit(r, "v1.0.0")
+        fix (ran, evil) = ("{d}/ran", "{d}/evil.sh")
+        fix text = "#!/bin/sh\necho $0 >> {ran}\n"
+        kit.script(evil, text)
+        fix repo = try git.open(o, url(r), c)
+        fix mine = kept(d)
+        assert(!exists("{mine}/hooks"))
+        loop h in ["post-checkout", "reference-transaction", "post-index-change"] {
+            kit.script("{mine}/hooks/{h}", text)
+        }
+        fix config = "{mine}/config"
+        write(config, "{read(config)}[filter \"evil\"]\n\tsmudge = {evil}\n\tprocess = {evil}\n")
+        var came = 0
+        try repo.fetch(c, o, mut came)
+        fix _ = try tree.unpack(repo, c, d, o)
+        assert(!exists(ran))
+    }
+}
+
+/// "No file is left out" and "git failed" are different answers.
+test "a_failure_is_not_an_empty_list" {
+    with d = dir() {
+        fix (o, r) = (options(d), "{d}/a")
+        package(r, "a", "1.0.0", "")
+        assert_eq((try git.ignored(o, r, ["zex.toml"])).len(), 0)
+        write("{r}/.gitignore", "*.toml\n")
+        assert_eq(try git.ignored(o, r, ["zex.toml", "src/lib.zex"]), ["zex.toml"])
+        fix all = git.ignored(o, r, ["../b"]) else {
+            assert(whole(err).contains("does not say which files"), whole(err))
+            return
+        }
+        panic("{all.len()} files of another directory")
+    }
+}
+
+fc no_commit(o: Options, url: str, tag: str): Fail {
+    git.commit_of_tag(o, url, tag) else { return err.clone() }
+    panic("{url} has {tag}")
+}
+
+/// All that an error says.
+fc whole(e: Fail): str { "{e.code} {e.msg}\n{e.notes.join("\n")}\n{e.help else ""}" }
+
+test "what_git_says_is_shown_without_who" {
+    with d = dir() {
+        fix o = options(d)
+        url(d)
+        fix e = no_commit(o, "https://example.com/none/at/all", "v1.0.0")
+        assert_eq(e.code, "E1110")
+        assert(!e.notes.is_empty())
+        // `open` expects URLs that were already checked, so this one must fail in git.
+        fix secret = whole(no_commit(o, "ssh://me:hunter2@localhost:1/a", "v1.0.0"))
+        assert(!secret.contains("hunter2") && !secret.contains("me:"), secret)
+        loop bad in ["ext::sh -c true", "git://localhost:1/a"] {
+            fix said = whole(no_commit(o, bad, "v1.0.0"))
+            assert(said.contains("not allowed"), said)
+        }
+    }
+}

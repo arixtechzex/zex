@@ -1,0 +1,709 @@
+// Tests for `known.zex`: what has passed isn't run again, and what isn't deterministic is never
+// recorded.
+//
+//   ZEX_TEST_ZEX=<absolute path> SUITE=<path of suite> CC_STORE=<path of cc-store> zex test
+//
+// `SUITE` is this package, built from the same source. Most of these tests need `cc-store plan`,
+// which is only for macOS.
+
+import std.env
+import std.fs
+import std.path
+import std.test
+import std.text.{StrBuilder}
+
+import compiler.chars
+import kit
+import kit.{Cmd, make_dirs, ok, program, read_text, root, sorted_entries, tree, write, zex}
+import sys
+
+import app.built.{in_word}
+import app.known
+
+/// A program that another package makes, from the variable that has its path.
+fc tool(name: str): str {
+    fix given = env.get(name) else panic("{name} is not set: it is the path of a program")
+    fs.absolute(given) else panic("{given}: {err.message()}")
+}
+
+type Place {
+    dir: str
+    plan: str
+
+    /// In an empty folder.
+    fc new(dir: str): Place {
+        make_dirs("{dir}/known")
+        fix cc = ok(program(tool("CC_STORE"), ["plan", "{dir}/known"])).trim()
+        fix p = Place(dir: dir, plan: path.parent(cc) else panic("no folder: {cc}"))
+        p.put("a.zex", HELLO)
+        p.put("a.out", "one 2\n")
+        p
+    }
+
+    fc put(self, name: str, text: str) { write("{self.dir}/{name}", text) }
+
+    fc gone(self, name: str) { sys.remove("{self.dir}/{name}") else panic(err.message()) }
+
+    /// Returns whether `<name>.zex` passed, and the first word of each line it reported, one line per
+    /// build.
+    fc run_with(self, name: str, env: [(str, str)]): (bool, str) {
+        var c = program(tool("SUITE"), ["one-program"])
+        self.start(name, mut c, env)
+    }
+
+    /// With these variables and those for the record, but no others.
+    fc run_in(self, name: str, env: [(str, str)]): (bool, str) {
+        var c = program(tool("SUITE"), ["one-program"])
+        c.env_clear()
+        self.start(name, mut c, env)
+    }
+
+    fc start(self, name: str, mut c: Cmd, env: [(str, str)]): (bool, str) {
+        fix log = "{self.dir}/log"
+        sys.remove(log) else {}
+        c.env("KNOWN_RUNS_PROGRAM", "{self.dir}/{name}.zex")
+        c.env("ZEX_TEST_KNOWN", "{self.dir}/known")
+        c.env("ZEX_TEST_KNOWN_PLAN", self.plan)
+        c.env("ZEX_TEST_KNOWN_LOG", log)
+        c.env("ZEX_TEST_KNOWN_COMMIT", "c0")
+        // A gate run forbids `ZEX_CFLAGS`, to protect the real test programs. The ones here aren't
+        // part of that.
+        loop k in ["CC", "ZEX_TEST_FULL", "ZEX_TEST_MEMO", "ZEX_GATE", "ZEX_TEST_BUILDS"] {
+            c.env_remove(k)
+        }
+        loop (k, v) in env { c.env(k, v) }
+        // It builds a program several times.
+        c.limits(600, 2048)
+        fix r = c.run()
+        fix said = read_text(log) else ""
+        fix words = said.lines().map(fc(l) { l.split(" ").first() else "" }).to_list()
+        // Shown if the test fails.
+        if r.code != 0 {
+            // Indented, so that nobody takes these for output of this test program.
+            fix all = r.text().replace("\n", "\n  | ")
+            print("{name}: exit {r.code}, signal {r.signal}, it told {said}\n  | {all}")
+        }
+        (r.code == 0, words.join(" "))
+    }
+
+    fc run(self, name: str): (bool, str) { self.run_with(name, []) }
+
+    fc kept(self): [str] {
+        var all: [str] = []
+        loop d in sorted_entries("{self.dir}/known/passed") {
+            loop p in sorted_entries(d) { all.push(p) }
+        }
+        all
+    }
+
+    /// Whether each record names this commit and the program.
+    fc all_at(self, commit: str): bool {
+        self.kept().each().all(fc(p) { (read_text(p) else "").starts_with("{commit}\na.zex ") })
+    }
+}
+
+const HELLO: str = "fc main() \{ print(\"one \{1 + 1}\") }\n"
+
+const NEW: (bool, str) = (true, "new new")
+const SAME: (bool, str) = (true, "same same")
+/// It failed before it could report anything.
+const RED: (bool, str) = (false, "")
+
+/// `cc-store plan` is only for macOS. `@if` cannot stand before a test.
+fc on_macos(): bool {
+    const if build.os == "macos" { return true }
+    kit.note("not tested here: this is for macOS only")
+    false
+}
+
+fc text_of(p: str): str { read_text(p) else panic("{p} cannot be read") }
+
+/// A program killed right at the start is reported differently from one that misbehaved.
+test "a program that did not start says so" {
+    fix run = fc(c: str): str {
+        program("/bin/sh", ["-c", c]).try_run() else { return err.message() }
+        ""
+    }
+    fix why = run("kill -9 $$")
+    assert(why.contains("would not allow process"), why)
+    assert_eq(run("echo a; kill -9 $$"), "")
+    assert_eq(run("kill -15 $$"), "")
+}
+
+test "what passed is not run again" {
+    if !on_macos() { return }
+    with d = tree([]) {
+        fix p = Place.new(d)
+        assert_eq(p.run("a"), NEW)
+        fix kept = p.kept()
+        assert_eq(kept.len(), 2)
+        assert(p.all_at("c0"))
+        assert_eq(p.run("a"), SAME)
+        assert_eq(text_of("{d}/log").lines().first(), "same a.zex debug: same as c0")
+        // A full run reads and writes no records.
+        fix full = ("ZEX_TEST_FULL", "1")
+        fix at = ("ZEX_TEST_KNOWN_COMMIT", "c1")
+        assert_eq(p.run_with("a", [full, at]), (true, ""))
+        assert_eq(p.kept(), kept)
+        assert(p.all_at("c0"))
+        // With recording on, it runs the program as well and records it again. If it used the C
+        // compiler from `cc-store`, it wouldn't be a full run.
+        p.put("store/bin/config", "")
+        try sys.symlink("/usr/bin/cc", "{d}/store/bin/cc")
+        assert(!p.run_with("a", [full, ("CC", "{d}/store/bin/cc")]).0)
+        assert(p.run_with("a", [full, ("CC", "/usr/bin/cc")]).0)
+        fix write = ("ZEX_TEST_MEMO", "write")
+        assert_eq(p.run_with("a", [full, write, at]), NEW)
+        assert(!p.run_with("a", [write]).0)
+        assert_eq(p.kept(), kept)
+        assert(p.all_at("c1"))
+        assert_eq(p.run("a"), SAME)
+    }
+}
+
+/// Builds a program at the root of `at`. Returns its record and its exit code and output.
+fc in_tree(at: str, plan: str, p: str, flags: [str]): (str, str) {
+    fix build = fc(into: str, cc: str?): str {
+        var c = zex(["build"])
+        c.args(flags)
+        c.arg(p)
+        c.dir(at)
+        c.env("ZEX_TARGET_DIR", "{at}/{into}")
+        c.env_remove("CC")
+        if cc != none { c.env("CC", cc) }
+        path.join(at, ok(c).trim())
+    }
+    fix record = text_of(build("plan", "{plan}/cc"))
+    fix r = program(build("built", none), []).run()
+    (record, "{r.code} {r.signal} {r.err_str()}")
+}
+
+/// The checkout's directory is part of the program if a panic message contains it. Only then may two
+/// checkouts fail to recognize each other's programs.
+test "the folder of a tree is known where it is said" {
+    if !on_macos() { return }
+    with d = tree([]) {
+        fix p = Place.new(d)
+        fix (one, two, away) = ("{d}/one", "{d}/two/more", "{d}/away")
+        fix text = "fc at(xs: [int], i: int): int \{ xs[i] }\nfc main() \{ print(at([1, 2], 7)) }\n"
+        loop t in [one, two] { write("{t}/tests/a.zex", text) }
+        make_dirs(away)
+        fix no_flags: [str] = []
+        loop flags in [own no_flags, ["--release"]] {
+            // Named the way the tests do it: the same program with the same output.
+            fix a = in_tree(one, p.plan, "tests/a.zex", flags)
+            fix b = in_tree(two, p.plan, "tests/a.zex", flags)
+            assert(a.1.contains(" tests/a.zex:1:"), a.1)
+            assert_eq(a, b)
+            // Started from elsewhere, a panic shows the full path, so it is a different program.
+            fix x = in_tree(away, p.plan, "{one}/tests/a.zex", flags)
+            fix y = in_tree(away, p.plan, "{two}/tests/a.zex", flags)
+            assert(x.1 != y.1)
+            assert(x.0 != y.0)
+        }
+    }
+}
+
+test "another result or program is run" {
+    if !on_macos() { return }
+    with d = tree([]) {
+        fix p = Place.new(d)
+        assert_eq(p.run("a"), NEW)
+        // The expected output, exit code, stderr and stdin are part of the key.
+        p.put("a.out", "one 3\n")
+        assert_eq(p.run("a"), RED)
+        p.put("a.out", "one 2\n")
+        p.put("a.exit", "1")
+        assert_eq(p.run("a"), RED)
+        p.gone("a.exit")
+        p.put("a.err", "a word\n")
+        assert_eq(p.run("a"), RED)
+        p.gone("a.err")
+        p.put("a.in", "input")
+        assert_eq(p.run("a"), NEW)
+        p.gone("a.in")
+        p.put("a.zex", HELLO.replace("one", "two"))
+        p.put("a.out", "two 2\n")
+        assert_eq(p.run("a"), NEW)
+        // Back to the original.
+        p.put("a.zex", HELLO)
+        p.put("a.out", "one 2\n")
+        assert_eq(p.run("a"), SAME)
+        // Different C compiler flags, and a different variable.
+        assert_eq(p.run_with("a", [("ZEX_CFLAGS", "-O1")]), NEW)
+        assert_eq(p.run_with("a", [("TZ", "UTC")]), NEW)
+    }
+}
+
+/// The variables the suite gets if `tools/run-tests.py` is started from a session with these values.
+fc session(lang: str, zone: str, more: str, malloc: str): [(str, str)] {
+    var c = program("python3", ["-I", "tools/run-tests.py", "--known-env"])
+    c.dir(root())
+    c.env("PATH", "{more}:{env.get("PATH") else ""}")
+    c.env("LANG", lang)
+    c.env("LC_CTYPE", lang)
+    c.env("TZ", zone)
+    c.env("MallocNanoZone", malloc)
+    // Gate variables don't come from a session, and `ZEX_TEST_FULL=1` turns off all records.
+    fix gate = ["ZEX_TEST_FULL", "ZEX_TEST_MEMO", "ZEX_GATE", "ZEX_TEST_BUILDS"]
+    var all: [(str, str)] = []
+    loop one in ok(c).split("\0") {
+        if one == "" { continue }
+        fix i = one.find("=") else panic("no `=`: {one}")
+        fix k = one.slice(0, i)
+        if !gate.contains(k) { all.push((k, one.slice(i + 1, one.len()))) }
+    }
+    all
+}
+
+/// A record is valid for one environment. Each terminal session has its own language, time zone and
+/// PATH, so `tools/run-tests.py` gives the suite the same values in all of them.
+test "what one session knows another one knows" {
+    if !on_macos() { return }
+    // Not in the public tree.
+    if !sys.exists("{root()}/tools/run-tests.py") { return }
+    with d = tree([]) {
+        fix p = Place.new(d)
+        fix one = session("vi_VN.UTF-8", "Asia/Ho_Chi_Minh", "/one/bin", "0")
+        assert_eq(p.run_in("a", one), NEW)
+        fix two = session("en_US.UTF-8", "America/New_York", "/two/bin", "1")
+        assert_eq(p.run_in("a", two), SAME)
+        // Without the script, each of these makes it a different program, which is run.
+        loop (k, v) in [
+            ("LANG", "vi_VN.UTF-8"),
+            ("LC_CTYPE", "C"),
+            ("TZ", "Asia/Ho_Chi_Minh"),
+            ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin:/one/bin"),
+            ("MallocNanoZone", "0"),
+        ] {
+            var env = one.filter(fc(e) { e.0 != k })
+            env.push((k, v))
+            fix got = p.run_in("a", env)
+            assert(got == NEW, "{k}: {got}")
+        }
+    }
+}
+
+test "a program that failed is not known" {
+    if !on_macos() { return }
+    with d = tree([]) {
+        fix p = Place.new(d)
+        p.put("a.out", "something else\n")
+        assert_eq(p.run("a"), RED)
+        assert_eq(p.run("a"), RED)
+        assert(p.kept().is_empty())
+    }
+}
+
+test "another c compiler knows nothing" {
+    if !on_macos() { return }
+    with d = tree([]) {
+        fix p = Place.new(d)
+        assert_eq(p.run("a"), NEW)
+        fix config = "{p.plan}/plan"
+        fix text = text_of(config)
+        fix lines = text.lines().to_list()
+        fix (time, tools) = (lines[1], lines[3])
+        fix start = if tools.starts_with("0000") { "1111" } else { "0000" }
+        write(config, text.replace(tools, "{start}{tools.slice(4, tools.len())}"))
+        assert_eq(p.run("a"), NEW)
+        // A C compiler that no longer matches the one `cc-store plan` recorded.
+        write(config, text.replace(time, "1 1.1"))
+        assert_eq(p.run("a"), (true, "not not"))
+        // Programs built by a different compiler than the one the plan was made for.
+        write(config, text)
+        assert_eq(p.run_with("a", [("CC", "/usr/bin/true")]), RED)
+    }
+}
+
+/// The C compiler that `CC` is compared with must be the one in the key.
+test "a plan of another c compiler is refused" {
+    fix text = fc(tools: str): str { "#!/usr/bin/false\ncc-plan program 1\ntools {tools}\nflag\n" }
+    fix is_of = fc(text: str, tools: str): bool {
+        known.of_tools(text.to_bytes(), tools) else { return false }
+        true
+    }
+    assert(is_of(text("ab12"), "ab12"))
+    loop other in ["ab13", "ab1", "ab123", ""] { assert(!is_of(text(other), "ab12"), other) }
+    assert(!is_of(text(""), ""))
+    assert(!is_of("tools ab12\n", "ab12"))
+}
+
+/// Copies the files of a folder, but not what a build leaves there.
+fc copy_all(from: str, to: str) {
+    make_dirs(to)
+    loop p in sorted_entries(from) {
+        fix name = path.name(p) else ""
+        if name == "target" { continue }
+        if sys.is_dir(p) {
+            copy_all(p, "{to}/{name}")
+        } else {
+            sys.copy(p, "{to}/{name}") else panic("{p}: {err.message()}")
+        }
+    }
+}
+
+/// Replaces a piece of a file that is there once, and asks `hash` before, then and after.
+fc changes(p: str, piece: str, hash: fc(): str) {
+    fix (text, before) = (text_of(p), hash())
+    fix at = text.find(piece) else panic("{p} has no `{piece}`")
+    write(p, "{text.slice(0, at)}{text.slice(at + piece.len(), text.len())}")
+    assert(hash() != before, p)
+    write(p, text)
+    assert_eq(hash(), before)
+}
+
+/// The part of `zex` that picks the flags when `CC` isn't set doesn't show in a program made with
+/// `plan/cc`, so its source has to be in the key.
+test "another way to start the compiler knows nothing" {
+    with d = tree([]) {
+        fix top = root()
+        fix rust = sys.exists("{top}/compiler")
+        if rust {
+            loop c in ["zex_build", "zex_ccstore", "zex_cli"] {
+                copy_all("{top}/compiler/{c}/src", "{d}/compiler/{c}/src")
+            }
+        }
+        loop c in ["src", "base", "back", "sys", "cmd/zex", "cmd/ccstore"] {
+            copy_all("{top}/selfhost/{c}", "{d}/selfhost/{c}")
+        }
+        fix hash = fc(): str { known.makers(d) }
+        fix same = hash()
+        assert_eq(same, known.makers(top))
+        if rust {
+            fix flag = "cc.args.extend([\"-arch\".to_string(), arch.to_string()]);"
+            changes("{d}/compiler/zex_build/src/target.rs", flag, hash)
+        }
+        changes("{d}/selfhost/src/target.zex", "\"-arch\"", hash)
+        changes("{d}/selfhost/sys/c/zself.c", "O_CLOEXEC", hash)
+        // A new file in a new folder.
+        fix new = "{d}/selfhost/cmd/zex/src/more"
+        make_dirs(new)
+        assert_eq(same, hash())
+        write("{new}/a.zex", "")
+        assert(same != hash())
+        try sys.remove_all(new)
+        // What `embed` writes and what a build leaves are not the source of anything here.
+        write("{d}/selfhost/src/embed.zex", "other")
+        write("{d}/selfhost/cmd/zex/target/a.zex", "")
+        assert_eq(same, hash())
+        try sys.remove_all("{d}/selfhost/back")
+        fix why = test.expect_panic(fc() { known.makers(d) })
+        assert(why.contains("no source of zex"), why)
+    }
+}
+
+/// Another `zex` or another runner, with the same source beside it: somebody built it at another
+/// time.
+test "another zex or runner knows nothing" {
+    if !on_macos() { return }
+    with d = tree([]) {
+        fix p = Place.new(d)
+        fix by = fc(words: str): (bool, str) {
+            kit.script("{d}/zex", "#!/bin/sh\n# {words}\nexec '{kit.zex_path()}' \"$@\"\n")
+            p.run_with("a", [("ZEX_TEST_ZEX", "{d}/zex")])
+        }
+        assert_eq(by("one"), NEW)
+        assert_eq(by("one"), SAME)
+        assert_eq(by("two"), NEW)
+        assert_eq(by("one"), SAME)
+        fix top = root()
+        loop r in ["selfhost/test/suite", "selfhost/test/kit", "selfhost/cmd/guard"] {
+            copy_all("{top}/{r}", "{d}/{r}")
+        }
+        fix hash = fc(): str { known.runner(d) }
+        assert_eq(hash(), known.runner(top))
+        changes("{d}/selfhost/test/kit/src/expect.zex", "r.code != code", hash)
+        changes("{d}/selfhost/cmd/guard/zex.toml", "tier", hash)
+        try sys.remove_all("{d}/selfhost/test/kit")
+        fix why = test.expect_panic(fc() { known.runner(d) })
+        assert(why.contains("no source of zex"), why)
+    }
+}
+
+test "without the variable nothing is known" {
+    if !on_macos() { return }
+    with d = tree([]) {
+        fix p = Place.new(d)
+        assert_eq(p.run_with("a", [("ZEX_TEST_KNOWN", "")]), (true, ""))
+        assert(p.kept().is_empty())
+    }
+}
+
+test "what may do something else is not known" {
+    if !on_macos() { return }
+    with d = tree([]) {
+        fix p = Place.new(d)
+        loop (name, text) in [
+            ("time", "import std.time\nfc main() \{ time.sleep(1ms); print(1) }\n"),
+            ("map", "fc main() \{\n    fix m = \{\"a\": 1}\n    print(m.len())\n}\n"),
+            (
+                "task",
+                "fc f(): int \{ 1 }\nfc main() ! \{\n    fix t = spawn f()\n    print(try t.wait())\n}\n"
+            ),
+            ("words", "// unsafe\nfc main() \{ print(1) }\n"),
+        ] {
+            p.put("{name}.zex", text)
+            p.put("{name}.out", "1\n")
+            loop _ in 0..2 {
+                fix got = p.run(name)
+                assert(got == (true, "not not"), "{name}: {got}")
+            }
+        }
+        assert(p.kept().is_empty())
+    }
+}
+
+fc is_settled(text: str): bool {
+    known.settled_c(text) else { return false }
+    true
+}
+
+test "a name that is new is not in the list" {
+    assert(is_settled("zx_f_main_1(); zx_str_drop(s); zx_retain_00da932095dee87f(p); zx_satadd_u8(1, 2);\nvoid c_1(void *) ZX_SYMBOL(\"free\");"))
+    loop bad in [
+        "zx_random(p, 4);",
+        "zx_something_new();",
+        "zx_retain_all(p);",
+        "zx_now_i64();",
+        "zx_hash_key[0]",
+        "zx_print(__FILE__);",
+        "int32_t rand(void) ZX_SYMBOL(\"rand\");",
+        "int c(void) ZX_SYMBOL(\"getpid\");",
+    ] { assert(!is_settled(bad), bad) }
+    // A name beside characters of several bytes, and at the end.
+    assert(!is_settled("\"é€\" zx_random"))
+    assert(is_settled("\"é€zx_f_1é\""))
+}
+
+/// Goes through the characters of a line of C that are outside a string and a character literal.
+type Quotes {
+    /// The quote that began it; a space outside.
+    quote: char = ' '
+    taken: bool = false
+
+    /// Whether `c`, the next character, is outside and no quote itself.
+    fc is_outside(mut self, c: char): bool {
+        if self.quote == ' ' {
+            if c != '"' && c != '\'' { return true }
+            self.quote = c
+        } else if self.taken {
+            self.taken = false
+        } else if c == '\\' {
+            self.taken = true
+        } else if self.quote == c {
+            self.quote = ' '
+        }
+        false
+    }
+}
+
+/// `l` without its quoted parts.
+fc without_text(l: str): str {
+    var (out, q) = (StrBuilder(), Quotes())
+    loop c in l.chars() { if q.is_outside(c) { out.add_char(c) } }
+    out.to_str()
+}
+
+/// Where the first `/*` of a line is that is outside a string and a character literal.
+fc comment_start(l: str): int? {
+    var q = Quotes()
+    var at = 0
+    loop c in l.chars() {
+        if q.is_outside(c) && c == '/' && l.slice(at, l.len()).starts_with("/*") { return at }
+        at += "{c}".len()
+    }
+    none
+}
+
+fc words_of(s: str): [str] {
+    fix b = s.to_bytes()
+    var out: [str] = []
+    var from = 0
+    loop i in 0..=b.len() {
+        if i < b.len() && in_word(b[i]) { continue }
+        if from < i { out.push(s.slice(from, i)) }
+        from = i + 1
+    }
+    out
+}
+
+fc add(mut all: {str: Set<str>}, name: str, words: [str]) {
+    if !all.contains(name) { all[name] = Set() }
+    loop w in words { all[name].add(w) }
+}
+
+fc count(s: str, what: str): int { s.split(what).count() - 1 }
+
+/// A line without its `__attribute__((...))`.
+fc without_attributes(l: str): str {
+    fix word = "__attribute__(("
+    fix at = l.find(word) else { return l }
+    fix rest = l.slice(at + word.len(), l.len())
+    fix end = rest.find("))")
+    fix after = if end == none { "" } else { rest.slice(end + 2, rest.len()) }
+    without_attributes("{l.slice(0, at)}{chars.trim_start(after)}")
+}
+
+/// C without what is for Windows alone. Both parts of an `#if` may open the same block, and the reader
+/// below would wait for two ends.
+fc not_for_windows(c: str): str {
+    var out = StrBuilder()
+    // For each `#if` that is open: whether it asks for Windows, and whether its part is left out.
+    var open: [(bool, bool)] = []
+    loop l in c.lines() {
+        if l.starts_with("#if") {
+            fix asks = [
+                "#if defined(_WIN32)",
+                "#if !defined(_WIN32)",
+                "#ifdef _WIN32",
+                "#ifndef _WIN32",
+            ].contains(l)
+            open.push((asks, asks && !l.contains("!") && !l.starts_with("#ifndef")))
+        } else if l.starts_with("#else") {
+            fix (asks, left_out) = open.pop() else panic("no #if: {l}")
+            open.push((asks, asks && !left_out))
+        } else if l.starts_with("#endif") {
+            open.pop()
+        } else if !open.each().any(fc(o) { o.1 }) {
+            out.add(l)
+            out.add("\n")
+        }
+    }
+    assert(open.is_empty())
+    out.to_str()
+}
+
+/// The functions and macros of the runtime, each with the words it contains. A function starts at the
+/// beginning of a line and ends with its closing brace.
+fc functions(c: str): {str: Set<str>} {
+    var all: {str: Set<str>} = {}
+    var (name, macro_name) = ("", "")
+    var (depth, body, comment) = (0, false, false)
+    loop l in c.lines() {
+        // The comment is cut off before the text is: an apostrophe in a comment starts no character
+        // literal, and must not hide the end of the comment.
+        var (code, opens, closes) = (l, false, false)
+        fix at = comment_start(l)
+        if comment {
+            code = ""
+            closes = l.contains("*/")
+        } else if at != none {
+            code = l.slice(0, at)
+            opens = true
+            closes = l.slice(at, l.len()).contains("*/")
+        }
+        comment = (comment || opens) && !closes
+        // Only at the end: what is indented starts no function.
+        fix text = "|{without_text(code)}".trim()
+        code = without_attributes(text.slice(1, text.len()))
+        fix here = words_of(code)
+        if code.starts_with("#define ") { macro_name = here[1] }
+        if macro_name != "" {
+            add(mut all, macro_name, here)
+            if !code.ends_with("\\") { macro_name = "" }
+            continue
+        }
+        fix first = code.chars().first() else ' '
+        if name == "" && ((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) {
+            fix head = code.slice(0, code.find("(") else { continue })
+            // `ZX_PARSE(zx_parse_float, ...)` defines functions.
+            if head.starts_with("ZX_") && !head.contains(" ") {
+                loop w in here.slice(1, here.len()) { add(mut all, w, [here[0]]) }
+                continue
+            }
+            name = words_of(head).last() else panic("no name: {l}")
+            depth = 0
+            body = false
+        }
+        if name == "" { continue }
+        add(mut all, name, here)
+        depth += count(code, "\{") - count(code, "}")
+        body = body || code.contains("\{")
+        if (body && depth == 0) || (!body && code.ends_with(";")) { name = "" }
+    }
+    all
+}
+
+/// The path from the function `from` to the first word of `outside` that it reaches.
+fc reaches(all: {str: Set<str>}, from: str, outside: [str]): str? {
+    var seen: Set<str> = Set()
+    var left = [from]
+    loop {
+        fix way = left.pop() else { return none }
+        fix f = way.split(" ").last() else ""
+        // Picks the random key for hash tables, which no recorded program uses, and opens /dev/null
+        // for streams that are closed, which they never are here.
+        if f == "start" || seen.contains(f) { continue }
+        seen.add(f)
+        // Waits, with a time limit, only while another thread holds a lock or ends the program.
+        // Recorded programs have a single thread, as the test below confirms.
+        if f == "may_wait" || !all.contains(f) { continue }
+        loop w in all[f] {
+            if outside.contains(w) { return "{way} {w}" }
+            if all.contains(w) { left.push("{way} {w}") }
+        }
+    }
+}
+
+/// Nothing on the list may reach a system call whose answer varies.
+test "what is in the list asks the system nothing" {
+    fix outside = [
+        "getentropy",
+        "clock_gettime",
+        "gettimeofday",
+        "time",
+        "getenv",
+        "environ",
+        "nanosleep",
+        "poll",
+        "open",
+        "read",
+        "getcwd",
+        "mkdtemp",
+        "nftw",
+        "getpid",
+        "rand",
+        "syscall",
+        "stat",
+        "zx_hash_key",
+    ]
+    fix runtime = "{root()}/runtime"
+    fix all = functions(not_for_windows(
+        text_of("{runtime}/zex_rt.h") + text_of("{runtime}/zex_rt.c"),
+    ))
+    fix has = fc(f: str, w: str): bool { all.contains(f) && all[f].contains(w) }
+    // Check that the C reader really finds things.
+    loop f in ["zx_random", "zx_now_ms", "zx_sleep", "zx_temp_dir", "zx_open", "zx_read_line"] {
+        assert(reaches(all, f, outside) != none, f)
+    }
+    assert(has("start", "getentropy"))
+    fix way = reaches(all, "zx_main", outside)
+    assert(way == none, way else "")
+    assert(has("may_wait", "nanosleep"))
+    loop f in all.keys() { assert(!has(f, "pthread_create"), f) }
+    // The runtime never uses the location of a C file.
+    loop p in sorted_entries(runtime) {
+        if !sys.is_file(p) { continue }
+        fix c = text_of(p)
+        loop w in ["__FILE", "__BASE_FILE__", "assert.h"] { assert(!c.contains(w), "{p}: {w}") }
+    }
+    // Types, and functions defined in the program's own C.
+    fix not_there = [
+        "zx_code",
+        "zx_dyn",
+        "zx_fn",
+        "zx_nothing",
+        "zx_str",
+        "zx_void",
+        "zx_vt",
+        "zx_run",
+        "zx_give_back",
+        "zx_last_back",
+    ]
+    loop f in known.SAME_EACH_TIME {
+        assert(all.contains(f) != not_there.contains(f), f)
+        fix way = reaches(all, f, outside) else ""
+        assert(way == "", way)
+    }
+}

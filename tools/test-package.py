@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """tools/test-package.py <archive.tar.gz>: tries a package as someone who has just got it.
-tools/test-package.py --elf <zex> <arm64 | x64>: only looks at a `zex` for Linux, as tools/package.sh does.
+tools/test-package.py --elf <program> <arm64 | x64>: only looks at a program for Linux, as tools/package.sh does.
 
 Everything runs in a new folder (its name has a space and letters with marks), with an empty HOME, a cleared
 environment and only the system's PATH. It checks the archive, every block of GETTING-STARTED.md and of GETTING-STARTED.vi.md, `zex new`,
@@ -11,8 +11,8 @@ Exit code 1 when a check fails, when nothing was run or when fewer checks ran th
 Blocks of GETTING-STARTED.md: ```zex <file>``` is written to that file; ```bash [exit=N | os=macos | os=linux]```
 runs, all in one shell session; ```text``` is all that the command before it must print. Any other block is an error.
 """
-import fnmatch
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -29,7 +29,7 @@ HOST = "macos" if sys.platform == "darwin" else sys.platform
 CPU = {"aarch64": "arm64", "x86_64": "x64"}.get(os.uname().machine, os.uname().machine)
 # How many checks a whole run has at least; on Linux, without the development package of SQLite. A translation of the
 # guide adds its own: each block that runs here, each file and output it shows, and 3 about the guide as a whole.
-LEAST = {"macos": 161, "linux": 164}
+LEAST = {"macos": 175, "linux": 186}
 TRANSLATION = {"macos": 33, "linux": 32}
 # The guide, and its translation where the source tree has it.
 GUIDES = [n for n in ("GETTING-STARTED.md", "GETTING-STARTED.vi.md")
@@ -62,45 +62,9 @@ def run(args, cwd, env, stdin=""):
     return p.returncode, p.stdout.decode("utf-8", "replace")
 
 
-# Crates of the Rust project itself. Its notices list them under "In-tree files".
-RUST = {"__rustc", "alloc", "compiler_builtins", "core", "panic_abort", "panic_unwind", "std", "std_detect", "unwind"}
-
-# The other crates inside the Rust library. A program can contain code of each even if no name of it is left, so each
-# needs its notice. tools/package.sh compares the installed Rust with the notices and so finds new crates.
-INSIDE = {"addr2line", "adler2", "cfg_if", "gimli", "hashbrown", "libc", "memchr", "miniz_oxide", "object",
-          "rustc_demangle"}
-
-
-def crates(zex):
-    """The crates that `zex` holds code of: from the names of functions, and with a version from the paths of sources."""
-    names = set()
-    for symbol in re.findall(rb"_R[0-9A-Za-z_]{8,}", zex):
-        for m in re.finditer(rb"C(?:s[0-9A-Za-z]*_)?([1-9][0-9]?)_?(?=[a-z_])", symbol):
-            name = symbol[m.end():m.end() + int(m.group(1))]
-            if len(name) == int(m.group(1)) and re.fullmatch(rb"[a-z_][a-z0-9_]*", name):
-                names.add(name.decode())
-    paths = set(re.findall(rb"/([a-z][a-z0-9_-]*)-([0-9]+\.[0-9]+\.[0-9]+)[^/\0]*/src/", zex))
-    return names, {(n.decode().replace("-", "_"), v.decode()) for n, v in paths}
-
-
-def notices(zex, third, rust):
-    """Whether the notices name every crate in `zex` that is not of this project or of the Rust project."""
-    names, versions = crates(zex)
-    foreign = {n for n in names if n not in RUST and not re.match("zex(_|$)", n)} | {n for n, _ in versions}
-    check("zex says which crates it holds", "std" in names and "zex_check" in names and foreign, sorted(names))
-    foreign |= INSIDE
-    named = {(n.replace("-", "_"), v) for n, v in re.findall(r"<h3>[^<]* ([A-Za-z0-9_-]+?)-([0-9]+\.[^<\s]*)", rust)}
-    # The Debian file names folders such as `vendor/libc-*/*`, where the version is a pattern.
-    named |= {(n.replace("-", "_"), v)
-              for n, v in re.findall(r"^(?:Files:)?[ \t]+vendor/([A-Za-z0-9_-]+?)-([0-9*][^/\s]*)/", rust, re.M)}
-    # In THIRD-PARTY.md: a row `| `crate` | version |`, and the notice under `### crate`.
-    rows = dict(re.findall(r"^\| `([a-z0-9_-]+)` \| ([^|]+?) \|", third, re.M))
-    ours = {n.replace("-", "_"): rows.get(n) for n in re.findall(r"^### ([a-z0-9_-]+)\n\n```text\n(?=\S)", third, re.M)}
-    missing = sorted(foreign - {n for n, _ in named} - {n for n, v in ours.items() if v})
-    check(f"the notices name every crate that can be in zex: {', '.join(sorted(foreign))}", not missing, f"missing: {missing}")
-    other = sorted((n, v) for n, v in versions
-                   if ours.get(n) != v and not any(n == m and fnmatch.fnmatchcase(v, w) for m, w in named))
-    check("the notices name the versions of the crates that zex tells", not other, other)
+# The programs, and their other names, under which they are what was a program of its own, see selfhost/cmd/whole.
+PROGRAMS = ("zex", "zex-lsp")
+LINKS = {"zex-interp": "zex", "zex-fmt": "zex", "zex-pkg": "zex", "zex-bindgen": "zex-lsp"}
 
 
 def elf(data):
@@ -155,20 +119,20 @@ def elf(data):
     return found
 
 
-def linux_program(data, cpu):
-    """Whether `zex` starts on the systems that the guide names. It is only read, so this works on every system."""
+def linux_program(zex, data, cpu):
+    """Whether the program `zex` starts on the systems that the guide names. It is only read, so this works everywhere."""
     machine, loader = ELF[cpu]
     try:
         e = elf(data)
     except (ValueError, OverflowError, struct.error) as why:
-        check("zex is a program for Linux", False, why)
+        check(f"{zex} is a program for Linux", False, why)
         return
-    check(f"zex is a program for Linux on {cpu}", e["machine"] == machine, f"it is for the processor {e['machine']}")
-    check(f"zex starts with {loader}", e["loader"] == loader, e["loader"])
+    check(f"{zex} is a program for Linux on {cpu}", e["machine"] == machine, f"it is for the processor {e['machine']}")
+    check(f"{zex} starts with {loader}", e["loader"] == loader, e["loader"])
     needed = set(e["needed"])
-    check("zex needs glibc, and no library but those of glibc and gcc",
+    check(f"{zex} needs glibc, and no library but those of glibc and gcc",
           "libc.so.6" in needed and needed <= LIBRARIES | {os.path.basename(loader)}, e["needed"])
-    check("zex names no folder to look for libraries in", not e["paths"], e["paths"])
+    check(f"{zex} names no folder to look for libraries in", not e["paths"], e["paths"])
 
     def number(version):
         return tuple(int(n) for n in version.split("."))
@@ -176,12 +140,12 @@ def linux_program(data, cpu):
     versions = [v[len("GLIBC_"):] for v in e["versions"] if v.startswith("GLIBC_")]
     odd = [v for v in versions if not re.fullmatch(r"[0-9]+(\.[0-9]+)+", v)]  # such as GLIBC_PRIVATE
     top = "?" if odd or not versions else max(versions, key=number)
-    if check(f"zex needs no newer glibc than {GLIBC_MAX}", top != "?" and number(top) <= number(GLIBC_MAX),
+    if check(f"{zex} needs no newer glibc than {GLIBC_MAX}", top != "?" and number(top) <= number(GLIBC_MAX),
              f"it needs {top}, {sorted(e['versions'])}\nbuild it on a system with glibc {GLIBC_MAX} or older"):
         print(f"      it needs glibc {top}")
     # As on macOS, function names stay in the binary, but debug information does not.
     debug = [s for s in e["sections"] if s.startswith((".debug", ".zdebug"))]
-    check("zex has no debug information", not debug, debug)
+    check(f"{zex} has no debug information", not debug, debug)
 
 
 def archive(path, top, system, cpu):
@@ -192,37 +156,34 @@ def archive(path, top, system, cpu):
         check("the .sha256 file names the archive and its sum", f.read().split() == [digest, name], digest)
     with tarfile.open(path) as t:
         members = t.getmembers()
+
+    def is_link(m):
+        return m.issym() and (m.name, m.linkname) in {(f"{top}/{n}", to) for n, to in LINKS.items()}
+
     bad = [m.name for m in members
-           if not (m.isfile() or m.isdir()) or m.uid or m.gid or m.uname or m.gname or m.mode & 0o022
+           if not (m.isfile() or m.isdir() or is_link(m)) or m.uid or m.gid or m.uname or m.gname or not is_link(m) and m.mode & 0o022
            or ".." in m.name.split("/") or not (m.name == top or m.name.startswith(top + "/"))
            or os.path.basename(m.name).startswith("._") or "target" in m.name.split("/")]
-    check("the archive: one folder, plain files that only the owner can write, no owner, nothing built", not bad, bad)
+    check("the archive: one folder, the other names as links to zex and zex-lsp, plain files that only the owner can write, no owner, nothing built", not bad, bad)
     names = {m.name for m in members}
-    need = {f"{top}/{n}" for n in ("zex", *GUIDES, "examples/hello.zex", "LICENSE", "THIRD-PARTY.md")}
-    # Those of the Rust that built it: the official one has a page, that of Debian and Ubuntu a text, which names the
-    # text of the Apache license as a file of the system.
-    rust = "licenses/rust-standard-library.html"
-    if f"{top}/{rust}" not in names:
-        rust = "licenses/rust-standard-library.txt"
-        need.add(f"{top}/licenses/Apache-2.0.txt")
-    need.add(f"{top}/{rust}")
-    check("the archive has zex, the guide, examples/ and the licenses", need <= names, need - names)
+    need = {f"{top}/{n}" for n in (*PROGRAMS, *LINKS, *GUIDES, "examples/hello.zex", "LICENSE", "THIRD-PARTY.md")}
+    check("the archive has zex, zex-lsp, the other names, the guide, examples/ and the licenses", need <= names, need - names)
     with tarfile.open(path) as t:
         def read(n):
             return t.extractfile(f"{top}/{n}").read() if f"{top}/{n}" in names else b""
 
-        texts = [read(n).decode() for n in ("LICENSE", "THIRD-PARTY.md", rust, "licenses/Apache-2.0.txt")]
+        texts = [read(n).decode() for n in ("LICENSE", "THIRD-PARTY.md")]
         guides = [read(n).decode() for n in GUIDES]
-        zex = read("zex")
-    marks = ["MIT License", "UNICODE LICENSE V3", "Copyright notices for The Rust Standard Library"]
-    if rust.endswith(".txt"):
-        marks[2:] = ["Upstream-Name: rust\n", "END OF TERMS AND CONDITIONS"]
-        texts[2] = texts[2] if "\nLicense: MIT\n Permission is hereby granted" in texts[2] else ""
+        programs = {n: read(n) for n in PROGRAMS}
+    marks = ["MIT License", "UNICODE LICENSE V3"]
     check("the licenses say what they must", all(m in x for m, x in zip(marks, texts)), marks)
-    notices(zex, texts[1], texts[2])
+    # The notices name no library that is inside these programs, so none may be: a program made by Rust says so in many places.
+    for n, program in programs.items():
+        check(f"{n} does not hold the library of Rust", not any(m in program for m in (b"/rustc/", b"rust_panic", b"library/std/src")))
     check(f"the guide says that Linux needs glibc {GLIBC_MAX}", all(f"glibc {GLIBC_MAX} " in g for g in guides))
     if system == "linux":
-        linux_program(zex, cpu)
+        for n, program in programs.items():
+            linux_program(n, program, cpu)
 
 
 def guide(text, cwd, env):
@@ -267,7 +228,7 @@ def commands(zex, cwd, env):
     code, said = run([zex, "--version"], cwd, env)
     check("zex --version", code == 0 and re.fullmatch(r"zex \d+\.\d+\.\d+\S*\n", said), said)
     code, said = run([zex, "doctor"], cwd, env)
-    check("zex doctor", code == 0 and said.startswith("C compiler        ok"), said)
+    check("zex doctor", code == 0 and said.startswith("C compiler        ok") and "other names" not in said, said)
     code, said = run([zex, "new", "demo"], cwd, env)
     check("zex new", code == 0, said)
     demo = os.path.join(cwd, "demo")
@@ -279,6 +240,7 @@ def commands(zex, cwd, env):
     check("zex build --release", code == 0 and said == "target/release/demo\n", said)
     code, said = run([os.path.join(demo, "target/release/demo")], cwd, env)
     check("the release program prints the same", code == 0 and said == first, said)
+    programs(zex, demo, env)
     # The guide says this about Ubuntu, where mkdir creates such folders.
     shared = os.path.join(cwd, "shared")
     os.mkdir(shared)
@@ -288,6 +250,37 @@ def commands(zex, cwd, env):
     code, said = run([zex, "run", "a.zex"], shared, env)
     check("zex run in a folder that the group can write: a note, and it runs",
           code == 0 and said.endswith("chạy\n") and "chmod g-w" in said, said)
+
+
+def programs(zex, demo, env):
+    """The commands that have a name of their own too: with `zex`, through a link to it, and under that name."""
+    link = os.path.join(env["TMPDIR"], "zex")
+    os.symlink(zex, link)
+    source = os.path.join(demo, "src/main.zex")
+    for way, z in (("", zex), (", through a link", link)):
+        code, said = run([z, "fmt", "--check", source], demo, env)
+        check(f"zex fmt{way}", code == 0 and not said, f"exit {code}\n{said}")
+        code, said = run([z, "update"], demo, env)
+        check(f"zex update{way}", code == 0, f"exit {code}\n{said}")
+        code, said = run([z, "run", "--interp"], demo, env)
+        check(f"zex run --interp{way}", code == 0 and said, f"exit {code}\n{said}")
+        header = os.path.join(env["TMPDIR"], "add.h")
+        with open(header, "w") as f:
+            f.write("int add(int a, int b);\n")
+        code, said = run([z, "bindgen", header], demo, env)
+        check(f"zex bindgen{way}", code == 0 and "fc add(a: c_int, b: c_int): c_int" in said, f"exit {code}\n{said}")
+        asks = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}},
+                {"jsonrpc": "2.0", "id": 2, "method": "shutdown"}, {"jsonrpc": "2.0", "method": "exit"}]
+        sent = "".join(f"Content-Length: {len(m)}\r\n\r\n{m}" for m in map(json.dumps, asks))
+        code, said = run([z, "lsp"], demo, env, sent)
+        check(f"zex lsp{way}", code == 0 and '"capabilities"' in said and '"id":2' in said.replace(" ", ""),
+              f"exit {code}\n{said}")
+    beside = os.path.dirname(zex)
+    for name, args, sent, want in (
+            ("zex-interp", ["run"], "", ""), ("zex-lsp", [], sent, '"capabilities"'), ("zex-fmt", ["--check", source], "", ""),
+            ("zex-pkg", ["update"], "", ""), ("zex-bindgen", [header], "", "fc add(a: c_int, b: c_int): c_int")):
+        code, said = run([os.path.join(beside, name), *args], demo, env, sent)
+        check(name, code == 0 and want in said, f"exit {code}\n{said}")
 
 
 # What an example needs: arguments, input, and the expected exit code. The others need nothing.
@@ -309,9 +302,6 @@ NEEDS = {
     "settings.zex": (["/dev/null", "port"], "", 0),
     "stats.zex": ([], "1 2\n3 4\n", 0),
 }
-# These use the buffers of std.io, which need raw memory, or read directories, which needs C.
-NOT_INTERP = {"zgrep", "duplicates.zex", "hexdump.zex", "largest.zex", "renamer"}
-
 
 def with_c(name, zex, path, env, expected):
     """A package with C code: `zex run` and the release program print what the file `expected` has, and `zex run
@@ -404,11 +394,7 @@ def examples(zex, folder, env):
         code, native = run([zex, "run", path, "--", *args], folder, env, stdin)
         check(f"example {name}: zex run", code == want and native, f"exit {code}\n{native}")
         code, said = run([zex, "run", "--interp", path, "--", *args], folder, env, stdin)
-        if name in NOT_INTERP:
-            clear = said.startswith("panic: the interpreter has no raw memory") and "without `--interp`" in said
-            check(f"example {name}: --interp says why it cannot", code not in (0, want) and clear, said)
-        else:
-            check(f"example {name}: the same with --interp", code == want and said == native, said)
+        check(f"example {name}: the same with --interp", code == want and said == native, said)
         code, exe = run([zex, "build", "--release", path], folder, env)
         if check(f"example {name}: zex build --release", code == 0, exe):
             code, said = run([os.path.join(folder, exe.strip()), *args], folder, env, stdin)
@@ -450,7 +436,7 @@ def end():
 def main():
     if len(sys.argv) == 4 and sys.argv[1] == "--elf" and sys.argv[3] in ELF:
         with open(sys.argv[2], "rb") as f:
-            linux_program(f.read(), sys.argv[3])
+            linux_program(os.path.basename(sys.argv[2]), f.read(), sys.argv[3])
         end()
     if len(sys.argv) != 2:
         sys.exit(__doc__)

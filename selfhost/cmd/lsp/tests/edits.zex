@@ -1,0 +1,311 @@
+// Whatever a check of a program reuses, it says what a check from scratch does.
+
+import std.collections.{SortedMap}
+import std.env
+import std.mem
+
+import compiler.paths
+import kit
+import lsp.ask.{Path}
+import lsp.check.{Checked, Doc, Docs, Target, check, real}
+import lsp.complete
+import lsp.env.{Env, kept_packages}
+import lsp.json.{Value}
+import lsp.names.{Names}
+import lsp.quick.{Base, Bases, Place}
+import lsp.text
+import lsp.text.{Text}
+import sys
+import sys.deep
+
+/// Pseudorandom numbers, always the same sequence.
+type Rng {
+    x: u64
+
+    fc below(mut self, n: int): int {
+        self.x ^= self.x.wrapping_mul(1 << 13)
+        self.x ^= self.x >> 7
+        self.x ^= self.x.wrapping_mul(1 << 17)
+        ((self.x >> 11) % n.max(1).to_u64()).to_int()
+    }
+}
+
+/// The names in a text and where they are.
+fc names(text: str): [(int, str)] {
+    var out: [(int, str)] = []
+    var (from, at) = (0, 0)
+    loop c in text.chars() {
+        if !(c.is_alpha() || c.is_digit() || c == '_') {
+            if at > from { out.push((from, text.slice(from, at))) }
+            from = at + "{c}".len()
+        }
+        at += "{c}".len()
+    }
+    if at > from { out.push((from, text.slice(from, at))) }
+    out
+}
+
+/// Moves, duplicates or removes a line, or removes or duplicates a word. Half
+/// of the time, replaces a name with another one instead, and the result
+/// usually still parses.
+fc edited(text: str, mut r: Rng): str {
+    fix all = names(text)
+    if !all.is_empty() && r.below(2) == 0 {
+        fix (at, old) = all[r.below(all.len())]
+        fix (_, new) = all[r.below(all.len())]
+        return "{text.slice(0, at)}{new}{text.slice(at + old.len(), text.len())}"
+    }
+    var lines = text.lines().to_list()
+    if lines.is_empty() { return "fc main() \{}\n" }
+    fix (i, j) = (r.below(lines.len()), r.below(lines.len()))
+    match r.below(6) {
+        0 -> { lines.remove(i) }
+        1 -> lines.insert(j, lines[i])
+        2 -> lines.swap(i, j)
+        3 -> lines.insert(i, "// 😀")
+        k -> {
+            var words = lines[i].split(" ").to_list()
+            fix w = r.below(words.len())
+            if k == 4 { words.remove(w) } else { words.insert(w, words[w]) }
+            lines[i] = words.join(" ")
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
+fc files(t: Target): [str] {
+    if t.is_file { return [t.path] }
+    fix src = paths.join(t.path, "src")
+    kit
+        .sorted_entries(src)
+        .map(fc(n) { real(paths.join(src, paths.file_name(n) else n)) })
+        .filter(fc(p) { sys.is_file(p) })
+}
+
+type Count {
+    with_errors: int = 0
+    without: int = 0
+    /// Edits answered by checking only the functions they're in, and how many of those
+    /// changed the diagnostics.
+    quick: int = 0
+    news: int = 0
+    not_quick: int = 0
+}
+
+fc doc(text: str, version: int): Doc {
+    fix t = Text.new(text) else panic("too large")
+    Doc(uri: "", version: version, large: false, text: shared own t)
+}
+
+/// All diagnostics, in the order of the files.
+fc said(c: Checked): [str] {
+    var out: [str] = []
+    // Also those that nothing is said about.
+    loop (p, s) in c.files {
+        out.push(p.s)
+        loop d in s.list { out.push("{p.s} {d.to_str()}") }
+    }
+    out
+}
+
+fc number(name: str, or: int): int {
+    fix v = env.get(name) else { return or }
+    int.parse(v) else panic("{name} is no number")
+}
+
+fc targets(): [Target] {
+    var out: [Target] = []
+    loop d in ["run", "fail", "zir_borrow", "lsp"] {
+        fix dir = "{kit.root()}/tests/{d}"
+        loop n in kit.sorted_entries(dir) {
+            fix path = real(paths.join(dir, paths.file_name(n) else n))
+            fix is_file = (paths.extension(path) else "") == "zex"
+            fix package = sys.is_file(paths.join(path, "zex.toml")) &&
+                sys.is_dir(paths.join(path, "src"))
+            if !is_file && !package { continue }
+            // Makes no difference for a file without tests.
+            fix twice = !is_file || (kit.read_text(path) else "").contains("\ntest ")
+            out.push(Target(is_file: is_file, tests: false, path: path))
+            if twice { out.push(Target(is_file: is_file, tests: true, path: path)) }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Reusing modules, or checking only the functions that an edit is in,
+/// must give the same diagnostics as checking from scratch, whatever
+/// was typed before.
+test "what_was_kept_changes_nothing" {
+    // Some files in tests/fail need the stack that `zex lsp` has.
+    deep.run(all_sequences) else panic(err.message())
+}
+
+extern "C" fc all_sequences() {
+    fix all = targets()
+    fix packages = all.filter(fc(t) { !t.is_file })
+    fix right = all.filter(fc(t) { (paths.parent(t.path) else "").ends_with("tests/run") })
+    fix (first, count) = (number("ZEX_SEED", 1), number("ZEX_EDITS", 400) / 8)
+    var c = Count()
+    loop seed in first..first + 8 {
+        var r = Rng(x: (seed * 7).to_u64())
+        loop n in 0..count {
+            // Weight the few packages higher than the many files, most of
+            // which have errors.
+            fix t = match n % 4 {
+                0 -> packages[r.below(packages.len())]
+                1 -> right[r.below(right.len())]
+                _ -> all[r.below(all.len())]
+            }
+            sequence(t, "{t.path} {t.tests} {seed} {n}", mut r, mut c)
+        }
+    }
+    print(c)
+    assert(c.with_errors > 4 * count && c.without > 3 * count / 2, "{c}")
+    assert(c.quick > 12 * count && c.news > 2 * count && c.not_quick > count, "{c}")
+}
+
+/// Applies eight edits to one target.
+fc sequence(t: Target, name: str, mut r: Rng, mut c: Count) {
+    fix env = shared Env(version: "", packages: kept_packages())
+    fix all = files(t)
+    var docs: Docs = SortedMap()
+    var last: Checked? = none
+    var bases = Bases.new()
+    var before: [str] = []
+    var disk = 0
+    loop step in 0..8 {
+        fix path = all[r.below(all.len())]
+        fix k = Path(s: path)
+        fix open = docs.get(k)?.text
+        fix old = if open != none { open.as_str() } else { kit.read_text(path) else panic(path) }
+        // Go back to the file on disk every now and then.
+        if step == 3 && docs.contains(k) {
+            docs.remove(k)
+            disk += 1
+        } else {
+            docs.set(k, doc(edited(old, mut r), step))
+        }
+        fix now_open = shared docs.clone()
+        fix now = said(check(t, now_open, none, env))
+        if step > 0 {
+            fix q = bases.check(t, now_open, disk)
+            if q != none {
+                same(said(q), now, "quick: {name}.{step}", docs)
+                c.quick += 1
+                if now != before { c.news += 1 }
+            } else {
+                c.not_quick += 1
+            }
+        }
+        before = now.clone()
+        // We don't check the whole program after every edit.
+        if step > 0 && r.below(3) > 0 { continue }
+        var kept = check(t, now_open, mem.take(mut last), env)
+        same(said(kept), now, "{name}.{step}", docs)
+        if kept.files.values().all(fc(s) { s.list.is_empty() }) {
+            c.without += 1
+        } else {
+            c.with_errors += 1
+        }
+        fix b = Base.of(kept, disk)
+        if b != none { bases.add(own b) }
+        // Requests in between must not change anything either.
+        if r.below(2) == 0 { ask(t, mut kept, bases, path, now_open, mut r) }
+        last = own kept
+    }
+}
+
+/// Prints what only one of them has, and the texts for inspection.
+fc same(a: [str], b: [str], name: str, docs: Docs) {
+    if a == b { return }
+    loop d in a { if !b.contains(d) { print("only here {d}") } }
+    loop d in b { if !a.contains(d) { print("missing {d}") } }
+    loop (p, d) in docs {
+        fix text = d.text?.as_str() else ""
+        print("--- {p.s}\n{text}")
+    }
+    panic(name)
+}
+
+fc ask(t: Target, mut c: Checked, b: Bases, path: str, docs: shared Docs, mut r: Rng) {
+    fix open = docs.get(Path(s: path))?.text else { return }
+    fix whole = open.as_str()
+    var at = r.below(whole.len() + 1)
+    loop !text.is_range(whole, at, at) { at -= 1 }
+    fix a = complete.at_name(whole, at)
+    if a != none {
+        fix place = Place(path: path, text: a.text, at: a.at)
+        loop _ in 0..2 {
+            fix _ = b.look(t, place, docs, fc(p, i, m): Value {
+                complete.items(p, i, m, a.name, path)
+            })
+        }
+    }
+    fix known = c.tables(t.mode())
+    if known != none { fix _ = Names.new(known.0, known.1) }
+}
+
+/// The checks of `texts[b]` after one of `texts[a]`: whether it says the same, the answer from the
+/// base, and what a check from scratch says.
+fc after(t: Target, a: str, b: str): (bool, Checked?, [str]) {
+    fix env = shared Env(version: "", packages: kept_packages())
+    fix docs = fc(text: str): shared Docs {
+        var all: Docs = SortedMap()
+        all.set(Path(s: t.path), doc(text, 1))
+        shared own all
+    }
+    fix first = check(t, docs(a), none, env)
+    var bases = Bases.new()
+    bases.add(Base.of(first, 0) else panic("no base"))
+    fix anew = said(check(t, docs(b), none, env))
+    (said(first) == anew, bases.check(t, docs(b), 0), own anew)
+}
+
+/// An edit in one function affects whether another one is correct if it turns a
+/// type parameter into a view. Only a full check finds that.
+test "what_depends_on_all_functions" {
+    fix start = "fc mk(): [int] \{ [1, 2] }\n"
+    fix params = "view type V<T> \{\n    mut x: T?\n    fc set(mut self, y: T) \{ self.x = y }\n}\nfc main() \{\n    fix ys = mk()\n    var a: int? = none\n    fix n = 1\n    var v = V<int>(x: mut a)\n    v.set(n)\n    print(ys.len())\n}\n"
+    fix views = params
+        .replace("var a: int?", "var a: Slice<int>?")
+        .replace("V<int>", "V<Slice<int>>")
+        .replace("set(n)", "set(ys.view())")
+    fix texts = [start + params, start + views]
+    with dir = kit.tree([("a.zex", texts[0])]) {
+        fix t = Target.alone(real("{dir}/a.zex"))
+        var differ = 0
+        loop (a, b) in [(0, 1), (1, 0), (0, 0), (1, 1)] {
+            fix (same, q, anew) = after(t, texts[a], texts[b])
+            if !same { differ += 1 }
+            if q != none { assert_eq(said(q), anew) } else { differ += 100 }
+        }
+        // Three of the four have a view for `T`.
+        assert_eq(differ, 302)
+    }
+}
+
+/// Whether a call lends a value containing a `Cell` by copying it (E0735) depends
+/// on the bodies of the generic functions it reaches. So these keep their bodies
+/// when another function is edited, and an edit in one of them can't be answered by
+/// checking only the function it's in.
+test "what_depends_on_generic_functions" {
+    fix lends = "type Node \{\n    c: Cell<int>\n}\nfc is<T>(x: T?): bool \{ x != none }\nfc one<T>(x: T): bool \{ is(x) }\nfc main() \{\n    fix x = Node(c: Cell(1))\n    print(one(x))\n}\n"
+    fix more = lends.replace("print(one(x))", "print(one(x))\n    print(2)")
+    fix texts = [lends, more, lends.replace("\{ is(x) }", "\{ false }")]
+    with dir = kit.tree([("a.zex", lends)]) {
+        fix t = Target.alone(real("{dir}/a.zex"))
+        var answered: [(int, int)] = []
+        loop (a, b) in [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)] {
+            fix (_, q, anew) = after(t, texts[a], texts[b])
+            fix errors = anew.each().filter(fc(d) { d.contains("E0735") }).to_list().len()
+            assert_eq(errors, if b == 2 { 0 } else { 1 })
+            if q != none {
+                assert_eq(said(q), anew)
+                answered.push((a, b))
+            }
+        }
+        // An edit in `main` alone gets an answer, one in `one` doesn't.
+        assert_eq(answered, [(0, 1), (1, 0)])
+    }
+}

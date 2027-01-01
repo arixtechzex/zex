@@ -1,0 +1,153 @@
+// What brings in the scheduler, what may not be there without it, and `std` inside a task.
+
+import std.env
+
+import kit.{Work, filter, note, ok, parallel, program, read_text, root, tree, write}
+import kit.{zex}
+import sys
+
+import app.aid.{check_output, none_of, zex_in}
+
+/// Runs one program inside a task, in every build, with one, two and eight workers.
+type InTask: Work<str, str> {
+    dir: str
+
+    fc one(self, _n: int, name: str): str {
+        self.checked(name) else { return "{name}: {err.message()}" }
+        ""
+    }
+
+    fc checked(self, name: str) ! {
+        fix from = "{root()}/tests/native/37_5_{name}"
+        fix text = read_text("{from}.zex") else { fail error("cannot be read") }
+        fix parts = text.split("\nfc main()").to_list()
+        if parts.len() != 2 { fail error("{parts.len() - 1} times `fc main()`") }
+        fix main = "\nfc main() ! \{\n    fix t = spawn all_of_it()\n    try t.wait()\n}\n"
+        fix p = "{self.dir}/37_5_{name}_tasks.zex"
+        write(p, "{parts.join("\nfc all_of_it()")}{main}")
+        fix want = read_text("{from}.out") else { fail error("missing .out file") }
+        fix code = int.parse((read_text("{from}.exit") else "0").trim()) else 0
+        fix fed = sys.read("{from}.in") else "".to_bytes()
+        fix user = env.get("ZEX_CFLAGS") else ""
+        fix orders = int.parse(env.get("ZEX_TEST_CHAOS") else "0") else 0
+        loop how in ["debug", "release", "O2"] {
+            // Release builds use `-O3`.
+            if how == "O2" && env.get("ZEX_TEST_O2") == none { continue }
+            var b = zex(if how == "debug" { ["build", p] } else { ["build", "--release", p] })
+            b.dir(root())
+            b.env("ZEX_TARGET_DIR", "{self.dir}/{how}")
+            b.env(
+                "ZEX_CFLAGS",
+                "-Wall -Wextra -Werror {if how == "O2" { "-O2" } else { "" }} {user}",
+            )
+            fix made = try b.try_run()
+            if made.code != 0 { fail error("{how}: {made.err_str()}") }
+            fix exe = made.out_str().trim()
+            // The usual way, and then with other orders of the tasks.
+            var ways = [("", "")]
+            loop workers in ["1", "2", "8"] {
+                loop seed in 0..orders + 1 { ways.push((workers, "{seed}")) }
+            }
+            var failed: [str] = []
+            loop (workers, seed) in ways {
+                var c = program(exe, [])
+                if workers != "" {
+                    c.env("ZEX_WORKERS", workers)
+                    c.env("ZEX_RT_CHAOS", seed)
+                }
+                c.input(fed)
+                check_output(try c.try_run(), want, code) else {
+                    failed.push("{how}, {workers} workers, seed {seed}: {err.message()}")
+                }
+                if failed.len() == 20 { break }
+            }
+            if !failed.is_empty() { fail error(failed.join("\n")) }
+        }
+    }
+}
+
+/// Programs that use files, sockets and child processes must behave the same when run inside a
+/// task, where those functions suspend instead of blocking the thread.
+test "system in a task" {
+    if !"system_in_a_task".contains(filter()) {
+        note("system in a task: left out by ZEX_TEST_FILTER")
+        return
+    }
+    with d = tree([]) {
+        fix all = ["env", "fs", "io", "liars", "net", "path", "proc", "stdin"]
+        none_of(parallel<str, str, InTask>(all, InTask(dir: d)).filter(fc(r) { r != "" }))
+    }
+}
+
+const TYPES: str = "pub type Task \{ pub n: int }\npub interface Receiver \{ fc get(self): int }\n"
+
+const NAMES: str = r"""
+    import std.proc
+    import app.types.{Task, Receiver}
+
+    type Group { tasks: [Task] }
+    type Channel: Receiver {
+        signals: int
+        fc get(self): int { self.signals }
+    }
+    type Pair<Sender> { a: Sender; b: Sender }
+
+    fc group(n: int): Group { Group(tasks: [Task(n: n), Task(n: 2)]) }
+    fc select(r: Receiver): int { r.get() }
+    fc last<Sender: Clone>(p: Pair<Sender>): Sender { p.b.clone() }
+
+    fc main() {
+        fix signals = Channel(signals: 3)
+        print("{group(1).tasks.len()} {select(signals)} {last(Pair(a: 1, b: 4))} {signals.signals}")
+        if signals.get() == 0 { proc.exit(1) }
+    }
+
+    """
+
+/// Only the library's own tasks bring in the scheduler. A program's own `Task`, `Group`, `Sender`
+/// or `signals`, or a type parameter with such a name, adds no scheduler and no lock.
+test "own names bring no tasks" {
+    fix files = [("zex.toml", "[package]\nname = \"names\"\n"), ("src/types.zex", TYPES)]
+    with d = tree(files) {
+        // Which parts of the scheduler are in the C of this program.
+        fix tasks = fc(main: str): [bool] {
+            write("{d}/src/main.zex", main)
+            fix c = ok(zex_in(d, ["build", "--emit", "c", d]))
+            assert(c.contains("int main("), "this is no C")
+            ["zx_task_", "zx_wait_", "zx_job_", "zx_chan_"].map(fc(n) { c.contains(n) })
+        }
+        assert_eq(tasks(NAMES), [false, false, false, false])
+        // The same program with one real task: the names above aren't what decides.
+        fix wait = "spawn \{ print(0) }.wait() else \{}\n    fix signals ="
+        assert(tasks(NAMES.replace("fix signals =", wait)).contains(true))
+        assert_eq(zex_in(d, ["run", d]).run().out_str(), "0\n2 3 4 3\n")
+    }
+}
+
+const SPAWN: str = "fc main() \{ spawn \{ print(1) }.wait() else \{ print(2) } }\n"
+const THREAD: str = "import std.thread\nfc main() \{ thread.spawn(own fc() \{ print(1) }).join() else \{ print(2) } }\n"
+const PAR: str = "import std.par\nfc main() \{ print(par.map([1, 2], fc(x) \{ x * 2 })) }\n"
+const LOCK: str = "import std.sync.\{Mutex}\nfc main() \{ fix m = Mutex(1); with n = m.lock() \{ n += 1 }; print(1) }\n"
+
+/// `panic = "abort"` together with tasks or threads is rejected (E0859), even when only `std`
+/// starts them. A lock alone starts none.
+test "abort starts nothing" {
+    fix toml = "[package]\nname = \"quick\"\npanic = \"abort\"\n"
+    with d = tree([("zex.toml", toml)]) {
+        fix go = fc(main: str): (int, str) {
+            write("{d}/src/main.zex", main)
+            fix r = zex_in(d, ["run"]).run()
+            (r.code, r.err_str())
+        }
+        loop (main, what) in [(SPAWN, "tasks"), (THREAD, "threads"), (PAR, "tasks")] {
+            fix (code, err_) = go(main)
+            assert(code == 2, err_)
+            assert(err_.contains("error[E0859]") && err_.contains("starts {what},"), err_)
+        }
+        fix (code, err_) = go(LOCK)
+        assert(code == 0, err_)
+        write("{d}/zex.toml", toml.replace("abort", "unwind"))
+        fix (code_, said) = go(SPAWN)
+        assert(code_ == 0, said)
+    }
+}

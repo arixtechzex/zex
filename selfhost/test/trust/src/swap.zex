@@ -1,0 +1,81 @@
+// A `target/` in which another process swaps files and folders while `zex` works.
+
+import std.mem
+
+import kit.{mode, program, script, tree}
+import sys
+
+import app.aid.{folder, helper, hex_name, lacks, names, printed, project, sh, umasked}
+
+/// An upper limit in seconds for the loop that swaps, in case nothing stops it.
+const DEADLINE: int = 600
+
+/// Swaps what is in the folder `$1` until the file `$4` exists, this test is gone or the deadline
+/// `$6` has passed: for links to the folder `$2`, for copies of the program `$3`, and back. With 4
+/// as `$5` it swaps `$1` itself too, with 3 it doesn't. `$7` is a name for an object.
+const SWAP: str = r"""
+    #!/bin/sh
+    T=$1; O=$2; E=$3; i=0
+    P=$PPID; END=$(( $(date +%s) + $6 ))
+    while [ ! -e "$4" ] && kill -0 "$P" 2>/dev/null && [ "$(date +%s)" -lt "$END" ]; do
+    i=$((i+1))
+    case $((i % $5)) in
+    0) if [ -L "$T" ]; then rm -f "${T:?}"; mkdir -m 777 "$T"; fi
+       for f in "${T:?}"/* "${T:?}"/.[!.]*; do rm -rf "${f:?}"; done
+       mkdir -m 777 "$T/debug" "$T/debug/gen.o" "$T/debug/gen.c" "$T/release"
+       cp "$E" "$T/debug/a"; cp "$E" "$T/debug/gen.o/$7"
+       echo x > "$T/.zex-stamp";;
+    1) for f in a gen.o gen.c; do rm -rf "${T:?}/debug/${f:?}"; ln -s "$O" "$T/debug/$f"; done;;
+    2) for f in debug release .zex-stamp .zex-stamp.lock CACHEDIR.TAG; do
+       rm -rf "${T:?}/${f:?}"; ln -s "$O" "$T/$f"; done;;
+    3) rm -rf "${T:?}"; ln -s "$O" "$T";;
+    esac 2>/dev/null
+    done
+
+    """
+
+/// `target/` is 0777, and another process keeps swapping every file and folder in it while `zex`
+/// builds, runs, cleans and builds again. It swaps them for links to an outside folder that anybody
+/// can write, for its own programs and objects, and back. If the project folder is 0777 too, it
+/// also swaps `target/` itself. `zex` must run nothing from there (the planted program would leave
+/// a marker file), every run must print the right output, and nothing may be written outside
+/// `target/` through a link. The swapping process runs under the same account, since a test can't
+/// create a second user.
+test "nothing_in_a_target_others_can_write_is_read_or_run_while_it_is_swapped" {
+    loop (umask, open) in [("002", false), ("000", false), ("002", true), ("000", true)] {
+        with d = tree([]) { while_swapped(d, umask, open) }
+    }
+}
+
+fc while_swapped(d: str, umask: str, open: bool) {
+    fix p = project(d, "p")
+    fix t = folder("{p}/target", 0o777)
+    if open { mode(p, 0o777) }
+    fix out = folder("{d}/outside", 0o777)
+    fix (mark, stop, evil, swapper) = ("{d}/mark", "{d}/stop", "{d}/evil", "{d}/swap.sh")
+    sh(evil, "echo ran > '{mark}'\necho pwned")
+    script(swapper, SWAP)
+    var c = program("/bin/sh", ["-c", "umask {umask}; exec \"$0\" \"$@\"", swapper])
+    c.args([t, out, evil, stop, if open { "4" } else { "3" }, "{DEADLINE}", "{hex_name("f")}.o"])
+    c.limits(DEADLINE + 60, 2048)
+    fix swapping = helper(c, stop)
+    loop args in [
+        ["run", "a.zex"],
+        ["run", "a.zex"],
+        ["build", "a.zex"],
+        ["clean"],
+        ["run", "a.zex"],
+        ["build", "--release", "a.zex"],
+        ["build", "a.zex"],
+    ] {
+        fix r = umasked(p, umask, args).run()
+        assert(r.code == 0, "{umask} {args}: exit {r.code}, signal {r.signal} {r.text()}")
+        if args[0] == "run" { printed(r, "{umask} {args}") }
+        lacks(r.out_str(), "pwned")
+    }
+    mem.drop(own swapping)
+    assert(!sys.exists(mark), "{umask}: a program in target/ was run")
+    // Nothing was written through a link.
+    assert_eq(names(out), [])
+    mode(p, 0o755)
+}

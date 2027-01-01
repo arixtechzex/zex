@@ -1,0 +1,402 @@
+// Release builds that use a profile (`zex build --release --pgo`): build a program that counts what
+// it does, run a command that uses it, then build again with what was counted.
+//
+// All of it happens in a directory of its own below the output directory, which is deleted at the
+// end. Its objects are never used again, because the profile is different each time.
+
+import sys
+import sys.{IoError}
+
+import app.build_c
+import app.build_c.{Made}
+import app.kept
+import app.names
+import app.objects.{Source}
+import app.options.{CCode, Options, Program, Trouble, io_err}
+import app.paths
+import app.stopped
+import app.target
+import app.target.{Cc, MORE_INLINE}
+import app.trust
+
+/// Variables that would send the profile somewhere else.
+pub fc other_place(): [str] { ["LLVM_PROFILE_FILE", "GCOV_PREFIX", "GCOV_PREFIX_STRIP"] }
+
+/// Zex programs end with `_exit`, but the counts are written by handlers that `exit` runs, so write
+/// them here. Not for 101, a panic, which may mean that the stack is used up, and not for 127, which
+/// is also the status of a process that could not exec; its counts are those of its parent.
+const EXIT: str = r"""
+#include <unistd.h>
+#ifdef __clang__
+int __llvm_profile_write_file(void);
+#define WRITE() (void)__llvm_profile_write_file()
+#else
+void __gcov_dump(void);
+#define WRITE() __gcov_dump()
+#endif
+__attribute__((noreturn)) void zx_counted_exit(int code);
+void zx_counted_exit(int code) {
+    if (code != 101 && code != 127) {
+        WRITE();
+    }
+    _exit(code);
+}
+"""
+
+/// How a C compiler collects a profile and uses it.
+type Way {
+    /// clang, with the tool that merges the output of several runs.
+    | Clang(merge: str)
+    /// gcc, with the additional flags for using the profile.
+    | Gcc(more: [str])
+}
+
+fc way_of(cc: shared Cc): Way ! Trouble {
+    fix name = cc.shown()
+    if cc.path != "zig" && cc.is_clang() {
+        fix found = try ask(cc, "-print-prog-name=llvm-profdata")
+        // If clang doesn't find it next to itself, it prints the bare name.
+        if found != none && paths.is_absolute(found) && sys.is_file(found) {
+            return Way.Clang(merge: found)
+        }
+        if runs("llvm-profdata") { return Way.Clang(merge: "llvm-profdata") }
+        fail Trouble.Env(what: "`--pgo` with `{name}` needs `llvm-profdata` of the same version, which is not there; it is in the package `llvm`, or `CC=gcc` does without it")
+    }
+    if !cc.about.contains("Free Software Foundation") {
+        fail Trouble.Env(what: "`--pgo` needs clang or gcc, and `{name}` is neither")
+    }
+    // Code that never ran while it was measured should be as fast as without a profile; gcc
+    // optimizes it for size otherwise. Before gcc 10 there is no choice.
+    var known: [str] = []
+    loop f in ["-Wmissing-profile", "-fprofile-partial-training"] {
+        if (try ask(cc, "{f} -E -x c /dev/null")) != none { known.push(f) }
+    }
+    Way.Gcc(more: own known)
+}
+
+fc runs(program: str): bool {
+    var c = target.tool(program)
+    c.arg("--version")
+    (c.run() else { return false }).ok()
+}
+
+/// The answer of the C compiler, one line, or `none` if it doesn't know.
+fc ask(cc: shared Cc, args: str): str? ! Trouble {
+    var c = cc.command()
+    c.add(args.split(" ").to_list())
+    fix r = c.run() else { return none }
+    fix broke = stopped.stopped(cc.path, "while it was asked what it can do", r)
+    if broke != none { fail Trouble.Stopped(s: broke) }
+    if !r.ok() { return none }
+    fix text = kept.answer(r.out) else { return none }
+    fix line: str? = text.trim()
+    line
+}
+
+/// A C file and the object made from it.
+type Part {
+    c: str
+    /// File name without the ending.
+    name: str
+    /// Its package, unless the file is generated.
+    own_code: CCode?
+}
+
+/// What stays the same during the build.
+type Setup {
+    cc: shared Cc
+    dir: str
+    parts: [Part]
+    /// The flags for generated files, and for those of packages.
+    flags: [str]
+    own_flags: [str]
+    probes: str
+}
+
+/// `flags` without the larger limit for inlining. clang applies that flag to all calls, even where
+/// it has a profile. `spectral_norm` in `bench/` took twice the cycles.
+fc no_more_inline(flags: [str]): [str] {
+    var out: [str] = []
+    var cut = false
+    var i = 0
+    loop i < flags.len() {
+        if !cut && i + 1 < flags.len() && flags[i] == MORE_INLINE[0] &&
+                flags[i + 1] == MORE_INLINE[1] {
+            cut = true
+            i += 2
+            continue
+        }
+        out.push(flags[i])
+        i += 1
+    }
+    out
+}
+
+/// Builds the program; `uses` runs the command that uses the one that counts, which is then at the
+/// final path. If anything fails, what was there before is put back.
+pub fc build(p: Program, o: Options, uses: fc(): void ! Trouble) ! Trouble {
+    var made = try build_c.generate(p, o)
+    if !made.native.is_empty() {
+        fail Trouble.Unsupported(
+            what: "`--pgo` cannot build a program that uses `{made.native[0].module}` yet",
+        )
+    }
+    // Release the lock: the command may build this program too.
+    made.held = none
+    fix way = try way_of(made.cc)
+    fix pgo = o.pgo_dir()
+    fix given = paths.join(pgo, names.run(o.name, trust.random_hex(12)))
+    fix dir = paths.absolute(given) else { fail io_err("find", given, sys.other(err.message())) }
+    fix is_clang = match way {
+        Clang(_) -> true
+        Gcc(_) -> false
+    }
+    if is_clang && dir.contains("%") {
+        fail Trouble.Env(what: "`--pgo` cannot write to `{sys.shown(dir)}`: `%` in the name means something else to clang")
+    }
+    // Its name can't be guessed and it is created now, so nothing was there already.
+    trust.make_dirs(pgo, trust.DIR_MODE) else { fail io_err("create", pgo, err) }
+    // The C compiler, the linker and the program all write in here, and nobody else can open what
+    // they make.
+    try only_mine(dir)
+    loop d in [names.COUNTS, names.COUNTING, names.DONE] { try only_mine(paths.join(dir, d)) }
+    fix final = o.exe()
+    fix before = paths.join(dir, names.BEFORE)
+    fix had = moved(final, before)
+    var wrong: Trouble? = none
+    in_dir(o, made, way, dir, uses) else { wrong = own err }
+    if wrong != none {
+        sys.remove(final) else {}
+        if had { sys.rename(before, final) else {} }
+    }
+    sys.remove_all(dir) else {}
+    // Another build may still have its own directory in there.
+    sys.remove_dir(pgo) else {}
+    match own wrong {
+        none -> {}
+        e -> fail e
+    }
+}
+
+fc moved(from: str, to: str): bool {
+    sys.rename(from, to) else { return false }
+    true
+}
+
+fc only_mine(d: str) ! Trouble { trust.new_own_dir(d) else { fail io_err("create", d, err) } }
+
+fc in_dir(o: Options, made: Made, way: Way, dir: str, uses: fc(): void ! Trouble) ! Trouble {
+    fix probes = target.probe_flags(o.target)[0]
+    var own_flags = no_more_inline(made.cc.mode_flags(o.release))
+    loop f in build_c.for_compiling(o.cflags) { own_flags.push(f) }
+    fix s = Setup(
+        cc: made.cc,
+        dir: dir,
+        parts: try parts_of(o, made.files),
+        flags: no_more_inline(made.flags),
+        own_flags: own own_flags,
+        probes: probes,
+    )
+    fix counts = paths.join(dir, names.COUNTS)
+    // Several threads may add to the same counter.
+    var count = ["-fprofile-update=prefer-atomic"]
+    match way {
+        Clang(_) -> count.push("-fprofile-generate={counts}")
+        // gcc writes next to the object.
+        Gcc(_) -> count.push("-fprofile-generate")
+    }
+    var objs = try objects(o, s, names.COUNTING, fc(p) {
+        var f = count.clone()
+        if p.own_code == none && (p.name == "zex_rt" || p.name == "zex_os") {
+            f.push("-D_exit=zx_counted_exit")
+        }
+        f
+    })
+    fix exit = paths.join(dir, names.EXIT_C)
+    try build_c.write(exit, EXIT)
+    fix obj = paths.join(dir, names.EXIT_O)
+    try build_c.run(o.runs, compile(s.cc, [probes], exit, obj), exit)
+    try own_mode(obj, trust.FILE_MODE)
+    objs.push(obj)
+
+    fix final = o.exe()
+    try link_counting(o, s.cc, objs, count, final)
+    try uses()
+
+    fix last = match way {
+        Clang(merge) -> {
+            fix raw = files(counts, "profraw")
+            if raw.is_empty() { fail nothing(final) }
+            fix all = paths.join(dir, names.PROFDATA)
+            try merged(o, merge, raw, all)
+            try objects(o, s, names.DONE, fc(_) { ["-fprofile-use={all}"] })
+        }
+        Gcc(more) -> {
+            fix from = paths.join(dir, names.COUNTING)
+            if files(from, "gcda").is_empty() { fail nothing(final) }
+            // gcc looks for the profile next to the object it makes.
+            var has: Set<str> = Set()
+            loop p in s.parts {
+                fix name = names.part(p.name, "gcda")
+                fix (data, to) = (
+                    paths.join(from, name),
+                    paths.join(paths.join(dir, names.DONE), name)
+                )
+                if sys.is_file(data) {
+                    fix b = sys.read(data) else { fail io_err("write", to, err) }
+                    trust.put(to, b) else { fail io_err("write", to, err) }
+                    has.add(p.name)
+                }
+            }
+            try objects(o, s, names.DONE, fc(p) {
+                if !has.contains(p.name) { return [] }
+                var f = ["-fprofile-use", "-fprofile-correction"]
+                loop x in more { f.push(x) }
+                f
+            })
+        }
+    }
+    fix tmp = paths.join(dir, names.RUN_EXE)
+    try build_c.link(o, s.cc, last, [], tmp)
+    try own_mode(tmp, trust.EXE_MODE)
+    sys.rename(tmp, final) else { fail io_err("write", final, err) }
+    // Put the same file in the program's own directory, as `exe.Exe` does; that is how `zex clean`
+    // knows the program for one that zex made. The next build without `--pgo` links again.
+    fix place = o.made()
+    fix t = trust.beside(place)
+    sys.link(final, t) else { return }
+    if !moved(t, place) { sys.remove(t) else {} }
+}
+
+/// The C files to compile: the generated ones, which are written now, and those of packages.
+fc parts_of(o: Options, generated: [Source]): [Part] ! Trouble {
+    var parts: [Part] = []
+    loop f in generated {
+        fix c = paths.join(o.gen_dir(), f.name)
+        try build_c.write(c, f.text)
+        parts.push(Part(c: c, name: paths.with_extension(f.name, ""), own_code: none))
+    }
+    var i = 0
+    loop p in o.c_code {
+        loop c in p.sources {
+            parts.push(Part(c: c, name: names.own_part(i), own_code: p.clone()))
+            i += 1
+        }
+    }
+    parts
+}
+
+fc compile(cc: shared Cc, flags: [str], c: str, obj: str): target.Cmd {
+    var cmd = cc.command()
+    cmd.add(flags)
+    cmd.add(["-c", trust.path_arg(c), "-o", trust.path_arg(obj)])
+    cmd
+}
+
+/// Compiles all parts to the directory `to` with the flags `more` in addition, several at a time.
+fc objects(o: Options, s: Setup, to: str, more: fc(Part): [str]): [str] ! Trouble {
+    fix obj = fc(p: Part): str { paths.join(paths.join(s.dir, to), names.part(p.name, "o")) }
+    fix most = sys.cores().min(s.parts.len())
+    var going: [(int, build_c.Step)] = []
+    var next = 0
+    loop {
+        loop next < s.parts.len() && going.len() < most {
+            fix p = s.parts[next]
+            var args: [str] = []
+            fix of_package = p.own_code
+            if of_package != none {
+                loop f in s.own_flags { args.push(f) }
+                loop f in of_package.args() { args.push(f) }
+                args.push(s.probes)
+            } else {
+                loop f in s.flags { args.push(f) }
+            }
+            loop f in more(p) { args.push(f) }
+            going.push((next, try build_c.begin(o.runs, compile(s.cc, args, p.c, obj(p)))))
+            next += 1
+        }
+        if going.is_empty() { break }
+        fix (i, step) = own going.remove(0)
+        try finished(own step, s.cc, s.parts[i], obj(s.parts[i]))
+    }
+    s.parts.map(obj)
+}
+
+/// Waits until `p` is compiled to `obj`.
+fc finished(own step: build_c.Step, cc: shared Cc, p: Part, obj: str) ! Trouble {
+    fix r = build_c.end(own step, p.c) else {
+        fail if p.own_code == none { err } else { build_c.as_theirs(err) }
+    }
+    try own_mode(obj, trust.FILE_MODE)
+    // If gcc finds no profile it only warns and builds without one. It names the file it looked for.
+    fix warned = kept.lossy(r.err)
+    if !warned.contains("/{p.name}.gcda") { return }
+    var why = ""
+    loop l in warned.lines() {
+        if l.contains(".gcda") {
+            why = l
+            break
+        }
+    }
+    fail Trouble.Env(what: "`{cc.shown()}` did not find what the program counted: {why}")
+}
+
+fc own_mode(p: str, mode: int) ! Trouble {
+    trust.own_mode(p, mode) else { fail io_err("write", p, err) }
+}
+
+/// Links the program that counts where nobody else can open it, and moves it to where the command
+/// runs it.
+fc link_counting(o: Options, cc: shared Cc, objs: [str], count: [str], final: str) ! Trouble {
+    fix place = try build_c.tool_dir(final)
+    build_c.link(o, cc, objs, count, place.out()) else {
+        fix why = match err {
+            Link(output) if output.contains("profile") || output.contains("gcov") -> first_line(
+                output,
+            )
+            _ -> { fail err }
+        }
+        fail Trouble.Env(
+            what: "`{cc.shown()}` cannot build a program that counts what it does: {why}",
+        )
+    }
+    try place.finish_program(final)
+}
+
+fc first_line(s: str): str {
+    loop l in s.lines() { return l }
+    ""
+}
+
+fc nothing(final: str): Trouble {
+    Trouble.Env(what: "the command of `--pgo` did not run `{sys.shown(final)}` to its end, so there is nothing to build by")
+}
+
+/// The files in `d` with this ending, by name.
+fc files(d: str, ending: str): [str] {
+    fix all = sys.list(d) else []
+    all
+        .filter(fc(n) { n.ends_with(".{ending}") && n.len() > ending.len() + 1 })
+        .map(fc(n) {
+            paths.join(d, n)
+        })
+}
+
+/// Merges what the runs counted into `all`.
+fc merged(o: Options, merge: str, raw: [str], all: str) ! Trouble {
+    var c = target.tool(merge)
+    c.add(["merge", "-o", trust.path_arg(all)])
+    loop r in raw { c.arg(trust.path_arg(r)) }
+    build_c.run(o.runs, c, all) else {
+        fail match err {
+            Internal(_, output) -> Trouble.Env(what: "`{sys.shown(merge)}` cannot read what the program counted: {first_line(output)}")
+            // This isn't the C compiler.
+            Stopped(s) -> Trouble.Env(
+                what: s.instead("while it read what the program counted").note(),
+            )
+            Env(what) -> Trouble.Env(what: what)
+            _ -> panic("a command gives no other error")
+        }
+    }
+    try own_mode(all, trust.FILE_MODE)
+}

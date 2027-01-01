@@ -1,0 +1,369 @@
+// Renames something everywhere. We try it on copies first, and
+// don't do it at all if that causes a new error or makes a name
+// refer to something else.
+
+import std.collections.{SortedMap}
+
+import compiler.codes
+import compiler.diag
+import compiler.lexer
+import compiler.paths
+import compiler.span.{FileId, Span}
+import compiler.token.{Tok, Token}
+import compiler.types.{DefId}
+import sys
+
+import app.ask
+import app.ask.{At, Key, Path, View}
+import app.check.{Docs, Looked, Target, Tried, look}
+import app.env.{Env}
+import app.names.{Names, Sym, Use, is_word}
+import app.text
+import app.text.{Text}
+
+/// What's at the position, if it can be renamed.
+pub fc prepare(v: View, theirs: [bool], at: int): (Use, Key, str)! {
+    fix (u, _) = v.names.at(v.module, at)
+    if u == none { fail error("there is no name here") }
+    fix name = text_at(v, u.span)
+    match u.sym {
+        Module(_) -> fail error("`{name}` is a module: its name is that of the file")
+        _ -> {}
+    }
+    fix (_, k) = try declared(v, theirs, u.sym, name)
+    (u, k, name)
+}
+
+fc text_at(v: View, s: Span): str { cut(v.names.p.sm.file(s.file).text, s.lo, s.hi) }
+
+/// The text in a range, or nothing if it isn't one.
+fc cut(s: str, lo: int, hi: int): str {
+    if text.is_range(s, lo, hi) { s.slice(lo, hi) } else { "" }
+}
+
+fc refused(name: str, why: str): Error { error("`{name}` {why}") }
+
+/// The declaration, if it can be changed.
+fc declared(v: View, theirs: [bool], s: Sym, name: str): (Span, Key)! {
+    fix d = v.names.declared(s) else { fail refused(name, "is a part of the language") }
+    fix k = ask.key(v, s) else { fail refused(name, "is declared in the library") }
+    if theirs.get(d.file.n) else false { fail refused(name, "is declared in another package") }
+    fix real = text_at(v, d)
+    if real != name { fail refused(name, "is another name for `{real}`") }
+    if name == "self" { fail refused(name, "is a word of the language") }
+    match s {
+        Def(d) -> {
+            fix main = v.names.p.main
+            if (main != none && main == d) || (name == "main" && is_top_fn(v.names, d)) {
+                fail refused(name, "is where the program starts")
+            }
+            if is_outside(v.names, d) { fail refused(name, "is a name that C code knows") }
+        }
+        _ -> {}
+    }
+    (d, k)
+}
+
+fc is_top_fn(n: Names, d: DefId): bool {
+    fix x = n.def(d) else { return false }
+    match x.kind {
+        Fn(_) -> true
+        _ -> false
+    }
+}
+
+fc is_outside(n: Names, d: DefId): bool {
+    fix x = n.def(d) else { return false }
+    fix item = match x.kind {
+        Fn(i) -> i
+        _ -> return false
+    }
+    fix mods = n.p.modules
+    if x.module >= mods.len() || item >= mods[x.module].ast.items.len() { return false }
+    fix it = mods[x.module].ast.items[item]
+    match it.kind {
+        Fn(f) -> f.is_extern || it.annotations.each().any(fc(a) { a.is("export") })
+        _ -> false
+    }
+}
+
+/// A method has the same name in the interface and all types that implement it.
+fc family(n: Names, s: Sym): [Sym] {
+    fix first = match s {
+        Def(d) -> d
+        _ -> return [s]
+    }
+    fix x = n.def(first) else { return [s] }
+    match x.kind {
+        Method(..) | IfaceMethod(..) -> {}
+        _ -> return [s]
+    }
+    fix name = x.name
+    // Groups the methods of each type with those of its interfaces: same
+    // name, same thing.
+    var groups: [[DefId]] = []
+    fix of_iface = fc(i: DefId, mut out: [DefId]) {
+        fix info = n.p.iface_info.get(i) else { return }
+        loop (m, d) in info.methods.each() { if m == name { out.push(d) } }
+    }
+    loop (_, t) in n.p.type_info {
+        var g: [DefId] = []
+        fix mine = t.methods.get(name)
+        if mine != none { g.push(mine) }
+        loop i in t.impls.each() { of_iface(i, mut g) }
+        groups.push(own g)
+    }
+    loop (d, i) in n.p.iface_info {
+        var g: [DefId] = []
+        of_iface(d, mut g)
+        loop s in i.supers.each() { of_iface(s, mut g) }
+        groups.push(own g)
+    }
+    var all: Set<DefId> = Set()
+    all.add(first)
+    loop {
+        fix before = all.len()
+        loop g in groups {
+            if g.each().any(fc(d) { all.contains(d) }) { loop d in g { all.add(d) } }
+        }
+        if all.len() == before { break }
+    }
+    var out: [DefId] = []
+    loop d in all { out.push(d) }
+    out.sort_by(fc(a, b) { a.n - b.n })
+    out.map(fc(d) { Sym.Def(d: d) })
+}
+
+fc is_name(s: str): bool {
+    var d = diag.no_diags()
+    fix toks = lexer.lex(s, FileId(n: 0), mut d)
+    if toks.is_empty() || !d.list.is_empty() { return false }
+    match toks[0].tok {
+        Ident(n) -> n == s && s != "_" && s.len() <= 200
+        _ -> false
+    }
+}
+
+/// The places to change in a file.
+pub type Edit {
+    pub text: Text
+    pub spans: [At]
+}
+
+pub type Edits = SortedMap<Path, Edit>
+
+/// `builds` has every program that could use it.
+pub fc rename(
+    builds: [Target],
+    docs: shared Docs,
+    env: shared Env,
+    key: Key,
+    old: str,
+    new: str,
+): Edits! {
+    if !is_name(new) { fail error("`{new}` is not a name") }
+    var edits: Edits = SortedMap()
+    if old == new { return edits }
+    var before: [(Target, Looked)] = []
+    loop t in builds {
+        fix l = look(t, docs, shared SortedMap(), env) else {
+            fail error("the program cannot be checked")
+        }
+        if l.broken {
+            fail error("the program has syntax errors, so not all names are known")
+        }
+        fix v = View.new(l.program, l.imports, l.paths, key.path) else { continue }
+        fix s = ask.of_key(v, key) else { continue }
+        try collect(v, l.theirs, s, old, mut edits)
+        before.push((t, own l))
+    }
+    loop (p, _) in edits {
+        if belongs(p.s, builds) { continue }
+        fix name = sys.shown(paths.file_name(p.s) else "")
+        fix why = "which is there only through a link, so it stays as it is"
+        fail error("`{old}` is also in `{name}` of another directory, {why}")
+    }
+    var tried: Tried = SortedMap()
+    var sorted: Edits = SortedMap()
+    loop (path, e) in edits {
+        var spans: [At] = []
+        var all = e.spans.clone()
+        all.sort()
+        loop at in all { if spans.is_empty() || spans[spans.len() - 1] != at { spans.push(at) } }
+        fix whole = e.text.as_str()
+        var out: [str] = []
+        var from = 0
+        loop at in spans {
+            out.push(cut(whole, from, at.lo))
+            out.push(new)
+            from = at.hi
+        }
+        out.push(cut(whole, from, whole.len()))
+        tried.set(path, out.join(""))
+        sorted.set(path, Edit(text: e.text.clone(), spans: own spans))
+    }
+    fix texts = shared own tried
+    loop (t, a) in before {
+        fix b = look(t, docs, texts, env) else {
+            fail error("with `{new}` the program does not parse")
+        }
+        if b.broken { fail error("with `{new}` the program does not parse") }
+        try same(a, b, sorted, old, new)
+    }
+    sorted
+}
+
+/// Whether the file, given with links resolved, belongs to something that's open:
+/// it's in the directory of the package, or is the single file.
+fc belongs(path: str, builds: [Target]): bool {
+    fix package = builds.each().find(fc(t) { !t.is_file })
+    if package != none { return paths.starts_with(path, package.path) }
+    builds.each().any(fc(t) { paths.same(t.path, path) })
+}
+
+/// Finds all places in one build.
+fc collect(v: View, theirs: [bool], s: Sym, old: str, mut edits: Edits) ! {
+    fix all = family(v.names, s)
+    loop s in all { try declared(v, theirs, s, old) }
+    fix mods = v.names.p.modules
+    // A local is only visible there, except for the name of a parameter in a call.
+    var inside: Span? = none
+    match s {
+        Local(_) | Label(_) -> {
+            fix d = v.names.declared(s)
+            if d != none {
+                inside = d
+                if d.file.n < mods.len() {
+                    loop i in mods[d.file.n].ast.items {
+                        if i.span.lo <= d.lo && d.hi <= i.span.hi {
+                            inside = i.span
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        _ -> {}
+    }
+    fix limit = inside
+    loop (m, uses) in ask.all_uses(v) {
+        fix file = mods[m].ast.file
+        fix path = v.path(file) else { continue }
+        fix whole = v.names.p.sm.file(file).text
+        var spans: [At] = []
+        var known: Set<int> = Set()
+        loop u in uses {
+            known.add(u.span.lo)
+            // `Self`, or a different name from an import, stays as it is.
+            if all.contains(u.sym) && cut(whole, u.span.lo, u.span.hi) == old {
+                spans.push(At(lo: u.span.lo, hi: u.span.hi))
+            }
+        }
+        var unknown: int? = none
+        var said = diag.no_diags()
+        fix toks = lexer.lex(whole, file, mut said)
+        each_name(toks, fc(toks: [Token], i: int, at: int) {
+            if unknown != none { return }
+            if limit != none && (limit.file != file || at < limit.lo || limit.hi <= at) { return }
+            match toks[i].tok {
+                Ident(n) if n == old && !known.contains(at) && !is_word(toks, i) -> {
+                    unknown = at
+                }
+                _ -> {}
+            }
+        })
+        fix at = unknown
+        if at != none {
+            fix t = Text.new(whole) else Text.empty()
+            fix line = t.pos(at).line + 1
+            fix name = sys.shown(paths.file_name(path) else "")
+            fail error("it is not known what `{old}` in line {line} of `{name}` stands for")
+        }
+        if spans.is_empty() { continue }
+        if theirs.get(m) else false { fail error("another package uses `{old}`") }
+        fix k = Path(s: path)
+        if !edits.contains(k) {
+            edits.set(k, Edit(text: Text.new(whole) else Text.empty(), spans: []))
+        }
+        loop at in spans { edits[k].spans.push(at) }
+    }
+}
+
+/// Includes those inside string literals.
+fc each_name(toks: [Token], f: fc([Token], int, int)) {
+    loop (i, t) in toks.enumerate() {
+        match t.tok {
+            Ident(_) -> f(toks, i, t.span.lo)
+            Str(ps) -> {
+                loop p in ps.each() {
+                    match p {
+                        // The lexer limits the nesting depth.
+                        Interp(tokens, ..) -> {
+                            each_name(tokens.slice(0, tokens.len()), f)
+                        }
+                        _ -> {}
+                    }
+                }
+            }
+            _ -> {}
+        }
+    }
+}
+
+/// Whether the program is the same apart from the name.
+fc same(a: Looked, b: Looked, edits: Edits, old: str, new: str) ! {
+    fix by = new.len() - old.len()
+    // The places of each module. `edits.get` copies the whole text of the file, too much for every
+    // name in it.
+    var places: [(shared [At])?] = []
+    loop i in 0..a.paths.len() {
+        fix path = a.paths.get(i)
+        fix e = if path != none { edits.get(Path(s: path)) } else { none }
+        places.push(if e != none { shared e.spans.clone() } else { none })
+    }
+    fix moved = fc(s: Span): Span {
+        fix spans = places.get(s.file.n) else { return s }
+        fix to = fc(at: int): int {
+            // The number of places that end at or before it.
+            var (lo, hi) = (0, spans.len())
+            loop lo < hi {
+                fix mid = (lo + hi) / 2
+                if spans[mid].hi <= at { lo = mid + 1 } else { hi = mid }
+            }
+            at + lo * by
+        }
+        Span(file: s.file, lo: to(s.lo), hi: to(s.hi))
+    }
+    var known: {(str, int, int): int} = {}
+    loop (code, s) in a.errors {
+        fix k = (code, s.file.n, moved(s).lo)
+        known[k] = (known.get(k) else 0) + 1
+    }
+    loop (code, s) in b.errors {
+        fix k = (code, s.file.n, s.lo)
+        fix n = (known.get(k) else 0) - 1
+        known[k] = n
+        if n < 0 {
+            fail error("with `{new}` there is an error: {codes.title(code)} ({code})")
+        }
+    }
+    fix other = "with `{new}` a name would stand for something else"
+    if a.paths.len() != b.paths.len() { fail error(other) }
+    loop i in 0..a.paths.len() { if a.paths.get(i) != b.paths.get(i) { fail error(other) } }
+    fix (na, nb) = (Names.new(a.program, a.imports), Names.new(b.program, b.imports))
+    var there: {Sym: Sym} = {}
+    var back: {Sym: Sym} = {}
+    loop m in 0..a.paths.len() {
+        if a.paths.get(m) == none { continue }
+        fix (ua, ub) = (na.uses(m), nb.uses(m))
+        if ua.len() != ub.len() { fail error(other) }
+        loop (i, x) in ua.enumerate() {
+            fix y = ub[i]
+            if !there.contains(x.sym) { there[x.sym] = y.sym }
+            if !back.contains(y.sym) { back[y.sym] = x.sym }
+            if moved(x.span) != y.span || there[x.sym] != y.sym || back[y.sym] != x.sym {
+                fail error(other)
+            }
+        }
+    }
+}

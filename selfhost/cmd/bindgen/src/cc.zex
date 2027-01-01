@@ -1,0 +1,470 @@
+// Runs the C compiler, which expands the header and checks the result. It reads from stdin
+// and is never asked to create a file.
+
+import std.env
+import std.io.{Reader}
+import std.mem
+import std.text.{StrBuilder}
+import std.thread
+
+import compiler.build
+import compiler.chars
+import compiler.kept
+import guard.mem as counts
+import sys
+import sys.{End, Launched, Pipe, Ran}
+
+import app.files
+import app.lex
+import app.limits
+import app.options.{Options, Problem, problem, shown}
+
+/// What it said when it rejected something, and which files that was about.
+pub type Said {
+    pub lines: str = ""
+    pub blamed: [str] = []
+}
+
+/// Why there's no result.
+pub type Failed: Error {
+    | Refused(said: Said)
+    | Other(p: Problem)
+
+    pub fc message(self): str {
+        match self {
+            Refused(said) -> said.lines
+            Other(p) -> p.message()
+        }
+    }
+}
+
+fc other(code: str, text: str): Failed { Failed.Other(p: problem(code, text)) }
+
+/// Compilers differ in a few options.
+pub type Make: Copy, Eq {
+    | Clang
+    | Gcc
+    | Other
+
+    /// Messages shouldn't quote source lines, because `#line` can name any file. And `asm`
+    /// is only copied, never assembled, as it can include files too.
+    fc flags(self): [str] {
+        match self {
+            Clang -> [
+                "-fno-caret-diagnostics",
+                "-fno-integrated-as",
+                // Without this it leaves files behind when it crashes.
+                "-fno-crash-diagnostics",
+            ]
+            Gcc -> ["-fno-diagnostics-show-caret"]
+            Other -> []
+        }
+    }
+}
+
+/// Text for the reader, the include directories, and the compiler's messages if it
+/// rejected the header.
+pub type Expanded {
+    pub make: Make
+    pub text: bytes
+    pub search: [str]
+    pub refused: Said?
+}
+
+/// Includes the header after a declaration of our own. That line shows the reader which
+/// prefix symbols get for the linker. And because something precedes the header, no
+/// precompiled version of it is ever used.
+fc source(header: str): str {
+    "struct zex_prefix \{ int zex; int __USER_LABEL_PREFIX__ ; };\n#include \"{header}\"\n"
+}
+
+const FROM: str = "search starts here:"
+const TO: str = "End of search list."
+
+pub fc expand(o: Options, header: str): Expanded ! Failed {
+    fix (ok, text, err_out) = try run(
+        o,
+        ["-v", "-E", "-dD", "-x", "c", "-"],
+        source(header).to_bytes(),
+    )
+    fix said = kept.text_of(err_out)
+    fix to = said.find(TO) else -1
+    fix rest = if to < 0 { said } else { said.slice(to + TO.len(), said.len()) }
+    fix before = if to < 0 { "" } else { said.slice(0, to) }
+    fix from = before.find(FROM) else before.len()
+    var search: [str] = []
+    if from < before.len() {
+        loop l in before.slice(from + FROM.len(), before.len()).lines() {
+            if !l.starts_with(" ") { continue }
+            fix end = if l.ends_with(FRAMEWORK) { l.len() - FRAMEWORK.len() } else { l.len() }
+            search.push(l.slice(1, end.max(1)))
+        }
+    }
+    fix about = said.slice(0, said.find(FROM) else said.len())
+    fix make = if about.contains("clang version") {
+        Make.Clang
+    } else if about.contains("gcc version") {
+        Make.Gcc
+    } else {
+        Make.Other
+    }
+    var refused: Said? = none
+    if !ok { refused = heard(rest) }
+    Expanded(make: make, text: lex.letters(text), search: own search, refused: own refused)
+}
+
+const FRAMEWORK: str = " (framework directory)"
+
+/// The full expansion of each macro, or `none` if that isn't a single line. `mark` is a
+/// word the header can't contain; it's needed because a macro with a `_Pragma` produces
+/// lines of its own. `search` is what `expand` got: without the compiler's own directories
+/// the files couldn't be judged.
+pub fc constants(
+    o: Options,
+    header: str,
+    names: [str],
+    mark: str,
+    search: [str],
+): [bytes?] ! Failed {
+    var s = StrBuilder()
+    s.add(source(header))
+    loop i in 0..names.len() { s.add("{mark} {i} {names[i]} {mark}\n") }
+    // Some macros may be broken, for example by using another with too few arguments. The
+    // compiler carries on after that.
+    fix (_, raw, _) = try run(o, ["-E", "-x", "c", "-"], s.to_str().to_bytes())
+    fix text = lex.letters(raw)
+    // It opened the files once more, and they may be others by now.
+    files.check_text(o, search, text) else { fail Failed.Other(p: err) }
+    var out: [bytes?] = []
+    loop _ in names { out.push(none) }
+    var at = 0
+    loop at < text.len() {
+        fix end = lex.line_end(text, at)
+        fix line = text.slice(at, end)
+        at = end + 1
+        fix rest = lex.after(line, mark) else { continue }
+        fix l = lex.trimmed(rest)
+        fix cut = l.len() - mark.len()
+        if cut < 0 || !lex.starts_with(l, cut, mark) { continue }
+        var n = 0
+        loop n < cut && l[n] != 32 { n += 1 }
+        fix digits = l.slice(0, n).to_str() else { continue }
+        fix i = int.parse(digits) else { continue }
+        if i >= 0 && i < out.len() { out[i] = l.slice(n, cut) }
+    }
+    out
+}
+
+/// Whether the preprocessed text is valid C, and the assembly for it. There are no macros
+/// left at this point, so what we add to a header means what it says. Nothing gets
+/// assembled.
+pub fc check(o: Options, make: Make, text: bytes): bytes ! Failed {
+    // It obeys directives all the same, and what they read was never looked at.
+    fix odd = lex.odd(text)
+    if odd != none { fail Failed.Other(p: files.odd_line(o, odd)) }
+    var args = make.flags()
+    loop a in ["-S", "-o", "-", "-w", "-x", "cpp-output", "-"] { args.push(a) }
+    fix (ok, asm, said) = try run(o, args, text)
+    if !ok { fail Failed.Refused(said: heard(kept.text_of(said))) }
+    asm
+}
+
+/// Reads the linker names from the table `label`, which has `n` addresses.
+pub fc symbols(asm: bytes, label: str, n: int): [bytes] {
+    fix start = "{label}:"
+    var out: [bytes] = []
+    var found = false
+    var at = 0
+    loop at <= asm.len() && out.len() < n {
+        fix end = lex.line_end(asm, at)
+        fix l = lex.trimmed(asm.slice(at, end))
+        at = end + 1
+        if !found {
+            found = l.len() == start.len() && lex.starts_with(l, 0, start)
+            continue
+        }
+        var k = 0
+        loop k < l.len() && !lex.is_blank(l[k]) { k += 1 }
+        if k == l.len() { break }
+        match l.slice(0, k).to_str() else "" {
+            ".quad" | ".xword" | ".8byte" | ".dword" -> {}
+            _ -> break
+        }
+        out.push(lex.trimmed(l.slice(k, l.len())))
+    }
+    out
+}
+
+/// Memory limit for the C compiler in bytes, on systems where we can set one.
+pub fc memory_limit(): int? { if build.host_os() == "linux" { limits.MEMORY } else { none } }
+
+/// `cc` and its first arguments, with a memory limit on Linux. macOS has no such limit.
+fc command(o: Options): (str, [str]) {
+    fix most = memory_limit() else { return (o.cc, []) }
+    fix script = "ulimit -v {most >> 10} 2>/dev/null; exec \"$0\" \"$@\""
+    ("/bin/sh", ["-c", script, o.cc])
+}
+
+/// `PATH` for the program `cc` on Windows, with its own directory first: it looks for its libraries
+/// there. `none` leaves it as it is.
+@if(build.os == "windows")
+fc path_for(cc: str): str? { sys.path_for(cc) }
+
+@if(build.os != "windows")
+fc path_for(_cc: str): str? { none }
+
+/// Sets a variable. Windows has `Path` and `PATH` for one and the same, and with both of them there
+/// a program may find either.
+pub fc set_on(mut vars: {str: str}, name: str, value: str, windows: bool) {
+    if windows {
+        var same: [str] = []
+        loop (k, _) in vars { if k.to_upper() == name { same.push(k) } }
+        loop k in same { vars.remove(k) }
+    }
+    vars[name] = value
+}
+
+/// Gives at most `left` bytes and a few more.
+type Most<R: Reader>: Reader {
+    from: R
+    left: int
+
+    pub fc read(mut self, mut into: SliceMut<u8>): int! {
+        if self.left <= 0 { return 0 }
+        fix n = try self.from.read(mut into)
+        self.left -= n
+        n
+    }
+}
+
+/// The first `most` bytes of what `from` has.
+pub fc at_most<R: Reader>(own from: R, most: int): bytes! {
+    var r = Most<R>(from: own from, left: most)
+    fix all = try r.read_all()
+    all.slice(0, all.len().min(most))
+}
+
+/// How much we keep of the messages.
+const MESSAGES: int = 64 << 10
+
+/// Returns whether it succeeded, its output, and its messages.
+pub fc run(o: Options, args: [str], input: bytes): (bool, bytes, bytes) ! Failed {
+    fix (program, first) = command(o)
+    var words = own first
+    loop a in o.cflags { words.push(a) }
+    loop a in args { words.push(a) }
+    var vars: {str: str} = {}
+    fix given = o.env
+    if given != none {
+        loop (k, v) in given { vars[k] = v }
+    } else {
+        loop (k, v) in env.vars() { vars[k] = v }
+    }
+    // We only display the messages and never compare them, but in a single language they're
+    // easier to ask about.
+    fix windows = kept.on_windows()
+    set_on(mut vars, "LC_ALL", "C", windows)
+    fix path = path_for(o.cc)
+    if path != none { set_on(mut vars, "PATH", path, windows) }
+    var running = start(program, words, vars) else {
+        fail other("E1201", "cannot start `{o.cc}`: {err.message()}")
+    }
+    fix silent = fc(): Failed { other("E1201", "cannot talk to `{o.cc}`") }
+    var stdin = mem.take(mut running.cc.input) else { fail silent() }
+    fix stdout = mem.take(mut running.cc.out) else { fail silent() }
+    fix stderr = mem.take(mut running.cc.err) else { fail silent() }
+    // Each pipe gets its own thread, which ends along with the compiler. If the compiler
+    // takes too long we don't wait for them.
+    fix _in = thread.spawn(own fc() { feed(own stdin, input) })
+    fix heard_of = Channel<bytes>(capacity: 1)
+    fix _err = thread.spawn(own fc() { listen(own stderr, heard_of) })
+    // Closed without a result if it can't be read.
+    fix made = Channel<bytes>(capacity: 1)
+    var from: Pipe? = own stdout
+    fix _out = thread.spawn(own fc() {
+        counts.counted(fc() {
+            fix from = mem.take(mut from) else { return }
+            fix all = at_most(own from, limits.BYTES + 1) else {
+                made.close()
+                return
+            }
+            made.send(all) else {}
+        })
+    })
+    fix end = sys.clock() + limits.SECONDS * 1_000_000_000
+    fix left = fc(): Duration { 1ns * (end - sys.clock()).max(0) }
+    // Without a result when it was too slow or couldn't be read.
+    var out: bytes? = none
+    select {
+        // A channel moves what is sent to process memory, which isn't counted.
+        x = made.recv() -> { out = mem.rehome(own x) }
+        after left() -> {}
+    }
+    fix size = (out else "".to_bytes()).len()
+    var end_of_it: End? = none
+    loop end_of_it == none {
+        fix big = size > limits.BYTES
+        if big || sys.clock() >= end {
+            running.stop()
+            fail other(
+                "E1202",
+                if big {
+                    "it has more than {limits.BYTES >> 20} MB"
+                } else {
+                    "`{o.cc}` did not end in {limits.SECONDS} seconds"
+                },
+            )
+        }
+        end_of_it = running.look() else { fail other("E1201", "`{o.cc}`: {err.message()}") }
+        if end_of_it == none { sys.sleep(2_000_000) }
+    }
+    fix ended = end_of_it else End(code: 0, signal: 0, core: false)
+    var said = "".to_bytes()
+    select {
+        x = heard_of.recv() -> { said = x else said }
+        after left() -> {}
+    }
+    fix code = if ended.signal == 0 { ended.code } else { 128 + ended.signal }
+    fix ran = Ran(code: code, signal: ended.signal, out: "".to_bytes(), err: said)
+    fix p: Problem? = match o.stopped {
+        none -> none
+        f -> f(o.cc, ran)
+    }
+    if p != none { fail Failed.Other(p: p) }
+    fix text = out else { fail other("E1201", "cannot read from `{o.cc}`") }
+    // The shell in between can't report it any other way.
+    if ended.signal == 0 && (code == 126 || code == 127) {
+        fail other("E1201", "cannot start `{o.cc}`")
+    }
+    (code == 0, text, said)
+}
+
+fc feed(own to: Pipe, input: bytes) {
+    var p = own to
+    // It may end without having read everything.
+    p.write_all(input) else {}
+}
+
+/// Sends the first messages, and reads the others so that the compiler can go on.
+fc listen(own from: Pipe, to: Channel<bytes>) {
+    var r = Most<Pipe>(from: own from, left: MESSAGES)
+    fix first = r.read_all() else "".to_bytes()
+    to.send(first.slice(0, first.len().min(MESSAGES))) else {}
+    loop {
+        r.left = 1
+        fix more = r.read_all() else { break }
+        if more.is_empty() { break }
+    }
+}
+
+/// Script for the shell in `start`. It waits for a line or for the end of its input, then kills
+/// the process group whose id is its own pid. While the shell is alive no other group can have
+/// that id. If the shell ended up in somebody else's group, because creating one failed, then no
+/// such group exists and nothing gets killed. Never use `0` here, that would be the current group.
+pub const WAIT_AND_END: str = "read x; kill -s KILL -- -$$"
+
+/// A running compiler. Dropping this kills it.
+pub type Running: Drop {
+    pub cc: Launched
+    dog: Launched?
+    ended: bool = false
+
+    /// How it ended, if it has.
+    pub fc look(mut self): End? ! sys.IoError {
+        fix e = try self.cc.ended()
+        if e != none {
+            self.ended = true
+            end(mem.take(mut self.dog))
+        }
+        e
+    }
+
+    fc stop(mut self) {
+        if self.ended { return }
+        self.ended = true
+        fix watcher = mem.take(mut self.dog)
+        if watcher != none {
+            var dog = own watcher
+            // Send a line, because closing may not be enough: a process that was started at the
+            // same moment can have the pipe open too.
+            if !told(mem.take(mut dog.input)) { dog.kill() }
+            wait_for(mut dog)
+        }
+        self.cc.kill()
+        wait_for(mut self.cc)
+    }
+
+    fc drop(mut self) { self.stop() }
+}
+
+fc told(own to: Pipe?): bool {
+    var p = own to else { return false }
+    p.write_all("\n".to_bytes()) else { return false }
+    true
+}
+
+/// Kills the watcher, and nothing else.
+fc end(own watcher: Launched?) {
+    var dog = own watcher else { return }
+    dog.kill()
+    wait_for(mut dog)
+}
+
+fc wait_for(mut p: Launched) { fix _ = p.wait() else { return } }
+
+/// `cc` launches the actual compiler, which keeps running if only `cc` is killed, and nobody else
+/// enforces the time limit. So both go in a process group, along with a third process that
+/// watches us. It kills the group when we tell it to, and also when we're gone, whether by Ctrl-C
+/// or anything else.
+///
+/// Once we're gone, only another program can kill the group. We use a shell because `kill` is
+/// built into every shell, but isn't a file on every system. The script it runs is always the
+/// same few words.
+///
+/// Windows has no such groups and no such shell.
+pub fc start(program: str, args: [str], vars: {str: str}): Running ! sys.IoError {
+    if kept.on_windows() {
+        return Running(cc: try sys.launch(program, args, vars, "", true), dog: none)
+    }
+    fix dog = sys.launch("/bin/sh", ["-c", WAIT_AND_END], {}, "", true, group: 0) else {
+        fail sys.other("/bin/sh: {err.message()}")
+    }
+    fix cc = sys.launch(program, args, vars, "", true, group: dog.id()) else {
+        end(own dog)
+        fail err
+    }
+    Running(cc: own cc, dog: own dog)
+}
+
+/// Finds the files in `In file included from a.h:1:` and `b.h:2:3: error: ...`. A name can
+/// contain `:1` itself, so there may be several candidates.
+fc blamed(all: str, mut out: [str]) {
+    var line = chars.trim_start(all)
+    loop s in ["In file included ", "from "] {
+        if line.starts_with(s) { line = line.slice(s.len(), line.len()) }
+    }
+    fix b = line.to_bytes()
+    // Paths don't get longer than this.
+    loop i in 0..(b.len() - 1).max(0).min(4097) {
+        if b[i] != 58 || !lex.is_digit(b[i + 1]) { continue }
+        fix p = line.slice(0, i)
+        if sys.is_file(p) { out.push(p) }
+    }
+}
+
+/// The compiler's first few messages, without the source lines it prints along with them.
+/// They can contain text from the header, so remove anything that could control the
+/// terminal.
+fc heard(s: str): Said {
+    var all: [str] = []
+    var files: [str] = []
+    loop l in s.lines() {
+        blamed(l, mut files)
+        fix message = l.contains(" error: ") || l.contains(" note: ")
+        if message && all.len() < 20 && chars.trim_start(l).len() == l.len() {
+            all.push(shown(l, 300))
+        }
+    }
+    fix lines = if all.is_empty() { "nothing that can be shown" } else { all.join("\n") }
+    Said(lines: lines, blamed: own files)
+}

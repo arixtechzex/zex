@@ -1,0 +1,465 @@
+// JSON (RFC 8259). Strict and with limits, because we don't trust the input.
+
+import std.collections.{SortedMap}
+import std.hex
+import std.text.{StrBuilder}
+
+import base.say
+import compiler.num
+
+/// Maximum nesting depth of arrays and objects.
+pub const MAX_DEPTH: int = 64
+/// Maximum number of values in a text. A value can take up many times the two bytes
+/// it takes to write one.
+pub const MAX_VALUES: int = 1 << 20
+
+pub type Value {
+    | Null
+    | Bool(b: bool)
+    | Int(n: int)
+    /// A number with a fraction or exponent, or one too large for `Int`.
+    | Float(x: f64)
+    | Str(s: str)
+    | List(xs: [Value])
+    /// By name, since the order in the text has no meaning.
+    | Map(m: SortedMap<str, Value>)
+
+    pub fc is_null(self): bool {
+        match self {
+            Null -> true
+            _ -> false
+        }
+    }
+
+    /// A member of an object. `null` counts as missing.
+    pub fc get(self, key: str): Value? { self.at([key]) }
+
+    /// The member at the end of a path of names.
+    pub fc at(self, path: [str]): Value? { self.walk(path, 0) }
+
+    fc walk(self, path: [str], i: int): Value? {
+        if i == path.len() { return self.clone() }
+        match self {
+            Map(m) -> {
+                if !m.contains(path[i]) || m[path[i]].is_null() { return none }
+                m[path[i]].walk(path, i + 1)
+            }
+            _ -> none
+        }
+    }
+
+    pub fc str(self): str? {
+        match self {
+            Str(s) -> s
+            _ -> none
+        }
+    }
+
+    pub fc int(self): int? {
+        match self {
+            Int(n) -> n
+            _ -> none
+        }
+    }
+
+    pub fc list(self): [Value]? {
+        match self {
+            List(xs) -> xs.clone()
+            _ -> none
+        }
+    }
+
+    pub fc to_str(self): str {
+        var out = StrBuilder()
+        self.write(mut out)
+        out.to_str()
+    }
+
+    fc write(self, mut out: StrBuilder) {
+        match self {
+            Null -> out.add("null")
+            Bool(b) -> out.add("{b}")
+            Int(n) -> out.add("{n}")
+            Float(x) -> out.add(if is_finite(x) { say.float_exp(x) } else { "null" })
+            Str(s) -> quote(s, mut out)
+            List(xs) -> {
+                out.add_char('[')
+                loop (i, x) in xs.enumerate() {
+                    if i > 0 { out.add_char(',') }
+                    x.write(mut out)
+                }
+                out.add_char(']')
+            }
+            Map(m) -> {
+                out.add_char('\{')
+                var first = true
+                loop (k, x) in m {
+                    if !first { out.add_char(',') }
+                    first = false
+                    quote(k, mut out)
+                    out.add_char(':')
+                    x.write(mut out)
+                }
+                out.add_char('}')
+            }
+        }
+    }
+}
+
+/// An object.
+pub fc map(own members: [(str, Value)]): Value {
+    var m: SortedMap<str, Value> = SortedMap()
+    loop e in own members {
+        fix (k, v) = own e
+        m.set(k, own v)
+    }
+    Value.Map(m: own m)
+}
+
+/// What's wrong with a text.
+pub type Wrong: Error, Copy {
+    pub msg: str
+
+    pub fc message(self): str { self.msg }
+}
+
+/// Parses a single value, optionally surrounded by whitespace. The error says
+/// what's wrong and at which byte, but doesn't quote the text.
+pub fc parse(text: bytes): Value ! Wrong {
+    fix s = text.to_str() else { fail Wrong(msg: "not UTF-8 at byte {valid_up_to(text)}") }
+    var p = Parser(s: s, b: text)
+    p.only() else { fail Wrong(msg: "{err.msg} at byte {p.i}") }
+}
+
+/// How many bytes come before the first that isn't UTF-8.
+fc valid_up_to(b: bytes): int {
+    // The two are the same up to there, except for bytes that begin like the mark.
+    fix shown = say.lossy(b).to_bytes()
+    var i = 0
+    loop i < b.len() && b[i] == shown[i] { i += 1 }
+    loop i > 0 && i < shown.len() && shown[i] & 0xC0 == 0x80 { i -= 1 }
+    i
+}
+
+fc is_finite(x: f64): bool { x - x == 0.0 }
+
+type Parser {
+    s: str
+    /// The bytes of `s`.
+    b: bytes
+    /// Always at the start of a character.
+    i: int = 0
+    depth: int = 0
+    left: int = MAX_VALUES
+
+    /// The next byte, or -1 at the end.
+    fc peek(self): int { if self.i < self.b.len() { self.b[self.i].to_int() } else { -1 } }
+
+    fc blanks(mut self) {
+        loop {
+            match self.peek() {
+                32 | 9 | 13 | 10 -> { self.i += 1 }
+                _ -> return
+            }
+        }
+    }
+
+    fc eat(mut self, b: char): bool {
+        fix yes = self.peek() == b.to_int()
+        if yes { self.i += 1 }
+        yes
+    }
+
+    fc only(mut self): Value ! Wrong {
+        fix v = try self.value()
+        self.blanks()
+        if self.peek() >= 0 { fail Wrong(msg: "text after the value") }
+        v
+    }
+
+    fc value(mut self): Value ! Wrong {
+        if self.left == 0 { fail Wrong(msg: "too many values") }
+        self.left -= 1
+        self.blanks()
+        fix c = self.peek().to_char() else { fail Wrong(msg: "the text ends too early") }
+        match c {
+            '\{' | '[' -> self.nested()
+            '"' -> Value.Str(s: try self.string())
+            '-' | '0'..='9' -> self.number()
+            _ -> {
+                if self.word("null") { return Value.Null }
+                if self.word("true") { return Value.Bool(b: true) }
+                if self.word("false") { return Value.Bool(b: false) }
+                fail Wrong(msg: "a value was expected")
+            }
+        }
+    }
+
+    fc word(mut self, w: str): bool {
+        fix end = self.i + w.len()
+        fix yes = end <= self.b.len() && self.b.slice(self.i, end) == w.to_bytes()
+        if yes { self.i = end }
+        yes
+    }
+
+    fc nested(mut self): Value ! Wrong {
+        if self.depth == MAX_DEPTH { fail Wrong(msg: "nested too deep") }
+        self.depth += 1
+        fix is_object = self.peek() == 123
+        self.i += 1
+        fix v = if is_object { try self.object() } else { try self.array() }
+        self.depth -= 1
+        v
+    }
+
+    fc array(mut self): Value ! Wrong {
+        var xs: [Value] = []
+        self.blanks()
+        if self.eat(']') { return Value.List(xs: own xs) }
+        loop {
+            xs.push(try self.value())
+            self.blanks()
+            if self.eat(']') { return Value.List(xs: own xs) }
+            if !self.eat(',') { fail Wrong(msg: "`,` or `]` was expected") }
+        }
+    }
+
+    fc object(mut self): Value ! Wrong {
+        var m: SortedMap<str, Value> = SortedMap()
+        self.blanks()
+        if self.eat('}') { return Value.Map(m: own m) }
+        loop {
+            self.blanks()
+            if self.peek() != 34 { fail Wrong(msg: "a name in quotes was expected") }
+            fix key = try self.string()
+            self.blanks()
+            if !self.eat(':') { fail Wrong(msg: "`:` was expected") }
+            fix v = try self.value()
+            // Two parsers could pick different ones.
+            if m.contains(key) { fail Wrong(msg: "the same name twice in an object") }
+            m.set(key, own v)
+            self.blanks()
+            if self.eat('}') { return Value.Map(m: own m) }
+            if !self.eat(',') { fail Wrong(msg: "`,` or `}` was expected") }
+        }
+    }
+
+    fc string(mut self): str ! Wrong {
+        self.i += 1
+        var out = StrBuilder()
+        loop {
+            fix from = self.i
+            loop {
+                fix c = self.peek()
+                if c < 32 || c == 34 || c == 92 { break }
+                self.i += 1
+            }
+            out.add(self.s.slice(from, self.i))
+            match self.peek() {
+                34 -> {
+                    self.i += 1
+                    return out.to_str()
+                }
+                92 -> {
+                    self.i += 1
+                    out.add_char(try self.escape())
+                }
+                c if c < 0 -> fail Wrong(msg: "a string without its end")
+                _ -> fail Wrong(msg: "a control character in a string")
+            }
+        }
+    }
+
+    fc escape(mut self): char ! Wrong {
+        fix c = match self.peek().to_char() else '\0' {
+            '"' -> '"'
+            '\\' -> '\\'
+            '/' -> '/'
+            'b' -> '\u{8}'
+            'f' -> '\u{c}'
+            'n' -> '\n'
+            'r' -> '\r'
+            't' -> '\t'
+            'u' -> {
+                self.i += 1
+                fix first = try self.hex4()
+                if first in 0xd800..0xdc00 {
+                    fix back = self.i
+                    if self.eat('\\') && self.eat('u') {
+                        fix second = try self.hex4()
+                        if second in 0xdc00..0xe000 {
+                            fix c = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
+                            return c.to_char() else '\u{fffd}'
+                        }
+                    }
+                    self.i = back
+                }
+                // Half of a surrogate pair. Editors can send one, and we have to count it as
+                // one UTF-16 unit. Otherwise all positions after it would be wrong.
+                return first.to_char() else '\u{fffd}'
+            }
+            _ -> fail Wrong(msg: "an unknown escape in a string")
+        }
+        self.i += 1
+        c
+    }
+
+    fc hex4(mut self): int ! Wrong {
+        var n = 0
+        loop i in self.i..self.i + 4 {
+            fix d = if i < self.b.len() { num.digit(self.b[i].to_int()) } else { 99 }
+            if d > 15 { fail Wrong(msg: "four hex digits were expected") }
+            n = n * 16 + d
+        }
+        self.i += 4
+        n
+    }
+
+    fc is_digit(self): bool { self.peek() in 48..=57 }
+
+    fc digits(mut self) ! Wrong {
+        fix from = self.i
+        loop self.is_digit() { self.i += 1 }
+        if self.i == from { fail Wrong(msg: "a digit was expected") }
+    }
+
+    fc number(mut self): Value ! Wrong {
+        fix from = self.i
+        self.eat('-')
+        if !self.eat('0') {
+            try self.digits()
+        } else if self.is_digit() {
+            fail Wrong(msg: "a number starts with 0")
+        }
+        var whole = true
+        if self.eat('.') {
+            whole = false
+            try self.digits()
+        }
+        if self.eat('e') || self.eat('E') {
+            whole = false
+            if !self.eat('+') { self.eat('-') }
+            try self.digits()
+        }
+        fix text = self.s.slice(from, self.i)
+        if !whole { return float(text) }
+        Value.Int(n: text.to_int() else { return float(text) })
+    }
+}
+
+fc float(s: str): Value ! Wrong {
+    fix x = s.to_f64() else { fail Wrong(msg: "a number out of range") }
+    if !is_finite(x) { fail Wrong(msg: "a number out of range") }
+    Value.Float(x: x)
+}
+
+fc quote(s: str, mut out: StrBuilder) {
+    fix b = s.to_bytes()
+    out.add_char('"')
+    var from = 0
+    loop i in 0..b.len() {
+        fix c = b[i]
+        if c >= 0x20 && c != 34 && c != 92 { continue }
+        out.add(s.slice(from, i))
+        from = i + 1
+        match c {
+            34 -> out.add("\\\"")
+            92 -> out.add("\\\\")
+            10 -> out.add("\\n")
+            13 -> out.add("\\r")
+            9 -> out.add("\\t")
+            _ -> out.add("\\u{c:04x}")
+        }
+    }
+    out.add(s.slice(from, s.len()))
+    out.add_char('"')
+}
+
+fc ok(s: str): Value { parse(s.to_bytes()) else panic("{s}: {err.msg}") }
+
+/// The error for a text; empty when there is none.
+fc wrong(b: bytes): str {
+    parse(b) else { return err.msg }
+    ""
+}
+
+test "values_come_back_as_written" {
+    loop s in [
+        "null",
+        "true",
+        "false",
+        "0",
+        "-12",
+        "9223372036854775807",
+        "[]",
+        "\{}",
+        "[1,[2,\{\"a\":null}],\"x\"]",
+        "\{\"a\":1,\"b\":\{\"c\":[true]}}",
+        "\"a\\\"b\\\\c\\nd\\r\\t\\u0001\\u001f é 😀\"",
+    ] {
+        assert_eq(ok(s).to_str(), s)
+    }
+    assert_eq(ok(" \{ \"a\" :\t[ 1 , 2 ]\r\n} ").to_str(), "\{\"a\":[1,2]}")
+}
+
+test "numbers" {
+    assert_eq(ok("1.5"), Value.Float(x: 1.5))
+    assert_eq(ok("1e3"), Value.Float(x: 1000.0))
+    assert_eq(ok("-0"), Value.Int(n: 0))
+    assert_eq(ok("9223372036854775808"), Value.Float(x: 9223372036854775808.0))
+    assert_eq(ok(ok("-2.5e-7").to_str()), Value.Float(x: -2.5e-7))
+    loop s in ["01", "-", "+1", "1.", ".5", "1e", "1e+", "0x1", "1e999", "NaN", "- 1"] {
+        assert(wrong(s.to_bytes()) != "", s)
+    }
+}
+
+test "escapes_and_halves_of_pairs" {
+    assert_eq(ok("\"\\ud83d\\ude00\\/\\b\\f\""), Value.Str(s: "😀/\u{8}\u{c}"))
+    assert_eq(ok("\"\\ud83d\""), Value.Str(s: "\u{fffd}"))
+    assert_eq(ok("\"\\ude00\\ud83dx\""), Value.Str(s: "\u{fffd}\u{fffd}x"))
+    assert_eq(ok("\"\\ud83d\\u0041\""), Value.Str(s: "\u{fffd}A"))
+    loop s in ["\"\\x\"", "\"\\u12\"", "\"\\u12g4\"", "\"\\u+123\"", "\"\u{1}\"", "\"a", "\"\\"] {
+        assert(wrong(s.to_bytes()) != "", s)
+    }
+    assert(wrong("\"\\u12é\"".to_bytes()) != "")
+}
+
+test "what_is_not_json_is_refused" {
+    loop s in [
+        "",
+        " ",
+        "[",
+        "[1",
+        "[1,]",
+        "[1 2]",
+        "\{",
+        "\{\"a\"}",
+        "\{\"a\":1,}",
+        "\{a:1}",
+        "nul",
+        "1 2",
+        "\{\"a\":1,\"a\":2}",
+        "'a'",
+        "// x\n1",
+        "]",
+    ] {
+        assert(wrong(s.to_bytes()) != "", s)
+    }
+    // `["`, a byte that starts no character, `"]`
+    assert_eq(wrong(hex.decode("5b22ff225d") else "".to_bytes()), "not UTF-8 at byte 2")
+    loop (s, at) in [("ff", 0), ("61efbf", 1), ("efbfbdefbf22", 3), ("c3a9e282", 2)] {
+        assert_eq(valid_up_to(hex.decode(s) else "".to_bytes()), at)
+    }
+}
+
+test "limits_of_depth_and_number" {
+    fix deep = fc(n: int): bytes { ("[".repeat(n) + "]".repeat(n)).to_bytes() }
+    assert_eq(wrong(deep(MAX_DEPTH)), "")
+    fix e = wrong(deep(MAX_DEPTH + 1))
+    assert(e.starts_with("nested too deep"), e)
+    assert(wrong("[".repeat(1 << 20).to_bytes()) != "")
+    fix many = fc(n: int): bytes { "[{"0,".repeat(n - 2)}0]".to_bytes() }
+    assert_eq(wrong(many(MAX_VALUES)), "")
+    fix f = wrong(many(MAX_VALUES + 1))
+    assert(f.starts_with("too many values"), f)
+}

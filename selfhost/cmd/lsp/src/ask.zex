@@ -1,0 +1,344 @@
+// Answers an editor's questions about a position in a file.
+
+import std.collections.{SortedMap}
+
+import compiler.ast.{Expr, Field, FnDecl, Ident}
+import compiler.build.{BuildCfg}
+import compiler.diag
+import compiler.extras.{Extras}
+import compiler.parser
+import compiler.paths
+import compiler.program.{Imports, Program}
+import compiler.span.{FileId, Span}
+
+import app.json.{Value, map}
+import app.names.{Names, Sym, Use}
+import app.show
+import app.show.{Shown}
+import app.text
+import app.text.{Pos, Ruler, Text}
+
+pub fc pos(p: Pos): Value {
+    map([("line", Value.Int(n: p.line)), ("character", Value.Int(n: p.col))])
+}
+
+pub fc range(t: Text, s: Span): Value {
+    var r = Ruler.new(t)
+    range_of(mut r, s)
+}
+
+/// Same, for converting many spans in order.
+pub fc range_of(mut t: Ruler, s: Span): Value {
+    fix start = pos(t.pos(s.lo))
+    map([("start", own start), ("end", pos(t.pos(s.hi)))])
+}
+
+/// A path as a key, sorted component by component.
+pub type Path: Copy, Ord {
+    pub s: str
+
+    pub fc compare(self, o: Path): int { paths.components(self.s).compare(paths.components(o.s)) }
+}
+
+/// The path of each module, except for those of the library.
+pub type Paths = shared [str?]
+
+/// A checked program, the paths of its modules, and one file of it.
+pub type View {
+    pub names: Names
+    pub paths: Paths
+    pub module: int
+
+    /// `none` if the file isn't part of the program.
+    pub fc new(p: shared Program, imports: Imports, paths: Paths, path: str): View? {
+        fix m = module_at(paths, path) else { return none }
+        View(names: Names.new(p, imports), paths: paths, module: m)
+    }
+
+    pub fc path(self, f: FileId): str? { self.paths.get(f.n) }
+
+    pub fc text(self, f: FileId): Text { Text.new(self.names.p.sm.file(f).text) else Text.empty() }
+}
+
+/// The module of a file.
+fc module_at(all: Paths, path: str): int? {
+    loop (i, p) in all.enumerate() { if p != none && p == path { return i } }
+    none
+}
+
+/// Makes the URI of a path.
+pub type Uri = fc(str): str
+
+pub fc definition(v: View, at: int, uri: Uri): Value {
+    fix (u, _) = v.names.at(v.module, at)
+    if u == none { return Value.Null }
+    fix s = v.names.declared(u.sym) else { return Value.Null }
+    // Library code has no file that an editor could open.
+    fix p = v.path(s.file) else { return Value.Null }
+    map([("uri", Value.Str(s: uri(p))), ("range", range(v.text(s.file), s))])
+}
+
+pub fc hover(v: View, at: int): Value {
+    fix p = v.names.p
+    fix (u, e) = v.names.at(v.module, at)
+    if u == none { return Value.Null }
+    // The name is the whole expression, or the end of it.
+    fix is_here = e != none && e.span.hi == u.span.hi && e.span.lo <= u.span.lo
+    fix ty = if is_here && e != none { show.good(p, p.expr_ty.get(e.id)) } else { none }
+    fix all = p.sm.file(u.span.file).text
+    fix name = if text.is_range(all, u.span.lo, u.span.hi) {
+        all.slice(u.span.lo, u.span.hi)
+    } else {
+        ""
+    }
+    fix shown = match u.sym {
+        Builtin(b) if b.starts_with(".") -> made_here(v, e, name)
+        s -> show.sym(v.names, s, name, ty)
+    }
+    var s = shown else { return Value.Null }
+    match u.sym {
+        Field(_) if ty != none -> {
+            // Its type here can be more specific: a generic type filled in, or known not to be
+            // `none`.
+            fix t = show.ty(p, ty)
+            if !s.code.contains(": {t}") {
+                s.doc = text.trim_end("Here it is `{t}`.\n\n{s.doc}")
+            }
+        }
+        _ -> {}
+    }
+    map([("contents", markdown(s)), ("range", range(v.text(u.span.file), u.span))])
+}
+
+fc made_here(v: View, e: (shared Expr)?, name: str): Shown? {
+    if e == none { return none }
+    match e.kind {
+        Field(base, _) | SafeField(base, _) -> {
+            fix t = v.names.p.expr_ty.get(base.id) else { return none }
+            show.made_method(v.names, t, name)
+        }
+        _ -> none
+    }
+}
+
+/// The code in a fence that it can't close by itself, followed by the text.
+pub fc markdown(s: Shown): Value {
+    var fence = "```"
+    loop s.code.contains(fence) { fence = fence + "`" }
+    fix code = "{fence}zex\n{s.code}\n{fence}"
+    fix value = if s.doc == "" { code } else { "{code}\n\n{s.doc}" }
+    map([("kind", Value.Str(s: "markdown")), ("value", Value.Str(s: value))])
+}
+
+/// Identifies something with a name by the place of its declaration, so that it can
+/// be found again in another check of the program.
+pub type Key: Copy {
+    pub path: str
+    pub at: int
+    pub module: bool
+}
+
+pub fc key(v: View, s: Sym): Key? {
+    fix d = v.names.declared(s) else { return none }
+    fix path = v.path(d.file) else { return none }
+    fix is_module = match s {
+        Module(_) -> true
+        _ -> false
+    }
+    Key(path: path, at: d.lo, module: is_module)
+}
+
+/// What was declared there.
+pub fc of_key(v: View, k: Key): Sym? {
+    fix m = module_at(v.paths, k.path) else { return none }
+    if k.module { return Sym.Module(m: m) }
+    loop u in v.names.uses(m) { if u.decl && u.span.lo == k.at { return u.sym } }
+    none
+}
+
+/// The modules that can be changed, with all their names.
+pub fc all_uses(v: View): [(int, [Use])] {
+    var out: [(int, [Use])] = []
+    loop m in 0..v.names.p.modules.len() {
+        if v.paths.get(m) != none { out.push((m, v.names.uses(m))) }
+    }
+    out
+}
+
+/// The bytes of a name.
+pub type At: Copy, Ord {
+    pub lo: int
+    pub hi: int
+
+    pub fc compare(self, o: At): int {
+        if self.lo != o.lo { self.lo - o.lo } else { self.hi - o.hi }
+    }
+}
+
+/// The places in a file, and whether each is the declaration.
+pub type InFile {
+    pub text: Text
+    pub places: SortedMap<At, bool>
+}
+
+/// The places in each file. Two builds of a package have most of them in common.
+pub type Places = SortedMap<Path, InFile>
+
+pub fc references(v: View, s: Sym, mut out: Places) {
+    loop (_, uses) in all_uses(v) {
+        loop u in uses {
+            if u.sym != s { continue }
+            fix p = v.path(u.span.file) else { continue }
+            fix k = Path(s: p)
+            if !out.contains(k) {
+                out.set(k, InFile(text: v.text(u.span.file), places: SortedMap()))
+            }
+            out[k].places.set(At(lo: u.span.lo, hi: u.span.hi), u.decl)
+        }
+    }
+}
+
+pub fc locations(all: Places, with_decl: bool, uri: Uri): Value {
+    var out: [Value] = []
+    loop (p, f) in all {
+        var t = Ruler.new(f.text)
+        loop (at, decl) in f.places {
+            if decl && !with_decl { continue }
+            fix s = Span(file: FileId(n: 0), lo: at.lo, hi: at.hi)
+            out.push(map([("uri", Value.Str(s: uri(p.s))), ("range", range_of(mut t, s))]))
+        }
+    }
+    Value.List(xs: own out)
+}
+
+/// The type after each name declared by a `fix` or `var` without one.
+pub fc hints(v: View, from: int, to: int): Value {
+    fix p = v.names.p
+    if v.module >= p.modules.len() { return Value.Null }
+    var out: [Value] = []
+    fix of = v.text(p.modules[v.module].ast.file)
+    var ruler = Ruler.new(of)
+    loop (s, id) in v.names.without_type(v.module) {
+        fix t = show.good(p, p.local_tys.get(id)) else { continue }
+        if s.hi < from || to < s.hi { continue }
+        out.push(
+            map(
+                [
+                    ("position", pos(ruler.pos(s.hi))),
+                    ("label", Value.Str(s: ": {show.ty(p, t)}")),
+                    // The kind for types.
+                    ("kind", Value.Int(n: 1)),
+                ],
+            ),
+        )
+    }
+    Value.List(xs: own out)
+}
+
+// ---- without a check
+
+/// A single edit covering everything that differs.
+pub fc formatting(t: Text, new: str): Value {
+    fix old = t.as_str()
+    if old == new { return Value.List(xs: []) }
+    fix (a, b) = (old.to_bytes(), new.to_bytes())
+    var start = 0
+    loop start < a.len() && start < b.len() && a[start] == b[start] { start += 1 }
+    // Whole characters.
+    loop !text.is_edge(old, start) || !text.is_edge(new, start) { start -= 1 }
+    var end = 0
+    loop start + end < a.len() && start + end < b.len() &&
+            a[a.len() - 1 - end] == b[b.len() - 1 - end] {
+        end += 1
+    }
+    loop !text.is_edge(old, a.len() - end) || !text.is_edge(new, b.len() - end) { end -= 1 }
+    fix s = Span(file: FileId(n: 0), lo: start, hi: a.len() - end)
+    fix put = new.slice(start, b.len() - end)
+    Value.List(xs: [map([("range", range(t, s)), ("newText", Value.Str(s: put))])])
+}
+
+// Values from `SymbolKind`.
+const METHOD: int = 6
+const FIELD: int = 8
+const ENUM: int = 10
+const INTERFACE: int = 11
+const FUNCTION: int = 12
+const VARIABLE: int = 13
+const CONSTANT: int = 14
+const VARIANT: int = 22
+const STRUCT: int = 23
+
+/// The declarations in a file, even if it has errors.
+pub fc symbols(t: Text): Value {
+    var d = diag.no_diags()
+    var extras = Extras(keep_all: true)
+    var next_id = 0
+    fix m = parser.parse_module_extras(
+        t.as_str(),
+        FileId(n: 0),
+        mut next_id,
+        mut d,
+        BuildCfg(),
+        mut extras,
+    )
+    var out: [Value] = []
+    loop it in m.items {
+        match it.kind {
+            Const(c) -> out.push(symbol(t, c.name, CONSTANT, it.span, []))
+            Static(c) -> out.push(symbol(t, c.name, VARIABLE, it.span, []))
+            Fn(f) -> out.push(symbol(t, f.name, FUNCTION, it.span, []))
+            Interface(i) -> {
+                var inner: [Value] = []
+                loop f in i.methods { inner.push(method(t, f)) }
+                out.push(symbol(t, i.name, INTERFACE, it.span, own inner))
+            }
+            Type(ty) -> {
+                var inner: [Value] = []
+                var kind = STRUCT
+                match ty.body {
+                    Members(ms) -> {
+                        loop m in ms {
+                            match m {
+                                Field(f) -> inner.push(field(t, f))
+                                Method(f) -> inner.push(method(t, f))
+                                Variant(v) -> {
+                                    kind = ENUM
+                                    var fs: [Value] = []
+                                    match v.fields {
+                                        none -> {}
+                                        all -> { loop f in all { fs.push(field(t, f)) } }
+                                    }
+                                    inner.push(symbol(t, v.name, VARIANT, v.span, own fs))
+                                }
+                            }
+                        }
+                    }
+                    _ -> {}
+                }
+                out.push(symbol(t, ty.name, kind, it.span, own inner))
+            }
+            Test(x) -> {
+                fix name = Ident(name: "test \"{x.name}\"", span: x.name_span)
+                out.push(symbol(t, name, FUNCTION, it.span, []))
+            }
+            Import(_) | Link | AnnotationDecl(_) | ConstAssert(_) -> {}
+        }
+    }
+    Value.List(xs: own out)
+}
+
+fc method(t: Text, f: shared FnDecl): Value { symbol(t, f.name, METHOD, f.span, []) }
+
+fc field(t: Text, f: Field): Value { symbol(t, f.name, FIELD, f.span, []) }
+
+fc symbol(t: Text, id: Ident, kind: int, all: Span, own inner: [Value]): Value {
+    fix name = id.name.trim()
+    var members: [(str, Value)] = [
+        ("name", Value.Str(s: if name == "" { "?" } else { name })),
+        ("kind", Value.Int(n: kind)),
+        ("range", range(t, all.to(id.span))),
+        ("selectionRange", range(t, id.span)),
+    ]
+    if !inner.is_empty() { members.push(("children", Value.List(xs: own inner))) }
+    map(own members)
+}

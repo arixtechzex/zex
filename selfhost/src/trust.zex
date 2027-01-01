@@ -9,13 +9,16 @@
 // directory, opened so that it cannot be an existing one, then renamed. If someone put a link where
 // the file goes, it is replaced and never written through.
 
+import std.fs
+import std.test
 import std.text.{StrBuilder}
+
+import sys
+import sys.{File, IoError, Meta}
 
 import app.chars
 import app.diag.{plain}
 import app.paths
-import app.sys
-import app.sys.{File, IoError, Meta}
 
 /// 32 unpredictable bytes.
 pub fc random(): [u8; 32] { sys.random() }
@@ -90,8 +93,8 @@ pub fc lock_file(p: str): File ! IoError {
 pub fc own_mode(p: str, mode: int) ! IoError {
     fix f = try open_nofollow(p, sys.READ)
     fix m = try f.metadata()
-    if !m.is_file() { fail sys.other("`{p}` is not a file") }
-    if !is_me(m.uid) { fail sys.other("`{p}` belongs to another user") }
+    if !m.is_file() { fail sys.other("`{sys.shown(p)}` is not a file") }
+    if !is_me(m.uid) { fail sys.other("`{sys.shown(p)}` belongs to another user") }
     if m.mode == mode { return }
     try f.set_mode(mode)
 }
@@ -130,18 +133,21 @@ fc undo(tmp: str, e: IoError): IoError {
 pub fc uid(): int { sys.uid() }
 
 /// A path for use in messages: every character that must not reach a terminal as it is, newlines
-/// included, is replaced by one visible character (`plain`).
-pub fc name(p: str): str { plain(p).replace("\n", "\u{fffd}") }
+/// included, is replaced by one visible character (`plain`), and so is each byte that isn't UTF-8.
+pub fc name(p: str): str { one_line(sys.shown(p)) }
+
+fc one_line(text: str): str { plain(text).replace("\n", "\u{fffd}") }
 
 /// A path as a single word of a POSIX shell command shown in a message: unchanged if it only
 /// has letters, digits and `/ . _ - +`, else in single quotes, where nothing is special,
 /// with `'\''` for each `'`. The name may come from a stranger (a cloned repository), and
 /// the user may paste the command. A relative path starting with `-` is prefixed with `./`
-/// so that it isn't an option. `none` if what is shown would not be the path, because `name`
-/// changes it.
+/// so that it isn't an option. `none` if what is shown would not be the path, because it isn't
+/// UTF-8 or `name` changes it.
 fc shell_word(p: str): str? {
-    if name(p) != p { return none }
-    fix s = if p.starts_with("-") { "./{p}" } else { p }
+    fix real = sys.raw(p).to_str() else { return none }
+    if one_line(real) != real { return none }
+    fix s = if real.starts_with("-") { "./{real}" } else { real }
     if s != "" && all_bare(s.to_bytes()) { return s }
     "'{s.replace("'", "'\\''")}'"
 }
@@ -484,7 +490,7 @@ pub fc make_dirs(dir: str, mode: int) ! IoError {
         }
     }
     // Follows links, like `create_dir_all`.
-    if !sys.is_dir(dir) { fail sys.other("`{dir}` is not a directory") }
+    if !sys.is_dir(dir) { fail sys.other("`{sys.shown(dir)}` is not a directory") }
 }
 
 /// Creates the missing levels of `dir`, one at a time from the first existing one, and
@@ -506,10 +512,12 @@ pub fc make_levels(dir: str, mode: int) ! IoError {
         } else {
             judge(m, true, is_me) == none
         }
-        if !fits { fail sys.other("`{at}` is not a directory of yours that only you can write") }
+        if !fits {
+            fail sys.other("`{sys.shown(at)}` is not a directory of yours that only you can write")
+        }
     }
     fix m = try sys.metadata(dir)
-    if !m.is_dir() { fail sys.other("`{dir}` is not a directory") }
+    if !m.is_dir() { fail sys.other("`{sys.shown(dir)}` is not a directory") }
 }
 
 /// Whether something exists there, including a dangling link.
@@ -533,7 +541,7 @@ pub fc make_dir(d: str, mode: int) ! IoError {
     try sys.make_dir(d, mode & 0o700)
     fix f = try open_nofollow(d, sys.READ)
     fix m = try f.metadata()
-    if !m.is_dir() { fail sys.other("`{d}` is not a directory") }
+    if !m.is_dir() { fail sys.other("`{sys.shown(d)}` is not a directory") }
     try f.set_mode(mode)
 }
 
@@ -558,7 +566,8 @@ pub fc read_trusted(p: str): bytes ! IoError {
     try read_judged(try open_nofollow(p, sys.READ), is_me)
 }
 
-fc read_judged(own f: File, mine: fc(int): bool): bytes ! IoError {
+/// `read_trusted` for an open file. The owner check is a parameter as in `judge`.
+pub fc read_judged(own f: File, mine: fc(int): bool): bytes ! IoError {
     var g = own f
     fix why = judge(try g.metadata(), false, mine)
     if why != none { fail sys.other(why.message()) }
@@ -624,7 +633,7 @@ pub fc new_own_dir(d: str) ! IoError {
     fix m = try sys.link_metadata(d)
     if judge(m, true, is_me) != none || m.mode & 0o077 != 0 {
         sys.remove_dir(d) else {}
-        fail sys.other("`{d}` is not a directory that only you can use")
+        fail sys.other("`{sys.shown(d)}` is not a directory that only you can use")
     }
 }
 
@@ -652,16 +661,16 @@ pub fc fresh_temp_named(prefix: str): str ! IoError {
     // `TMPDIR` itself may be `/tmp`, root's and sticky, so check what is above it first.
     fix real = sys.canonicalize(base) else base
     loop u in chain(base) {
-        if !paths.same(u.at, real) { fail sys.other("`{u.at}`: {u.why.message()}") }
+        if !paths.same(u.at, real) { fail sys.other("`{sys.shown(u.at)}`: {u.why.message()}") }
     }
     fix fresh = fresh_dir_named(base, prefix) else {
-        fail sys.other("cannot make a directory in `{base}`: {err.message()}")
+        fail sys.other("cannot make a directory in `{sys.shown(base)}`: {err.message()}")
     }
     // The path to it is checked like for every directory zex uses, including a sticky `TMPDIR`
     // (`/tmp`).
     chain_first(fresh) else {
         sys.remove_dir(fresh) else {}
-        fail sys.other("`{err.at}`: {err.why.message()}")
+        fail sys.other("`{sys.shown(err.at)}`: {err.why.message()}")
     }
     fresh
 }
@@ -674,12 +683,102 @@ test "names beside a file" {
     assert_eq(beside_of("..0123456789abcdef01234567.tmp") else "none", "")
 }
 
+test "a path in a message has none of the marks" {
+    fix p = sys.path_of(sys.joined(["a".to_bytes(), sys.of_list([255]), "\n".to_bytes()]))
+    assert(sys.has_marks(p))
+    assert_eq(name(p), "a\u{fffd}\u{fffd}")
+    assert(shell_word(p) == none)
+}
+
 test "a path in a command is one word" {
     assert_eq(shell_word("/a/b_c-1.2+3") else "none", "/a/b_c-1.2+3")
     assert_eq(shell_word("/it's") else "none", "'/it'\\''s'")
     assert_eq(shell_word("-rf") else "none", "./-rf")
     assert_eq(shell_word("") else "none", "''")
     assert(shell_word("a\nb") == none)
+    // A byte that is no UTF-8 cannot be shown. A character that looks like the mark for one
+    // can, and it is what the command has to say.
+    assert(shell_word(sys.path_of(sys.of_list([47, 97, 0xff]))) == none)
+    fix odd = sys.path_of("/a\u{10ffff}".to_bytes())
+    assert_eq(shell_word(odd) else "none", "'/a\u{10ffff}'")
+    assert_eq(Distrust.Group.of(odd), "the group of `/a\u{10ffff}` can write to it")
     assert_eq(chmod(Chmod.Others, ["a", "b c"]), "`chmod go-w a 'b c'`")
     assert_eq(path_arg("@x"), "./@x")
+}
+
+test "the chain is safe only when every level is" {
+    fix me = uid()
+    fix of = fc(p: str): [str] { whys(chain(p)) }
+    with made = test.temp_dir() {
+        fix d = try sys.canonicalize(made)
+        fix dir = fc(p: str) { sys.make_dir(p, 0o700) else panic(err.message()) }
+        fix mode = fc(p: str, m: int) { sys.set_mode(p, m) else panic(err.message()) }
+        assert_eq(of(d), [])
+        assert_eq(of("{d}/missing/t"), [])
+        fix open = "{d}/open"
+        dir(open)
+        // Too open further up: finds each one and goes on.
+        mode(open, 0o777)
+        assert_eq(of("{open}/t"), ["{open} others"])
+        mode(open, 0o775)
+        fix v = chain("{open}/t")
+        assert(v.len() == 1 && v[0].group_only_mine(), "{whys(v)}")
+        // Sticky is enough for a level above, but the next entry must be ours.
+        mode(open, 0o1777)
+        assert_eq(of("{open}/t"), [])
+        fix t = "{open}/t"
+        dir(t)
+        assert_eq(of(t), [])
+        fix with_owner = fc(p: str, at: str, owner: int): [str] {
+            whys(chain_by(p, me, fc(q: str, u: int) { if q == at { owner } else { u } }))
+        }
+        assert_eq(with_owner(t, t, 4242), ["{t} owner 4242"])
+        // For the directory itself, sticky isn't enough, and it has to be the user's.
+        assert_eq(of(open), ["{open} others"])
+        // Root's sticky directory above.
+        assert_eq(with_owner(t, open, 0), [])
+        assert_eq(with_owner(open, open, 0), ["{open} owner 0"])
+        mode(open, 0o700)
+        // Links: goes through those of the user and root, but not through others.
+        fix (a, l) = ("{d}/a", "{d}/l")
+        dir(a)
+        dir("{a}/b")
+        try sys.symlink(a, l)
+        try sys.symlink("a/b", "{d}/rel")
+        loop p in ["{l}/t", "{d}/rel/t", "{d}/rel/../b/t", "{l}/b/../t"] { assert_eq(of(p), []) }
+        assert_eq(with_owner("{l}/t", l, 4242), ["{l} owner 4242"])
+        assert_eq(with_owner("{l}/t", l, 0), [])
+        // If the directory itself is a link, its target is checked.
+        mode(a, 0o777)
+        assert_eq(of(l), ["{a} others"])
+        mode(a, 0o700)
+        // A loop of links, and a file on the way.
+        try sys.symlink("{d}/loop", "{d}/loop")
+        assert_eq(of("{d}/loop/t"), ["{d}/loop error"])
+        try fs.write_str("{d}/f", "")
+        assert_eq(of("{d}/f/t"), ["{d}/f no directory"])
+    }
+}
+
+fc whys(all: [Unsafe]): [str] {
+    all.map(fc(u) {
+        fix why = match u.why {
+            Others -> "others"
+            Group -> "group"
+            Owner(uid) -> "owner {uid}"
+            NotDir -> "no directory"
+            Io(_) -> "error"
+            _ -> "something else"
+        }
+        "{u.at} {why}"
+    })
+}
+
+test "only a link of the user or of root is followed" {
+    assert(link_is_followed(true, 501, 501))
+    assert(link_is_followed(true, 0, 501))
+    assert(!link_is_followed(true, 502, 501))
+    assert(!link_is_followed(true, 501, 0))
+    assert(link_is_followed(false, 502, 501))
+    assert(link_is_followed(true, 0, 0))
 }

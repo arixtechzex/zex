@@ -1,0 +1,1522 @@
+// Finds what each name in the source refers to. For expressions and patterns the
+// checker has already decided that. For types, imports, members and argument names
+// we look it up in the checker's tables here. The program may have errors. If
+// something is missing from the tables, the name refers to nothing.
+
+import base.lists
+import compiler.ast.{
+    Arg,
+    Block,
+    ClosureParam,
+    Expr,
+    ExprKind,
+    Field,
+    FnDecl,
+    GenericParam,
+    Ident,
+    Import,
+    LoopKind,
+    NodeId,
+    PatKind,
+    Pattern,
+    RetType,
+    Stmt,
+    TypeArg,
+    TypeDecl,
+    TypeExpr,
+    Value,
+}
+import compiler.check
+import compiler.diag
+import compiler.lexer
+import compiler.loader
+import compiler.parser
+import compiler.program.{Def, DefKind, Defs, FieldInfo, Imports, ModRef, Program, Res}
+import compiler.span.{Span}
+import compiler.token.{Kw, Tok, Token}
+import compiler.types.{DefId, Lang, Ty, TyId}
+
+import app.made
+import app.text
+
+pub type Sym: Copy {
+    /// A variable, parameter or generic parameter, by its declaration.
+    | Local(id: NodeId)
+    | Def(d: DefId)
+    /// A field of a record or variant.
+    | Field(id: NodeId)
+    | Module(m: int)
+    /// Something that isn't declared in Zex: `print`, `math.sqrt`, `int`, or
+    /// `.abs` for a method.
+    | Builtin(name: str)
+    | Label(id: NodeId)
+}
+
+/// An occurrence of a name.
+pub type Use: Copy {
+    pub span: Span
+    pub sym: Sym
+    /// It's the declaration.
+    pub decl: bool
+}
+
+/// Where the cursor is, for completion. This is the position of the made-up name.
+pub type Place {
+    | Value
+    /// After the `.` of the expression (or `?.`, then `safe`).
+    | Member(base: NodeId, safe: bool)
+    /// After the `.` of a type or module.
+    | In(s: Sym)
+    | Type
+    | Pattern(t: TyId?)
+    /// In the path of an import, after these names.
+    | Import(before: [str])
+    /// In the name list of an import from the module.
+    | Names(s: Sym?)
+}
+
+/// A name in scope, with its declaration.
+pub type Known = (str, NodeId)
+
+pub type Here {
+    pub place: Place
+    /// Names in scope, innermost last.
+    pub locals: [Known]
+    pub generics: [Known]
+    /// The surrounding type or interface: `Self`.
+    pub owner: DefId?
+    pub call: CallHere?
+    /// The name is an argument by itself, so `name:` could go here.
+    pub is_arg: bool
+}
+
+/// The innermost call with the position among its arguments.
+pub type CallHere: Copy {
+    pub callee: Callee
+    /// Number of arguments before it.
+    pub before: int
+}
+
+pub type Callee: Copy {
+    | Fn(d: DefId)
+    /// A constructor, given by its type or variant.
+    | Make(d: DefId)
+    | Builtin(name: str)
+    /// A method that the compiler provides for the type.
+    | Made(t: TyId, name: str)
+    /// A value of function type.
+    | Value(t: TyId)
+    | Unknown
+}
+
+/// An import: whether it is `pub`, its index among the items, and the module it's from.
+pub type Imported = (bool, int, ModRef?)
+
+/// The tables, plus what's needed to look up names.
+pub type Names {
+    pub p: shared Program
+    imports: Imports
+    /// What each module declares.
+    pub top: [{str: DefId}] = []
+    /// By position of the name: the file and the byte.
+    defs: {(int, int): DefId} = {}
+    /// The interfaces of each generic parameter.
+    pub bounds: {NodeId: Defs} = {}
+    fields: Set<NodeId>
+
+    pub fc new(p: shared Program, imports: Imports): Names {
+        var n = Names(p: p, imports: imports, fields: Set())
+        loop _ in 0..p.modules.len() { n.top.push({}) }
+        loop (i, d) in p.defs.enumerate() {
+            fix id = DefId(n: i)
+            n.defs[(d.span.file.n, d.span.lo)] = id
+            fix is_top = match d.kind {
+                Fn(_) | Type(_) | Interface(_) | Const(_) | Static(_) -> true
+                _ -> false
+            }
+            if is_top && d.module < n.top.len() && !n.top[d.module].contains(d.name) {
+                n.top[d.module][d.name] = id
+            }
+        }
+        loop (_, i) in p.type_info {
+            match i.shape {
+                Record(fs) -> { loop f in fs.each() { n.fields.add(f.id) } }
+                Choice(vs) -> {
+                    loop v in vs.each() {
+                        fix fs = v.fields
+                        if fs != none { loop f in fs.each() { n.fields.add(f.id) } }
+                    }
+                }
+                _ -> {}
+            }
+        }
+        loop (_, s) in p.fn_sigs { loop g in s.generics.each() { n.bounds[g.0] = g.1 } }
+        fix mods = p.modules
+        loop m in 0..mods.len() {
+            loop it in mods[m].ast.items {
+                match it.kind {
+                    Type(t) -> n.add_bounds(m, t.generics)
+                    Interface(t) -> n.add_bounds(m, t.generics)
+                    _ -> {}
+                }
+            }
+        }
+        n
+    }
+
+    fc add_bounds(mut self, m: int, gs: [GenericParam]) {
+        loop g in gs {
+            if g.bounds.is_empty() { continue }
+            var all: [DefId] = []
+            loop t in g.bounds {
+                match t.kind {
+                    Path(segs, _) -> {
+                        match last(self.path(m, segs)) {
+                            Def(d) -> all.push(d)
+                            _ -> {}
+                        }
+                    }
+                    _ -> {}
+                }
+            }
+            self.bounds[g.id] = shared own all
+        }
+    }
+
+    pub fc def(self, d: DefId): Def? { self.p.defs.get(d.n) }
+
+    pub fc ty(self, t: TyId): Ty {
+        if t.n < self.p.types.len() { self.p.types.get(t) } else { Ty.Error }
+    }
+
+    /// The index of a module of the library.
+    pub fc lib(self, name: str): int? {
+        fix mods = self.p.modules
+        loop i in 0..mods.len() { if mods[i].lib_named(name) { return i } }
+        none
+    }
+
+    /// `Task` and the channels, which need no import in a module that has tasks.
+    fc of_tasks(self, m: int, name: str): Sym? {
+        fix from = if name == "Task" {
+            loader.TASKS
+        } else if parser.CHANNELS.contains(name) {
+            loader.CHANNELS
+        } else {
+            return none
+        }
+        fix mods = self.p.modules
+        if m >= mods.len() || !mods[m].ast.tasks || mods[m].is_lib { return none }
+        fix i = self.lib(from) else { return none }
+        fix d = self.top[i].get(name) else { return none }
+        Sym.Def(d: d)
+    }
+
+    /// What a name means at the top level of a module.
+    pub fc global(self, m: int, name: str): Sym? {
+        fix here = self.member_of_module(m, name, 0)
+        if here != none { return here.0 }
+        fix task = self.of_tasks(m, name)
+        if task != none { return task }
+        // Includes what the prelude imports, if it's `pub` where it's declared.
+        fix (s, _) = self.member_of_module(0, name, 0) else { return none }
+        match s {
+            Def(d) -> {
+                fix x = self.def(d) else { return none }
+                if x.is_pub { s } else { none }
+            }
+            _ -> none
+        }
+    }
+
+    fc module(self, r: ModRef): Sym {
+        match r {
+            User(i) -> Sym.Module(m: i)
+            Std(s) -> {
+                fix full = "std.{s}"
+                fix i = self.lib(full) else { return Sym.Builtin(name: full) }
+                Sym.Module(m: i)
+            }
+        }
+    }
+
+    /// What `name` is when it comes from the module, and whether it's visible to others.
+    pub fc member_of(self, module: Sym, name: str): (Sym, bool)? {
+        match module {
+            Module(i) -> self.member_in(i, name, 0)
+            Builtin(b) -> std_member(b, name)
+            _ -> none
+        }
+    }
+
+    /// Like `member_of_module`, but what the compiler provides in it comes first.
+    fc member_in(self, m: int, name: str, depth: int): (Sym, bool)? {
+        fix mods = self.p.modules
+        if m < mods.len() && mods[m].is_lib {
+            fix s = std_member(mods[m].name, name)
+            if s != none { return s }
+        }
+        self.member_of_module(m, name, depth)
+    }
+
+    fc member_of_module(self, m: int, name: str, depth: int): (Sym, bool)? {
+        if m >= self.top.len() { return none }
+        fix d = self.top[m].get(name)
+        if d != none {
+            fix x = self.def(d) else { return none }
+            return (Sym.Def(d: d), x.is_pub)
+        }
+        // Same depth limit as in the checker.
+        if depth > 16 { return none }
+        fix mods = self.p.modules
+        loop (is_pub, i, r) in self.imports_of(m) {
+            match mods[m].ast.items[i].kind {
+                Import(imp) -> {
+                    if !brings(imp, name) { continue }
+                    if r == none { return none }
+                    fix target = self.module(r)
+                    match imp.kind {
+                        Plain | Alias(_) -> return (target, is_pub)
+                        Names(_) -> {
+                            fix found = match target {
+                                Module(i) -> self.member_in(i, name, depth + 1)
+                                _ -> self.member_of(target, name)
+                            }
+                            if found == none { return none }
+                            return (found.0, is_pub)
+                        }
+                    }
+                }
+                _ -> {}
+            }
+        }
+        none
+    }
+
+    /// Each import.
+    pub fc imports_of(self, m: int): [Imported] {
+        var out: [Imported] = []
+        fix mods = self.p.modules
+        if m >= mods.len() || m >= self.imports.len() { return out }
+        loop (i, target) in self.imports[m] {
+            if i >= mods[m].ast.items.len() { continue }
+            match mods[m].ast.items[i].kind {
+                Import(_) -> out.push((mods[m].ast.items[i].is_pub, i, target))
+                _ -> {}
+            }
+        }
+        out
+    }
+
+    /// What each part of a type path refers to.
+    fc path(self, m: int, segs: [Ident]): [Sym?] {
+        var out: [Sym?] = []
+        loop s in segs {
+            if out.is_empty() {
+                out.push(self.global(m, s.name))
+            } else {
+                fix q = last(out)
+                out.push(if q != none { self.inside(q, s.name) } else { none })
+            }
+        }
+        out
+    }
+
+    /// A name after the `.` of a module or type.
+    pub fc inside(self, of: Sym, name: str): Sym? {
+        match of {
+            Def(d) -> {
+                fix i = self.p.type_info.get(d) else { return none }
+                match i.shape {
+                    Choice(vs) -> {
+                        loop v in vs.each() { if v.name == name { return Sym.Def(d: v.def) } }
+                    }
+                    _ -> {}
+                }
+                fix own_one = i.methods.get(name)
+                if own_one != none { return Sym.Def(d: own_one) }
+                // `check` and the like, provided by the compiler.
+                fix size = self.p.types.lang_type(Lang.Size)
+                if name == "check" || name == "from_int" || (size != none && size == d) {
+                    return Sym.Builtin(name: ".{name}")
+                }
+                none
+            }
+            _ -> {
+                fix x = self.member_of(of, name) else { return none }
+                x.0
+            }
+        }
+    }
+
+    /// The type that `.` looks into: without `shared`, and `B` for a `type
+    /// A = B where ...`.
+    pub fc looked_into(self, of: TyId): TyId {
+        var t = of
+        loop _ in 0..64 {
+            match self.ty(t) {
+                Shared(a) -> { t = a }
+                Adt(d, _) -> {
+                    fix i = self.p.type_info.get(d) else { return t }
+                    match i.shape {
+                        Refined(b) -> { t = b }
+                        _ -> return t
+                    }
+                }
+                _ -> return t
+            }
+        }
+        t
+    }
+
+    /// Interfaces whose methods a value has just because of its type.
+    pub fc interfaces(self, t: TyId, owner: DefId?): [DefId] {
+        var out: [DefId] = []
+        match self.ty(t) {
+            Iface(d, _) -> out.push(d)
+            Param(p) -> {
+                fix b = self.bounds.get(p)
+                if b != none { loop d in b.each() { out.push(d) } }
+            }
+            SelfTy -> { if owner != none { out.push(owner) } }
+            _ -> {}
+        }
+        var i = 0
+        loop i < out.len() {
+            fix info = self.p.iface_info.get(out[i])
+            if info != none {
+                loop s in info.supers.each() { if !out.contains(s) { out.push(s) } }
+            }
+            i += 1
+        }
+        out
+    }
+
+    /// The fields of a record or variant.
+    pub fc fields_of(self, d: DefId): shared [FieldInfo] {
+        fix i = self.p.type_info.get(d)
+        if i != none {
+            match i.shape {
+                Record(fs) -> return fs
+                _ -> {}
+            }
+        }
+        fix def = self.def(d) else { return shared [] }
+        match def.kind {
+            Variant(owner, _) -> {
+                fix of = self.p.type_info.get(owner) else { return shared [] }
+                match of.shape {
+                    Choice(vs) -> {
+                        loop v in vs.each() {
+                            if v.def == d { return v.fields else shared [] }
+                        }
+                    }
+                    _ -> {}
+                }
+            }
+            _ -> {}
+        }
+        shared []
+    }
+
+    /// `x.name`, where `x` has the type `of`.
+    pub fc member(self, of: TyId, name: str, owner: DefId?): Sym? {
+        // `weak`, which isn't a member of the contents.
+        match self.ty(of) {
+            Shared(_) -> {
+                loop m in made.methods(self.ty(of)) {
+                    if made.name_of(m) == name { return Sym.Builtin(name: ".{name}") }
+                }
+            }
+            _ -> {}
+        }
+        fix t = self.looked_into(of)
+        loop i in self.interfaces(t, owner) {
+            fix info = self.p.iface_info.get(i) else { continue }
+            loop m in info.methods.each() { if m.0 == name { return Sym.Def(d: m.1) } }
+        }
+        if t.n < self.p.types.len() {
+            fix decl = self.p.types.decl_of(t)
+            if decl != none {
+                loop f in self.fields_of(decl.0).each() {
+                    if f.name == name { return Sym.Field(id: f.id) }
+                }
+                fix i = self.p.type_info.get(decl.0)
+                if i != none {
+                    fix m = i.methods.get(name)
+                    if m != none { return Sym.Def(d: m) }
+                }
+            }
+        }
+        match self.ty(t) {
+            Error -> none
+            _ -> Sym.Builtin(name: ".{name}")
+        }
+    }
+
+    /// All names in a module, in source order.
+    pub fc uses(self, m: int): [Use] {
+        var w = Walk.new(self, m)
+        w.module()
+        var out = w.uses.clone()
+        out.sort_by(fc(a, b) {
+            if a.span.lo != b.span.lo { a.span.lo - b.span.lo } else { a.span.hi - b.span.hi }
+        })
+        out
+    }
+
+    /// The names declared by a `fix` or `var` without a type.
+    pub fc without_type(self, m: int): [(Span, NodeId)] {
+        var w = Walk.new(self, m)
+        w.module()
+        w.bare.clone()
+    }
+
+    /// The name at a position, and the smallest expression there.
+    pub fc at(self, m: int, byte: int): (Use?, (shared Expr)?) {
+        var w = Walk.new(self, m)
+        w.at = byte
+        w.module()
+        // Between two adjacent names, take the second one.
+        var found: Use? = none
+        loop u in w.uses {
+            if u.span.lo > byte || byte > u.span.hi { continue }
+            fix old = found
+            if old == none || u.span.lo >= old.span.lo { found = u }
+        }
+        (found, w.expr)
+    }
+
+    /// Where the made-up name is.
+    pub fc here(self, m: int, made: str): Here? {
+        var w = Walk.new(self, m)
+        w.made = made
+        w.module()
+        match own w {
+            Walk(here: none, ..) -> none
+            Walk(here: here, ..) -> here
+        }
+    }
+
+    /// The place where it's declared.
+    pub fc declared(self, s: Sym): Span? {
+        match s {
+            Def(d) -> {
+                fix x = self.def(d) else { return none }
+                x.span
+            }
+            Module(i) -> {
+                fix mods = self.p.modules
+                if i >= mods.len() { return none }
+                Span(file: mods[i].ast.file, lo: 0, hi: 0)
+            }
+            Builtin(_) -> none
+            Local(_) | Field(_) | Label(_) -> {
+                loop m in 0..self.p.modules.len() {
+                    loop u in self.uses(m) { if u.decl && u.sym == s { return u.span } }
+                }
+                none
+            }
+        }
+    }
+}
+
+fc last(xs: [Sym?]): Sym? { if xs.is_empty() { none } else { xs[xs.len() - 1] } }
+
+/// What the compiler provides in the module `module`, `std.math` for instance.
+fc std_member(module: str, name: str): (Sym, bool)? {
+    if !module.starts_with("std.") { return none }
+    fix item = check.std_item(module.slice(4, module.len()), name) else { return none }
+    (Sym.Builtin(name: item), true)
+}
+
+/// Whether the import makes `name` known.
+fc brings(imp: Import, name: str): bool {
+    match imp.kind {
+        Plain -> !imp.path.is_empty() && imp.path[imp.path.len() - 1].name == name
+        Alias(a) -> a.name == name
+        Names(ns) -> ns.each().any(fc(n) { n.name == name })
+    }
+}
+
+/// Whether the name was made up by the parser. It turns `spawn`, `group`, `select`
+/// and `thread.scope` into library calls, with names that can't be written in
+/// source code. Users must never see one. Nodes with such a name have the span of
+/// something that was actually written.
+fc is_hidden(name: str): bool { name.starts_with("$") }
+
+fc hidden_name(e: shared Expr): str? {
+    match e.kind {
+        Name(id) if is_hidden(id.name) -> id.name
+        _ -> none
+    }
+}
+
+/// Whether the name is part of the syntax there and refers to nothing: in an
+/// annotation, `build` and its parts, everything before the last name of an import,
+/// `_`, and the words `test`, `view`, `group`, `select` and `after`.
+pub fc is_word(tokens: [Token], i: int): bool {
+    fix (this, before, after) = (tok(tokens, i), tok(tokens, i - 1), tok(tokens, i + 1))
+    fix is_str = match after {
+        Str(_) -> true
+        _ -> false
+    }
+    if is(this, "_") || (is(this, "test") && is_str) ||
+            (is(this, "view") && same(after, Tok.Kw(k: Kw.Type))) ||
+            ((is(this, "group") || is(this, "select")) && same(after, Tok.LBrace)) ||
+            (is(this, "after") && begins_arm(before, after)) ||
+            (is(this, "build") && same(after, Tok.Dot)) || same(before, Tok.At) ||
+            (same(before, Tok.Dot) && is(tok(tokens, i - 2), "build")) {
+        return true
+    }
+    // Go back to what it's part of: `import a.b.` or `@name(a, b, `.
+    var j = i
+    loop j > 0 {
+        fix k = j - 1
+        match tok(tokens, k) {
+            Kw(w) -> return w == Kw.Import && same(after, Tok.Dot)
+            LParen -> return same(tok(tokens, k - 2), Tok.At)
+            Dot | Comma | Colon | Ident(_) | Int(_) -> { j = k }
+            _ -> return false
+        }
+    }
+    false
+}
+
+fc tok(tokens: [Token], i: int): Tok? {
+    if i < 0 || i >= tokens.len() { none } else { tokens[i].tok }
+}
+
+fc same(t: Tok?, x: Tok): bool { t != none && t == x }
+
+fc is(t: Tok?, s: str): bool {
+    match t {
+        Ident(x) -> x == s
+        _ -> false
+    }
+}
+
+/// Whether an `after` between these two could start an arm of a `select`.
+fc begins_arm(before: Tok?, after: Tok?): bool {
+    fix starts = match before {
+        Newline | Comma | Semi | LBrace -> true
+        _ -> false
+    }
+    starts && !same(after, Tok.Assign) && !same(after, Tok.Dot)
+}
+
+view type Walk {
+    n: Names
+    m: int
+    own uses: [Use] = []
+    own locals: [Known] = []
+    own generics: [Known] = []
+    own labels: [Known] = []
+    owner: DefId? = none
+    at: int? = none
+    expr: (shared Expr)? = none
+    made: str? = none
+    own calls: [CallHere] = []
+    is_arg: bool = false
+    own here: Here? = none
+    own bare: [(Span, NodeId)] = []
+    /// Results of `named` for each `a.b`, since the ones after it in a chain ask again.
+    own known: {NodeId: Sym?} = {}
+    /// The arguments that a `spawn` evaluates before its call, by their hidden names.
+    /// We visit them where they're written, in the call.
+    own given: {str: shared Expr} = {}
+
+    fc new(n: Names, m: int): Walk { Walk(n: n, m: m) }
+
+    fc put(mut self, id: Ident, sym: Sym?) { self.put_as(id, sym, false) }
+
+    fc put_as(mut self, id: Ident, sym: Sym?, decl: bool) {
+        if sym != none { self.uses.push(Use(span: id.span, sym: sym, decl: decl)) }
+    }
+
+    /// Records where the made-up name is.
+    fc found(mut self, id: Ident, own place: Place): bool {
+        fix made = self.made else { return false }
+        if made != id.name { return false }
+        fix n = self.calls.len()
+        self.here = Here(
+            place: own place,
+            locals: self.locals.clone(),
+            generics: self.generics.clone(),
+            owner: self.owner,
+            call: self.calls.get(n - 1),
+            is_arg: self.is_arg,
+        )
+        true
+    }
+
+    /// The declaration of a top-level item or a method.
+    fc def(mut self, id: Ident): DefId? {
+        fix d = self.n.defs.get((id.span.file.n, id.span.lo))
+        if d != none { self.put_as(id, Sym.Def(d: d), true) }
+        d
+    }
+
+    fc local(self, id: NodeId): Sym {
+        // Inside a `where`, fields act like variables.
+        if self.n.fields.contains(id) { Sym.Field(id: id) } else { Sym.Local(id: id) }
+    }
+
+    fc declare(mut self, name: Ident, id: NodeId) {
+        fix s = self.local(id)
+        self.put_as(name, s, true)
+        self.locals.push((name.name, id))
+    }
+
+    fc module(mut self) {
+        fix mods = self.n.p.modules
+        if self.m >= mods.len() { return }
+        fix targets = self.n.imports
+        loop (i, it) in mods[self.m].ast.items.enumerate() {
+            match it.kind {
+                Import(imp) -> {
+                    var target: Sym? = none
+                    if self.m < targets.len() {
+                        loop (at, r) in targets[self.m] {
+                            if at == i && r != none { target = self.n.module(r) }
+                        }
+                    }
+                    self.import_names(imp, target)
+                }
+                Const(c) -> {
+                    self.def(c.name)
+                    self.opt_ty(c.ty)
+                    self.visit(c.value)
+                }
+                Static(c) -> {
+                    self.def(c.name)
+                    self.ty(c.ty)
+                    self.visit(c.value)
+                }
+                Fn(f) -> self.function(f)
+                Type(t) -> self.type_decl(t)
+                Interface(t) -> {
+                    self.owner = self.def(t.name)
+                    fix mark = self.enter(t.generics)
+                    loop s in t.supers { self.ty(s) }
+                    loop f in t.methods { self.function(f) }
+                    lists.truncate(mut self.generics, mark)
+                    self.owner = none
+                }
+                Test(t) -> self.block(t.body)
+                Link | AnnotationDecl(_) | ConstAssert(_) -> {}
+            }
+        }
+    }
+
+    fc import_names(mut self, imp: Import, target: Sym?) {
+        loop (i, s) in imp.path.enumerate() {
+            self.found(s, Place.Import(before: imp.path.slice(0, i).map(fc(s) { s.name })))
+        }
+        if !imp.path.is_empty() { self.put(imp.path[imp.path.len() - 1], target) }
+        match imp.kind {
+            Plain -> {}
+            Alias(a) -> self.put(a, target)
+            Names(ns) -> {
+                loop n in ns {
+                    self.found(n, Place.Names(s: target))
+                    if target != none { self.put(n, self.n.inside(target, n.name)) }
+                }
+            }
+        }
+    }
+
+    /// Puts generic parameters in scope. Gives the length to cut `generics` to at the end
+    /// of it.
+    fc enter(mut self, gs: [GenericParam]): int {
+        fix mark = self.generics.len()
+        loop g in gs {
+            self.put_as(g.name, Sym.Local(id: g.id), true)
+            self.generics.push((g.name.name, g.id))
+        }
+        loop g in gs {
+            loop t in g.bounds { self.ty(t) }
+            self.opt_ty(g.const_ty)
+        }
+        mark
+    }
+
+    fc function(mut self, f: shared FnDecl) {
+        self.def(f.name)
+        fix mark = self.locals.len()
+        fix generics = self.enter(f.generics)
+        loop p in f.params {
+            self.opt_ty(p.ty)
+            self.opt_visit(p.default)
+            self.declare(p.name, p.id)
+        }
+        // It can see the other parameters.
+        loop p in f.params { self.opt_visit(p.where_clause) }
+        self.opt_ret(f.ret)
+        fix body = f.body.here()
+        if body != none { self.block(body) }
+        lists.truncate(mut self.generics, generics)
+        lists.truncate(mut self.locals, mark)
+    }
+
+    fc opt_ret(mut self, r: RetType?) {
+        match r {
+            none -> {}
+            r -> self.ret(r)
+        }
+    }
+
+    fc ret(mut self, r: RetType) {
+        match r {
+            Type(t) -> self.ty(t)
+            Bang(_) -> {}
+        }
+    }
+
+    fc type_decl(mut self, t: shared TypeDecl) {
+        self.owner = self.def(t.name)
+        fix mark = self.enter(t.generics)
+        loop i in t.impls { self.ty(i.ty) }
+        match t.body {
+            Opaque -> {}
+            Alias(ty, none) -> self.ty(ty)
+            Alias(ty, cond) -> {
+                self.ty(ty)
+                self.visit(cond)
+            }
+            Members(ms) -> {
+                var own_ones: [Field] = []
+                loop m in ms {
+                    match m {
+                        Field(f) -> own_ones.push(f.clone())
+                        _ -> {}
+                    }
+                }
+                self.fields(own_ones)
+                loop m in ms {
+                    match m {
+                        Field(_) -> {}
+                        Variant(v) -> {
+                            self.def(v.name)
+                            match v.fields {
+                                none -> {}
+                                fs -> self.fields(fs)
+                            }
+                            self.opt_visit(v.value)
+                        }
+                        Method(f) -> self.function(f)
+                    }
+                }
+            }
+        }
+        lists.truncate(mut self.generics, mark)
+        self.owner = none
+    }
+
+    fc fields(mut self, fs: [Field]) {
+        fix mark = self.locals.len()
+        loop f in fs {
+            self.ty(f.ty)
+            self.opt_visit(f.default)
+        }
+        loop f in fs {
+            self.put_as(f.name, Sym.Field(id: f.id), true)
+            self.locals.push((f.name.name, f.id))
+        }
+        loop f in fs { self.opt_visit(f.where_clause) }
+        lists.truncate(mut self.locals, mark)
+    }
+
+    // ---- types
+
+    fc opt_ty(mut self, t: TypeExpr?) {
+        match t {
+            none -> {}
+            t -> self.ty(t)
+        }
+    }
+
+    fc ty(mut self, t: TypeExpr) {
+        match t.kind {
+            Path(segs, args) -> {
+                // `[T]` and `{K: V}` have no name we could point at.
+                if !t.is_short_form() { self.type_path(segs) }
+                loop a in args { self.type_arg(a) }
+            }
+            Tuple(ts) -> { loop t in ts { self.ty(t) } }
+            Fn(_, params, none) -> { loop i in 0..params.len() { self.ty(params[i].1) } }
+            Fn(_, params, ret) -> {
+                loop i in 0..params.len() { self.ty(params[i].1) }
+                self.ret(ret)
+            }
+            Optional(t) | Pointer(t) | Shared(t) | Weak(t) -> self.ty(t)
+            Result(good, none) -> self.ty(good)
+            Result(good, bad) -> {
+                self.ty(good)
+                self.ty(bad)
+            }
+            Array(elem, len) -> {
+                self.ty(elem)
+                self.visit(len)
+            }
+            Error -> {}
+        }
+    }
+
+    fc type_arg(mut self, a: TypeArg) {
+        match a {
+            Type(_, t) -> self.ty(t)
+            Expr(x) -> self.visit(x)
+        }
+    }
+
+    fc type_path(mut self, segs: [Ident]) {
+        if segs.is_empty() { return }
+        fix first = segs[0]
+        fix made = self.builtin_type(first.name)
+        if made != none { return self.put(first, made) }
+        var syms = self.n.path(self.m, segs)
+        if segs.len() == 1 {
+            fix g = newest(self.generics, first.name)
+            if g != none { syms = [Sym.Local(id: g)] }
+        }
+        self.found(first, Place.Type)
+        self.put_path(segs, syms)
+    }
+
+    /// The names of a path, with what they stand for.
+    fc put_path(mut self, segs: [Ident], syms: [Sym?]) {
+        loop (i, id) in segs.enumerate() {
+            if i > 0 {
+                fix b = syms[i - 1]
+                if b != none { self.found(id, Place.In(s: b)) }
+            }
+            self.put(id, syms[i])
+        }
+    }
+
+    fc builtin_type(self, name: str): Sym? {
+        if name == "Self" {
+            fix d = self.owner else { return none }
+            return Sym.Def(d: d)
+        }
+        if check.BUILTIN_TYPE_NAMES.contains(name) || name == "Lend" || name == "Cell" {
+            Sym.Builtin(name: name)
+        } else {
+            none
+        }
+    }
+
+    // ---- statements
+
+    fc block(mut self, b: shared Block) {
+        fix mark = self.locals.len()
+        loop s in b.stmts { self.stmt(s) }
+        lists.truncate(mut self.locals, mark)
+    }
+
+    fc stmt(mut self, s: shared Stmt) {
+        match s.kind {
+            Let(_, pat, none, value) -> self.let_stmt(s, pat, none, value)
+            Let(_, pat, ty, value) -> self.let_stmt(s, pat, ty, value)
+            Const(c) -> {
+                self.opt_ty(c.ty)
+                self.visit(c.value)
+                self.declare(c.name, c.id)
+            }
+            ConstAssert(c) -> self.visit(c.cond)
+            Assign(_, place, value) -> {
+                self.visit(place)
+                self.visit(value.expr)
+            }
+            Loop(none, kind, body) -> self.loop_stmt(s, none, kind, body)
+            Loop(label, kind, body) -> self.loop_stmt(s, label, kind, body)
+            ConstLoop(_, iter, body) -> {
+                self.visit(iter)
+                self.block(body)
+            }
+            Defer(x) | Expr(x) -> self.visit(x)
+            Yield(none) -> {}
+            Yield(v) -> self.visit(v.expr)
+            Error -> {}
+        }
+    }
+
+    fc let_stmt(mut self, s: shared Stmt, pat: Pattern, ty: TypeExpr?, value: Value) {
+        fix hidden = pattern_name(pat)
+        if hidden != none && is_hidden(hidden) {
+            if hidden.starts_with("$arg") {
+                self.given[hidden] = value.expr
+            } else {
+                self.visit(value.expr)
+            }
+            return
+        }
+        self.opt_ty(ty)
+        self.visit(value.expr)
+        fix t = self.n.p.expr_ty.get(value.expr.id)
+        fix mark = self.uses.len()
+        self.pattern(pat, t, true)
+        // The name in an arm of a `select` comes before the statement created by the
+        // parser, and can't have a type there.
+        fix has_ty = match ty {
+            none -> false
+            _ -> true
+        }
+        if !has_ty && s.span.lo <= pat.span.lo {
+            loop i in mark..self.uses.len() {
+                fix u = self.uses[i]
+                match u.sym {
+                    Local(id) if u.decl -> self.bare.push((u.span, id))
+                    _ -> {}
+                }
+            }
+        }
+    }
+
+    fc loop_stmt(mut self, s: shared Stmt, label: Ident?, kind: LoopKind, body: shared Block) {
+        fix mark = self.locals.len()
+        self.loop_head(kind)
+        fix labels = self.labels.len()
+        if label != none {
+            self.put_as(label, Sym.Label(id: s.id), true)
+            self.labels.push((label.name, s.id))
+        }
+        self.block(body)
+        lists.truncate(mut self.labels, labels)
+        lists.truncate(mut self.locals, mark)
+    }
+
+    fc loop_head(mut self, kind: LoopKind) {
+        match kind {
+            Infinite -> {}
+            While(x) -> self.visit(x)
+            For(binding, _, _, iter) -> {
+                self.visit(iter)
+                loop b in binding { self.declare(b.name, b.id) }
+            }
+        }
+    }
+
+    // ---- patterns
+
+    /// `t` is the type of the value, if known.
+    fc pattern(mut self, p: Pattern, t: TyId?, is_let: bool) {
+        match p.kind {
+            Wild | None | Error -> {}
+            Lit(x) -> self.visit(x)
+            Range(lo, hi, _) -> {
+                self.visit(lo)
+                self.visit(hi)
+            }
+            Name(id) -> {
+                if !is_let && self.found(id, Place.Pattern(t: t)) { return }
+                fix v = self.n.p.pat_variant.get(p.id)
+                if v != none { return self.put(id, Sym.Def(d: v)) }
+                // After the first `|`, a name is the same one as before it.
+                match self.n.p.res.get(p.id) {
+                    Local(first) if first != p.id -> self.put(id, Sym.Local(id: first))
+                    _ -> self.declare(id, p.id)
+                }
+            }
+            Tuple(ps) -> {
+                fix ty = if t != none { self.n.ty(t) } else { Ty.Error }
+                loop (i, p) in ps.enumerate() {
+                    fix part = match ty {
+                        Tuple(ts) -> ts.get(i)
+                        _ -> none
+                    }
+                    self.pattern(p, part, is_let)
+                }
+            }
+            Ctor(path, subs, _) -> {
+                fix fields: shared [FieldInfo] = match self.pat_path(p, path) {
+                    Def(d) -> self.n.fields_of(d)
+                    _ -> shared []
+                }
+                loop (i, s) in subs.enumerate() {
+                    fix n = s.name
+                    fix f = if n != none {
+                        fields.each().find(fc(f) { f.name == n.name })
+                    } else {
+                        fields.get(i)
+                    }
+                    if n != none && f != none { self.put(n, Sym.Field(id: f.id)) }
+                    self.pattern(s.pat, if f != none { f.ty } else { none }, is_let)
+                }
+            }
+        }
+    }
+
+    /// The variant or type at the end of a pattern's path.
+    fc pat_path(mut self, p: Pattern, path: [Ident]): Sym? {
+        var syms = self.n.path(self.m, path)
+        fix v = self.n.p.pat_variant.get(p.id)
+        if v != none && !syms.is_empty() {
+            syms.pop()
+            syms.push(Sym.Def(d: v))
+        }
+        self.put_path(path, syms)
+        last(syms)
+    }
+
+    // ---- expressions
+
+    fc value_name(self, e: shared Expr, name: str): Sym? {
+        match self.n.p.res.get(e.id) {
+            Local(id) | LocalConst(id) -> self.local(id)
+            Def(d) -> {
+                if self.is_other(d, name) {
+                    fix s = self.n.global(self.m, name)
+                    if s != none { return s }
+                }
+                Sym.Def(d: d)
+            }
+            Module(m) -> self.n.module(m)
+            Builtin(b) -> Sym.Builtin(name: b)
+            // The checker only records it if there's no error.
+            none -> {
+                fix l = newest(self.locals, name)
+                if l != none { return self.local(l) }
+                fix g = newest(self.generics, name)
+                if g != none { return self.local(g) }
+                fix s = self.n.global(self.m, name)
+                if s != none { return s }
+                fix t = self.builtin_type(name)
+                if t != none { return t }
+                if check.BUILTIN_FNS.contains(name) { Sym.Builtin(name: name) } else { none }
+            }
+        }
+    }
+
+    /// The module or type named by an expression.
+    fc named(mut self, e: shared Expr): Sym? {
+        fix is_field = match e.kind {
+            Field(..) -> true
+            _ -> false
+        }
+        if !is_field { return self.find_named(e) }
+        if self.known.contains(e.id) { return self.known[e.id] }
+        fix s = self.find_named(e)
+        self.known[e.id] = s
+        s
+    }
+
+    fc find_named(mut self, e: shared Expr): Sym? {
+        fix s = match e.kind {
+            Name(id) -> self.value_name(e, id.name)
+            Field(base, name) -> {
+                fix b = self.named(base) else { return none }
+                self.n.inside(b, name.name)
+            }
+            Generic(base, _) -> return self.named(base)
+            _ -> return none
+        }
+        match s {
+            Module(_) -> s
+            Builtin(b) if b.starts_with("std.") -> s
+            Builtin(b) -> {
+                // The methods of `int` belong to a type in the library.
+                fix l = Lang.from_name(b) else { return none }
+                fix d = self.n.p.types.lang_type(l) else { return none }
+                Sym.Def(d: d)
+            }
+            Def(d) -> {
+                fix x = self.n.def(d) else { return none }
+                match x.kind {
+                    Type(_) | Interface(_) -> s
+                    _ -> none
+                }
+            }
+            _ -> none
+        }
+    }
+
+    fc member(mut self, e: shared Expr, base: shared Expr, name: Ident, safe: bool) {
+        fix s = self.member_sym(e, base, name, safe)
+        fix of = self.named(base)
+        self.found(
+            name,
+            if of != none {
+                Place.In(s: of)
+            } else {
+                Place.Member(base: base.id, safe: safe)
+            },
+        )
+        self.visit(base)
+        self.put(name, s)
+    }
+
+    /// Whether the checker resolved a name to a function that isn't called that. In a
+    /// `thread.scope`, `thread.spawn` turns into a call of a different function that nobody
+    /// can call directly. In that case use what was written.
+    fc is_other(self, d: DefId, name: str): bool {
+        fix x = self.n.def(d) else { return false }
+        match x.kind {
+            Fn(_) -> x.name != name
+            _ -> false
+        }
+    }
+
+    fc member_sym(mut self, e: shared Expr, base: shared Expr, name: Ident, safe: bool): Sym? {
+        match self.n.p.res.get(e.id) {
+            Def(d) -> {
+                if self.is_other(d, name.name) {
+                    fix of = self.named(base)
+                    if of != none {
+                        fix s = self.n.inside(of, name.name)
+                        if s != none { return s }
+                    }
+                }
+                return Sym.Def(d: d)
+            }
+            _ -> {}
+        }
+        fix of = self.named(base)
+        if of != none { return self.n.inside(of, name.name) }
+        var t = self.n.p.expr_ty.get(base.id) else { return none }
+        if safe {
+            match self.n.ty(t) {
+                Opt(a) -> { t = a }
+                _ -> {}
+            }
+        }
+        self.n.member(t, name.name, self.owner)
+    }
+
+    fc callee(mut self, e: shared Expr, callee: shared Expr): Callee {
+        // The base of a member.
+        var of: (shared Expr)? = none
+        fix sym: Sym? = match callee.kind {
+            Generic(base, _) -> return self.callee(e, base)
+            Name(id) -> self.value_name(callee, id.name)
+            Field(base, name) -> {
+                of = base
+                self.member_sym(callee, base, name, false)
+            }
+            SafeField(base, name) -> {
+                of = base
+                self.member_sym(callee, base, name, true)
+            }
+            _ -> none
+        }
+        // If there's no error, the checker knows better what was called.
+        fix call = self.n.p.calls.get(e.id)
+        if call != none {
+            match call.kind {
+                // See `is_other`.
+                Fn(d) | Method(d) -> return Callee.Fn(d: self.a_function(sym) else d)
+                Ctor(d) | VariantCtor(d) | Check(d) -> return Callee.Make(d: d)
+                _ -> {}
+            }
+        }
+        match sym {
+            Def(d) -> {
+                fix x = self.n.def(d) else { return self.called_value(callee) }
+                match x.kind {
+                    Type(_) | Variant(..) -> Callee.Make(d: d)
+                    Fn(_) | Method(..) | IfaceMethod(..) -> Callee.Fn(d: d)
+                    _ -> self.called_value(callee)
+                }
+            }
+            Builtin(b) -> {
+                fix base = of
+                if base == none || !b.starts_with(".") { return Callee.Builtin(name: b) }
+                fix t = self.n.p.expr_ty.get(base.id) else { return Callee.Unknown }
+                Callee.Made(t: t, name: b.slice(1, b.len()))
+            }
+            _ -> self.called_value(callee)
+        }
+    }
+
+    fc a_function(self, s: Sym?): DefId? {
+        match s {
+            Def(d) -> {
+                fix x = self.n.def(d) else { return none }
+                match x.kind {
+                    Fn(_) -> d
+                    _ -> none
+                }
+            }
+            _ -> none
+        }
+    }
+
+    fc called_value(self, callee: shared Expr): Callee {
+        fix t = self.n.p.expr_ty.get(callee.id) else { return Callee.Unknown }
+        Callee.Value(t: t)
+    }
+
+    fc args(mut self, c: Callee, args: [Arg]) {
+        loop (i, a) in args.enumerate() {
+            self.calls.push(CallHere(callee: c, before: i))
+            fix n = a.name
+            if n != none { self.put(n, self.argument(c, n.name)) }
+            fix x = self.written(a.value.expr)
+            fix is_name = match x.kind {
+                Name(_) -> true
+                _ -> false
+            }
+            self.is_arg = n == none && is_name
+            self.visit(x)
+            self.is_arg = false
+            self.calls.pop()
+        }
+    }
+
+    /// The parameter or field that `name:` is for.
+    fc argument(self, c: Callee, name: str): Sym? {
+        match c {
+            Fn(d) -> {
+                fix s = self.n.p.fn_sigs.get(d) else { return none }
+                loop p in s.params.each() { if p.name == name { return Sym.Local(id: p.id) } }
+                none
+            }
+            Make(d) -> {
+                loop f in self.n.fields_of(d).each() {
+                    if f.name == name { return Sym.Field(id: f.id) }
+                }
+                none
+            }
+            _ -> none
+        }
+    }
+
+    /// Given an argument in the call created by the parser, returns the one written in the
+    /// `spawn`.
+    fc written(self, e: shared Expr): shared Expr {
+        match e.kind {
+            Match(_, scrutinee, _) -> {
+                fix n = hidden_name(scrutinee) else { return e }
+                self.given.get(n) else e
+            }
+            _ -> e
+        }
+    }
+
+    /// If the expression was created by the parser, visits only the parts that were
+    /// actually written. Returns whether it was one.
+    fc hidden(mut self, e: shared Expr): bool {
+        match e.kind {
+            Name(id) -> is_hidden(id.name)
+            // `$arms[i]`
+            Index(base, _) -> hidden_name(base) != none
+            Match(_, scrutinee, _) -> hidden_name(scrutinee) != none
+            Call(callee, args) -> {
+                match callee.kind {
+                    Name(id) if is_hidden(id.name) -> {
+                        loop a in args { self.visit(a.value.expr) }
+                        true
+                    }
+                    Field(base, name) if is_hidden(name.name) -> {
+                        match name.name {
+                            "$recv_arm" -> self.arm(e, base, "recv", args)
+                            "$send_arm" | "$own_arm" -> self.arm(e, base, "send", args)
+                            "$sent_own" -> { loop a in args { self.visit(a.value.expr) } }
+                            // The others only have hidden or repeated things in them.
+                            _ -> {}
+                        }
+                        true
+                    }
+                    _ -> false
+                }
+            }
+            _ -> false
+        }
+    }
+
+    /// `base.recv()` or `base.send(v)` in a `select`. The parser calls
+    /// something else there.
+    fc arm(mut self, e: shared Expr, base: shared Expr, name: str, args: [Arg]) {
+        self.inmost(e)
+        self.visit(base)
+        fix t = self.n.p.expr_ty.get(base.id)
+        fix sym = if t != none { self.n.member(t, name, self.owner) } else { none }
+        fix callee = match sym {
+            Def(d) -> Callee.Fn(d: d)
+            _ -> Callee.Unknown
+        }
+        fix span = self.name_after(base.span.hi, e.span, name)
+        if span != none { self.put(Ident(name: name, span: span), sym) }
+        self.args(callee, args)
+    }
+
+    /// Where the name is written after the next `.`.
+    fc name_after(self, from: int, e: Span, name: str): Span? {
+        fix of = self.n.p.sm.file(e.file).text
+        if !text.is_range(of, from, e.hi) { return none }
+        var said = diag.no_diags()
+        fix toks = lexer.lex(of.slice(from, e.hi), e.file, mut said)
+        // The base may be in parentheses.
+        var i = 0
+        loop i < toks.len() && toks[i].tok != Tok.Dot { i += 1 }
+        i += 1
+        loop i < toks.len() && toks[i].tok == Tok.Newline { i += 1 }
+        if !is(tok(toks, i), name) { return none }
+        fix s = toks[i].span
+        Span(file: e.file, lo: from + s.lo, hi: from + s.hi)
+    }
+
+    /// Records the expression if it's the smallest one at the position. The ones
+    /// created by the parser come last, and can be larger.
+    fc inmost(mut self, e: shared Expr) {
+        fix b = self.at else { return }
+        if b < e.span.lo || e.span.hi < b { return }
+        fix old = self.expr
+        if old == none || e.span.hi - e.span.lo <= old.span.hi - old.span.lo { self.expr = e }
+    }
+
+    fc opt_visit(mut self, e: (shared Expr)?) { if e != none { self.visit(e) } }
+
+    fc visit(mut self, e: shared Expr) {
+        if self.hidden(e) { return }
+        self.inmost(e)
+        match e.kind {
+            Int(_) | Float(_) | Duration(_) | Size(_) | Char(_) | Bool(_) | None | CStr(_) |
+                    Continue(none) | Break(none) | Return(none) | Error -> {}
+            Str(ps) -> {
+                loop p in ps {
+                    match p {
+                        Interp(x, _, _) -> self.visit(x)
+                        Text(_) -> {}
+                    }
+                }
+            }
+            Name(id) -> {
+                if !self.found(id, Place.Value) { self.put(id, self.value_name(e, id.name)) }
+            }
+            SelfValue -> self.put(Ident(name: "self", span: e.span), self.value_name(e, "self"))
+            Tuple(vs) | List(vs) -> { loop v in vs { self.visit(v.expr) } }
+            RepeatList(a, b) | Binary(_, a, b) -> {
+                self.visit(a)
+                self.visit(b)
+            }
+            Map(ps) -> {
+                loop i in 0..ps.len() {
+                    self.visit(ps[i].0)
+                    self.visit(ps[i].1.expr)
+                }
+            }
+            Unary(_, x) | Try(x) | Return(x) | Fail(x) | Spawn(x) | Shared(_, x) -> self.visit(x)
+            Range(none, none, _) -> {}
+            Range(x, none, _) | Range(none, x, _) -> self.visit(x)
+            Range(lo, hi, _) -> {
+                self.visit(lo)
+                self.visit(hi)
+            }
+            Else(lhs, rhs) -> {
+                self.visit(lhs)
+                fix mark = self.locals.len()
+                self.locals.push(("err", e.id))
+                self.visit(rhs)
+                lists.truncate(mut self.locals, mark)
+            }
+            Generic(base, args) -> {
+                self.visit(base)
+                loop a in args { self.type_arg(a) }
+            }
+            Call(callee, args) -> {
+                // Methods are looked up by the call.
+                self.visit(callee)
+                fix c = self.callee(e, callee)
+                self.args(c, args)
+            }
+            Index(base, index) -> {
+                self.visit(base)
+                self.visit(index.expr)
+            }
+            Field(base, name) -> self.member(e, base, name, false)
+            SafeField(base, name) -> self.member(e, base, name, true)
+            DotIndex(base, args) -> {
+                self.visit(base)
+                loop x in args { self.visit(x) }
+            }
+            As(x, ty) -> {
+                self.visit(x)
+                self.ty(ty)
+            }
+            If(cond, then, none) | ConstIf(cond, then, none) -> {
+                self.visit(cond)
+                self.block(then)
+            }
+            If(cond, then, els) | ConstIf(cond, then, els) -> {
+                self.visit(cond)
+                self.block(then)
+                self.visit(els)
+            }
+            Match(_, scrutinee, arms) -> {
+                self.visit(scrutinee)
+                var t = self.n.p.expr_ty.get(scrutinee.id)
+                fix of = t
+                if of != none {
+                    match self.n.ty(of) {
+                        Opt(a) -> { t = a }
+                        _ -> {}
+                    }
+                }
+                loop a in arms {
+                    fix mark = self.locals.len()
+                    loop p in a.pats { self.pattern(p, t, false) }
+                    self.opt_visit(a.guard)
+                    self.visit(a.body)
+                    lists.truncate(mut self.locals, mark)
+                }
+            }
+            Block(b) | Group(b) | Unsafe(b) -> self.block(b)
+            Closure(_, params, none, body) -> self.closure(params, none, body)
+            Closure(_, params, ret, body) -> self.closure(params, ret, body)
+            Break(l) | Continue(l) -> {
+                fix s = newest(self.labels, l.name)
+                if s != none { self.put(l, Sym.Label(id: s)) }
+            }
+            With(none, x, body) -> {
+                self.visit(x)
+                self.block(body)
+            }
+            With(name, x, body) -> {
+                self.visit(x)
+                fix mark = self.locals.len()
+                self.declare(name, e.id)
+                self.block(body)
+                lists.truncate(mut self.locals, mark)
+            }
+            Select(arms) -> {
+                loop a in arms {
+                    match a.kind {
+                        Recv(_, x) | After(x) -> self.visit(x)
+                        Else -> {}
+                    }
+                    self.visit(a.body)
+                }
+            }
+        }
+    }
+    fc closure(mut self, params: [ClosureParam], ret: RetType?, body: shared Block) {
+        fix mark = self.locals.len()
+        loop p in params {
+            self.opt_ty(p.ty)
+            self.declare(p.name, p.id)
+        }
+        self.opt_ret(ret)
+        self.block(body)
+        lists.truncate(mut self.locals, mark)
+    }
+}
+
+/// The innermost declaration of `name`.
+fc newest(known: [Known], name: str): NodeId? {
+    var i = known.len()
+    loop i > 0 {
+        i -= 1
+        if known[i].0 == name { return known[i].1 }
+    }
+    none
+}
+
+/// The name, if the pattern is nothing else.
+fc pattern_name(p: Pattern): str? {
+    match p.kind {
+        Name(id) -> id.name
+        _ -> none
+    }
+}

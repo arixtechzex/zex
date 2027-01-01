@@ -1,0 +1,992 @@
+// Goes from a `zex.toml` to the graph of packages it's built from.
+
+import std.collections.{SortedMap}
+import std.mem
+
+import base.lists
+import compiler.build.{Tier}
+import compiler.diag
+import compiler.diag.{Diagnostic, Diags}
+import compiler.graph.{Edge, PackageGraph, PackageNode}
+import compiler.manifest
+import compiler.manifest.{Dependency, GitRef, Manifest, Version, parse_version}
+import compiler.paths
+import compiler.span
+import compiler.span.{FileId, Span}
+import compiler.toml
+import sys
+
+import app.address
+import app.files.{MAX_TOML, below, manifest_in, read_small}
+import app.git
+import app.lock
+import app.lock.{From, Id, Lock, Locked, name_of}
+import app.scan
+import app.store.{Got, Store, new_store}
+import app.tree
+import app.types.{Can, Fail, Options, Problem, failure, problem, problem_at}
+
+/// Limits graphs that never end, where each package of a repository asks
+/// for yet another one.
+const MAX_PACKAGES: int = 1000
+/// Limit on the features and dependencies we look at. Packages that need each other
+/// can turn on features one at a time.
+const MAX_WORK: int = 500_000
+
+const TOP: Span = Span(file: FileId(n: 0), lo: 0, hi: 0)
+
+/// The packages of a build.
+pub type Resolved {
+    pub graph: PackageGraph
+    /// One per package of the graph, for fetched ones as `zex.lock` has it. For the
+    /// root and packages in a directory only `c_code` is valid until `scan` is called,
+    /// because the rest requires reading all their files.
+    pub can: [Can]
+    /// Things the user should know that aren't errors: a tag that now points to a
+    /// different commit than when it was locked. Only checked when a package is fetched.
+    pub notes: [str]
+    /// The files the graph depends on: `zex.lock` and the `zex.toml` of every package
+    /// in a directory. As long as they don't change, neither does the graph.
+    pub files: [str]
+
+    /// Reads the files of all packages to find out what they can do. Used
+    /// by `zex check --strict`, which doesn't trust `zex.lock` on this. A
+    /// build doesn't need it.
+    pub fc scan(mut self) {
+        loop i in 0..self.can.len() {
+            self.can[i] = scan.scan(
+                self.graph.packages[i].dir,
+                self.graph.packages[i].manifest.copied(),
+            )
+        }
+    }
+}
+
+/// The packages that the one in `dir` is built from, according to `zex.lock`.
+/// Fetches those that are locked but missing, and never changes `zex.lock`. Leaves
+/// out `[dev-dependencies]` unless `dev` is set.
+///
+/// A package in a directory is whatever its files currently say, so it needs no
+/// entry in `zex.lock`. A build with only such packages needs no `zex.lock` at all.
+pub fc resolve(dir: str, given: shared Manifest, dev: bool, o: Options): Resolved ! Problem {
+    fix root = given.copied()
+    fix full = try real(dir)
+    var kept = new_store(o)
+    if o.locked { try exactly(mut kept, full, root) }
+    var w = walk(own kept, full, root, none, How.Lock(vendor: true), new_pick())
+    if root.dependencies.each().any(fc(d) { dev || !d.dev }) {
+        w.go(dev)
+        w.no_circles()
+        w.same_features()
+    }
+    // Do this even if nothing in it was needed. An unreadable `zex.lock` should be
+    // reported now, not when someone adds the first package.
+    w.lock() else { w.diags.push(err.d.clone()) }
+    try w.ok()
+    var can: [Can] = []
+    var all: [PackageNode] = []
+    loop (i, n) in w.nodes.enumerate() {
+        can.push(n.can)
+        all.push(PackageNode(
+            dir: n.dir,
+            manifest: shared n.manifest.clone(),
+            is_root: i == 0,
+            fetched: n.from.is_git(),
+            deps: shared n.deps.clone(),
+        ))
+    }
+    Resolved(
+        graph: PackageGraph(packages: own all),
+        can: own can,
+        notes: w.store.notes.clone(),
+        files: w.read.clone(),
+    )
+}
+
+pub fc real(dir: str): str ! Problem {
+    sys.canonicalize(dir) else {
+        fail problem(failure("E1116", "cannot open {sys.shown(dir)}: {err.message()}"))
+    }
+}
+
+/// `--locked`: resolving with the packages in `zex.lock` must produce
+/// the same `zex.lock`.
+fc exactly(mut kept: Store, dir: str, root: Manifest) ! Problem {
+    var w = walk_all(take_store(mut kept), dir, root, none, How.Lock(vendor: true), new_pick())
+    w.lock() else { fail w.problem_with(err.d.clone()) }
+    try w.ok()
+    fix is = copy_of(w.found)
+    if is == none && root.dependencies.is_empty() {
+        kept = w.end()
+        return
+    }
+    if is == none {
+        fail w.problem_with(
+            diag.an_error("E1106", TOP, "there is no `zex.lock`").with_help("run `zex update`"),
+        )
+    }
+    fix should = w.to_lock(is.vendor)
+    loop (id, p) in is.packages {
+        fix name = name_of(id)
+        fix q = should.packages.get(id)
+        fix e = if q == none {
+            diag.an_error("E1107", p.span.at, "nothing needs `{name}`")
+        } else if p != q {
+            diag.an_error(
+                "E1106",
+                p.span.at,
+                "`{name}` has other dependencies, features or versions now",
+            )
+        } else {
+            continue
+        }
+        w.diags.push(e.clone().with_help("run `zex update`"))
+    }
+    loop id in should.packages.keys() {
+        if !is.packages.contains(id) {
+            fix e = diag.an_error("E1106", TOP, "`zex.lock` has no `{name_of(id)}`")
+            w.diags.push(e.clone().with_help("run `zex update`"))
+        }
+    }
+    try w.ok()
+    kept = w.end()
+}
+
+/// The store itself, with an empty one left in its place.
+pub fc take_store(mut s: Store): Store {
+    fix o = s.o
+    mem.replace(mut s, new_store(o))
+}
+
+/// A diagnostic as an error.
+pub type Wrong: Error {
+    pub d: Diagnostic
+
+    pub fc message(self): str { self.d.label }
+}
+
+fc wrong(code: str, at: Span, msg: str): Wrong { Wrong(d: diag.an_error(code, at, msg)) }
+
+/// A package that was found.
+pub type Node {
+    pub dir: str
+    pub manifest: Manifest
+    pub from: Where
+    pub deps: [Edge] = []
+    /// Features requested by others, in order.
+    asked: [str] = []
+    pub can: Can
+    /// For each of `deps`, the place that asks for it.
+    spans: [Span] = []
+    /// The first place that asks for it.
+    by: Span
+}
+
+pub type Where {
+    | Dir
+    /// As recorded in `zex.lock`.
+    | Git(p: Locked)
+
+    pub fc is_git(self): bool {
+        match self {
+            Git(_) -> true
+            Dir -> false
+        }
+    }
+}
+
+/// How to choose the version of a package from a repository.
+pub type How: Copy {
+    /// As in `zex.lock`. Uses `vendor/` if the lock says so and `vendor` is set.
+    | Lock(vendor: bool)
+    /// As in the `Pick` of the walk, which records what's requested.
+    | Pick
+}
+
+/// A version of what is at an address.
+type At: Copy {
+    url: str
+    v: Version
+}
+
+/// Chooses versions: the highest of those requested, counting the one in `zex.lock`
+/// as a request. If a package is requested more than once, we have to know all
+/// requests first. So this works in rounds. Each round uses the packages as chosen
+/// so far, and the requests it finds are for the next round. That makes the result
+/// independent of the order of the requests.
+pub type Pick {
+    /// The previous `zex.lock`.
+    pub old: Lock = Lock()
+    /// Minimum versions that apply even though nobody requests them.
+    pub raised: SortedMap<Id, Version> = SortedMap()
+    /// Commits of the tags looked up so far, by address and version.
+    pub commits: {(str, str): str} = {}
+    chosen: SortedMap<Id, At> = SortedMap()
+    asked: SortedMap<Id, At> = SortedMap()
+    /// Errors by address and version. There will be another round.
+    failed: {(str, str): Fail} = {}
+
+    /// The entry in `zex.lock`, if it's from that address and has a tag.
+    fc pin(self, id: Id, url: str): Locked? {
+        fix p = self.old.packages.get(id) else { return none }
+        if has_tag(p.from, url) { p } else { none }
+    }
+
+    /// Takes over the requested versions. False if none of them was higher.
+    pub fc next(mut self): bool {
+        var new = false
+        fix asked = mem.replace(mut self.asked, SortedMap())
+        loop (id, a) in asked {
+            fix pin = self.pin(id, a.url)
+            var v = a.v
+            if pin != none { v = highest(v, pin.version) }
+            v = highest(v, self.raised.get(id) else Version())
+            fix c = self.chosen.get(id)
+            if c == none || c.v.compare(v) < 0 {
+                self.chosen.set(id, At(url: a.url, v: v))
+                new = true
+            }
+        }
+        new
+    }
+
+    fc package(mut self, mut store: Store, url: str, v: Version): Locked ! Fail {
+        fix key = (url, v.to_str())
+        fix before = self.failed.get(key)
+        if before != none { fail before }
+        self.look(mut store, url, v) else {
+            self.failed[key] = err.clone()
+            fail err
+        }
+    }
+
+    fc look(mut self, mut store: Store, url: str, v: Version): Locked ! Fail {
+        fix tag = "v{v.to_str()}"
+        fix key = (url, v.to_str())
+        var commit = self.commits.get(key) else ""
+        if commit == "" {
+            try store.no_network("the commits of tags are not known")
+            commit = try git.commit_of_tag(store.o, url, tag)
+        }
+        self.commits[key] = commit
+        fix got = try store.get(url, commit, none, none)
+        entry(url, GitRef.Tag(name: tag), v, commit, got)
+    }
+}
+
+pub fc new_pick(): Pick { Pick() }
+
+fc highest(a: Version, b: Version): Version { if a.compare(b) < 0 { b } else { a } }
+
+/// From `url`, with a tag.
+fc has_tag(f: From, url: str): bool {
+    match f {
+        Git(url: u, at: Tag(_), ..) -> u == url
+        _ -> false
+    }
+}
+
+fc has_rev(f: From, url: str, rev: str): bool {
+    match f {
+        Git(url: u, at: Rev(r), ..) -> u == url && r == rev
+        _ -> false
+    }
+}
+
+fc entry(url: str, at: GitRef, version: Version, commit: str, got: Got): Locked {
+    Locked(
+        version: version,
+        from: From.Git(url: url, at: at, commit: commit, hash: got.hash),
+        can: got.can,
+    )
+}
+
+pub type Walk {
+    pub store: Store
+    how: How
+    pub pick: Pick
+    pub nodes: [Node]
+    by_id: {(str, int): int}
+    by_dir: {str: int}
+    /// `zex.lock`, if we needed it and could read it.
+    pub found: Lock? = none
+    looked: bool = false
+    pub diags: Diags
+    /// The files that messages refer to, by number, with name and content.
+    /// The first is the root's `zex.toml`, which is only read again if
+    /// there's a message about it.
+    texts: [(str, str?)]
+    read: [str]
+
+    /// Hands back the store.
+    pub fc end(own self): Store {
+        var w = own self
+        take_store(mut w.store)
+    }
+
+    pub fc ok(mut self) ! Problem { if self.diags.has_errors() { fail self.problem() } }
+
+    pub fc problem_with(mut self, own e: Diagnostic): Problem {
+        self.diags.push(own e)
+        self.problem()
+    }
+
+    fc problem(mut self): Problem {
+        var sm = span.source_map()
+        loop (name, text) in self.texts {
+            sm.add(name, toml.stars(text else root_text(self.read[0])))
+        }
+        problem_at(own sm, mem.replace(mut self.diags, diag.no_diags()))
+    }
+
+    /// The `zex.lock` for what was found.
+    pub fc to_lock(self, vendor: bool): Lock {
+        var lock = Lock(vendor: vendor)
+        loop (i, n) in self.nodes.enumerate() {
+            if i == 0 { continue }
+            var p = match n.from {
+                Git(p) -> p.clone()
+                Dir -> Locked(
+                    version: n.manifest.version,
+                    from: From.Path(path: way(self.nodes[0].dir, n.dir)),
+                )
+            }
+            p.dependencies = n.deps.map(fc(e) { self.id(e.to) })
+            p.dependencies.sort()
+            lists.dedup(mut p.dependencies)
+            p.features = []
+            loop (f, on) in n.manifest.features { if on { p.features.push(f) } }
+            p.features.sort()
+            lock.packages.set(self.id(i), own p)
+        }
+        lock
+    }
+
+    fc id(self, i: int): Id {
+        Id(name: self.nodes[i].manifest.name, major: self.nodes[i].manifest.version.major)
+    }
+
+    /// Finds all packages. A request for features of a package can turn up after we've
+    /// processed it, and features can bring in more packages, so the same package may
+    /// be processed several times.
+    fc go(mut self, dev: bool) {
+        // -1: there is none, and that was reported.
+        var found: {(int, int): int} = {}
+        var seen: Set<int> = Set()
+        seen.add(0)
+        var todo = [0]
+        var at = 0
+        var work = 0
+        loop at < todo.len() {
+            fix i = todo[at]
+            at += 1
+            fix turned = self.nodes[i].manifest.turn_on(self.nodes[i].asked)
+            fix deps = self.nodes[i].manifest.dependencies.clone()
+            work += 10 + deps.len() + turned.features.len()
+            self.nodes[i].manifest.features = turned.features.clone()
+            loop (k, d) in deps.enumerate() {
+                if d.dev && !(i == 0 && dev) || d.optional && !turned.optional.contains(d.name) {
+                    continue
+                }
+                if work > MAX_WORK || self.nodes.len() > MAX_PACKAGES {
+                    self.diags.error(
+                        "E1109",
+                        d.span,
+                        "more than {MAX_PACKAGES} packages, or too many features",
+                    )
+                    return
+                }
+                fix known = found.get((i, k))
+                var to = known else -1
+                if known == none {
+                    to = self.find(i, d) else {
+                        self.diags.push(err.d.clone())
+                        -1
+                    }
+                    // All the others would give the same error.
+                    if self.store.full() { return }
+                    if to >= 0 && !self.edge(i, d, to) { to = -1 }
+                    found[(i, k)] = to
+                }
+                if to < 0 { continue }
+                var new = !seen.contains(to)
+                seen.add(to)
+                loop f in d.features {
+                    work += 1
+                    if self.ask(d, to, f) { new = true }
+                }
+                loop (name, f) in turned.of_deps {
+                    if name != d.name { continue }
+                    work += 1
+                    if self.ask(d, to, f) { new = true }
+                }
+                if new && !waits(todo, at, to) { todo.push(to) }
+            }
+        }
+    }
+
+    /// Requests a feature of package `to`. Returns whether it's a new one.
+    fc ask(mut self, d: Dependency, to: int, f: str): bool {
+        if self.nodes[to].asked.contains(f) { return false }
+        if self.nodes[to].manifest.features.each().any(fc(x) { x.0 == f }) {
+            self.nodes[to].asked.push(f)
+            self.nodes[to].asked.sort()
+            return true
+        }
+        // It may be processed again and repeat the request.
+        if !self.diags.list.each().any(fc(e) { e.code == "E1118" && e.span == d.span }) {
+            fix e = no_feature(d, f, self.nodes[to].manifest)
+            self.diags.push(own e)
+        }
+        false
+    }
+
+    /// Makes package `to` visible to package `i`, unless that already has a different
+    /// one with the same name.
+    fc edge(mut self, i: int, d: Dependency, to: int): bool {
+        fix (a, b) = (self.nodes[to].manifest.tier, self.nodes[i].manifest.tier)
+        // Tests can use all of `std`, no matter what they test.
+        if rank(a) > rank(b) && !d.dev {
+            self.diags.error(
+                "E1112",
+                d.span,
+                "`{d.name}` is of tier `{a.name()}`, and this package of `{b.name()}`",
+            )
+            return false
+        }
+        fix at = lists.position(self.nodes[i].deps, fc(e) { e.name == d.name })
+        if at == none {
+            self.nodes[i].deps.push(Edge(name: d.name, to: to, dev: d.dev))
+            self.nodes[i].spans.push(d.span)
+        } else if self.nodes[i].deps[at].to == to {
+            if !d.dev { self.nodes[i].deps[at].dev = false }
+        } else {
+            self.diags.error("E1103", d.span, "`{d.name}` is another package in the other table")
+            return false
+        }
+        true
+    }
+
+    /// The package that package `i` requests with `d`. -1 if an error has
+    /// been reported already.
+    fc find(mut self, i: int, d: Dependency): int ! Wrong {
+        match d.source {
+            Path(p) -> try self.in_dir(i, d, p)
+            Git(url, at) -> try self.in_git(d, url, at)
+        }
+    }
+
+    fc in_dir(mut self, i: int, d: Dependency, p: str): int ! Wrong {
+        if self.nodes[i].from.is_git() {
+            fail Wrong(
+                d: diag
+                    .an_error(
+                        "E1129",
+                        d.span,
+                        "a package from a repository has no packages with `path`",
+                    )
+                    .with_help("it can ask for them with `git`"),
+            )
+        }
+        fix why = address.check_path(p)
+        if why != none { fail wrong("E1129", d.span, why) }
+        fix dir = sys.canonicalize(below(self.nodes[i].dir, p)) else {
+            fail wrong("E1116", d.span, "there is no directory `{p}`")
+        }
+        fix there = self.by_dir.get(dir)
+        if there != none {
+            if self.nodes[there].manifest.name == d.name { return there }
+            fail other_name(d, self.nodes[there].manifest)
+        }
+        fix file = paths.join(dir, "zex.toml")
+        fix m = (try self.open(dir, shown(file), d)) else { return -1 }
+        self.read.push(file)
+        fix id = Id(name: m.name, major: m.version.major)
+        fix other = self.by_id.get((id.name, id.major))
+        if other != none { fail self.two(d, id, other) }
+        self.by_dir[dir] = self.nodes.len()
+        self.add(d, dir, own m, Where.Dir)
+    }
+
+    fc in_git(mut self, d: Dependency, url: str, at: GitRef): int ! Wrong {
+        fix why = address.check_url(url)
+        if why != none { fail wrong("E1129", d.span, why) }
+        match at {
+            Tag(t) -> {
+                fix no = address.check_tag(t)
+                if no != none { fail wrong("E1129", d.span, no) }
+                fix v = version_of(t) else {
+                    fail wrong("E1104", d.span, "a tag is `v` and the version, as `v1.4.0`")
+                }
+                try self.version(d, url, v)
+            }
+            Rev(r) -> {
+                fix no = address.check_rev(r)
+                if no != none { fail wrong("E1129", d.span, no) }
+                try self.commit(d, url, r)
+            }
+        }
+    }
+
+    /// A package with a tag.
+    fc version(mut self, d: Dependency, url: str, v: Version): int ! Wrong {
+        fix id = Id(name: d.name, major: v.major)
+        fix there = self.by_id.get((id.name, id.major))
+        if there != none {
+            fix same = match self.nodes[there].from {
+                Git(p) -> has_tag(p.from, url)
+                Dir -> false
+            }
+            if !same { fail self.two(d, id, there) }
+        }
+        if self.how == How.Pick { return try self.picked(d, id, url, v, there) }
+        if there != none {
+            fix has = self.nodes[there].manifest.version
+            if v.compare(has) <= 0 { return there }
+            fail old(d, "`zex.lock` has `{d.name}` {has.to_str()}")
+        }
+        fix p = (try self.entry(d, "with tag `v{v.to_str()}`", fc(p) {
+            p.version.major == v.major && has_tag(p.from, url)
+        })) else { return -1 }
+        if v.compare(p.version) > 0 {
+            fail old(d, "`zex.lock` has `{d.name}` {p.version.to_str()}")
+        }
+        fix dir = try self.dir_of(p, d)
+        try self.take(d, dir, own p)
+    }
+
+    /// `version` for `How.Pick`. `there` is the package if it was found before.
+    fc picked(mut self, d: Dependency, id: Id, url: str, v: Version, there: int?): int ! Wrong {
+        fix asked = self.pick.asked.get(id)
+        fix other = if asked != none { asked } else { self.pick.chosen.get(id) }
+        if other != none && other.url != url { fail two_urls(d, id, other.url) }
+        fix most = if asked != none { highest(asked.v, v) } else { v }
+        self.pick.asked.set(id, At(url: url, v: most))
+        if there != none { return there }
+        // Not chosen yet, so there will be another round.
+        fix chosen = self.pick.chosen.get(id) else { return -1 }
+        fix pin = self.pick.pin(id, url)
+        if pin != none && pin.version == chosen.v {
+            fix dir = try self.at_hand(pin, d)
+            return try self.take(d, dir, pin.clone())
+        }
+        fix p = self.pick.package(mut self.store, url, chosen.v) else { fail said(err, d) }
+        fix dir = self.cached(p) else { fail said(err, d) }
+        try self.take(d, dir, own p)
+    }
+
+    /// The directory of a package of the old `zex.lock`.
+    fc at_hand(mut self, p: Locked, d: Dependency): str ! Wrong {
+        // Packages in `vendor/` don't need the network.
+        if self.pick.old.vendor {
+            fix dir = self.vendored(p, d) else ""
+            if dir != "" { return dir }
+        }
+        self.cached(p) else { fail said(err, d) }
+    }
+
+    /// A package at a given commit. Its version is in its `zex.toml`.
+    fc commit(mut self, d: Dependency, url: str, r: str): int ! Wrong {
+        loop (i, n) in self.nodes.enumerate() {
+            fix is = match n.from {
+                Git(p) -> has_rev(p.from, url, r)
+                Dir -> false
+            }
+            if is && n.manifest.name == d.name { return i }
+        }
+        if self.how == How.Pick {
+            var pin: Locked? = none
+            loop (id, p) in self.pick.old.packages {
+                if pin == none && id.name == d.name && has_rev(p.from, url, r) { pin = p.clone() }
+            }
+            fix old = own pin
+            if old != none {
+                fix dir = try self.at_hand(old, d)
+                return try self.take(d, dir, old.clone())
+            }
+            fix got = self.store.get(url, r, none, none) else { fail said(err, d) }
+            // The version comes from the package.
+            fix v = manifest_in(got.dir).version
+            return try self.take(d, got.dir, entry(url, GitRef.Rev(name: r), v, r, got))
+        }
+        fix p = (try self.entry(d, "at commit {r}", fc(p) { has_rev(p.from, url, r) })) else {
+            return -1
+        }
+        fix dir = try self.dir_of(p, d)
+        try self.take(d, dir, own p)
+    }
+
+    /// The entry in `zex.lock` that matches `d`. `none` if the file can't be read,
+    /// which has been reported.
+    fc entry(mut self, d: Dependency, what: str, fits: fc(Locked): bool): Locked? ! Wrong {
+        fix read = self.looked
+        try self.lock()
+        if self.found == none {
+            if read && self.diags.said("E1114") { return none }
+            fail old(d, "there is no `zex.lock`")
+        }
+        fix p = entry_in(self.found, d.name, fits) else {
+            fail old(d, "`zex.lock` has no `{d.name}` from here {what}")
+        }
+        fix there: Locked? = own p
+        there
+    }
+
+    /// Reads `zex.lock` once into `found`, and also reports an error only once.
+    pub fc lock(mut self) ! Wrong {
+        if self.looked { return }
+        self.looked = true
+        fix file = paths.join(self.nodes[0].dir, "zex.lock")
+        fix help = "take it from the version control, or remove it and run `zex update`"
+        fix text = match read_small(file, lock.MAX_BYTES) {
+            Text(t) -> t
+            Nothing -> return
+            Bad(why) -> {
+                fail Wrong(d: diag.an_error("E1114", TOP, "`zex.lock` {why}").with_help(help))
+            }
+        }
+        fix id = self.file(shown(file), text)
+        self.read.push(file)
+        self.found = lock.read(text, id) else {
+            fail Wrong(d: diag.an_error("E1114", err.span, err.msg).with_help(help))
+        }
+    }
+
+    fc dir_of(mut self, p: Locked, d: Dependency): str ! Wrong {
+        fix there = self.how == How.Lock(vendor: true) && has_vendor(self.found)
+        if there { return self.vendored(p, d) else { fail said(err, d) } }
+        self.cached(p) else { fail said(err, d) }
+    }
+
+    fc vendored(self, p: Locked, d: Dependency): str ! Fail {
+        fix hash = match p.from {
+            Git(hash: h, ..) -> h
+            Path(_) -> { fail failure("E1111", "a package with `path` is not in `vendor/`") }
+        }
+        fix name = "{d.name}-{p.version.to_str()}"
+        fix dir = paths.join(paths.join(self.nodes[0].dir, "vendor"), name)
+        // `vendor/` came with the project, so it mustn't lead
+        // outside of it.
+        fix full = sys.canonicalize(dir) else ""
+        if full != dir || !sys.is_dir(dir) {
+            fail failure("E1111", "there is no directory `vendor/{name}`").with_help(
+                "run `zex vendor`",
+            )
+        }
+        tree.same(dir, hash, p.can, self.store.o) else {
+            fail err
+                .clone()
+                .with_note("the files are those in `vendor/{name}`")
+                .with_help("look at what was changed there; `zex vendor` puts them right")
+        }
+        dir
+    }
+
+    /// The directory of the package in the cache. Fetches the package
+    /// if it isn't there.
+    fc cached(mut self, p: Locked): str ! Fail {
+        match p.from {
+            Git(url, at, commit, hash) -> {
+                fix tag: str? = match at {
+                    Tag(t) -> t
+                    Rev(_) -> none
+                }
+                fix got = try self.store.get(url, commit, hash, tag)
+                if got.can != p.can { fail p.can.but(got.can) }
+                got.dir
+            }
+            Path(_) -> { fail failure("E1111", "a package with `path` is not fetched") }
+        }
+    }
+
+    /// Adds the package `p`, whose files are in `dir`.
+    fc take(mut self, d: Dependency, dir: str, own p: Locked): int ! Wrong {
+        fix name = "{d.name}-{p.version.to_str()}/zex.toml"
+        fix m = (try self.open(dir, name, d)) else { return -1 }
+        if m.version != p.version {
+            fail wrong(
+                "E1104",
+                d.span,
+                "the version there is {m.version.to_str()}, not {p.version.to_str()}",
+            )
+        }
+        fix id = Id(name: m.name, major: m.version.major)
+        fix other = self.by_id.get((id.name, id.major))
+        if other != none { fail self.two(d, id, other) }
+        self.add(d, dir, own m, Where.Git(p: own p))
+    }
+
+    /// Reads the `zex.toml` of a package requested by `d`. Messages
+    /// call the file `name`.
+    fc open(mut self, dir: str, name: str, d: Dependency): Manifest? ! Wrong {
+        fix text = match read_small(paths.join(dir, "zex.toml"), MAX_TOML) {
+            Text(t) -> t
+            Nothing -> { fail wrong("E1116", d.span, "there is no `zex.toml` in it") }
+            Bad(why) -> { fail wrong("E1116", d.span, "its `zex.toml` {why}") }
+        }
+        fix file = self.file(name, text)
+        fix before = self.diags.list.len()
+        fix m = manifest.read(text, file, mut self.diags)
+        if self.diags.list.len() == before && m.name != d.name { fail other_name(d, m) }
+        if !sys.is_file(paths.join(paths.join(dir, "src"), "lib.zex")) {
+            fail wrong("E1116", d.span, "`{d.name}` has no `src/lib.zex`, so it is no library")
+        }
+        self.links(dir, m)
+        if self.diags.list.len() != before { return none }
+        fix good: Manifest? = own m
+        good
+    }
+
+    /// Everything under `[link]` must be inside the package. The package being built
+    /// has to follow the same rule, but this one could have been written by anyone.
+    fc links(mut self, dir: str, m: Manifest) {
+        loop f in m.c_sources {
+            if !f.text.ends_with(".c") {
+                self.diags.error("E1003", f.span, "a C source ends in `.c`")
+            } else if !sys.is_file(paths.inside(dir, f.path()) else "") {
+                self.diags.error("E1003", f.span, "there is no such file in the package")
+            }
+        }
+        loop f in m.c_include {
+            if !sys.is_dir(paths.inside(dir, f.path()) else "") {
+                self.diags.error("E1003", f.span, "there is no such directory in the package")
+            }
+        }
+    }
+
+    fc add(mut self, d: Dependency, dir: str, own m: Manifest, own from: Where): int {
+        fix i = self.nodes.len()
+        self.by_id[(m.name, m.version.major)] = i
+        fix can = match from {
+            Git(p) -> p.can
+            Dir -> scan.from_toml(m)
+        }
+        self.nodes.push(Node(dir: dir, manifest: own m, from: own from, can: can, by: d.span))
+        i
+    }
+
+    fc file(mut self, name: str, text: str): FileId {
+        self.texts.push((name, text))
+        FileId(n: self.texts.len() - 1)
+    }
+
+    /// `d` requests a package that we already have from a different place.
+    fc two(self, d: Dependency, id: Id, other: int): Wrong {
+        if other == 0 { return two_places(d, id, "it is the package that is built") }
+        fix from = match self.nodes[other].from {
+            Dir -> "it comes from the directory {sys.shown(self.nodes[other].dir)}"
+            Git(p) -> match p.from {
+                Git(url: u, at: Tag(t), ..) -> "it comes from {address.shown(u)} with tag `{t}`"
+                Git(url: u, at: Rev(r), ..) -> "it comes from {address.shown(u)} at commit {r}"
+                Path(p) -> "it comes from {p}"
+            }
+        }
+        two_places(d, id, from)
+    }
+
+    /// Reports packages that have features on which aren't in `zex.lock`, since a
+    /// feature can bring in things nobody has looked at.
+    fc same_features(mut self) {
+        loop n in self.nodes {
+            match n.from {
+                Git(p) -> {
+                    loop (f, on) in n.manifest.features {
+                        if !on || p.features.contains(f) { continue }
+                        self.diags.error_help(
+                            "E1106",
+                            n.by,
+                            "`zex.lock` has `{n.manifest.name}` without the feature `{f}`",
+                            "run `zex update`",
+                        )
+                        break
+                    }
+                }
+                Dir -> {}
+            }
+        }
+    }
+
+    /// Reports packages that need each other.
+    fc no_circles(mut self) {
+        // Remove those that need none of the rest, until no more can be removed.
+        var needs = self.nodes.map(fc(n) { n.deps.len() })
+        var users: [[int]] = self.nodes.map(fc(_) { no_ints() })
+        loop (i, n) in self.nodes.enumerate() { loop e in n.deps { users[e.to].push(i) } }
+        var free: [int] = []
+        loop (i, n) in needs.enumerate() { if n == 0 { free.push(i) } }
+        loop {
+            fix i = free.pop() else { break }
+            loop u in users[i] {
+                needs[u] -= 1
+                if needs[u] == 0 { free.push(u) }
+            }
+        }
+        // Every one that's left needs another one that's left.
+        var at = lists.position(needs, fc(n) { n > 0 }) else { return }
+        var way: [(int, Span)] = []
+        loop !way.each().any(fc(w) { w.0 == at }) {
+            fix next = lists.position(self.nodes[at].deps, fc(e) { needs[e.to] > 0 }) else {
+                return
+            }
+            way.push((at, self.nodes[at].spans[next]))
+            at = self.nodes[at].deps[next].to
+        }
+        var names: [str] = []
+        var last = way[0].1
+        loop (i, span) in way {
+            if i == at || !names.is_empty() { names.push("`{self.nodes[i].manifest.name}`") }
+            last = span
+        }
+        names.push("`{self.nodes[at].manifest.name}`")
+        fix msg = if names.len() == 2 { "{names[0]} needs itself" } else { names.join(" needs ") }
+        self.diags.error("E1115", last, msg)
+    }
+}
+
+/// `text` is the content of the root's `zex.toml` if it differs
+/// from the one on disk.
+pub fc walk(
+    own store: Store,
+    dir: str,
+    root: Manifest,
+    text: str?,
+    how: How,
+    own pick: Pick,
+): Walk {
+    fix file = paths.join(dir, "zex.toml")
+    var asked: [str] = []
+    loop (f, on) in root.features { if on { asked.push(f) } }
+    asked.sort()
+    Walk(
+        store: own store,
+        how: how,
+        pick: own pick,
+        nodes: [
+            Node(
+                dir: dir,
+                manifest: root.copied(),
+                from: Where.Dir,
+                asked: own asked,
+                can: scan.from_toml(root),
+                by: root.name_span,
+            ),
+        ],
+        by_id: {(root.name, root.version.major): 0},
+        by_dir: {dir: 0},
+        diags: diag.no_diags(),
+        texts: [(shown(file), text)],
+        read: [file],
+    )
+}
+
+/// Finds the packages for `zex.lock`: with all features of the root on, and
+/// including what its tests need. That way one `zex.lock` works for all builds.
+pub fc walk_all(
+    own store: Store,
+    dir: str,
+    root: Manifest,
+    text: str?,
+    how: How,
+    own pick: Pick,
+): Walk {
+    var all = root.copied()
+    loop i in 0..all.features.len() { all.features[i].1 = true }
+    var w = walk(own store, dir, all, text, how, own pick)
+    w.go(true)
+    w.no_circles()
+    w
+}
+
+fc no_ints(): [int] { [] }
+
+/// Whether `x` is in `todo` from index `at` on.
+fc waits(todo: [int], at: int, x: int): bool {
+    loop i in at..todo.len() { if todo[i] == x { return true } }
+    false
+}
+
+fc rank(t: Tier): int {
+    match t {
+        Core -> 0
+        Alloc -> 1
+        Std -> 2
+    }
+}
+
+fc root_text(p: str): str {
+    fix b = sys.read(p) else { return "" }
+    b.to_str() else ""
+}
+
+fc copy_of(l: Lock?): Lock? { if l != none { l.clone() } else { none } }
+
+fc has_vendor(l: Lock?): bool { l != none && l.vendor }
+
+fc entry_in(l: Lock?, name: str, fits: fc(Locked): bool): Locked? {
+    if l == none { return none }
+    loop (id, p) in l.packages { if id.name == name && fits(p) { return p.clone() } }
+    none
+}
+
+/// The version in `v1.4.0`.
+pub fc version_of(tag: str): Version? {
+    if tag.starts_with("v") { parse_version(tag.slice(1, tag.len())) } else { none }
+}
+
+fc said(f: Fail, d: Dependency): Wrong {
+    var e = diag.an_error(f.code, d.span, f.msg)
+    e.notes = f.notes.clone()
+    e.help = f.help
+    Wrong(d: own e)
+}
+
+fc old(d: Dependency, msg: str): Wrong {
+    Wrong(d: diag.an_error("E1106", d.span, msg).with_help("run `zex update`"))
+}
+
+fc other_name(d: Dependency, m: Manifest): Wrong {
+    fix msg = "the package there is `{m.name}`, not `{d.name}`"
+    Wrong(d: diag.an_error("E1130", d.name_span, msg).with_help("write `{m.name} = ...`"))
+}
+
+fc no_feature(d: Dependency, f: str, m: Manifest): Diagnostic {
+    fix names = m.feature_table.map(fc(x) { "`{x.name}`" })
+    fix help = if names.is_empty() {
+        "it has none"
+    } else {
+        "it has {names.each().take(20).to_list().join(", ")}"
+    }
+    diag.an_error("E1118", d.span, "`{d.name}` has no feature `{f}`").with_help(help)
+}
+
+fc two_places(d: Dependency, id: Id, from: str): Wrong {
+    fix msg = "version {id.major} of `{id.name}` is in the build already"
+    Wrong(
+        d: diag
+            .an_error("E1103", d.span, msg)
+            .with_note(from)
+            .with_help("all who need a package have to ask for it at one place"),
+    )
+}
+
+fc two_urls(d: Dependency, id: Id, url: str): Wrong {
+    two_places(d, id, "it comes from {address.shown(url)}")
+}
+
+/// How to get from one directory to another, given both absolute paths.
+pub fc way(from: str, to: str): str {
+    fix (a, b) = (paths.components(from), paths.components(to))
+    var same = 0
+    loop same < a.len() && same < b.len() && a[same] == b[same] { same += 1 }
+    var out: [str] = []
+    loop _ in same..a.len() { out.push("..") }
+    loop i in same..b.len() { out.push(sys.shown(b[i])) }
+    if out.is_empty() { "." } else { out.join("/") }
+}
+
+/// How messages refer to a file: relative to the current
+/// directory if it's inside.
+pub fc shown(p: str): str {
+    fix cwd = sys.canonicalize(".") else { return sys.shown(p) }
+    sys.shown(paths.strip_prefix(p, cwd) else p)
+}

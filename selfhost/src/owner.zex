@@ -303,6 +303,8 @@ pub type Fx {
     pub nameless: {(NodeId, int): NodeId} = {}
     /// Captured variables that the closure being checked changes.
     pub changed: Set<NodeId>
+    /// Variables that the body of a `spawn` has its own copy of (spec §28).
+    pub copied: Set<NodeId>
     /// Loans of the enclosing loops (`loop x in xs` borrows `xs`).
     pub loop_loans: [(Place, LoanKind, Span, Ids)] = []
     /// Loans held by the enclosing `with` blocks, with the `with` id (spec §18.1).
@@ -334,7 +336,7 @@ pub type Fx {
     /// the function ends.
     pub yielded: [OpenLoan] = []
 
-    pub fc new(): Fx { Fx(state: State.new(), changed: Set()) }
+    pub fc new(): Fx { Fx(state: State.new(), changed: Set(), copied: Set()) }
 }
 
 /// How the value of an expression is used.
@@ -390,6 +392,12 @@ pub type Open: Copy {
 
 /// Numbers from here on belong to default values in a call.
 const DEFAULTS: int = 100
+/// The numbers of `What.Thread` and `What.ThreadFar`, keyed by the `static` and by the name.
+const THREAD: int = 99
+const THREAD_FAR: int = 98
+
+/// Why a borrow of a `@thread_local static` may not outlive the function.
+const IN_ITS_THREAD: str = "a `@thread_local static` is as a variable of the function that borrows it: the thread may end, and its copy with it (§25.2)"
 
 /// What can be borrowed from.
 pub type What {
@@ -413,6 +421,11 @@ pub type What {
     /// A value that exists only for the duration of a borrow, such as the `T?` that a `T` is passed
     /// as. Ends with the block.
     | Made
+    /// The current thread's copy of a `@thread_local static` (spec §25.2). Treated like a
+    /// variable of the function that borrows it.
+    | Thread
+    /// The same, borrowed by the function around the closure.
+    | ThreadFar
 
     /// The variant's index (`w as u32` in Rust).
     pub fc index(self): int {
@@ -426,6 +439,8 @@ pub type What {
             Array -> 6
             Env -> 7
             Made -> 8
+            Thread -> 9
+            ThreadFar -> 10
         }
     }
 }
@@ -738,6 +753,8 @@ pub type Cx {
     pub reported: Set<Span>
     /// The owners each borrow or view may refer to, anywhere in the function.
     pub stands: {NodeId: Set<NodeId>} = {}
+    /// The same the other way round: for each owner, the borrows and views.
+    named: {NodeId: [NodeId]} = {}
     /// Keys of modified places that were evaluated before the right side (`hold_keys`), so they are
     /// not evaluated again with the place.
     pub keys_done: [NodeId] = []
@@ -776,12 +793,23 @@ pub type Cx {
             fx: Fx.new(),
             view_calls: Set(),
             reported: Set(),
-            leaving: Set(),
-            unheld: Set(),
-            lent_fns: Set(),
-            read_names: Set(),
-            unused: Set(),
-            told: Set(),
+            leaving: Set.trusted_keys(),
+            unheld: Set.trusted_keys(),
+            lent_fns: Set.trusted_keys(),
+            read_names: Set.trusted_keys(),
+            unused: Set.trusted_keys(),
+            told: Set.trusted_keys(),
+            after: Map.trusted_keys(),
+            before: Map.trusted_keys(),
+            calls: Map.trusted_keys(),
+            closure_loans: Map.trusted_keys(),
+            seen_held: Map.trusted_keys(),
+            spans: Map.trusted_keys(),
+            stands: Map.trusted_keys(),
+            named: Map.trusted_keys(),
+            defaults: Map.trusted_keys(),
+            consts: Map.trusted_keys(),
+            copies: Map.trusted_keys(),
         )
     }
 
@@ -850,8 +878,9 @@ pub type Cx {
                 }
             }
         }
-        self.lend_holders()
-        self.early()
+        fix w = Walk.program(p)
+        self.lend_holders(w)
+        self.early(w)
         self.keep_live()
         self.cells()
         self.said_twice()
@@ -1144,8 +1173,18 @@ pub type Cx {
     }
 
     /// Checks an access to the place `root + path`, written as `text` at `span`, against the owner
-    /// state and the loans open after `at`.
+    /// state and the loans open after `at`. Also reports a task that modifies a copy nobody else
+    /// sees.
     fc access(mut self, root: NodeId, path: Path, acc: Acc, at: NodeId, span: Span) {
+        if (acc == Acc.Write || acc == Acc.MutBorrow) && self.fx.copied.contains(root) {
+            self.lost_in_task(span, root)
+        }
+        self.take_in(root, path, acc, at, span)
+    }
+
+    /// The same for a closure that captures the variable. What the body does with it is checked
+    /// there.
+    fc take_in(mut self, root: NodeId, path: Path, acc: Acc, at: NodeId, span: Span) {
         work(1, OWN)
         fix text = self.text(span)
         // What a view borrows for reading cannot be modified. The checker reports this first
@@ -1564,9 +1603,9 @@ pub type Cx {
             }
         }
         if !drops { return }
-        var before: {NodeId: Ids} = {}
+        var before: {NodeId: Ids} = Map.trusted_keys()
         loop (k, l) in self.before { before[k] = self.read_borrows(l) }
-        var after: {NodeId: Ids} = {}
+        var after: {NodeId: Ids} = Map.trusted_keys()
         loop (k, l) in self.after {
             if before.contains(k) || self.facts.moves.contains(k) {
                 after[k] = self.read_borrows(l)
@@ -1748,7 +1787,8 @@ pub type Cx {
         loop i in 0..p.defs.len() {
             if !is_fn_kind(p.defs[i].kind) { continue }
             fix d = DefId(n: i)
-            fix x = p.fn_decl(d).body else { continue }
+            fix f = p.fn_decl(d)
+            fix x = p.body_of(f) else { continue }
             var b = Body.new(d, sites)
             self.cell_block(x, mut b)
             out.push(own b)
@@ -2456,7 +2496,8 @@ pub type Cx {
     }
 
     fc fn_decl(mut self, f: shared FnDecl, seqs: Set<NodeId>) {
-        fix body = f.body else { return }
+        fix body = self.p.body_of(f) else { return }
+        self.facts.bodies[f.id] = body
         self.body(f.params, body, f.ret != none, seqs.contains(f.id))
     }
 
@@ -2750,6 +2791,39 @@ pub type Cx {
         }
     }
 
+    /// E0856: the task modifies its own copy of a variable, which nobody else would see.
+    fc lost_in_task(mut self, at: Span, v: NodeId) {
+        fix span = self.spans.get(v) else { return }
+        fix name = self.text(span)
+        self.emit(
+            diag
+                .an_error(
+                    "E0856",
+                    at,
+                    "the task changes its own copy of `{name}`: the variable outside stays as it is",
+                )
+                .with_note(
+                    "a `spawn` block takes a copy of every variable that can be copied (§28)",
+                )
+                .with_help("give the new value back as the result of the task (`wait`), share an `Atomic` or a `Mutex`, or begin with a variable of the task: `var mine = {name}`"),
+        )
+    }
+
+    /// E0857: a function value that runs in several tasks at once modifies `c`.
+    fc changed_by_parts(mut self, at: Span, body: shared Block, c: NodeId) {
+        fix name = self.capture_name(body, c)
+        self.emit(
+            diag
+                .an_error(
+                    "E0857",
+                    at,
+                    "this runs in several tasks at the same time, and changes `{name}`",
+                )
+                .with_note("what `std.par` gets may only read what is outside of it (§37.7)")
+                .with_help("give the new value back, and let `par.sum` or `par.reduce` put the parts together, or share an `Atomic` or a `Mutex`"),
+        )
+    }
+
     /// `place += value` on a user type: a call of `add_assign` with a `mut` receiver, or
     /// `place = place + value` (spec §26).
     fc op_assign(mut self, s: shared Stmt, place: shared Expr, value: Value) {
@@ -2938,17 +3012,28 @@ pub type Cx {
             if r.what == What.Param || r.what == What.Captured {
                 // How long the caller's view lives is unknown here.
                 if !deps.is_empty() && add_new(mut self.told, e.id) {
-                    fix from = self.text(self.fx.roots[deps[0].place.root].span)
-                    self.emit(
-                        diag
-                            .an_error(
-                                "E0728",
-                                e.span,
-                                "cannot keep `{text}` in `{of}`: it borrows `{from}`",
+                    fix thread = self.of_thread(deps.each())
+                    fix from = self.text(if thread != none {
+                        thread.span
+                    } else {
+                        self.fx.roots[deps[0].place.root].span
+                    })
+                    fix d = diag
+                        .an_error(
+                            "E0728",
+                            e.span,
+                            "cannot keep `{text}` in `{of}`: it borrows `{from}`",
+                        )
+                        .with_note("`{of}` belongs to who called, and may live longer (§19)")
+                    self.emit(if thread != none {
+                        d
+                            .with_note(IN_ITS_THREAD)
+                            .with_help(
+                                "make the view where it is used, or keep a copy of the value",
                             )
-                            .with_note("`{of}` belongs to who called, and may live longer (§19)")
-                            .with_help("return the view instead"),
-                    )
+                    } else {
+                        d.with_help("return the view instead")
+                    })
                 }
                 continue
             }
@@ -3065,6 +3150,12 @@ pub type Cx {
         // A `static` stays where it is: `fix` names it the way it names a borrowed variable (spec
         // §16.3), and the name is not an owner.
         fix fixed = tails.each().any(fc(t) { self.static_of(t) != none })
+        loop t in tails {
+            if self.static_of(t) != none || value.mode == UseMode.Mut {
+                fix l = self.thread_loan(t, kind)
+                if l != none { add_at(mut v, l) }
+            }
+        }
         self.lends_fns(binds, e)
         loop b in binds {
             // A `Seq` is walked where it is (spec §18.2), and so is a borrowed value.
@@ -4137,6 +4228,7 @@ pub type Cx {
         self.left_out(e, mut loans)
         self.overlaps(mut loans, n_recv)
         self.result_val(e, loans)
+        if !args.is_empty() { self.group_has(args[0].value.expr) }
     }
 
     /// Evaluates the callee. Returns the number of loans of its receiver.
@@ -4332,6 +4424,10 @@ pub type Cx {
             if self.p.lend.views.contains(e.id) || self.is_move_ty(self.ty_of(e)) { return [] }
             // The value is copied, along with whatever it holds.
             return self.resolve(place.0, place.1).map(fc(p) { p.root })
+        }
+        if !self.is_move_ty(self.ty_of(e)) {
+            fix r = self.thread_root(e)
+            if r != none { return [r] }
         }
         var out: [NodeId] = []
         loop w in [What.Temp, What.Made] {
@@ -4745,14 +4841,37 @@ pub type Cx {
         var loans: [Loan] = []
         var each: [(NodeId, Loans)] = []
         var changed = Set<NodeId>()
+        fix group = self.p.lent_to_group.get(e.id)
+        // The captures that a task of a group borrows, and what is recorded about each.
+        var lent = Set<NodeId>()
+        // A closure in a loop is visited twice, and the second visit appends to the first, as in
+        // Rust: lowering only reads as many entries as there are captures.
+        fix before = self.facts.lent.get(e.id)
+        var said: [bool?] = if before == none { [] } else { before.each().to_list() }
         loop c in caps.each() {
+            if group != none {
+                var of: [Loan] = []
+                fix by = self.lend_to_group(e, body, c, group, mut of)
+                self.captured_twice(e, body, c, of, each)
+                add_loans(mut loans, of)
+                each.push((c, shared own of))
+                if by != none {
+                    lent.add(c)
+                    if by { changed.add(c) }
+                }
+                said.push(by)
+                continue
+            }
             fix kind = if mutates(self.p, body, c) { LoanKind.Mut } else { LoanKind.Read }
-            if kind == LoanKind.Mut { changed.add(c) }
+            if kind == LoanKind.Mut {
+                changed.add(c)
+                if self.p.side_by_side.contains(e.id) { self.changed_by_parts(e.span, body, c) }
+            }
             if is_own {
                 self.capture_own(e, body, c)
                 continue
             }
-            self.access(
+            self.take_in(
                 c,
                 no_path(),
                 if kind == LoanKind.Mut { Acc.MutBorrow } else { Acc.Read },
@@ -4769,7 +4888,15 @@ pub type Cx {
             fix env = self.nameless(e.id, What.Env, e.span)
             add_loan(mut loans, Loan(place: Place.of(env), kind: LoanKind.Read))
         }
+        if !said.is_empty() { self.facts.lent[e.id] = shared own said }
         self.closure_loans[e.id] = shared own loans.clone()
+        // What belongs to the current thread is no use to another one.
+        var of_thread: [(NodeId, Root)] = []
+        loop (c, of) in each {
+            fix r = self.of_thread(of.each())
+            if r != none { of_thread.push((c, r)) }
+        }
+        if self.p.sent.contains(e.id) { self.not_of_thread(e, body, of_thread) }
         // The body is checked like a function of its own.
         var ret_value = false
         fix t = self.ty_of(e)
@@ -4785,22 +4912,177 @@ pub type Cx {
         var lv = self.start_live()
         var mine: [NodeId] = []
         loop p in params { if p.mode == Mode.Own { mine.push(p.id) } }
+        fix once = self.p.once.contains(e.id)
+        if once { loop c in caps.each() { if !lent.contains(c) { mine.push(c) } } }
         lv.scope(mine, body.span, OwnMap.new(), fc(mut lv, l) { lv.block(body, l) })
         self.end_live(own lv)
         fix reach = self.fx.state.reach
         fix saved = mem.replace(mut self.fx, Fx.new())
         self.fx.state.reach = reach
         self.fx.changed = own changed
+        // An `own fc` has its own variables, which live from call to call. What any other
+        // closure in a task modifies is the task's copy.
+        if !is_own {
+            self.fx.copied = saved.copied.clone()
+        } else if once {
+            // What a task of a group borrows may be a copy that the enclosing task has. For
+            // `spawn f(mut c)` in a group, E0851 was already reported.
+            loop c in caps.each() {
+                fix copy = if lent.contains(c) {
+                    saved.copied.contains(c)
+                } else {
+                    !self.local_is_move(c) && !(group != none && self.only_lends(body, c))
+                }
+                if copy { self.fx.copied.add(c) }
+            }
+        }
         loop c in caps.each() {
-            self.fx.kinds[c] = Kind.Captured
             fix span = self.spans.get(c) else no_span()
+            if once && !lent.contains(c) {
+                self.param(Mode.Own, c, span)
+                continue
+            }
+            self.fx.kinds[c] = Kind.Captured
             self.root(c, What.Captured, span)
             self.far(c, span)
+            loop (d, r) in of_thread {
+                if d == c {
+                    self.thread_far(c, r)
+                    break
+                }
+            }
         }
         loop p in params { self.param(p.mode, p.id, p.name.span) }
         self.block(body, if ret_value { Ctx.MoveOut } else { Ctx.Read })
         self.fx = own saved
         loans
+    }
+
+    /// E0850: the closure `e`, which goes to another task or thread, uses a name that borrows a
+    /// `@thread_local static`.
+    fc not_of_thread(mut self, e: shared Expr, body: shared Block, of: [(NodeId, Root)]) {
+        loop (c, r) in of {
+            fix name = self.capture_name(body, c)
+            fix from = self.text(r.span)
+            self.emit(
+                diag
+                    .an_error(
+                        "E0850",
+                        e.span,
+                        "`{name}` goes to another task or thread, and it borrows `{from}`, which each thread has for itself",
+                    )
+                    .with_note(IN_ITS_THREAD)
+                    .with_help("use `{from}` by its name there, which is the one of that thread, or send a copy of the value"),
+            )
+        }
+    }
+
+    /// The position of the root in creation order.
+    fc ord_of(self, id: NodeId): int {
+        fix r = self.fx.roots.get(id) else { return 0 }
+        r.ord
+    }
+
+    /// How a task of the group `g` uses the variable `c` (spec §30.1). One from outside the group
+    /// is borrowed until the group ends; one from inside is moved into the task or copied.
+    /// Returns whether the task modifies a borrowed one, or `none` if it does not borrow it.
+    fc lend_to_group(
+        mut self,
+        e: shared Expr,
+        body: shared Block,
+        c: NodeId,
+        g: NodeId,
+        mut loans: [Loan],
+    ): bool? {
+        fix kind = self.owner_kind(c)
+        fix inside = self.ord_of(c) > self.ord_of(g)
+        fix moves = takes_in(self.p, body, c) && self.local_is_move(c)
+        fix changes = mutates(self.p, body, c)
+        // A name for part of something else stands for that, wherever the name is declared. The
+        // same goes for what the enclosing function only borrows: it is not there to move.
+        fix is_borrow = match kind {
+            Borrow(..) -> true
+            _ -> false
+        }
+        fix borrowed = is_borrow || kind == Kind.Captured
+        fix by = if changes { LoanKind.Mut } else { LoanKind.Read }
+        fix acc = if changes { Acc.MutBorrow } else { Acc.Read }
+        if !(inside || moves) || borrowed && !self.local_is_view(c) {
+            self.take_in(c, no_path(), acc, e.id, e.span)
+            add_loans(mut loans, self.loans_at(c, no_path(), by))
+            add_loans(mut loans, self.held_at(c))
+            return changes
+        }
+        if changes && self.only_lends(body, c) {
+            fix name = self.capture_name(body, c)
+            self.emit(
+                diag
+                    .an_error(
+                        "E0851",
+                        e.span,
+                        "a task cannot borrow `{name}` to change it: it is gone before the group ends",
+                    )
+                    .with_note("a task of a `group` may borrow a variable that is declared outside of it (§30.1)")
+                    .with_help("declare the variable before the `group`, or give the task a value of its own"),
+            )
+        }
+        // A view that can only be moved, such as a mutable one, goes to the task. What it borrows
+        // must be declared outside the group, or this is an error: the group holds the loans
+        // until it ends.
+        if self.local_is_view(c) {
+            add_loans(mut loans, self.held_at(c))
+            if changes || is_borrow { add_loans(mut loans, self.loans_at(c, no_path(), by)) }
+        }
+        if self.local_is_view(c) && !self.local_is_move(c) {
+            self.take_in(c, no_path(), acc, e.id, e.span)
+        } else if self.local_is_move(c) {
+            self.take_in(c, no_path(), Acc.Move, e.id, e.span)
+            self.emptied(c, e.span)
+        }
+        none
+    }
+
+    /// Whether `body` is just the call from `spawn f(mut c)`.
+    fc only_lends(self, body: shared Block, c: NodeId): bool {
+        if body.stmts.len() != 1 { return false }
+        match body.stmts[0].kind {
+            Expr(x) -> match x.kind {
+                Call(_, args) -> {
+                    loop a in args {
+                        if a.value.mode != UseMode.Mut { continue }
+                        fix r = place_root(self.p, a.value.expr) else { continue }
+                        if r == c { return true }
+                    }
+                    false
+                }
+                _ -> false
+            }
+            _ -> false
+        }
+    }
+
+    /// The group holds the closure that `spawn` gave it, with everything it borrows.
+    fc group_has(mut self, e: shared Expr) {
+        fix g = self.p.lent_to_group.get(e.id) else { return }
+        fix ls = self.closure_loans.get(e.id) else { return }
+        fix v = Val(held: ls.each().to_list())
+        if v.held.is_empty() || self.leaves(e, v, self.ord_of(g), Leave.Assign) { return }
+        var b = self.borrow_at(g, e.span)
+        add_loans(mut b.held, v.held)
+        self.set_borrow(g, own b)
+    }
+
+    /// A copy of what the name borrows, or an empty borrow starting at `span` if that is nothing.
+    fc borrow_at(self, id: NodeId, span: Span): Borrow {
+        fix b = self.fx.state.borrows.get(id) else {
+            return Borrow(loans: [], held: [], parents: [], span: span)
+        }
+        Borrow(
+            loans: b.loans.clone(),
+            held: b.held.clone(),
+            parents: b.parents.clone(),
+            span: b.span,
+        )
     }
 
     /// The `own fc` `e` takes variable `c`.
@@ -4818,7 +5100,7 @@ pub type Cx {
         if !self.local_is_move(c) { return }
         match self.owner_kind(c) {
             Owner -> {
-                self.access(c, no_path(), Acc.Move, e.id, e.span)
+                self.take_in(c, no_path(), Acc.Move, e.id, e.span)
                 self.emptied(c, e.span)
             }
             Borrow(..) | Captured -> {
@@ -4852,9 +5134,8 @@ pub type Cx {
     // `holders.rs`: where a lending call used directly in an expression ends (spec §18.1).
 
     /// Fills in `facts.lend_holders` (spec §18.1).
-    fc lend_holders(mut self) {
+    fc lend_holders(mut self, w: Walk) {
         if self.p.lend.lend_calls.is_empty() { return }
-        fix w = Walk.program(self.p)
         var groups: [(Holder, [NodeId])] = []
         var index: {NodeId: int} = {}
         loop e in w.all {
@@ -5281,10 +5562,9 @@ pub type Cx {
     // `order.rs`: which parts of an expression to evaluate and keep before it (spec §4, §16.3).
 
     /// Fills in `facts.early` and `facts.early_safe`.
-    fc early(mut self) {
-        fix w = Walk.program(self.p)
+    fc early(mut self, w: Walk) {
         fix tops = self.changed_places(w)
-        var changed: Set<NodeId> = Set()
+        var changed: Set<NodeId> = Set.trusted_keys()
         loop top in tops {
             var e = top
             loop {
@@ -5296,8 +5576,8 @@ pub type Cx {
                 e = base
             }
         }
-        var out: {NodeId: Ids} = {}
-        var safe: {NodeId: Ids} = {}
+        var out: {NodeId: Ids} = Map.trusted_keys()
+        var safe: {NodeId: Ids} = Map.trusted_keys()
         loop e in w.all {
             fix (items, shuffled) = self.items(e, changed.contains(e.id)) else { continue }
             // The base of `a[i]` is the way to a place, not a value that is read.
@@ -5323,13 +5603,11 @@ pub type Cx {
         }
         // Parts of a plan that are kept as a borrow: native code takes a reference, and the place
         // must not change until the part is used.
-        var by_id: {NodeId: shared Expr} = {}
-        loop e in w.all { by_id[e.id] = e }
-        var held: Set<NodeId> = Set()
-        loop (_, plan) in out { self.keep_held(plan, by_id, mut held) }
-        loop (_, plan) in safe { self.keep_held(plan, by_id, mut held) }
+        var held: Set<NodeId> = Set.trusted_keys()
+        loop (_, plan) in out { self.keep_held(plan, w, mut held) }
+        loop (_, plan) in safe { self.keep_held(plan, w, mut held) }
         loop (_, steps) in self.facts.lend_holders {
-            loop st in steps.each() { self.keep_held(st.pre, by_id, mut held) }
+            loop st in steps.each() { self.keep_held(st.pre, w, mut held) }
         }
         self.facts.early = own out
         self.facts.early_safe = own safe
@@ -5337,9 +5615,9 @@ pub type Cx {
     }
 
     /// Adds the parts of `plan` that are kept as a borrow.
-    fc keep_held(self, plan: Ids, by_id: {NodeId: shared Expr}, mut held: Set<NodeId>) {
+    fc keep_held(self, plan: Ids, w: Walk, mut held: Set<NodeId>) {
         loop id in plan.each() {
-            fix e = by_id.get(id) else { continue }
+            fix e = w.expr_of(id) else { continue }
             if self.kept_borrowed(e) { held.add(id) }
         }
     }
@@ -5448,10 +5726,13 @@ pub type Cx {
         }
     }
 
-    /// The names that stand for one of `of`.
+    /// The names that stand for one of `of`; some may be there twice.
     fc other_names(self, of: Set<NodeId>): [NodeId] {
         var out: [NodeId] = []
-        loop (n, owners) in self.stands { if !disjoint(owners, of) { out.push(n) } }
+        loop n in of {
+            if !self.named.contains(n) { continue }
+            loop x in self.named[n] { out.push(x) }
+        }
         out
     }
 
@@ -6249,7 +6530,7 @@ pub type Cx {
     fc root(mut self, id: NodeId, what: What, span: Span) {
         self.fx.next += 1
         fix ord = match what {
-            Captured | Far | Param -> 0
+            Captured | Far | Param | Thread | ThreadFar -> 0
             _ -> self.fx.next
         }
         self.fx.roots[id] = Root(ord: ord, what: what, span: span)
@@ -6360,11 +6641,66 @@ pub type Cx {
     fc is_static(self, e: shared Expr): bool {
         match self.p.res.get(e.id) {
             Def(d) -> match self.p.def(d).kind {
-                Static(_) -> true
+                Static(_) -> !self.p.per_thread(d)
                 _ -> false
             }
             _ -> false
         }
+    }
+
+    /// The `@thread_local static` that `e` is or is part of, and the path of that part, as
+    /// `syn_place` returns it for a variable.
+    fc thread_place(self, e: shared Expr): (DefId, [Comp])? {
+        work(1, OWN)
+        match e.kind {
+            Name(_) | Field(..) -> match self.p.res.get(e.id) {
+                Def(d) -> return if self.p.per_thread(d) { (d, []) } else { none }
+                _ -> {}
+            }
+            _ -> {}
+        }
+        fix (base, step) = match e.kind {
+            Field(base, name) | SafeField(base, name) -> (base, Comp.Field(name: name.name))
+            Index(base, _) if !self.p.lend.index_calls.contains(e.id) &&
+                !self.p.lend.views.contains(e.id) -> (base, Comp.Index)
+            _ -> return none
+        }
+        fix below = self.thread_place(base) else { return none }
+        var path = below.1.clone()
+        path.push(step)
+        (below.0, own path)
+    }
+
+    /// The loan of `e`, if it is a place in a `@thread_local static`.
+    fc thread_loan(mut self, e: shared Expr, kind: LoanKind): Loan? {
+        fix at = self.thread_place(e) else { return none }
+        fix span = self.p.def(at.0).span
+        fix root = self.nameless_of(NodeId(n: at.0.n), THREAD, What.Thread, span)
+        Loan(place: Place(root: root, path: shared at.1.clone(), within: false), kind: kind)
+    }
+
+    /// The root of the `@thread_local static` that `e` is copied from.
+    fc thread_root(self, e: shared Expr): NodeId? {
+        fix at = self.thread_place(e) else { return none }
+        self.fx.nameless.get((NodeId(n: at.0.n), THREAD))
+    }
+
+    /// The first root in `ls` that is a `@thread_local static`.
+    fc of_thread(self, ls: Seq<Loan>): Root? {
+        loop l in ls {
+            fix r = self.fx.roots.get(l.place.root) else { continue }
+            if r.what == What.Thread || r.what == What.ThreadFar { return r }
+        }
+        none
+    }
+
+    /// In the closure being checked, the capture `c` borrows `of`, which is a
+    /// `@thread_local static`.
+    fc thread_far(mut self, c: NodeId, of: Root) {
+        fix root = self.nameless_of(c, THREAD_FAR, What.ThreadFar, of.span)
+        var b = self.borrow_at(c, of.span)
+        add_loan(mut b.held, Cx.loan_of(root, LoanKind.Read))
+        self.set_borrow(c, own b)
     }
 
     /// Whether `e` exists for as long as the program runs.
@@ -6419,6 +6755,13 @@ pub type Cx {
             return v
         }
         var v = self.val(e, kind)
+        // Even if `reach` is false: a copy of a part has this root (`thread_root`).
+        fix of_thread = self.thread_loan(e, kind)
+        if reach && of_thread != none {
+            v.at = [of_thread]
+            self.add_made(e, mut v, kind)
+            return v
+        }
         fix its_own = moves || self.made_for(e) || self.memory_in(t, into)
         if v.at == none {
             if its_own && !self.forever(e) {
@@ -6458,6 +6801,13 @@ pub type Cx {
         self.tails(e, mut ends)
         loop x in ends {
             fix o = self.ty_of(x)
+            if self.is_move_ty(o) {
+                fix l = self.thread_loan(x, kind)
+                if l != none {
+                    add_at(mut v, l)
+                    continue
+                }
+            }
             if !(self.is_move_ty(o) || self.memory_in(o, into)) || self.forever(x) { continue }
             fix its = self.val(x, kind)
             if its.at == none {
@@ -6529,7 +6879,7 @@ pub type Cx {
             Field(base, _) | SafeField(base, _) | Index(base, _) -> {
                 fix place = self.syn_place(e)
                 if place != none { return self.place_val(e, place.0, place.1, kind, holds) }
-                if self.p.res.contains(e.id) { return Val() }
+                if self.p.res.contains(e.id) || self.thread_place(e) != none { return Val() }
                 self.part_val(e, base, kind, holds)
             }
             // `R(x)` and `R.check(x)` for a type with a condition are `x`: the value holds whatever
@@ -6763,9 +7113,17 @@ pub type Cx {
             return
         }
         if !self.stands.contains(b) { self.stands[b] = Set() }
-        loop l in borrow.loans { self.stands[b].add(l.place.root) }
-        loop l in borrow.held { self.stands[b].add(l.place.root) }
+        loop l in borrow.loans { self.stands_for(b, l.place.root) }
+        loop l in borrow.held { self.stands_for(b, l.place.root) }
         self.fx.state.borrows.insert(b, shared own borrow)
+    }
+
+    /// Borrow or view `b` may refer to `owner`.
+    fc stands_for(mut self, b: NodeId, owner: NodeId) {
+        if self.stands[b].contains(owner) { return }
+        self.stands[b].add(owner)
+        if !self.named.contains(owner) { self.named[owner] = [] }
+        self.named[owner].push(b)
     }
 
     /// `b` owns the value itself, which holds what `v` says.
@@ -6803,6 +7161,11 @@ pub type Cx {
     fc gone_with(self, ls: [Loan], v: Val, since: int, how: Leave, seq: bool, out: bool): Loan? {
         loop l in ls {
             fix r = self.fx.roots.get(l.place.root) else { continue }
+            if r.what == What.Thread {
+                // It lives until the function ends, wherever it is used in it.
+                if out { return l }
+                continue
+            }
             if r.ord <= since { continue }
             fix ends = match how {
                 // A named `Seq` keeps what it needs for as long as it lives.
@@ -6874,6 +7237,14 @@ pub type Cx {
                 )
                 .with_note("such a closure is only valid in the block that makes it (§16.5)")
                 .with_help("make the closure where it is used, or write `own fc`")
+            (Thread, _) -> {
+                fix way = if how == Leave.Yield { "yield" } else { "return" }
+                fix m = "cannot {way} `{text}`: it is a view of `{of}`, which each thread has for itself"
+                diag
+                    .an_error("E0728", e.span, m)
+                    .with_note(IN_ITS_THREAD)
+                    .with_help("make the view where it is used, or return a value of its own, such as a copy")
+            }
             (Captured, _) -> {
                 fix m = "cannot return `{text}`: the closure changes `{of}`, which it is a view of"
                 diag.an_error("E0728", e.span, m).with_help("return an owned value, such as a list")
@@ -7577,6 +7948,10 @@ pub type Lv {
     fc dropped(self, ids: [NodeId], at: Span): Live {
         var live: Live = OwnMap.new()
         loop id in ids {
+            if self.p.groups.contains(id) {
+                live.insert(id, at)
+                continue
+            }
             fix t = self.p.local_tys.get(id) else { continue }
             if drops(self.p, t) { live.insert(id, at) }
         }
@@ -7960,6 +8335,7 @@ fc is_method(p: shared Program, id: NodeId): bool {
 /// The expressions with the given ids, for the interpreter.
 pub fc exprs_by_id(p: shared Program, want: Set<NodeId>): {NodeId: shared Expr} {
     var out: {NodeId: shared Expr} = {}
+    if want.is_empty() { return out }
     loop e in Walk.program(p).all { if want.contains(e.id) { out[e.id] = e } }
     out
 }
@@ -8009,21 +8385,66 @@ fc key_calls(e: shared Expr, calls: Set<NodeId>, mut out: Set<NodeId>) {
 
 /// Every expression of the program with its parent.
 pub type Walk {
-    parents: {NodeId: Up} = {}
+    /// By the number of the expression: its parent, and one more than its place in `all`, or 0. The
+    /// nodes of a program are numbered without gaps, so lists are smaller than maps.
+    parents: [(Up, int)] = []
     pub all: [shared Expr] = []
     pub stmts: [shared Stmt] = []
+    /// Whether `parents` is wanted.
+    kin: bool = true
 
+    /// A walk that does not note the parents.
+    pub fc plain(): Walk { Walk(kin: false) }
+
+    /// Returns the expressions met since the last call.
+    pub fc take(mut self): [shared Expr] {
+        self.stmts = []
+        mem.replace(mut self.all, [])
+    }
+
+    /// The values outside of bodies: defaults, constants and statics.
+    pub fc values(mut self, item: ItemKind) {
+        match item {
+            Fn(f) -> self.defaults(f)
+            Type(t) -> match t.body {
+                Members(ms) -> {
+                    loop m in ms {
+                        match m {
+                            Field(f) -> self.value(f.default)
+                            Variant(v) -> {
+                                fix fs = v.fields
+                                if fs != none { loop f in fs { self.value(f.default) } }
+                            }
+                            Method(f) -> self.defaults(f)
+                        }
+                    }
+                }
+                Alias(_, none) | Opaque -> {}
+                Alias(_, x) -> self.child(x, Up.Top)
+            }
+            Interface(i) -> { loop f in i.methods { self.defaults(f) } }
+            Const(c) -> self.value(c.value)
+            Static(s) -> self.value(s.value)
+            Import(_) | Test(_) | Link | AnnotationDecl(_) | ConstAssert(_) -> {}
+        }
+    }
+
+    fc defaults(mut self, f: shared FnDecl) { loop p in f.params { self.value(p.default) } }
+
+    fc value(mut self, x: (shared Expr)?) { if x != none { self.child(x, Up.Top) } }
+
+    /// All of the program except the functions in `Program.unread`.
     fc program(p: shared Program): Walk {
         var w = Walk()
         loop m in p.modules.each() {
             loop item in m.ast.items {
                 match item.kind {
-                    Fn(f) -> w.fn_decl(f)
+                    Fn(f) -> w.fn_decl(p, f)
                     Type(t) -> match t.body {
                         Members(ms) -> {
                             loop mem in ms {
                                 match mem {
-                                    Method(f) -> w.fn_decl(f)
+                                    Method(f) -> w.fn_decl(p, f)
                                     _ -> {}
                                 }
                             }
@@ -8031,7 +8452,7 @@ pub type Walk {
                         _ -> {}
                     }
                     Interface(i) -> {
-                        loop f in i.methods { w.fn_decl(f) }
+                        loop f in i.methods { w.fn_decl(p, f) }
                     }
                     Test(t) -> w.block(t.body)
                     _ -> {}
@@ -8041,18 +8462,21 @@ pub type Walk {
         w
     }
 
-    fc fn_decl(mut self, f: shared FnDecl) {
-        fix b = f.body
+    fc fn_decl(mut self, p: shared Program, f: shared FnDecl) {
+        fix b = p.body_of(f)
         if b != none { self.block(b) }
     }
 
-    fc block(mut self, b: shared Block) {
+    pub fc block(mut self, b: shared Block) {
         work(1, OWN)
         loop s in b.stmts { self.stmt(s) }
     }
 
     fc child(mut self, e: shared Expr, up: Up) {
-        self.parents[e.id] = up
+        if self.kin {
+            loop self.parents.len() <= e.id.n { self.parents.push((Up.Top, 0)) }
+            self.parents[e.id.n] = (up, self.all.len() + 1)
+        }
         self.expr(e)
     }
 
@@ -8135,7 +8559,13 @@ pub type Walk {
     }
 
     fc up(self, id: NodeId): Up {
-        self.parents.get(id) else Up.Top
+        fix x = self.parents.get(id.n) else { return Up.Top }
+        x.0
+    }
+
+    fc expr_of(self, id: NodeId): (shared Expr)? {
+        fix x = self.parents.get(id.n) else { return none }
+        if x.1 == 0 { none } else { self.all[x.1 - 1] }
     }
 }
 
@@ -8235,13 +8665,6 @@ fc before_these(e: shared Expr, later: [shared Expr]): [shared Expr] {
     var out = [e]
     loop x in later { out.push(x) }
     out
-}
-
-/// Whether the two sets are disjoint.
-fc disjoint(a: Set<NodeId>, b: Set<NodeId>): bool {
-    if a.len() > b.len() { return disjoint(b, a) }
-    loop n in a { if b.contains(n) { return false } }
-    true
 }
 // ======== outside the type
 /// Whether dropping a value of the type uses what it borrows: true for a view with a
@@ -8363,9 +8786,32 @@ fc way_out(how: Leave): str {
 // ------------------------------------------------------------------- lib.rs
 
 /// Checks every function, method and test body of the program.
+///
+/// The functions of the library in `Program.unread` are left out, and their bodies are missing from
+/// the result (`OwnFacts.bodies`). The check of another body reads what it found in theirs only in
+/// `cells`: a function may not get a `Cell` if it copies its parameter, or passes it to one that
+/// does. The library itself has no function that copies one (`library_copies`), but it can call a
+/// method of the program that does. So a function that a body names must not be in `unread`.
+///
+/// Whether the library passes can depend on the types of the program, such as a view with a `drop`.
+/// A function that the program uses is therefore always checked together with the program.
 pub fc check(p: shared Program): (OwnFacts, Diags) {
     var cx = Cx.new(p)
     fix done = types.within(OWNERSHIP, p.sm.code(), fc() { cx.program() })
     if done != none { cx.diags.push(done.diagnostic()) }
     match own cx { Cx(facts: facts, diags: diags, ..) -> (own facts, own diags) }
+}
+
+/// The functions and methods of the library that copy a parameter, for a test: a function that
+/// was left out would be missing in `cells`, so there must be none.
+pub fc library_copies(p: shared Program): [str] {
+    var cx = Cx.new(p)
+    fix done = types.within(OWNERSHIP, p.sm.code(), fc() { cx.program() })
+    if done != none { return [done.diagnostic().label] }
+    var out: [str] = []
+    loop d in cx.copying(cx.bodies(false)).keys() {
+        fix def = p.def(d)
+        if p.modules[def.module].is_lib { out.push("{p.modules[def.module].name}.{def.name}") }
+    }
+    out
 }

@@ -1,0 +1,417 @@
+// Stands in for `cc` but compiles nothing: each output is a text listing everything the real one
+// would be made from. The tests build a program this way first. If a program with the same text
+// has passed before, the real one needn't be built or run.
+//
+// An object's text has the flags, the environment, and the SHA-256 of the C file
+// and of every header next to it. A program's text has its flags and everything
+// its objects list. The C compiler, linker and SDK are a single hash, taken at
+// `set-up`. Anything we don't recognize is refused, and that program then counts
+// as unknown: a flag, a file somewhere else, C that `zex` didn't write.
+//
+// `zex` also checks how the compiler probes the stack. Those answers come from the
+// real compiler, each cached under a hash of the question.
+
+import std.text.{StrBuilder}
+
+import base.lists
+import compiler.chars
+import compiler.kept
+import compiler.paths
+import compiler.said
+import compiler.sha256
+import sys
+import sys.{IoError}
+
+import app.store
+
+/// Next to the program, and only when it's this one.
+const CONFIG: str = "plan"
+const OBJECT: str = "cc-plan object 1\n"
+/// Running it by mistake gives an exit code instead of a shell interpreting it.
+const PROGRAM: str = "#!/usr/bin/false\ncc-plan program 1\n"
+
+pub type Plan {
+    dir: str
+    real: str
+    stat: str
+    sdk: str
+    tools: str
+
+    pub fc read(bin: str): Plan? {
+        fix l = store.lines_of(paths.join(bin, CONFIG)) else { return none }
+        if l.len() != 4 { return none }
+        Plan(dir: bin, real: store.path(l[0]), stat: l[1], sdk: store.path(l[2]), tools: l[3])
+    }
+
+    pub fc cc(self, args: [str]): int {
+        self.make(args) else {
+            eprint("cc-plan: {err.message()}")
+            return 1
+        }
+        0
+    }
+
+    fc make(self, args: [str]) ! IoError {
+        // We are in `<folder>/plan/<hash>`.
+        try store.trusted(paths.parent(paths.parent(self.dir) else "/") else "/", self.dir)
+        fix now = store.stat(self.real)
+        if now == none || now != self.stat {
+            fail sys.other("the C compiler is another one than at `set-up`")
+        }
+        if lists.position(args, fc(a) { !store.is_text(a) }) != none {
+            fail sys.other("an argument is not UTF-8")
+        }
+        if args == ["--version"] {
+            try sys.put(1, try sys.read(paths.join(self.dir, "version")))
+            return
+        }
+        fix a = try Asked.read(args)
+        fix out = a.out else { fail sys.other("no `-o`") }
+        if a.how == "-S" {
+            try self.answer(a, args, out)
+            return
+        }
+        fix text = if a.how == "" { try self.program(a) } else { try self.object(a) }
+        fix d = a.deps
+        if d != none { try write(d, "o: {sys.shown(a.files.first() else "")}\n".to_bytes()) }
+        try write(out, text.to_bytes())
+        if a.how == "" { try sys.set_mode(out, 0o755) }
+    }
+
+    /// Environment and flags, one per line; `quoted` keeps each value on one line.
+    fc head(self, a: Asked): str {
+        var s = StrBuilder()
+        loop (k, v) in store.sorted_env(["TMPDIR", "HOME"]) {
+            if k == "SDKROOT" && v == self.sdk { continue }
+            s.add("variable {quoted(k)} {quoted(v)}\n")
+        }
+        loop f in a.flags { s.add("flag {quoted(f)}\n") }
+        s.to_str()
+    }
+
+    fc object(self, a: Asked): str ! IoError {
+        if a.files.len() != 1 { fail sys.other("not one file to compile") }
+        fix c = a.files[0]
+        fix dir = paths.parent(c) else { fail sys.other("a file without a folder") }
+        // `zex` writes a program's C to `gen.c/<program>/`, next to everything it includes.
+        fix above = paths.file_name(paths.parent(dir) else "") else ""
+        if (paths.extension(c) else "") != "c" || above != "gen.c" {
+            fail sys.other("{sys.shown(c)}: not C that zex wrote")
+        }
+        fix names = sys.list(dir) else { fail at(dir, err) }
+        fix headers = names.filter(fc(n) { (paths.extension(n) else "") == "h" })
+        var s = StrBuilder()
+        s.add(OBJECT)
+        s.add(self.head(a))
+        var all = [c]
+        loop n in headers { all.push(paths.join(dir, n)) }
+        loop p in all {
+            fix b = sys.read(p) else { fail at(p, err) }
+            var before = ""
+            loop l in lines(b) {
+                fix line = chars.trim_start(l)
+                // `zex` copies the headers for Windows only there, and nothing else reads them.
+                fix for_windows = before == "#if defined(_WIN32)"
+                before = line.trim()
+                if !line.starts_with("#") || (for_windows && !on_windows()) { continue }
+                fix word = chars.trim_start(line.slice(1, line.len()))
+                if !word.starts_with("include") { continue }
+                fix of = word.slice(7, word.len()).trim()
+                if !is_known(of, headers) {
+                    fail sys.other("{sys.shown(p)}: `#include {of}` is not known")
+                }
+            }
+            fix name = paths.file_name(p) else ""
+            s.add("file {quoted(name)} {b.len()} {sha256.hex(b)}\n")
+        }
+        s.to_str()
+    }
+
+    fc program(self, a: Asked): str ! IoError {
+        var s = StrBuilder()
+        s.add("{PROGRAM}tools {self.tools}\n")
+        s.add(self.head(a))
+        loop o in a.files {
+            fix b = sys.read(o) else { fail at(o, err) }
+            fix text = b.to_str() else {
+                fail at(o, sys.other("stream did not contain valid UTF-8"))
+            }
+            if !text.starts_with(OBJECT) {
+                fail sys.other("{sys.shown(o)}: not an object of cc-plan")
+            }
+            s.add(text)
+        }
+        if a.files.is_empty() { fail sys.other("no objects") }
+        s.to_str()
+    }
+
+    /// The real compiler's answer to a question about itself (`-S`).
+    fc answer(self, a: Asked, args: [str], out: str) ! IoError {
+        if a.files.len() != 1 { fail sys.other("not one file to look at") }
+        fix c = a.files[0]
+        fix text = sys.read(c) else { fail at(c, err) }
+        var key = store.key()
+        key.add(self.tools.to_bytes())
+        key.add(self.head(a).to_bytes())
+        key.add(text)
+        fix kept = paths.join(paths.join(self.dir, "answers"), key.done())
+        try write(out, sys.read(kept) else { return try self.ask(args, out, kept) })
+    }
+
+    /// Asks the real compiler, and keeps the answer if there is no more to it.
+    fc ask(self, args: [str], out: str, kept: str) ! IoError {
+        try store.make_own(out)
+        fix done = try store.run(self.real, args, store.env_for(self.sdk), false)
+        sys.put(2, done.err) else {}
+        if !done.ok() { fail sys.other("{sys.shown(self.real)}: {done.message()}") }
+        if done.err.is_empty() {
+            fix b = sys.read(out) else { fail at(out, err) }
+            store.put_all(kept, b) else {}
+        }
+    }
+}
+
+/// A parsed command line in which we recognized everything.
+type Asked {
+    /// Everything except the names of files it reads and writes.
+    flags: [str] = []
+    files: [str] = []
+    out: str? = none
+    deps: str? = none
+    /// `-c`, `-S` or empty.
+    how: str = ""
+
+    fc read(all: [str]): Asked ! IoError {
+        var a = Asked()
+        var words = Words(all: all.clone())
+        loop {
+            fix w = words.next() else { break }
+            match w {
+                "-o" -> { a.out = try words.after(w) }
+                "-MF" -> { a.deps = try words.after(w) }
+                "-c" | "-S" -> { a.how = w }
+                "-arch" | "-MT" | "-mllvm" | "-Xlinker" -> {
+                    fix v = try words.after(w)
+                    fix good = match w {
+                        "-arch" -> store.is_arch(v)
+                        "-MT" -> v == "o"
+                        "-mllvm" -> v.starts_with("-") && !v.contains("/") && !v.contains(",")
+                        // Only the name the program gets signed with, in the next two words.
+                        _ -> v == "-final_output"
+                    }
+                    if !good || v.contains("/") { fail not_known("{w} {v}") }
+                    a.flags.push(w)
+                    a.flags.push(v)
+                    if v == "-final_output" {
+                        fix (again, name) = (try words.after(w), try words.after(w))
+                        if again != "-Xlinker" || name.contains("/") {
+                            fail not_known("{again} {name}")
+                        }
+                        a.flags.push(again)
+                        a.flags.push(name)
+                    }
+                }
+                _ if w.starts_with("-") -> {
+                    if !flag(w) { fail not_known(w) }
+                    a.flags.push(w)
+                }
+                // The C compiler reads more arguments from `@file`.
+                _ if w.starts_with("@") -> { fail not_known(w) }
+                _ if w.ends_with(".c") || w.ends_with(".o") -> a.files.push(w)
+                _ -> { fail not_known(w) }
+            }
+        }
+        a
+    }
+}
+
+/// The words of a command line, one after the other.
+type Words {
+    all: [str]
+    at: int = 0
+
+    fc next(mut self): str? {
+        self.at += 1
+        self.all.get(self.at - 1)
+    }
+
+    /// The word that has to follow `w`.
+    fc after(mut self, w: str): str ! IoError {
+        fix next = self.next() else { fail sys.other("nothing after `{sys.shown(w)}`") }
+        if next.starts_with("@") { fail not_known("{w} {next}") }
+        next
+    }
+}
+
+fc on_windows(): bool { const if build.os == "windows" { true } else { false } }
+
+fc not_known(what: str): IoError { sys.other("`{sys.shown(what)}` is not known") }
+
+/// An error about the file `p`.
+fc at(p: str, e: IoError): IoError { sys.other("{sys.shown(p)}: {e.message()}") }
+
+/// Writes to the file that is there, but never to a program of the store.
+fc write(p: str, b: bytes) ! IoError {
+    try store.make_own(p)
+    sys.write(p, b) else { fail at(p, err) }
+}
+
+/// Flags that name no file. Any other flag, or one with a path in it, means "unknown".
+fc flag(w: str): bool {
+    fix start = ["-O", "-g", "-W", "-std=", "-D", "-f", "-m"]
+    fix whole = ["-MD", "-static", "-lm", "-pthread"]
+    fix file = ["-fplugin", "-fprofile", "-fuse-ld", "-fmodule", "-gcc-toolchain"]
+    fix begins = fc(s: str): bool { w.starts_with(s) }
+    // `-framework` takes its name from the next word.
+    if w.contains("/") || w.contains(",") || w == "-framework" { return false }
+    lists.position(file, begins) == none &&
+        (whole.contains(w) || lists.position(start, begins) != none)
+}
+
+/// The lines of a text that are UTF-8.
+fc lines(b: bytes): [str] {
+    var out: [str] = []
+    var from = 0
+    loop from <= b.len() {
+        var to = from
+        loop to < b.len() && b[to] != 10 { to += 1 }
+        fix line = b.slice(from, to)
+        from = to + 1
+        out.push(line.to_str() else { continue })
+    }
+    out
+}
+
+/// Whether we know the file that `#include` names: a header next to the C file, or
+/// one from the SDK, which the tools hash covers.
+fc is_known(of: str, headers: [str]): bool {
+    if of.starts_with("\"") {
+        fix rest = of.slice(1, of.len())
+        fix end = rest.find("\"")
+        if end != none { return headers.contains(store.path(rest.slice(0, end))) }
+    }
+    of.starts_with("<") && !of.contains("..")
+}
+
+/// A value in quotes on one line. A byte that isn't part of a character
+/// becomes `\xFF`.
+fc quoted(s: str): str {
+    if !sys.has_marks(s) { return kept.quoted(s) }
+    fix b = sys.raw(s)
+    kept.quoted(b.to_str() else { return quoted_bytes(b) })
+}
+
+fc quoted_bytes(b: bytes): str {
+    var out = StrBuilder()
+    out.add("\"")
+    var i = 0
+    loop i < b.len() {
+        fix c = char_at(b, i)
+        if c == "" {
+            out.add("\\x{b[i]:02X}")
+            i += 1
+        } else {
+            fix q = kept.quoted(c)
+            out.add(q.slice(1, q.len() - 1))
+            i += c.len()
+        }
+    }
+    out.add("\"")
+    out.to_str()
+}
+
+/// The character that starts at byte `i`, or empty if none does.
+fc char_at(b: bytes, i: int): str {
+    loop n in 1..=4.min(b.len() - i) {
+        return b.slice(i, i + n).to_str() else { continue }
+    }
+    ""
+}
+
+/// `<folder>/plan/<hash>/cc`, which compiles nothing. The hash covers everything
+/// in that folder, so nothing in it is ever overwritten with something else: two runs with one
+/// `<folder>` but different C compilers, or a different `cc-store` in their trees, don't interfere.
+pub fc set_up_plan(me: str, dir: str, cc: str?): bool ! IoError {
+    fix (real, config) = try store.tools(cc)
+    fix version = (try store.run(real, ["--version"], none, false)).out
+    fix files = [("cc", try sys.read(me)), (CONFIG, config.to_bytes()), ("version", version)]
+    var h = store.key()
+    loop (_, b) in files { h.add(b) }
+    fix bin = paths.join(paths.join(dir, "plan"), h.done())
+    try store.make_store(dir, paths.join(bin, "answers"))
+    try store.put_new(bin, files)
+    try store.tell(paths.join(bin, "cc"))
+    true
+}
+
+test "a flag that could name a file is not known" {
+    loop good in [
+        "-O3",
+        "-g0",
+        "-Wall",
+        "-Werror",
+        "-std=c11",
+        "-DZX_RELEASE",
+        "-fexceptions",
+        "-ffp-contract=off",
+        "-fstack-check",
+        "-mmacosx-version-min=11.0",
+        "-MD",
+        "-lm",
+    ] {
+        assert(flag(good), good)
+    }
+    loop bad in [
+        "-I",
+        "-Iinc",
+        "-L.",
+        "-lz",
+        "-include",
+        "-isystem",
+        "-fplugin=a.so",
+        "-B.",
+        "-x",
+        "-fprofile-use=a",
+        "-DX=\"a/b\"",
+        "-Wl,-rpath,x",
+        "-Wp,-include,a.h",
+        "-fuse-ld=lld",
+        "-specs=a",
+        "-framework",
+        "-E",
+        "-v",
+    ] {
+        assert(!flag(bad), bad)
+    }
+}
+
+test "a word that is not known ends it" {
+    loop bad in [
+        ["a.c", "-include", "b.h"],
+        ["-arch", "mips"],
+        ["-Xlinker", "-dead_strip"],
+        ["-Xlinker", "-final_output", "-Xlinker", "a/b"],
+        ["-mllvm", "-load=a/b"],
+        ["@args"],
+        ["@a.o", "-o", "x"],
+        ["a.o", "-o", "@x"],
+        ["-Xlinker", "-final_output", "-Xlinker", "@x"],
+        ["a.a"],
+        ["-o"],
+    ] {
+        Asked.read(bad) else { continue }
+        panic(bad.join(" "))
+    }
+    fix words = ["-arch", "arm64", "a.o", "-o", "x", "-Xlinker", "-final_output", "-Xlinker", "x"]
+    fix a = try Asked.read(words)
+    assert_eq(a.files, ["a.o"])
+    assert_eq(a.out else "none", "x")
+    assert_eq(a.flags.len(), 6)
+}
+
+test "a variable or name on one line" {
+    // `é`, a byte that is none, `'`, and U+10FF80, which `sys` uses as a mark.
+    fix b = sys.of_list([0xC3, 0xA9, 0xFF, 0x27, 0xF4, 0x8F, 0xBE, 0x80])
+    assert_eq(quoted(sys.path_of(b)), "\"é\\xFF'\\u\{10ff80}\"")
+    assert_eq(quoted(sys.path_of(b.slice(4, 8))), "\"\\u\{10ff80}\"")
+}

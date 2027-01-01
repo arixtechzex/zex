@@ -1,0 +1,277 @@
+// What `zex` says and refuses when others can write `target/`, and the copies it puts there.
+
+import kit.{mode, program, tree, write}
+import sys
+
+import app.aid.{bytes_of, count, folder, good, has, is_link, lacks, link, mode_of, names, printed}
+import app.aid.{project, refused, remove_all, sh, text_of, zex}
+import app.cache.{holder}
+import app.shipped.{WARNING}
+
+/// If others can write `target/`, `zex build --pgo` is rejected with E1128 before anything is
+/// built, whether the training command names the program there directly, through a script, through
+/// `sh -c`, or with `..` in the path. The planted program never runs. With a safe `target/`,
+/// `--pgo` isn't rejected for that reason.
+test "pgo_is_refused_where_others_can_write_target" {
+    with d = tree([]) {
+        fix p = project(d, "p")
+        fix (t, mark) = ("{p}/target", "{d}/ran")
+        folder("{t}/release")
+        sh("{p}/bench.sh", "exec target/release/a \"$@\"")
+        loop cmd in [
+            "target/release/a",
+            "./bench.sh",
+            "/bin/sh -c 'target/release/a 1'",
+            "target/release/../release/a",
+        ] {
+            mode(t, 0o777)
+            mode("{t}/release", 0o777)
+            sh("{t}/release/a", "echo planted >> '{mark}'")
+            fix err = refused(zex(p, ["build", "--release", "--pgo", cmd, "a.zex"]), "E1128")
+            has(err, "ZEX_TARGET_DIR")
+            has(err, "chmod go-w")
+            assert(!sys.exists(mark), "{cmd}: the planted program ran")
+        }
+        remove_all(t)
+        fix r = zex(p, ["build", "--release", "--pgo", "./bench.sh", "a.zex"]).run()
+        lacks(r.err_str(), "E1128")
+    }
+}
+
+/// Runs the command `chmod g-w …` from the message in a shell. It has to name these folders.
+fc follow_group(said: str, dirs: [str]) {
+    fix start = "`chmod g-w "
+    fix at = said.find(start) else panic("no command in\n{said}")
+    fix rest = said.slice(at + start.len(), said.len())
+    fix cmd = rest.slice(0, rest.find("`") else rest.len())
+    assert_eq(cmd, dirs.join(" "))
+    good(program("/bin/sh", ["-c", "chmod g-w {cmd}"]))
+}
+
+/// `umask 002` creates folders owned by the user that only the group can also write. `zex` prints a
+/// single note with one line of help, whether that folder is only above `target/` or above
+/// `ZEX_HOME` as well, and running the suggested command as printed makes the note go away. `--pgo`
+/// is rejected with the same command. Folders that anybody can write keep the longer message.
+test "a_directory_open_to_the_group_is_said_shortly_with_what_ends_it" {
+    with d = tree([]) {
+        fix tmp = folder("{d}/tmp", 0o700)
+        // Exit code, stdout and stderr.
+        fix build = fc(p: str, args: [str]): (int, str, str) {
+            var c = zex(p, ["build"])
+            c.args(args)
+            c.arg("a.zex")
+            c.env("TMPDIR", tmp)
+            fix r = c.run()
+            (r.code, r.out_str(), r.err_str())
+        }
+        fix pgo = ["--release", "--pgo", "true"]
+        loop both in [false, true] {
+            fix c = "{d}/{if both { "both" } else { "target_only" }}"
+            fix p = project(c, "p")
+            fix t = "{p}/target"
+            fix at = if both { c } else { p }
+            folder(t, 0o775)
+            mode(at, 0o775)
+            loop n in 0..2 {
+                fix (code, out, err_) = build(p, [])
+                assert(code == 0 && out == "target/debug/a\n", "exit {code}\n{out}{err_}")
+                if n == 1 && !both {
+                    // Said once for the project.
+                    assert_eq(err_, "")
+                    continue
+                }
+                fix lines = err_.lines().to_list()
+                assert(lines.len() == 2, err_)
+                fix first = if both {
+                    "note: zex keeps nothing between builds: "
+                } else {
+                    "note: zex builds in "
+                }
+                assert(err_.starts_with(first), err_)
+                fix usual = "can write to it, which is usual with umask 002; "
+                has(err_, ": the group of `{at}` {usual}")
+                has(err_, "still puts the program in")
+                assert(lines[1].starts_with("  = help: `chmod g-w "), err_)
+            }
+            fix (code, _, refusal) = build(p, pgo)
+            assert(code == 2, refusal)
+            fix from = refusal.find("E1128") else panic(refusal)
+            follow_group(refusal.slice(from, refusal.len()), [at, t])
+            // It ends.
+            assert_eq(build(p, []).2, "")
+            assert(!is_link("{t}/debug/a"))
+            // The command from the note fixes this too.
+            good(zex(p, ["clean"]))
+            folder(t, 0o775)
+            mode(at, 0o775)
+            follow_group(build(p, []).2, [at, t])
+            assert_eq(build(p, []).2, "")
+            // Anybody can write it: no mention of umask, and the advice is `chmod go-w`.
+            mode(at, 0o777)
+            fix open = build(p, pgo).2
+            lacks(open, "umask")
+            lacks(open, "g-w ")
+            has(open, "anybody can write to `")
+            has(open, "chmod go-w")
+            assert(open.contains(WARNING) == both, open)
+            mode(at, 0o755)
+        }
+    }
+}
+
+/// Runs the command `chmod <what> …` from the message, up to `end`, in a shell in the folder `at`.
+fc follow(said: str, what: str, end: str, at: str) {
+    fix start = (said.find("`chmod {what} ") else panic(said)) + 1
+    fix rest = said.slice(start, said.len())
+    fix cmd = rest.slice(0, rest.find(end) else panic(said))
+    var c = program("/bin/sh", ["-c", cmd])
+    c.dir(at)
+    assert_eq(good(c).text(), "")
+}
+
+/// Commands that `zex` suggests must act on the named folder and nothing else, whatever its name
+/// is; a fetched repository could contain a folder called `$(command)`. Each command here is taken
+/// from the message and run in a shell. If the name has a character that can't be printed safely,
+/// no command is given.
+test "a_command_that_is_told_changes_that_directory_and_runs_nothing_else" {
+    with d = tree([]) {
+        fix tmp = folder("{d}/tmp", 0o700)
+        fix cwd = folder("{d}/cwd")
+        // What a badly quoted name would hit instead.
+        fix others = ["a", "b", "it", "s", "x"]
+        loop o in others { folder("{cwd}/{o}", 0o775) }
+        fix run = fc(p: str, t: str): str {
+            var c = zex(p, ["run", "a.zex"])
+            if t != "" { c.env("ZEX_TARGET_DIR", t) }
+            c.env("TMPDIR", tmp)
+            good(c).err_str()
+        }
+        loop name in [
+            "a b",
+            "it's",
+            "$(touch ran)",
+            "`touch ran`",
+            "x;touch ran",
+            "x' ; touch ran ; '",
+        ] {
+            // This folder contains both `ZEX_HOME` and the project.
+            fix c = "{d}/{name}"
+            fix p = project(c, "p")
+            loop (m, what, end, then) in [
+                (0o775, "g-w", "` ends this", 0o755),
+                (0o777, "go-w", "` or `chmod +t", 0o755),
+                (0o777, "+t", "` makes it usable", 0o777),
+            ] {
+                mode(c, m)
+                fix said = run(p, "")
+                has(said, what)
+                follow(said, what, end, cwd)
+                assert(mode_of(c) == then, "{name}: {said}")
+                fix again = run(p, "")
+                assert(again == "", "{name}: it does not end: {again}")
+                loop o in others { assert(mode_of("{cwd}/{o}") == 0o775, "{name}: {o}") }
+                assert_eq(names(cwd), others)
+                assert(!sys.exists("{p}/ran"), name)
+            }
+        }
+        // A relative path that starts with `-`.
+        fix p = project("{d}/dash", "p")
+        folder("{p}/-t/debug", 0o775)
+        fix said = run(p, "-t")
+        has(said, "`chmod g-w ./-t/debug`")
+        follow(said, "g-w", "` ends this", p)
+        assert_eq(mode_of("{p}/-t/debug"), 0o755)
+        // No command is given, and the escape sequence never reaches the terminal.
+        fix c = "{d}/told_commands/a\u{1b}[2Jb"
+        fix q = project(c, "p")
+        mode(c, 0o775)
+        fix told = run(q, "")
+        lacks(told, "chmod")
+        lacks(told, "\u{1b}")
+        has(told, "told_commands/a\u{fffd}[2Jb` (with characters")
+    }
+}
+
+/// `zex` checks the path to `target/` before it creates anything along it. If `ZEX_TARGET_DIR` lies
+/// below a folder that anybody can write, missing folders aren't created there, since another user
+/// could have put a link in place of one. They aren't created through an existing link either. (The
+/// link here is the user's own and stands in for another user's: macOS doesn't protect against
+/// following such links in sticky folders.) `zex` builds in its cache instead. If the path is safe,
+/// the missing folders are created with mode 0700.
+test "nothing_is_made_on_the_way_to_target_before_it_is_looked_at" {
+    with d = tree([]) {
+        fix p = project(d, "p")
+        fix (open, victim) = (folder("{d}/open", 0o777), folder("{d}/victim"))
+        link(victim, "{open}/l")
+        var c = zex(p, ["run", "a.zex"])
+        loop t in ["open/a/b/t", "open/l/b/t", "new/../open/c/t"] {
+            c.env("ZEX_TARGET_DIR", "{d}/{t}")
+            fix r = good(c)
+            printed(r, t)
+            has(r.err_str(), "note: zex builds in")
+            assert_eq(names(open), ["l"])
+            assert_eq(names(victim), [])
+            assert(!sys.exists("{d}/new"), t)
+        }
+        mode(open, 0o755)
+        c.env("ZEX_TARGET_DIR", "{open}/a/b/t")
+        printed(good(c))
+        loop l in ["a", "a/b", "a/b/t"] {
+            fix m = sys.link_metadata("{open}/{l}") else panic("{l}: {err.message()}")
+            assert(m.is_dir() && m.mode & 0o777 == 0o700, l)
+        }
+    }
+}
+
+/// If the copy into `target/` can't be made, `zex build` prints the path of the program in the
+/// cache, never `target/debug/a`, which isn't what was built. Here only the group can write
+/// `target/`, so `zex` would copy, but `target/debug` is a link and the copy doesn't go through
+/// links. With a temporary cache, the folder is then kept because it holds the only copy, and `zex`
+/// says so.
+test "a_copy_that_was_not_made_is_not_shown" {
+    with d = tree([]) {
+        fix (home, tmp) = (folder("{d}/home"), folder("{d}/tmp", 0o700))
+        fix p = project(d, "p")
+        fix t = folder("{p}/target", 0o775)
+        fix elsewhere = "{d}/elsewhere"
+        sh("{elsewhere}/a", "echo planted")
+        link(elsewhere, "{t}/debug")
+        loop temp in [false, true] {
+            mode(home, if temp { 0o775 } else { 0o700 })
+            var c = zex(p, ["build", "a.zex"])
+            c.env("TMPDIR", tmp)
+            fix r = good(c)
+            has(r.err_str(), "note: the program is not copied")
+            fix shown = r.out_str().trim()
+            assert(!"/{shown}".ends_with("/target/debug/a"), shown)
+            assert(shown.starts_with("{if temp { tmp } else { home }}/"), shown)
+            printed(program(shown, []).run(), shown)
+            if temp {
+                assert(sys.is_dir(holder(shown)))
+                has(r.err_str(), "zex does not remove that directory")
+            }
+        }
+        assert_eq(text_of("{elsewhere}/a"), "#!/bin/sh\necho planted\n")
+    }
+}
+
+/// A group-writable `target/` gets a copy of the program. Once anybody can write it, `zex` stops
+/// copying. On every build, one line then says that the old copy is out of date and must not be
+/// run, and where the current program is. `zex` removes nothing in `target/`.
+test "a_copy_that_is_no_longer_made_is_said_to_be_old" {
+    with d = tree([]) {
+        fix p = project(d, "p")
+        fix t = folder("{p}/target", 0o775)
+        fix r = good(zex(p, ["build", "a.zex"]))
+        assert_eq(r.out_str().trim(), "target/debug/a")
+        lacks(r.err_str(), "is not updated")
+        fix old = bytes_of("{t}/debug/a")
+        mode(t, 0o777)
+        loop args in [["build", "a.zex"], ["run", "a.zex"]] {
+            fix said = good(zex(p, args)).err_str()
+            assert(count(said, "note: `target/debug/a` is not updated") == 1, "{args}: {said}")
+            has(said, "do not run it")
+        }
+        assert(bytes_of("{t}/debug/a") == old, "the old copy has changed")
+    }
+}

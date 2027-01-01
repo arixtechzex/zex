@@ -1,0 +1,218 @@
+// Without a `ZEX_HOME` that can be used, and with `target/` or `ZEX_HOME` below folders that others
+// can write.
+
+import kit.{Cmd, mode, note, tree}
+import sys
+
+import app.aid.{bytes_of, count, counted, folder, good, has, library_compiled, line_of, names}
+import app.aid.{printed, project, remove_all, zex}
+
+/// Without a usable `ZEX_HOME`, `zex doctor` says so on a line of its own and still finds the C
+/// compiler. It tries the compiler in a new private folder under `TMPDIR`, which is removed
+/// afterwards.
+test "doctor_says_what_is_wrong_with_zex_home" {
+    with d = tree([]) {
+        fix (p, tmp) = (folder("{d}/p"), folder("{d}/tmp"))
+        fix home = folder("{d}/home", 0o775)
+        fix check = fc(mut c: Cmd, why: str) {
+            c.env("TMPDIR", tmp)
+            fix r = c.run()
+            fix out = r.out_str()
+            assert(r.code == 0, out)
+            fix first = out.slice(0, out.find("\n") else out.len())
+            assert(first.contains("C compiler") && first.contains(" ok "), out)
+            fix line = line_of(out, "ZEX_HOME")
+            assert(line.contains("not used") && line.contains(why), out)
+            assert_eq(names(tmp), [])
+        }
+        var c = zex(p, ["doctor"])
+        check(mut c, "its group can write it")
+        var bare = zex(p, ["doctor"])
+        bare.env_remove("ZEX_HOME")
+        bare.env_remove("HOME")
+        check(mut bare, "`HOME` is not set")
+        mode(home, 0o700)
+        fix out = good(zex(p, ["doctor"])).out_str()
+        assert(line_of(out, "ZEX_HOME").contains(" ok "), out)
+    }
+}
+
+/// On Linux, `--target` for the machine itself gives a static program, even if `ZEX_HOME` can't be
+/// used. If the machine has no static C library, a warning says so.
+test "linux_programs_are_static_without_zex_home" {
+    fix linux = const if build.os == "linux" { true } else { false }
+    if !linux {
+        note("linux_programs_are_static_without_zex_home: not tested, it is about Linux")
+        return
+    }
+    fix target = const if build.arch == "x86_64" { "linux-x64" } else { "linux-arm64" }
+    with d = tree([]) {
+        folder("{d}/home", 0o775)
+        fix p = project(d, "p")
+        // Without `--target` the program is dynamic, which proves the check below can fail.
+        good(zex(p, ["build", "a.zex"]))
+        assert_eq(loaded("{p}/target/debug/a"), (true, true))
+        fix r = good(zex(p, ["build", "--target", target, "a.zex"]))
+        fix how = loaded("{p}/target/{target}/debug/a")
+        assert(
+            how == (false, false) || r.err_str().contains("does not build a static program"),
+            "{how}\n{r.err_str()}",
+        )
+    }
+}
+
+/// Whether the ELF file `exe` asks for a loader (a `PT_INTERP` program header), and whether it
+/// needs a shared library (a `DT_NEEDED` entry). Searching the file for the loader's name wouldn't
+/// do: the C library may contain that text in a static program too.
+fc loaded(exe: str): (bool, bool) {
+    fix b = bytes_of(exe)
+    // 64-bit, little-endian.
+    fix start = [b[0], b[1], b[2], b[3], b[4], b[5]]
+    assert_eq(start, [0x7f, 0x45, 0x4c, 0x46, 2, 1])
+    fix number = fc(at: int, n: int): int {
+        var x = 0
+        loop i in 0..n { x = x * 256 + b[at + n - 1 - i].to_int() }
+        x
+    }
+    fix (first, size, headers) = (number(32, 8), number(54, 2), number(56, 2))
+    var (loader, library) = (false, false)
+    loop i in 0..headers {
+        fix h = first + i * size
+        fix kind = number(h, 4)
+        if kind == 3 { loader = true }
+        if kind != 2 { continue }
+        fix (at, len) = (number(h + 8, 8), number(h + 32, 8))
+        loop k in 0..len / 16 {
+            fix tag = number(at + k * 16, 8)
+            if tag == 0 { break }
+            if tag == 1 { library = true }
+        }
+    }
+    (loader, library)
+}
+
+/// Without `HOME` and `ZEX_HOME`, nothing is kept between builds. A warning says so and what it
+/// costs.
+test "a_build_without_home_says_so" {
+    with d = tree([]) {
+        fix p = project(d, "p")
+        fix (cc, log) = counted(d)
+        loop (home, why) in [
+            ("", "neither `HOME` nor `ZEX_HOME` is set"),
+            ("rel/home", "`ZEX_HOME` (rel/home) is not a full path"),
+        ] {
+            loop _ in 0..2 {
+                var c = zex(p, ["run", "a.zex"])
+                c.env_remove("HOME")
+                c.env("CC", cc)
+                if home == "" { c.env_remove("ZEX_HOME") } else { c.env("ZEX_HOME", home) }
+                fix r = good(c)
+                printed(r)
+                fix err = r.err_str()
+                assert(count(err, "warning: zex keeps nothing") == 1, err)
+                has(err, why)
+                has(err, "every build compiles everything again")
+                assert(library_compiled(log) > 3)
+            }
+        }
+    }
+}
+
+/// A `target/` (here `ZEX_TARGET_DIR`, outside the project) in a folder that others can write,
+/// without the sticky bit, isn't used: they could swap it for their own folder during the build.
+/// `zex` builds in `ZEX_HOME/cache` and removes nothing there. The program is copied to it only if
+/// the folder above belongs to the user and just the group can write it, never if anybody can. With
+/// the sticky bit, as on `/tmp`, nobody else can rename the folder, so it is used.
+test "a_target_in_a_directory_others_can_write_is_not_used" {
+    with d = tree([]) {
+        fix p = project(d, "p")
+        fix above = folder("{d}/shared")
+        fix t = "{above}/t"
+        fix in_t = fc(args: [str]): Cmd {
+            var c = zex(p, args)
+            c.env("ZEX_TARGET_DIR", t)
+            c
+        }
+        loop m in [0o777, 0o757, 0o775] {
+            mode(above, m)
+            printed(good(in_t(["run", "a.zex"])), "{m:o}")
+            fix shown = good(in_t(["build", "a.zex"])).out_str()
+            fix copied = m & 0o002 == 0
+            assert(shown.starts_with(t) == copied, shown)
+            assert(sys.exists(t) == copied, "{m:o}: made there")
+            fix out = good(in_t(["clean"])).out_str()
+            has(out, "zex removes nothing in")
+            has(out, "`{above}`")
+            assert_eq(sys.exists(t), copied)
+            if copied {
+                assert(sys.exists("{t}/debug/a"))
+                remove_all(t)
+            }
+        }
+        loop m in [0o1777, 0o755] {
+            mode(above, m)
+            printed(good(in_t(["run", "a.zex"])), "{m:o}")
+            assert(sys.exists("{t}/CACHEDIR.TAG"), "{m:o}")
+        }
+    }
+}
+
+/// `zex` checks the folders above `target/` again after creating any that were missing. The path
+/// here goes through a folder that doesn't exist yet and back out (`new/../shared/t`). Before `new`
+/// exists there is no way to see that the path really ends up in `shared`, which others can write;
+/// afterwards there is. The second check also closes a race in which another user creates a folder
+/// between the check and `mkdir`, but testing that would take a second account. `target/` itself is
+/// created only after the second check, and `CACHEDIR.TAG` last of all. As with any unsafe
+/// `target/`, `zex` then builds in `ZEX_HOME/cache`.
+test "a_level_above_that_was_missing_is_looked_at_once_made" {
+    with d = tree([]) {
+        fix p = project(d, "p")
+        fix above = folder("{d}/shared", 0o777)
+        var c = zex(p, ["run", "a.zex"])
+        c.env("ZEX_TARGET_DIR", "{d}/new/../shared/t")
+        fix r = good(c)
+        printed(r)
+        has(r.err_str(), "note: zex builds in")
+        has(r.err_str(), "anybody can write to `{above}`")
+        // Neither `t` nor its `CACHEDIR.TAG` may be created before the check. Another user of
+        // `shared` could swap `t` for a link between the `mkdir` and the write, and so place a
+        // `CACHEDIR.TAG` in some other folder, which backup tools would then skip.
+        assert_eq(names(above), [])
+        mode(above, 0o755)
+        printed(good(c))
+    }
+}
+
+/// A `ZEX_HOME` with mode 0700, but inside a folder that anybody can write, isn't used: somebody
+/// could put another folder in its place. With the sticky bit, as on `/tmp`, it is used.
+test "a_home_inside_a_directory_others_can_write_is_not_used" {
+    with d = tree([]) {
+        fix open = "{d}/open"
+        fix home = folder("{open}/zexhome", 0o700)
+        fix (cc, log) = counted(d)
+        var n = 0
+        fix build = fc(m: int): (int, str) {
+            mode(open, m)
+            n += 1
+            var c = zex(project(d, "p{n}"), ["run", "a.zex"])
+            c.env("CC", cc)
+            c.env("ZEX_HOME", home)
+            fix r = good(c)
+            printed(r)
+            (library_compiled(log), r.err_str())
+        }
+        fix (all, said) = build(0o755)
+        assert(all > 3 && !said.contains("warning"), "{all} {said}")
+        assert_eq(build(0o755), (0, ""))
+        loop m in [0o777, 0o775] {
+            fix (compiled, told) = build(m)
+            assert(compiled == all, "{m:o}: {told}")
+            assert(count(told, "warning") == 1, told)
+            has(told, open)
+            // The advice has to be about the folder above `ZEX_HOME`.
+            has(told, "above it")
+            has(told, "chmod +t")
+        }
+        assert_eq(build(0o1777), (0, ""))
+    }
+}

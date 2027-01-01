@@ -10,10 +10,13 @@
 // The canary can't see the OS stop a single thread of the runtime (one thread has been seen
 // without its core for 57 ms while the one beside it was on time). Hence two levels. A watcher
 // that doesn't look, or a lost wake, makes a step of about 100 ms, the same as with lending
-// off: 90 ms with the canary on time fails at once. A step from 50 to 90 ms is reported on
+// off: 90 ms with the canary on time fails at once. Except on Linux, which counts how long each
+// thread waited for a core: if one waited for half of such a step, three more rounds decide, and
+// one more step of 90 ms fails. A fault does it again, a busy machine rarely twice. A step from 50 to 90 ms is reported on
 // stderr as "late: step N ms"; the suite counts those, and more than one in 10,000 runs
 // is a failure.
 import std.env
+import std.fs
 import std.rt
 import std.sync.{Atomic}
 import std.thread
@@ -107,6 +110,27 @@ fc stalled(st: Stalls, from: int, to: int): int {
     most
 }
 
+// How long each thread of this process has waited for a core so far, in ms, by its number.
+// Empty where the system doesn't tell.
+fc waited(): {str: int} {
+    var out: {str: int} = {}
+    fix all = fs.list("/proc/self/task") else { return out }
+    loop t in all {
+        // "<ns on a core> <ns waiting for one> <turns>". The thread may have ended.
+        fix line = fs.read_str("{t.path}/schedstat") else { continue }
+        fix ns = int.parse(line.split(" ").to_list().get(1) else "") else { continue }
+        out[t.name] = ns / 1_000_000
+    }
+    out
+}
+
+// The longest that a thread has waited for a core since `before`, in ms.
+fc starved(before: {str: int}): int {
+    var most = 0
+    loop (name, ms) in waited() { most = most.max(ms - (before.get(name) else 0)) }
+    most
+}
+
 // Short tasks one after another on this worker, for `ms`.
 fc busy(ms: int) {
     fix end = now_ms() + ms
@@ -143,16 +167,32 @@ fc round(short: bool): int {
 // reported on stderr. With one worker nothing can be lent: the round only runs.
 fc judged(name: str, short: bool, many: bool, late: int, red: int, st: Stalls): bool {
     var tries = 0
+    // Rounds that still have to stay under `red`, after one in which a thread had no core.
+    var owed = 0
     loop {
         st.n.store(0)
+        fix before = waited()
         fix r = round(short)
+        fix no_core = starved(before)
         fix at = r / 1000
         fix most = r % 1000
         eprint("{name}: longest step {most} ms")
-        if !many || most < late { return true }
+        if !many { return true }
+        if owed > 0 {
+            if most >= red { return false }
+            owed -= 1
+            if owed == 0 { return true }
+            continue
+        }
+        if most < late { return true }
         fix c = stalled(st, at, at + most)
         if c == 0 || tries == 3 {
-            if most >= red { return false }
+            if most >= red {
+                if c > 0 || no_core * 2 < most { return false }
+                eprint("machine stalled: a thread without a core {no_core} ms, step {most} ms")
+                owed = 3
+                continue
+            }
             eprint("late: step {most} ms")
             return true
         }

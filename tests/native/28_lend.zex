@@ -47,26 +47,12 @@ fc steps(ms: int, began: shared Atomic<int>, beat: shared Atomic<int>): int {
     most
 }
 
-// What the watching thread reports about itself: whether it ran while a step was long.
-type Eye {
-    // The try `main` is in: 1, 2, ...
-    turn: shared Atomic<int>
-    // Longest time between two of its looks in a try: turn * 1_000_000 + ms.
-    gap: shared Atomic<int>
-    // When it last looked, in ms. 0 while it dumps the runtime's state: that may wait for
-    // the runtime and says nothing about the machine.
-    last: shared Atomic<int>
-}
-
 // A plain thread, not a task. It looks every 10 ms, sleeping in the OS and not in the
-// runtime, and records in `eye` how late it was itself. When `beat` is set and hasn't moved
-// for more than 150 ms, it dumps the runtime's state to stderr, once: a stall is what this
-// test is about, and looking at it afterwards tells little.
-fc watch(beat: shared Atomic<int>, done: shared Atomic<int>, phase: shared Atomic<int>, eye: Eye) {
+// runtime. When `beat` is set and hasn't moved for more than 150 ms, it dumps the runtime's
+// state to stderr, once: a stall is what this test is about, and looking at it afterwards
+// tells little.
+fc watch(beat: shared Atomic<int>, done: shared Atomic<int>, phase: shared Atomic<int>) {
     var told = 0
-    var turn = 0
-    var most = 0
-    var at = now_ms()
     loop {
         if done.load() == 1 { break }
         fix b = beat.load()
@@ -74,58 +60,48 @@ fc watch(beat: shared Atomic<int>, done: shared Atomic<int>, phase: shared Atomi
         // With one worker the others do wait, and that isn't what we're looking for.
         if rt.workers() > 1 && b != 0 && late > 150 && told != b {
             told = b
-            eye.last.store(0)
             eprint("phase {phase.load()}: no step for {late} ms")
             // SAFETY: only reads and prints
             unsafe { zx_task_dump() }
-            at = now_ms()
         }
-        eye.last.store(at)
         thread.sleep(10ms)
-        fix now = now_ms()
-        fix t = eye.turn.load()
-        if t != turn { turn = t; most = 0 }
-        if now - at > most { most = now - at }
-        eye.gap.store(t * 1_000_000 + most)
-        at = now
     }
 }
 
-// The longest time in this try that the watching thread didn't look, up to now: it may
-// still be asleep when `main` asks.
-fc unseen(eye: Eye): int {
-    fix last = eye.last.load()
-    fix since = if last == 0 { 0 } else { now_ms() - last }
-    fix v = eye.gap.load()
-    fix gap = if v / 1_000_000 == eye.turn.load() { v % 1_000_000 } else { 0 }
-    if gap > since { gap } else { since }
-}
+// How long the other task computes in phases 1 and 2, and for how long the steps go on
+// beside it. With lending off, or when a wake is lost, a step ends only when that task does.
+// The last step begins before STEPS is over, so it then takes 1800 - 400 = 1400 ms or more.
+const LONG: int = 1800
+const STEPS: int = 400
+// From here on a step was stuck: those 1400 ms, less 200 because the two don't begin at the
+// same moment.
+const STUCK: int = 1200
+// From here on a step is late.
+const LATE: int = 200
 
-// Whether the longest step of a phase is under 200 ms. A longer one fails if the watching
-// thread ran all the while. If that thread stood still for 100 ms or more itself, the
-// machine did too: the phase runs again, at most 3 times, and each time is reported as late.
+// Whether the steps of a phase kept going. One of STUCK ms or more fails. One from LATE ms
+// on is reported on stderr as "late: step N ms", which the suite counts: the steps did go on
+// while the other computed, but not at once. Measured under Windows on 4 processors, with 2
+// and with 8 workers, the longest step of all runs: 46 ms alone (20 runs), 538 ms beside
+// four busy processes and 893 ms beside eight (100 runs each); 1800 ms with lending off.
+// That a late step waited for a processor is how we read this, not measured: no plain C
+// program was run beside it.
 // Below 0: the phase's task did not end as it should.
-fc judged(name: str, eye: Eye, phase: fc(): int): bool {
-    var tries = 0
-    loop {
-        eye.turn.add(1)
-        fix most = phase()
-        if most < 0 { return false }
-        if rt.workers() == 1 || most < 200 { return true }
-        fix gap = unseen(eye)
-        eprint("{name}: a step of {most} ms, the watching thread did not look for {gap} ms")
-        if gap < 100 || tries == 3 { return false }
-        eprint("late: step {most} ms")
-        tries += 1
-    }
+fc judged(name: str, most: int): bool {
+    eprint("{name}: longest step {most} ms")
+    if most < 0 { return false }
+    if rt.workers() == 1 || most < LATE { return true }
+    if most >= STUCK { return false }
+    eprint("late: step {most} ms")
+    true
 }
 
 // Spawns a long computation, which begins on this task's own worker, then sleeps in short
 // steps: it must keep going while the other computes.
 fc beside(beat: shared Atomic<int>): int {
-    fix long = spawn spin(600)
+    fix long = spawn spin(LONG)
     fix began = shared Atomic(0)
-    fix most = steps(400, began, beat)
+    fix most = steps(STEPS, began, beat)
     fix _ = long.wait() else 0
     most
 }
@@ -133,9 +109,9 @@ fc beside(beat: shared Atomic<int>): int {
 // The caller computes for long while a task of its worker sleeps in short steps.
 fc under_main(beat: shared Atomic<int>): int {
     fix began = shared Atomic(0)
-    fix t = spawn steps(400, began, beat)
+    fix t = spawn steps(STEPS, began, beat)
     loop { if began.load() == 1 { break }; time.sleep(1ms) }
-    fix _ = spin(600)
+    fix _ = spin(LONG)
     t.wait() else -1
 }
 
@@ -149,17 +125,16 @@ fc main()! {
     fix beat = shared Atomic(0)
     fix done = shared Atomic(0)
     fix phase = shared Atomic(1)
-    fix eye = Eye(turn: shared Atomic(0), gap: shared Atomic(0), last: shared Atomic(now_ms()))
-    fix (b2, d2, p2, e2) = (beat, done, phase, eye.clone())
-    fix watcher = thread.spawn(own fc() { watch(b2, d2, p2, e2) })
+    fix (b2, d2, p2) = (beat, done, phase)
+    fix watcher = thread.spawn(own fc() { watch(b2, d2, p2) })
 
     // 1. Beside a long computation on the same worker.
-    fix a = judged("beside", eye, fc() { (spawn beside(beat)).wait() else -1 })
+    fix a = judged("beside", (spawn beside(beat)).wait() else -1)
     print(a)
 
     // 2. `main` computes for long while a task sleeps in short steps.
     phase.store(2)
-    fix b = judged("main", eye, fc() { under_main(beat) })
+    fix b = judged("main", under_main(beat))
     print(b)
     done.store(1)
     try watcher.join()

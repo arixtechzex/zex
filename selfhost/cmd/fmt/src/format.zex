@@ -1,0 +1,182 @@
+// Formatting a text, and checking the result before anyone gets it.
+
+import compiler.ast.{Module}
+import compiler.build.{BuildCfg}
+import compiler.diag
+import compiler.diag.{Diags}
+import compiler.extras.{Extras}
+import compiler.lexer
+import compiler.migrate
+import compiler.parser
+import compiler.span
+import compiler.span.{FileId, SourceMap, Span}
+import compiler.token.{Token}
+
+import app.check.{Meaning, one_line_end}
+import app.layout
+import app.layout.{MAX_BYTES}
+import app.print
+import app.print.{File}
+
+/// Why a text wasn't formatted.
+pub type Refused: Error {
+    /// It has syntax errors.
+    | Syntax(sm: SourceMap, diags: Diags)
+    /// The output failed one of the formatter's own checks; the text says which. This is
+    /// a bug in `zex fmt`.
+    | Internal(why: str)
+
+    pub fc message(self): str {
+        match self {
+            Syntax(..) -> "it has syntax errors"
+            Internal(why) -> why
+        }
+    }
+}
+
+fc wrong(name: str, text: str, own diags: Diags): Refused {
+    var sm = span.source_map()
+    sm.add(name, text)
+    Refused.Syntax(sm: own sm, diags: own diags)
+}
+
+fc too_long(name: str, text: str, what: str): Refused {
+    var d = diag.no_diags()
+    d.error("E0210", Span(file: FileId(n: 0), lo: 0, hi: 0), what)
+    wrong(name, text, own d)
+}
+
+/// Formats `text`; `name` is the file name for errors. The result has already passed our
+/// own checks: it's the same program with the same comments, and formatting it again
+/// changes nothing. The parser accepts very deep nesting, so to handle any input this
+/// needs a stack as big as that of the `zex` command (`sys.deep`).
+pub fc format(name: str, text: str): str ! Refused {
+    if text.len() > MAX_BYTES {
+        fail too_long(name, text, "this file is too long to be formatted")
+    }
+    var parsed = Parsed.of(text)
+    if parsed.diags.has_errors() {
+        fix Parsed(diags: diags, ..) = own parsed
+        fail wrong(name, text, own diags)
+    }
+    var meaning = Meaning.of(parsed.file(text))
+    // The lexer ignores these, and they don't make it into the output.
+    var now = one_line_end(without_marks(text))
+    if now != text { parsed = try same(now, meaning) }
+    fix short = short_types(now)
+    if short != none {
+        // Only the words of those types differ; both have the same tree.
+        parsed = Parsed.of(short)
+        meaning.take_words(Meaning.of(parsed.file(short)))
+        parsed = try same(short, meaning)
+        now = short
+    }
+    // A second pass normally changes nothing. An oddly placed comment can take one more.
+    // Whatever we return is always stable.
+    var line = 0
+    loop _ in 0..TRIES {
+        fix new = parsed.laid_out(now) else { fail Refused.Internal(why: err.message()) }
+        if new == now { return new }
+        if new.len() > MAX_BYTES {
+            fail too_long(name, text, "too much of this file is too deep in blocks to be formatted")
+        }
+        parsed = try same(new, meaning)
+        line = first_difference(now, new)
+        now = new
+    }
+    fail Refused.Internal(why: "line {line} of the result changes each time it is formatted")
+}
+
+const TRIES: int = 4
+
+/// Without the byte order marks it begins with.
+fc without_marks(text: str): str {
+    var s = text
+    loop s.starts_with("\u{feff}") { s = s.slice(3, s.len()) }
+    s
+}
+
+/// The first line, from one, in which the two texts differ.
+fc first_difference(a: str, b: str): int {
+    fix (xs, ys) = (a.lines().to_list(), b.lines().to_list())
+    fix n = xs.len().min(ys.len())
+    var i = 0
+    loop i < n && xs[i] == ys[i] { i += 1 }
+    i + 1
+}
+
+/// The text with `List<T>` and `Map<K, V>` rewritten as `[T]` and `{K: V}` (spec §4.1),
+/// or `none` if it has none. This changes nothing else: each piece it removes is part of
+/// such a type. If the tool behind it can't do it (an interpolation that spans lines),
+/// the long forms stay, which are just as valid.
+pub fc short_types(text: str): str? {
+    if !text.contains("List") && !text.contains("Map") { return none }
+    fix (short, edits) = migrate.canonical(text) else return none
+    if edits.is_empty() { return none }
+    loop e in edits {
+        fix old = layout.slice(text, e.lo, e.hi)
+        fix framed = match e.text {
+            "[" -> opens(old, "List")
+            "\{" -> opens(old, "Map")
+            "]" | "}" -> old == ">"
+            ":" -> old == ","
+            _ -> false
+        }
+        if !framed { return none }
+    }
+    short
+}
+
+/// Whether it is this name and a `<`, with or without space between them.
+fc opens(old: str, name: str): bool {
+    old.starts_with(name) && old.ends_with("<") && old.slice(0, old.len() - 1).trim() == name
+}
+
+/// Parses a text that has to mean the same as another one.
+fc same(text: str, as_before: Meaning): Parsed ! Refused {
+    fix p = Parsed.of(text)
+    loop d in p.diags.list {
+        if !d.is_error() { continue }
+        var sm = span.source_map()
+        sm.add("the result", text)
+        fail Refused.Internal(why: "it has an error: {d.render(sm)}")
+    }
+    fix what = as_before.differs(Meaning.of(p.file(text)))
+    if what != none { fail Refused.Internal(why: what) }
+    p
+}
+
+pub type Parsed {
+    pub toks: [Token]
+    pub module: Module
+    extras: Extras
+    pub diags: Diags
+
+    pub fc of(text: str): Parsed {
+        var extras = Extras(keep_all: true)
+        var diags = diag.no_diags()
+        var next = 0
+        // `lib` only makes it accept more.
+        fix cfg = BuildCfg(lib: true)
+        fix file = FileId(n: 0)
+        fix module = parser.parse_module_extras(text, file, mut next, mut diags, cfg, mut extras)
+        // Its errors are among those of the parser.
+        var unused = diag.no_diags()
+        Parsed(
+            toks: lexer.lex(text, file, mut unused),
+            module: own module,
+            extras: own extras,
+            diags: own diags,
+        )
+    }
+
+    /// A single pass, without the checks.
+    pub fc laid_out(self, src: str): str! {
+        fix (ops, groups) = try print.printed(self.file(src))
+        layout.lay_out(src, own ops, groups)
+    }
+
+    pub fc file(self, src: str): File {
+        File(src: src, toks: self.toks, module: self.module, extras: self.extras)
+    }
+}

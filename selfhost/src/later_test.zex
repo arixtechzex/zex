@@ -1,0 +1,126 @@
+// Tests of the bodies of the library that are read later (`BuildCfg.later`, `parser.body_at`).
+
+import std.text.{StrBuilder}
+
+import app.ast.{Block, FnBody, FnDecl, Module, NodeId}
+import app.build.{BuildCfg}
+import app.diag
+import app.dump
+import app.embed
+import app.parser
+import app.span.{FileId}
+
+/// The functions of a module, in the order they are written in.
+fc functions(m: Module): [shared FnDecl] {
+    var out: [shared FnDecl] = []
+    loop i in m.items {
+        match i.kind {
+            Fn(f) -> out.push(f)
+            Interface(x) -> { loop f in x.methods { out.push(f) } }
+            Type(t) -> match t.body {
+                Members(ms) -> {
+                    loop x in ms {
+                        match x {
+                            Method(f) -> out.push(f)
+                            _ -> {}
+                        }
+                    }
+                }
+                _ -> {}
+            }
+            _ -> {}
+        }
+    }
+    out
+}
+
+fc shown(b: shared Block): str {
+    var out = StrBuilder()
+    dump.block(mut out, b)
+    out.to_str()
+}
+
+fc parsed(src: str, cfg: BuildCfg, later: bool): Module {
+    var c = cfg
+    c.later = later
+    var ids = 0
+    var diags = diag.no_diags()
+    fix m = parser.parse_module_with(src, FileId(n: 0), mut ids, mut diags, c)
+    assert(!diags.has_errors())
+    m
+}
+
+/// Reads `src` at once and later. Every body that was passed over has to be the same tree, with the
+/// same places and, counted from the same number, the same ids. Returns how many were passed over.
+fc compared(src: str, cfg: BuildCfg): int {
+    fix whole = functions(parsed(src, cfg, false))
+    fix parts = functions(parsed(src, cfg, true))
+    assert_eq(whole.len(), parts.len())
+    var n = 0
+    loop (i, f) in whole.enumerate() {
+        fix g = parts[i]
+        assert_eq(f.name.name, g.name.name)
+        assert(f.span == g.span && f.body.exists() == g.body.exists())
+        fix at = match g.body {
+            Later(at) -> at
+            _ -> continue
+        }
+        fix b = f.body.here() else panic("`{f.name.name}` has a body")
+        assert(b.span == at)
+        var count = 0
+        var diags = diag.no_diags()
+        fix alone = parser.body_at(src, at, mut count, mut diags, cfg) else panic("no body")
+        // The block itself has the last number.
+        var from = b.id.n - alone.id.n
+        fix again = parser.body_at(src, at, mut from, mut diags, cfg) else panic("no body")
+        assert(diags.list.is_empty())
+        assert_eq(shown(again), shown(b))
+        n += 1
+    }
+    n
+}
+
+test "every body of the library is the same when it is read later" {
+    loop os in ["linux", "macos", "windows"] {
+        loop n in 0..8 {
+            fix cfg = BuildCfg(
+                os: os,
+                arch: if n < 4 { "x86_64" } else { "aarch64" },
+                lib: true,
+                release: n % 2 == 1,
+                tasks: n / 2 % 2 == 1,
+            )
+            var all = 0
+            loop (_, text) in embed.LIB { all += compared(text, cfg) }
+            assert(all > 2000, "{all}")
+        }
+    }
+}
+
+test "a brace that is no token does not end a body" {
+    fix cfg = BuildCfg(lib: true)
+    loop body in [
+        "fix a = '}'",
+        "fix a = '\{'",
+        "fix a = \"\\}\"",
+        "fix a = \"\\\{\"",
+        "fix a = \"\\}\\}\\\{\"",
+        "fix a = 1 // }",
+        "// \{\n    fix a = 1",
+        "fix a = \"\{if true \{ \"\\}\".len() } else \{ 2 }} \\\{\"",
+        "fix a = \"\{\"\{\"\\}\".len()}\".len()}\"",
+        "if true \{\n        print(1)\n    } else \{ print(2) }",
+        "fix m: \{str: int} = \{}",
+    ] {
+        fix src = "fc f() \{\n    {body}\n}\n\nfc g(): int \{ 7 }\n"
+        assert_eq(compared(src, cfg), 2)
+    }
+}
+
+test "what is always read" {
+    fix lib = BuildCfg(lib: true)
+    assert_eq(compared("fc f() \{}\n", lib), 1)
+    assert_eq(compared("fc f() \{}\n", BuildCfg()), 0)
+    // Which closures `thread.scope` runs is noted for the whole module.
+    assert_eq(compared("import std.thread\n\nfc f() \{}\n", lib), 0)
+}

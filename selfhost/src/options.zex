@@ -1,12 +1,15 @@
 // The options of a build, where it puts things, and what can go wrong. Port of `Options`, `Moved`,
 // `CCode` and `Error` in zex_build's `lib.rs`; the file names are in `names.rs` there.
 
+import sys
+import sys.{IoError}
+
 import app.kept
+import app.manifest.{Runtime}
 import app.objects.{Source}
 import app.paths
 pub import app.stamps.{STAMP}
-import app.sys
-import app.sys.{IoError}
+import app.stopped.{Stopped}
 import app.target.{Lib, Runs}
 import app.trust
 import app.trust.{Distrust}
@@ -33,8 +36,23 @@ pub const PGO: str = "pgo"
 
 /// Files in a program's directory whose names are the same for every program.
 pub const RT_H: str = "zex_rt.h"
+pub const CTX_H: str = "zex_ctx.h"
+pub const WAIT_H: str = "zex_wait.h"
+pub const SWITCH_H: str = "zex_switch.h"
 pub const RT_C: str = "zex_rt.c"
 pub const OS_C: str = "zex_os.c"
+pub const NET_C: str = "zex_net.c"
+pub const WAIT_C: str = "zex_wait.c"
+pub const THREAD_C: str = "zex_thread.c"
+pub const CHAN_C: str = "zex_chan.c"
+pub const TASK_C: str = "zex_task.c"
+pub const POLL_C: str = "zex_poll.c"
+/// `[runtime]` of `zex.toml`, for the scheduler. Belongs to one program, not to the runtime.
+pub const SET_C: str = "zex_set.c"
+/// The initial value of `zx_active`. Also belongs to one program.
+pub const ACTIVE_C: str = "zex_active.c"
+/// The C files of the runtime, whose text is the same in every program.
+pub const RUNTIME_C: [str; 8] = [RT_C, OS_C, NET_C, WAIT_C, THREAD_C, CHAN_C, TASK_C, POLL_C]
 pub const LOCK: str = "lock"
 pub const LINK: str = "link.txt"
 pub const FRONT: str = "front.txt"
@@ -73,6 +91,8 @@ pub type Options {
     pub c_code: [CCode]
     /// The pages of `[ui]` in `zex.toml`, served by programs that use `std.ui.webview`.
     pub ui: Pages = Pages.No
+    /// `[runtime]`, for a program with tasks.
+    pub runtime: Runtime = Runtime()
     /// Runs the commands.
     pub runs: Runs
 
@@ -190,6 +210,8 @@ pub type Pages: Copy {
 pub type Program {
     pub files: [Source]
     pub lib_functions: [str]
+    /// Whether C can call into the program (`Module.c_enters`).
+    pub c_enters: bool = false
 }
 
 /// `Error` in zex_build, except for what the C generator rejects.
@@ -205,6 +227,9 @@ pub type Trouble: Error {
     /// With this user flag the C compiler fails the stack probe check, and without it passes
     /// (E0805).
     | Flag(flag: str, why: str)
+    /// The C compiler, or a program it started, was killed by a signal, or it could not start one
+    /// (E1131). It did not reject anything.
+    | Stopped(s: Stopped)
     /// The C compiler rejected generated code, which is a bug in zex.
     | Internal(file: str, output: str)
     /// The C compiler rejected a package's C file.
@@ -220,6 +245,7 @@ pub type Trouble: Error {
         match self {
             Unsupported(s) | Env(s) | NoProbes(s) | Link(s) -> s
             Flag(f, why) -> "`ZEX_CFLAGS` has `{f}`: {why}"
+            Stopped(s) -> s.note()
             Internal(f, s) | UserC(f, s) -> "the C compiler refused {f}: {s}"
             Ui(_, s) | Refused(_, s, _) -> s
         }
@@ -230,10 +256,22 @@ pub fc io_err(what: str, p: str, e: IoError): Trouble {
     Trouble.Env(what: "cannot {what} `{sys.shown(p)}`: {e.message()}")
 }
 
+/// Whether the user chose `at` themselves, so that zex can't have made it: the top of a file system,
+/// or what `ZEX_TARGET_DIR` says.
+fc named_by_user(at: str): bool {
+    fix plain = fc(p: str): str { paths.strip_prefix(p, ".") else p }
+    if paths.parent(at) == none { return true }
+    fix d = sys.variable("ZEX_TARGET_DIR") else ""
+    d != "" && paths.same(plain(d), plain(at))
+}
+
 /// The error for a directory in the output directory that another user owns or others can write to
 /// (E1125). zex never changes the permissions.
 pub fc open_to_others(at: str, why: Distrust): Trouble {
     fix help = match why {
+        // Removing is only good advice for what zex made. A directory the user named may hold
+        // anything, and it may be `/`.
+        Owner(_) if named_by_user(at) -> "set `ZEX_TARGET_DIR` to an empty directory of your own"
         Owner(
             _,
         ) -> "remove `{sys.shown(at)}`, or set `ZEX_TARGET_DIR` to an empty directory of your own"
@@ -244,4 +282,18 @@ pub fc open_to_others(at: str, why: Distrust): Trouble {
         what: "zex neither builds nor removes anything in `{sys.shown(at)}`: {why.message()}",
         help: help,
     )
+}
+
+/// A `target` of another user (a build as root, once) is still best removed.
+test "the help never says to remove a root" {
+    fix help = fc(at: str): str {
+        match open_to_others(at, Distrust.Owner(uid: 0)) {
+            Refused(code, _, help) if code == "E1125" -> help
+            _ -> panic("not refused")
+        }
+    }
+    fix top = help("/")
+    assert(!top.contains("remove") && top.contains("`ZEX_TARGET_DIR`"), top)
+    assert(help("target").starts_with("remove `target`, or set"))
+    assert(help("p/target/debug").starts_with("remove `p/target/debug`, or set"))
 }

@@ -1,0 +1,539 @@
+//! Puts the files of a setup into their folder and takes them away again.
+//!
+//! `zex-setup.txt` in the folder names the files that a setup has put there, one on a line,
+//! relative to the folder. It is written before them and deleted after them, so it is there
+//! whenever one of them is. Nothing that it does not name is replaced or deleted, but for
+//! `zex-setup.tmp`: every file is written under that name first, and then renamed.
+import std.env
+import std.fs
+import std.io
+import std.path
+import std.proc
+import std.test
+
+import app.payload
+import app.payload.{Entry, NAMES, PROGRAM}
+
+pub const LIST: str = "zex-setup.txt"
+const TEMP: str = "zex-setup.tmp"
+const LICENSES: str = "licenses"
+/// How many files of others an error names.
+const MOST_NAMED: int = 5
+
+/// The folder to use when none is given.
+pub fc usual_folder(): str! {
+    fix local = env.get("LOCALAPPDATA") else ""
+    if local == "" { fail error("LOCALAPPDATA is not set: name a folder with --dir") }
+    folder_of("{local}\\Programs\\Zex\\bin")
+}
+
+/// `given` as it goes on the `PATH`. Fails if it could not stand there.
+pub fc folder_of(given: str): str! {
+    // The first three mean something in a `PATH`; no name has any of the others.
+    loop bad in [";", "%", "\"", "<", ">", "|", "*", "?"] {
+        if given.contains(bad) {
+            fail error("the folder {given} cannot be used: it has a {bad} in it")
+        }
+    }
+    fix p = given.replace("/", "\\")
+    // `\a` is on whatever disk is the current one.
+    fix one_slash = p.starts_with("\\") && !p.starts_with("\\\\")
+    if one_slash || !path.is_absolute(p) {
+        fail error("the folder {given} is not absolute: write it with its disk, like C:\\Zex\\bin")
+    }
+    fix whole = path.normalize(p)
+    if path.name(whole) == none { fail error("{given} is a whole disk, not a folder") }
+    whole.replace("/", "\\")
+}
+
+pub fc program_in(folder: str): str { path_in(folder, PROGRAM) }
+pub fc licenses_in(folder: str): str { path_in(folder, LICENSES) }
+
+fc path_in(folder: str, name: str): str { "{folder}\\{name}".replace("/", "\\") }
+
+/// Fails if an install must not write into `folder`: something in it is not from a setup, or a
+/// link or a folder is where a file goes. Writes nothing.
+pub fc check(folder: str) ! {
+    if !(try is_there(folder)) { return }
+    fix list: [str] = (try listed(folder)) else []
+    try check_places(folder)
+    fix others = try foreign(folder, list)
+    if others.len() == 0 { return }
+    fix named = others.slice(0, MOST_NAMED.min(others.len())).join(", ")
+    fix more = if others.len() > MOST_NAMED { " and {others.len() - MOST_NAMED} more" } else { "" }
+    fail error("{folder} holds what this setup did not put there: {named}{more}. Nothing was written. Move it away, or name another folder with --dir")
+}
+
+/// Readers of a file see the old one or the new one, never a part of one. If this is cut off,
+/// it can be run again, and `remove` works too.
+pub fc install(folder: str, entries: [Entry]) ! {
+    try check(folder)
+    try fs.make_dirs(folder)
+    try write_list(folder)
+    // The program is the first: if it runs, it cannot be replaced, and the rest stays as it is.
+    loop name in NAMES {
+        loop e in entries { if e.name == name { try put(folder, name, e.data) } }
+    }
+}
+
+/// Deletes the files that the list in `folder` names, then the list, and then the folders that
+/// are empty. Of the folders above, only `Zex` goes too, and only from around a `bin`.
+/// Returns `false` if there is no list; then nothing was deleted.
+pub fc remove(folder: str): bool! {
+    fix list = (try listed(folder)) else {
+        fix file = program_in(folder)
+        if try is_there(file) {
+            fail error("there is no {LIST} in {folder}, so {file} is not from this setup. Nothing was deleted")
+        }
+        return false
+    }
+    try check_places(folder)
+    loop name in NAMES { if list.contains(name) { try delete(path_in(folder, name)) } }
+    try delete(path_in(folder, TEMP))
+    try delete(path_in(folder, LIST))
+    fix _ = remove_empty(licenses_in(folder))
+    if remove_empty(folder) && is_named(folder, "bin") {
+        fix up = path.parent(folder) else ""
+        if is_named(up, "zex") { fix _ = remove_empty(up) }
+    }
+    true
+}
+
+/// The names in the list of `folder`, or `none` if there is no list.
+fc listed(folder: str): [str]?! {
+    fix file = path_in(folder, LIST)
+    if !(try is_a(file, fs.Kind.File)) { return none }
+    var names: [str] = []
+    loop line in (try fs.read_str(file)).lines() {
+        if !payload.is_known(line) {
+            fail error("{file} names something that no setup installs, so it is not trusted. Nothing was changed")
+        }
+        names.push(line)
+    }
+    fix found: [str]? = own names
+    found
+}
+
+/// Fails if a link is where a file of the setup or the folder `licenses` goes, or anything else
+/// that is not of the right kind.
+fc check_places(folder: str) ! {
+    // First: the files in it are looked at through it.
+    fix _ = try is_a(licenses_in(folder), fs.Kind.Dir)
+    loop name in [LIST, TEMP] { fix _ = try is_a(path_in(folder, name), fs.Kind.File) }
+    loop name in NAMES { fix _ = try is_a(path_in(folder, name), fs.Kind.File) }
+}
+
+/// Whether something is at `file`. Fails if it is not of this kind. Follows no link.
+fc is_a(file: str, kind: fs.Kind): bool! {
+    fix i = (try look(file)) else return false
+    fix is = match i.kind {
+        File -> "a file"
+        Dir -> "a folder"
+        Link -> "a link"
+        Other -> "a device"
+    }
+    fix want = if kind == fs.Kind.Dir { "a folder" } else { "a file" }
+    if is != want { fail error("{file} is {is}, not {want}. Nothing was changed") }
+    true
+}
+
+fc is_there(file: str): bool! { (try look(file)) != none }
+
+/// What is at `file` itself, or `none` if nothing is.
+fc look(file: str): fs.FileInfo?! {
+    fix i = fs.link_info(file) else {
+        fix e = err as io.Failure
+        if e != none { if e.not_found() { return none } }
+        fail err
+    }
+    fix found: fs.FileInfo? = own i
+    found
+}
+
+/// What is in `folder` and in its `licenses` that `list` does not name.
+fc foreign(folder: str, list: [str]): [str]! {
+    var out: [str] = []
+    fix with_list = try is_there(path_in(folder, LIST))
+    loop e in try fs.list(folder) {
+        fix name = e.name.to_lower()
+        if with_list && (name == LIST || name == TEMP) { continue }
+        if name != LICENSES {
+            if !holds(list, name) { out.push(e.name) }
+            continue
+        }
+        // An empty one may be left from a removal, and nothing in it can be lost.
+        loop f in try fs.list(licenses_in(folder)) {
+            if !holds(list, "{LICENSES}/{f.name}") { out.push("{LICENSES}\\{f.name}") }
+        }
+    }
+    out
+}
+
+/// Windows does not tell capital letters from small ones in names.
+fc holds(list: [str], name: str): bool {
+    loop n in list { if n.to_lower() == name.to_lower() { return true } }
+    false
+}
+
+fc list_text(): str {
+    var s = ""
+    loop name in NAMES { s = "{s}{name}\n" }
+    s
+}
+
+fc write_list(folder: str) ! {
+    fix file = path_in(folder, LIST)
+    if !(try is_there(file)) {
+        // Not under the other name first: without a list, that would be a file of somebody
+        // else. If this is cut off, the list is empty, which is a good one.
+        try write_whole(file, list_text().to_bytes())
+    } else if (try fs.read_str(file)) != list_text() {
+        try put(folder, LIST, list_text().to_bytes())
+    }
+}
+
+fc write_whole(file: str, data: bytes) ! {
+    var f = try fs.create(file)
+    try f.write_all(data.view())
+    try f.sync()
+}
+
+fc put(folder: str, name: str, data: bytes) ! {
+    fix to = path_in(folder, name)
+    fix up = path.parent(to) else folder
+    try fs.make_dirs(up)
+    fix from = path_in(folder, TEMP)
+    put_new(from, to, data) else {
+        fix why = err.message()
+        fs.remove(from) else {}
+        if !fs.exists(to) { fail err }
+        fail error("{to} cannot be replaced, and the old one is unchanged. If Zex is running, close it and try again ({why})")
+    }
+}
+
+fc put_new(from: str, to: str, data: bytes) ! {
+    // One that was left when an install was cut off.
+    try delete(from)
+    try write_whole(from, data)
+    try fs.rename(from, to)
+}
+
+/// Not an error if nothing is there.
+fc delete(file: str) ! {
+    if !(try is_a(file, fs.Kind.File)) { return }
+    fs.remove(file) else {
+        fail error(
+            "{file} cannot be deleted. If Zex is running, close it and try again ({err.message()})",
+        )
+    }
+}
+
+fc is_named(folder: str, name: str): bool { (path.name(folder) else "").to_lower() == name }
+
+/// Returns whether the folder is gone.
+fc remove_empty(folder: str): bool {
+    // A link could lead to a folder that is not empty.
+    fix i = fs.link_info(folder) else return false
+    if i.kind != fs.Kind.Dir { return false }
+    // This never deletes a folder with something in it.
+    fs.remove(folder) else return false
+    true
+}
+
+test "folders" {
+    assert_eq(try folder_of("C:\\Zex\\bin"), "C:\\Zex\\bin")
+    assert_eq(try folder_of("C:/Zex/bin/"), "C:\\Zex\\bin")
+    assert_eq(try folder_of("C:\\Zex\\.\\x\\..\\bin\\\\"), "C:\\Zex\\bin")
+    assert_eq(try folder_of("\\\\server\\share\\é b"), "\\\\server\\share\\é b")
+}
+
+test "folders that are refused" {
+    loop p in [
+        "",
+        "bin",
+        ".\\bin",
+        "..",
+        "C:bin",
+        "C:",
+        "\\bin",
+        "/bin",
+        "C:\\",
+        "C:/a/..",
+        "C:\\a;b",
+        "%USERPROFILE%\\bin",
+        "C:\\a%b",
+        "\"C:\\a\"",
+        "C:\\a?",
+        "\\\\?\\C:\\a",
+        "\\\\server\\share",
+    ] { assert(test.expect_fail(folder_of(p)).message() != "") }
+}
+
+/// Every file below `folder` with its text, and every folder, in one text.
+fc tree(folder: str): str! {
+    var out = ""
+    loop e in fs.walk(folder) {
+        fix x = try e
+        fix rest = x.path.slice(folder.len() + 1, x.path.len()).replace("\\", "/")
+        fix what = if x.kind == fs.Kind.File { try fs.read_str(x.path) } else { "-" }
+        out = "{out}{rest}: {what}\n"
+    }
+    out
+}
+
+/// Makes `at` lead to the folder `to`.
+fc junction(at: str, to: str) ! {
+    fix r = try proc.run("cmd", ["/c", "mklink", "/J", at, to])
+    if r.code != 0 { fail error("mklink: {r.stderr_str()}") }
+}
+
+test "install twice, then a newer one, then remove" {
+    with d = test.temp_dir() {
+        fix bin = "{try folder_of(d)}\\Zex\\bin"
+        assert_eq(try remove(bin), false)
+        try install(bin, payload.sample("one"))
+        fix first = try tree(bin)
+        loop name in NAMES { assert(first.contains("{name}: one {name}\n")) }
+        assert(first.contains("{LIST}: {list_text()}"))
+        assert_eq((try fs.list(bin)).len(), 5)
+        assert_eq((try fs.list(licenses_in(bin))).len(), 2)
+        try install(bin, payload.sample("one"))
+        assert_eq(try tree(bin), first)
+        try install(bin, payload.sample("two"))
+        assert_eq(try tree(bin), first.replace(": one ", ": two "))
+        assert_eq(try remove(bin), true)
+        assert(!fs.exists("{d}\\Zex") && fs.exists(d))
+        assert_eq(try remove(bin), false)
+    }
+}
+
+test "only folders that are empty are deleted" {
+    with d = test.temp_dir() {
+        fix bin = "{try folder_of(d)}\\Zex\\bin"
+        loop mine in ["{bin}\\mine.txt", "{bin}\\licenses\\mine.txt", "{d}\\Zex\\mine.txt"] {
+            try install(bin, payload.sample("one"))
+            try fs.write_str(mine, "mine")
+            assert_eq(try remove(bin), true)
+            fix left = (try tree("{d}\\Zex"))
+                .replace("bin: -\n", "")
+                .replace("bin/licenses: -\n", "")
+            assert(left.ends_with("mine.txt: mine\n") && left.lines().count() == 1)
+            assert_eq(fs.exists(bin), mine.starts_with(bin))
+            // Without the list nothing more is deleted.
+            assert_eq(try remove(bin), false)
+            assert_eq(try fs.read_str(mine), "mine")
+            try fs.remove_all("{d}\\Zex")
+        }
+        // The folder around one that is not called `Zex` stays.
+        try install("{d}\\other\\bin", payload.sample("one"))
+        assert_eq(try remove("{try folder_of(d)}\\other\\bin"), true)
+        assert(!fs.exists("{d}\\other\\bin") && fs.exists("{d}\\other"))
+    }
+}
+
+test "an install refuses a folder with something else in it" {
+    with d = test.temp_dir() {
+        fix bin = "{try folder_of(d)}\\bin"
+        // An empty one is fine.
+        try fs.make_dir(bin)
+        try install(bin, payload.sample("one"))
+        loop name in ["mine.txt", "licenses\\mine.txt", "zex.exe.old"] {
+            try fs.write_str("{bin}\\{name}", "mine")
+            fix before = try tree(bin)
+            fix e = test.expect_fail(install(bin, payload.sample("two")))
+            assert(e.message().contains("did not put there: {name}. Nothing"))
+            assert_eq(try tree(bin), before)
+            try fs.remove("{bin}\\{name}")
+        }
+        // Without the list, the same files are those of somebody else.
+        try fs.remove("{bin}\\{LIST}")
+        fix before = try tree(bin)
+        fix e = test.expect_fail(install(bin, payload.sample("two")))
+        assert(e.message().contains("licenses\\mingw-w64-runtime.txt"))
+        fix gone = test.expect_fail(remove(bin))
+        assert(gone.message().contains("there is no {LIST}"))
+        assert_eq(try tree(bin), before)
+    }
+}
+
+test "at most five names are told" {
+    with d = test.temp_dir() {
+        fix bin = try folder_of(d)
+        loop i in 1..6 { try fs.write_str("{bin}\\{i}.txt", "mine") }
+        fix five = test.expect_fail(check(bin)).message()
+        assert(five.contains("there: 1.txt, 2.txt, 3.txt, 4.txt, 5.txt. Nothing"))
+        loop i in 6..8 { try fs.write_str("{bin}\\{i}.txt", "mine") }
+        fix seven = test.expect_fail(check(bin)).message()
+        assert(seven.contains("4.txt, 5.txt and 2 more. Nothing"))
+        try fs.remove_all(bin)
+        try fs.make_dirs("{bin}\\licenses")
+        try check(bin) // empty, so nothing of anybody is in it
+    }
+}
+
+test "a list that names anything else is not trusted" {
+    with d = test.temp_dir() {
+        fix bin = "{try folder_of(d)}\\bin"
+        try install(bin, payload.sample("one"))
+        try fs.write_str("{d}\\mine.txt", "mine")
+        loop line in [
+            "..\\mine.txt",
+            "../mine.txt",
+            "{d}\\mine.txt",
+            "mine.txt",
+            "ZEX.EXE",
+            "zex.exe ",
+            "licenses",
+            "licenses\\mingw-w64-runtime.txt",
+            LIST,
+            TEMP,
+            "",
+            "\0",
+        ] {
+            loop text in ["{line}\n", "{list_text()}{line}\n", "{line}\n{list_text()}"] {
+                try fs.write_str("{bin}\\{LIST}", text)
+                fix before = try tree(bin)
+                assert(test.expect_fail(remove(bin)).message().contains("not trusted"))
+                fix e = test.expect_fail(install(bin, payload.sample("two")))
+                assert(e.message().contains("not trusted"))
+                assert_eq(try tree(bin), before)
+            }
+        }
+        try fs.write("{bin}\\{LIST}", "zex.exe\n".to_bytes().view())
+        assert_eq(try fs.read_str("{d}\\mine.txt"), "mine")
+    }
+}
+
+test "only files that the list names are deleted" {
+    with d = test.temp_dir() {
+        fix bin = "{try folder_of(d)}\\bin"
+        try install(bin, payload.sample("one"))
+        try fs.write_str("{bin}\\{LIST}", "zex.exe\nlicenses/mingw-w64-runtime.txt\n")
+        // The others are not from a setup then, and an install leaves them alone.
+        fix e = test.expect_fail(install(bin, payload.sample("two")))
+        assert(
+            e.message().contains("LICENSE, THIRD-PARTY.md, licenses\\rust-standard-library.html."),
+        )
+        assert_eq(try remove(bin), true)
+        assert_eq((try fs.list(bin)).len(), 3)
+        assert_eq(try fs.read_str("{bin}\\LICENSE"), "one LICENSE")
+        assert_eq((try fs.list(licenses_in(bin))).len(), 1)
+    }
+}
+
+/// The state of `bin` when an install of "new" was cut off after `done` of its steps: the list,
+/// then two for each file.
+fc cut_off(bin: str, done: int) ! {
+    try fs.make_dirs(bin)
+    if done == 0 {
+        // The list was made and not written yet.
+        if !fs.exists("{bin}\\{LIST}") { try fs.write_str("{bin}\\{LIST}", "") }
+        return
+    }
+    try write_list(bin)
+    fix files = payload.sample("new")
+    loop i in 0..(done - 1) / 2 { try put(bin, NAMES[i], files[i].data) }
+    if done % 2 == 0 { try fs.write_str("{bin}\\{TEMP}", "ne") }
+}
+
+test "an install that was cut off can be repaired and removed" {
+    with d = test.temp_dir() {
+        fix bin = "{try folder_of(d)}\\Zex\\bin"
+        try install(bin, payload.sample("new"))
+        fix whole = try tree(bin)
+        assert_eq(try remove(bin), true)
+        // Into nothing, and over an older one.
+        loop over in [false, true] {
+            loop done in 0..12 {
+                if over { try install(bin, payload.sample("old")) }
+                try cut_off(bin, done)
+                try install(bin, payload.sample("new"))
+                assert_eq(try tree(bin), whole)
+                assert_eq(try remove(bin), true)
+                assert(!fs.exists("{d}\\Zex"))
+                if over { try install(bin, payload.sample("old")) }
+                try cut_off(bin, done)
+                assert_eq(try remove(bin), true)
+                assert(!fs.exists("{d}\\Zex"))
+            }
+        }
+    }
+}
+
+test "a removal that was cut off can be finished or undone" {
+    with d = test.temp_dir() {
+        fix bin = "{try folder_of(d)}\\Zex\\bin"
+        loop done in 0..6 {
+            loop again in [false, true] {
+                try install(bin, payload.sample("one"))
+                loop i in 0..done { try fs.remove(path_in(bin, NAMES[i])) }
+                if again { try install(bin, payload.sample("one")) }
+                assert_eq(try remove(bin), true)
+                assert(!fs.exists("{d}\\Zex"))
+            }
+        }
+    }
+}
+
+test "a link is refused and not followed" {
+    with d = test.temp_dir() {
+        fix bin = "{try folder_of(d)}\\bin"
+        fix far = "{try folder_of(d)}\\far"
+        try fs.make_dir(far)
+        loop name in ["rust-standard-library.html", "mingw-w64-runtime.txt", "mine.txt"] {
+            try fs.write_str("{far}\\{name}", "far")
+        }
+        fix before = try tree(far)
+        loop name in ["licenses", "zex.exe", "LICENSE", LIST, TEMP] {
+            try install(bin, payload.sample("one"))
+            fix at = path_in(bin, name)
+            try fs.remove_all(at)
+            try junction(at, far)
+            fix e = test.expect_fail(install(bin, payload.sample("two")))
+            assert(e.message().contains("{at} is a link"))
+            assert(test.expect_fail(remove(bin)).message().contains("{at} is a link"))
+            assert((try fs.link_info(at)).kind == fs.Kind.Link)
+            assert_eq(try tree(far), before)
+            if name != "THIRD-PARTY.md" {
+                assert_eq(try fs.read_str(path_in(bin, "THIRD-PARTY.md")), "one THIRD-PARTY.md")
+            }
+            try fs.remove(at)
+            try fs.remove_all(bin)
+        }
+        // In a folder without a list too.
+        try fs.make_dir(bin)
+        try junction(licenses_in(bin), far)
+        assert(
+            test.expect_fail(install(bin, payload.sample("two"))).message().contains("is a link"),
+        )
+        assert_eq(try remove(bin), false)
+        assert_eq(try tree(far), before)
+        try fs.remove(licenses_in(bin))
+    }
+}
+
+test "a folder in the place of a file stays" {
+    with d = test.temp_dir() {
+        fix bin = try folder_of(d)
+        loop name in ["zex.exe", "licenses/mingw-w64-runtime.txt", LIST, TEMP] {
+            try install(bin, payload.sample("one"))
+            fix at = path_in(bin, name)
+            fs.remove(at) else {}
+            try fs.make_dir(at)
+            assert(test.expect_fail(remove(bin)).message().contains("{at} is a folder"))
+            fix e = test.expect_fail(install(bin, payload.sample("two")))
+            assert(e.message().contains("{at} is a folder"))
+            assert_eq(try fs.read_str(path_in(bin, "LICENSE")), "one LICENSE")
+            try fs.remove_all(bin)
+        }
+        // A file in the place of a folder.
+        try fs.make_dir(bin)
+        try install(bin, payload.sample("one"))
+        try fs.remove_all(licenses_in(bin))
+        try fs.write_str(licenses_in(bin), "mine")
+        fix e = test.expect_fail(install(bin, payload.sample("two")))
+        assert(e.message().contains("is a file, not a folder"))
+        fix _ = test.expect_fail(install(path_in(bin, "LICENSE"), payload.sample("two")))
+        assert_eq(try fs.read_str(licenses_in(bin)), "mine")
+    }
+}

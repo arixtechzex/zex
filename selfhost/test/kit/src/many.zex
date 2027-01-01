@@ -1,0 +1,177 @@
+// Going through many programs: which ones, and several at once.
+
+import std.env
+import std.sync.{Atomic, Mutex}
+import std.thread
+
+import app.gate.{gate_env}
+
+/// `ZEX_TEST_FILTER`, or an empty text: only programs whose name contains it are tested.
+pub fc filter(): str { env.get("ZEX_TEST_FILTER") else "" }
+
+/// Fails if no program was checked, because the filter matched nothing or everything it matched was
+/// skipped. Such a test would pass without showing anything.
+pub fc some_checked(matched: int, checked: int, where_: str) {
+    // `of_shard` has already reported that there are fewer programs than shards.
+    fix (_, n) = shard()
+    if matched == 0 && n > 1 { return }
+    fix f = filter()
+    if matched == 0 {
+        fix by = if f == "" { "" } else { "ZEX_TEST_FILTER `{f}` matches " }
+        panic("{by}no program in {where_}")
+    }
+    if checked == 0 {
+        fix by = if f == "" { "" } else { "ZEX_TEST_FILTER `{f}` " }
+        panic("{by}matches {matched} programs in {where_}, and the test skips every one: it checked nothing")
+    }
+}
+
+/// The largest `n` allowed in `ZEX_TEST_SHARD`.
+const MOST_SHARDS: int = 64
+
+/// `ZEX_TEST_SHARD=i/n`, with `i` from 0 to `n - 1`: this run tests one of `n` parts, and other
+/// machines test the rest. Without it, `(0, 1)`: everything.
+pub fc shard(): (int, int) {
+    fix v = env.get("ZEX_TEST_SHARD") else ""
+    if v == "" { return (0, 1) }
+    shard_of(v) else {
+        panic("ZEX_TEST_SHARD `{v}` is not `i/n` with i below n and n at most {MOST_SHARDS}")
+    }
+}
+
+/// The two numbers in `i/n`, or `none` if it is not one.
+pub fc shard_of(v: str): (int, int)? {
+    fix at = v.find("/") else { return none }
+    fix i = number(v.slice(0, at)) else { return none }
+    fix n = number(v.slice(at + 1, v.len())) else { return none }
+    if i < n && n <= MOST_SHARDS { (i, n) } else { none }
+}
+
+/// Only digits: `int.parse` also takes a sign.
+fc number(s: str): int? {
+    if s == "" || !s.chars().all(fc(c) { c >= '0' && c <= '9' }) { return none }
+    fix n = int.parse(s) else { return none }
+    n
+}
+
+/// FNV-1a. A program's shard depends only on its name, so adding or removing one doesn't move the
+/// others.
+fc name_hash(name: str): u64 {
+    var h: u64 = 0xcbf2_9ce4_8422_2325
+    fix b = name.to_bytes()
+    loop i in 0..b.len() { h = (h ^ b[i].to_u64()).wrapping_mul(0x100_0000_01b3) }
+    h
+}
+
+/// Whether the program belongs to part `i` of `n`. The hash bits are mixed first, with the last
+/// step of MurmurHash3: the final letters of a name change few bits of FNV-1a, so similar names
+/// would otherwise end up in the same part.
+pub fc in_shard(name: str, part: (int, int)): bool {
+    var h = name_hash(name)
+    h = (h ^ (h >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd)
+    h = (h ^ (h >> 33)).wrapping_mul(0xc4ce_b9fe_1a85_ec53)
+    ((h ^ (h >> 33)) % part.1.to_u64()).to_int() == part.0
+}
+
+/// The programs of `all` that this run tests. Every test that loops over many programs calls this
+/// with its own name. The sum of the hashes over all parts shows that the parts don't overlap and
+/// together cover everything.
+pub fc of_shard<T: Clone>(test_: str, all: [T], name: fc(T): str): [T] {
+    gate_env()
+    fix (i, n) = shard()
+    if all.is_empty() { panic("{test_}: no program at all; is ZEX_TEST_FILTER set?") }
+    var part: [T] = []
+    var (sum, whole): (u64, u64) = (0, 0)
+    loop x in all {
+        fix h = name_hash(name(x))
+        whole = whole.wrapping_add(h)
+        if in_shard(name(x), (i, n)) {
+            sum = sum.wrapping_add(h)
+            part.push(x.clone())
+        }
+    }
+    print(
+        "shard {i}/{n}: {part.len()} of {all.len()} programs, {sum:016x} of {whole:016x}, {test_}",
+    )
+    // A test with nothing to do must fail. A part may be empty only if there are fewer programs
+    // than parts.
+    if part.is_empty() && all.len() >= n {
+        panic("{test_}: no program of {all.len()} is in part {i}/{n}")
+    }
+    part
+}
+
+/// The largest value for `ZEX_TEST_JOBS`, so that a typo doesn't use up the machine.
+const MOST_JOBS: int = 64
+
+/// How many threads a test uses to run programs in parallel: `ZEX_TEST_JOBS`, which limits the load
+/// on a shared machine, or else one per core.
+pub fc jobs(): int {
+    fix v = env.get("ZEX_TEST_JOBS") else ""
+    if v == "" { return thread.cpu_count() }
+    fix n = int.parse(v) else 0
+    if n < 1 || n > MOST_JOBS {
+        panic("ZEX_TEST_JOBS `{v}` is not a whole number from 1 to {MOST_JOBS}")
+    }
+    n
+}
+
+/// What `parallel` does with each job. A type, because a function value that somebody else made
+/// may not go to another thread.
+pub interface Work<T, R> {
+    /// `n` is the number of the thread, from 0, for folders that two at once must not share.
+    fc one(self, n: int, job: T): R
+}
+
+/// Does `w` with every job, `jobs()` at a time. The results have the order of the jobs.
+pub fc parallel<T: Send, R: Send, W: Work<T, R> + Send>(all: [T], w: W): [R] {
+    fix next = Atomic(0)
+    fix done: Mutex<[(int, R)]> = Mutex([])
+    thread.scope(fc() {
+        loop n in 0..jobs().min(all.len()) {
+            thread.spawn(fc() {
+                loop {
+                    fix i = next.add(1)
+                    if i >= all.len() { break }
+                    fix r = w.one(n, all[i])
+                    with d = done.lock() { d.push((i, own r)) }
+                }
+            })
+        }
+    })
+    var results: [R] = []
+    with d = done.lock() {
+        // From the end, since `pop` is what gives a value away.
+        d.sort_by(fc(a, b) { b.0 - a.0 })
+        loop {
+            fix last = d.pop() else { break }
+            fix (_, r) = own last
+            results.push(own r)
+        }
+    }
+    results
+}
+
+test "the parts of a shard are apart and cover everything" {
+    assert_eq(shard_of("0/3"), (0, 3))
+    loop bad in ["", "3", "3/3", "+1/3", "1/65", "a/2", "1/2/3"] { assert(shard_of(bad) == none) }
+    loop i in 0..100 {
+        var n = 0
+        loop k in 0..7 { if in_shard("name_{i}", (k, 7)) { n += 1 } }
+        assert_eq(n, 1)
+    }
+    // As in the Rust tests: they print the same sums.
+    assert_eq(name_hash("a"), 0xaf63_dc4c_8601_ec8c)
+}
+
+type Twice: Work<int, str> {
+    fc one(self, _n: int, x: int): str { "{x * 2}" }
+}
+
+test "many at once keep their order" {
+    var xs: [int] = []
+    loop i in 0..500 { xs.push(i) }
+    fix ys = parallel<int, str, Twice>(xs, Twice())
+    assert_eq(ys.len(), 500)
+    loop i in 0..500 { assert_eq(ys[i], "{i * 2}") }
+}

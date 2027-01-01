@@ -16,11 +16,11 @@ import std.text.{StrBuilder}
 import app.annots
 import app.annots.{On, Who}
 import app.ast.{Annotation, Arg, Arm, AssignOp, BinOp, BindName, Block, ClosureParam, ConstDecl}
-import app.ast.{Expr, ExprKind, Field, FnDecl, FnQual, GenericParam, Ident, ImplRef, Import}
+import app.ast.{Expr, ExprKind, Field, FnBody, FnDecl, FnQual, GenericParam, Ident, ImplRef, Import}
 import app.ast.{ImportKind, InterfaceDecl, Item, ItemKind, LoopKind, Member, Mode, Module, NodeId}
 import app.ast.{Param, PatKind, Pattern, RetType, StaticDecl, Stmt, StmtKind, StrPart, SubPat}
 import app.ast.{TestDecl, TypeArg, TypeBody, TypeDecl, TypeExpr, TypeExprKind, UnOp, UseMode}
-import app.ast.{Value, Variant}
+import app.ast.{SelectArm, SelectArmKind, Value, Variant}
 import app.build
 import app.build.{BuildCfg}
 import app.chars
@@ -29,8 +29,28 @@ import app.diag.{Diags}
 import app.extras.{ExternBlock, Extras, Paren}
 import app.lexer
 import app.limits
+import app.num.{U128}
 import app.span.{FileId, Span}
 import app.token.{FormatSpec, Kw, StrPiece, Tok, Token}
+
+/// The standard type a short form stands for.
+pub type ShortKind {
+    /// `[T]`, i.e. `List<T>`
+    | List
+    /// `{K: V}`, i.e. `Map<K, V>`
+    | Map
+}
+
+/// A long form, `List<T>` or `Map<K, V>`, found in a type position.
+pub type LongForm: Copy {
+    pub kind: ShortKind
+    /// From the start of `List` or `Map` through the `<`
+    pub open: Span
+    /// The `,` between K and V (`Map` only)
+    pub comma: Span?
+    /// The closing `>`: always a single byte, even if the token is `>>` or `>>=`
+    pub close: Span
+}
 
 /// Lexes and parses one file.
 pub fc parse_module(src: str, file: FileId, mut next_id: int, mut diags: Diags): Module {
@@ -47,7 +67,7 @@ pub fc parse_module_with(
     cfg: BuildCfg,
 ): Module {
     var extras = Extras()
-    parse_all(src, file, mut next_id, mut diags, cfg, false, mut extras)
+    parse_all(src, file, mut next_id, mut diags, cfg, false, mut extras).0
 }
 
 /// The same, but also records what the tree doesn't contain.
@@ -59,7 +79,20 @@ pub fc parse_module_extras(
     cfg: BuildCfg,
     mut extras: Extras,
 ): Module {
-    parse_all(src, file, mut next_id, mut diags, cfg, true, mut extras)
+    parse_all(src, file, mut next_id, mut diags, cfg, true, mut extras).0
+}
+
+/// Lexes and parses a file. Also returns every long form in a type position, from all
+/// declarations and branches, including those that an `@if` or `const if` excludes.
+pub fc parse_source(
+    src: str,
+    file: FileId,
+    mut next_id: int,
+    mut diags: Diags,
+    cfg: BuildCfg,
+): (Module, [LongForm]) {
+    var extras = Extras()
+    parse_all(src, file, mut next_id, mut diags, cfg, false, mut extras)
 }
 
 fc parse_all(
@@ -70,28 +103,61 @@ fc parse_all(
     cfg: BuildCfg,
     want: bool,
     mut extras: Extras,
-): Module {
+): (Module, [LongForm]) {
     fix before = diags.list.len()
     var toks = lexer.lex_all(src, file, mut diags, want, mut extras.comments)
     fix code = lexer.code_bytes(toks)
+    fix signals = uses_signals(toks)
+    fix regions = cfg.lib && cfg.later && !want && has_region(toks)
+    fix (threads, scopes) = names_of_threads(toks)
     fix lex_failed = diags.error_after(before)
     if old_words(toks, mut diags) { toks = renewed(toks) }
     fix lexed = diags.list.len()
+    // `own_threads` comes from the bodies of functions. `tasks` does too, but nobody asks it of a
+    // module of the library.
+    fix may_wait = threads.is_empty() && scopes.is_empty()
     var p = new_parser(own toks, src, file, true)
     p.cfg = cfg
+    p.threads = own threads
+    p.scopes = own scopes
+    p.later = cfg.lib && cfg.later && !want && !lex_failed && may_wait
     p.keep_all = want && extras.keep_all
     p.want = want
     p.next_id = next_id
     mem.swap(mut p.diags, mut diags)
     mem.swap(mut p.extras, mut extras)
     var m = p.module()
+    m.own_threads = mem.replace(mut p.own_threads, [])
     m.code = code
+    m.signals = signals
+    m.regions = regions
+    m.tasks = p.tasks || p.tasky & ~declared(m) != 0
     next_id = p.next_id
     mem.swap(mut p.diags, mut diags)
     mem.swap(mut p.extras, mut extras)
     // Syntax errors after a lexical error are almost always caused by it.
     if lex_failed { diags.truncate(lexed) }
-    m
+    (own m, mem.replace(mut p.long, []))
+}
+
+/// Reads the body of a function that `parse_module_with` passed over, with the same `cfg`. `src` is
+/// the text of the whole file. Its nodes get the numbers from `next_id` on.
+pub fc body_at(
+    src: str,
+    at: Span,
+    mut next_id: int,
+    mut diags: Diags,
+    cfg: BuildCfg,
+): (shared Block)? {
+    fix toks = lexer.lex_part(src, at, mut diags)
+    var p = new_parser(own toks, src, at.file, true)
+    p.cfg = cfg
+    p.next_id = next_id
+    mem.swap(mut p.diags, mut diags)
+    fix made: (shared Block)? = p.body_alone()
+    next_id = p.next_id
+    mem.swap(mut p.diags, mut diags)
+    made
 }
 
 /// Reports each `fn` (E0216) and `let` (E0217) once; `renewed` then turns them into `fc` /
@@ -182,6 +248,24 @@ fc renewed_list(toks: shared [Token]): [Token] {
     out
 }
 
+/// Whether a `:` or `!` right after the type `t` would be parsed as part of a function type at
+/// its end: `fc(int)`, `*fc(int)`, `shared fc(int)`, `int ! fc(int)`, `fc(): fc(int)`. A `T!` is
+/// safe because it ends in its own `!`. At most `limits.NESTING` calls deep, like the type.
+fc ends_in_fn_type(t: TypeExpr): bool {
+    match t.kind {
+        Fn(_, _, none) -> true
+        Fn(_, _, r) -> match r {
+            Type(x) -> ends_in_fn_type(x)
+            // `fc(int) !` ends in `!`, so `{fc(int) !: str}` parses back.
+            Bang(_) -> false
+        }
+        Pointer(x) | Shared(x) | Weak(x) -> ends_in_fn_type(x)
+        Result(_, none) -> false
+        Result(_, e) -> ends_in_fn_type(e)
+        _ -> false
+    }
+}
+
 fc is_fc(t: Tok): bool {
     match t {
         Kw(Fn) | Kw(Fc) -> true
@@ -236,6 +320,7 @@ type Checkpoint {
     last_err_idx: int
     eof_reported: bool
     depth: int
+    long_len: int
     parens: int
 }
 
@@ -372,6 +457,269 @@ fc some_expr(own e: Expr): (shared Expr)? { shared own e }
 
 const MUT_ONLY: str = "`mut` is only allowed in a call argument, after `fix` and after `in`"
 
+/// The callee that `spawn` is turned into; see `spawn_expr`.
+pub const SPAWN: str = "$spawn"
+
+/// The variable that holds the tasks of a `group`, and the function that creates it; see
+/// `group_expr`.
+pub const GROUP: str = "$group"
+/// The same for the threads of a `thread.scope`; see `thread_of_scope`.
+pub const SCOPE: str = "$scope"
+pub const NEW_GROUP: str = "$new_group"
+
+/// The functions, other than methods, that a `select` calls; see `select_expr`.
+pub const ARM: str = "$arm"
+pub const SELECT: str = "$select"
+pub const SENT: str = "$sent"
+
+/// The types that need no import (spec §29).
+pub const CHANNELS: [str; 3] = ["Channel", "Sender", "Receiver"]
+
+/// The token at `i`, or `Eof` if there is none.
+fc tok_at(toks: [Token], i: int): Tok { if i < toks.len() { toks[i].tok } else { Tok.Eof } }
+
+fc is_name(t: Tok, name: str): bool {
+    match t {
+        Ident(n) -> n == name
+        _ -> false
+    }
+}
+
+/// Whether `name` occurs from `from` on, before the next `}`.
+fc named_from(toks: [Token], from: int, name: str): bool {
+    loop i in from..toks.len() {
+        match toks[i].tok {
+            RBrace -> return false
+            Ident(n) if n == name -> return true
+            _ -> {}
+        }
+    }
+    false
+}
+
+/// The name after an `as` at `i`, if there is one.
+fc renamed_at(toks: [Token], i: int): str? {
+    if tok_at(toks, i) != Tok.Kw(k: Kw.As) { return none }
+    match tok_at(toks, i + 1) {
+        Ident(n) -> n
+        _ -> none
+    }
+}
+
+/// What the module's imports call `std.thread` and its function `scope`: `import std.thread`,
+/// also with `as t`, `import std.{thread}`, and `import std.thread.{scope}`.
+fc names_of_threads(toks: [Token]): ([str], [str]) {
+    var threads: [str] = []
+    var scopes: [str] = []
+    loop i in 0..toks.len() {
+        if !imports_std(toks, i) { continue }
+        fix t = tok_at(toks, i + 3)
+        if t == Tok.LBrace && named_from(toks, i + 4, "thread") {
+            threads.push("thread")
+        } else if is_name(t, "thread") {
+            if tok_at(toks, i + 4) == Tok.Dot {
+                if tok_at(toks, i + 5) == Tok.LBrace && named_from(toks, i + 6, "scope") {
+                    scopes.push("scope")
+                }
+            } else {
+                threads.push(renamed_at(toks, i + 4) else "thread")
+            }
+        }
+    }
+    (own threads, own scopes)
+}
+
+/// Whether an `import std.` starts at `i`.
+fc imports_std(toks: [Token], i: int): bool {
+    toks[i].tok == Tok.Kw(k: Kw.Import) && is_name(tok_at(toks, i + 1), "std") &&
+        tok_at(toks, i + 2) == Tok.Dot
+}
+
+/// Whether there is a `with allocator(...)`. The library writes it only this way, never with the
+/// name of its module before it or inside a text; test/borrow compares this with the whole tree.
+fc has_region(toks: [Token]): bool {
+    loop i in 0..toks.len() {
+        if toks[i].tok == Tok.Kw(k: Kw.With) && is_name(tok_at(toks, i + 1), "allocator") &&
+                tok_at(toks, i + 2) == Tok.LParen {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the module names `signals` of `std.proc`: in `import std.proc.{signals}`, or after its
+/// name for `std.proc`. A field or variable called `signals` does not count.
+fc uses_signals(toks: [Token]): bool {
+    var procs: [str] = []
+    loop i in 0..toks.len() {
+        if !imports_std(toks, i) { continue }
+        fix t = tok_at(toks, i + 3)
+        if t == Tok.LBrace {
+            if named_from(toks, i + 3, "proc") { procs.push("proc") }
+            continue
+        }
+        if !is_name(t, "proc") { continue }
+        if tok_at(toks, i + 4) == Tok.Dot {
+            fix u = tok_at(toks, i + 5)
+            if u == Tok.LBrace && named_from(toks, i + 3, "signals") { return true }
+            if is_name(u, "signals") { return true }
+            procs.push("proc")
+        } else {
+            procs.push(renamed_at(toks, i + 4) else "proc")
+        }
+    }
+    loop p in procs {
+        if lexer.has_path(toks, p, "signals") { return true }
+    }
+    false
+}
+
+/// The task and channel types that a module has without an import, one bit each.
+fc tasky(name: str): int {
+    match name {
+        "Task" -> 1
+        "Channel" -> 2
+        "Sender" -> 4
+        "Receiver" -> 8
+        _ -> 0
+    }
+}
+
+/// The names in `tasky` that mean something else in the module: its own declarations and imports
+/// take precedence (`Collector.scopes`). The module may still use the others.
+fc declared(m: Module): int {
+    var bits = 0
+    loop i in m.items {
+        bits |= match i.kind {
+            Type(t) -> tasky(t.name.name)
+            Interface(t) -> tasky(t.name.name)
+            Fn(f) -> tasky(f.name.name)
+            Const(c) -> tasky(c.name.name)
+            Static(c) -> tasky(c.name.name)
+            Import(imp) -> match imp.kind {
+                Names(ns) -> {
+                    var b = 0
+                    loop n in ns { b |= tasky(n.name) }
+                    b
+                }
+                Alias(n) -> tasky(n.name)
+                Plain -> {
+                    fix k = imp.path.len()
+                    if k > 0 { tasky(imp.path[k - 1].name) } else { 0 }
+                }
+            }
+            _ -> 0
+        }
+    }
+    bits
+}
+
+/// The calls that a `select` can wait for.
+const WAITS: str = "`ch.recv()`, `ch.send(...)` or `t.wait()`"
+
+/// What an arm of a `select` waits for, once it is known to be one of `WAITS`.
+type SelOp {
+    | Recv
+    /// `own` before a variable: the variable keeps its value until the arm is chosen.
+    | SendOwn
+    | Send
+    | Wait
+}
+
+type SelArm {
+    name: Ident?
+    op: SelOp
+    /// The whole call.
+    call: shared Expr
+    body: shared Expr
+    span: Span
+}
+
+/// `after d -> body`, or `else -> body`, which has no time.
+type Other: Copy {
+    time: (shared Expr)?
+    body: shared Expr
+}
+
+/// The arms of a `select` in source order, for `Extras.keep_all`.
+fc as_written(arms: [SelArm], other: Other?): [SelectArm] {
+    var all: [SelectArm] = []
+    loop a in arms {
+        fix kind = SelectArmKind.Recv(name: a.name, expr: a.call)
+        all.push(SelectArm(kind: own kind, body: a.body, span: a.span))
+    }
+    if other != none {
+        // The span does not include the word `after` or `else`.
+        fix d = other.time
+        var kind = SelectArmKind.Else
+        var span = other.body.span
+        if d != none {
+            kind = SelectArmKind.After(expr: d)
+            span = d.span.to(span)
+        }
+        // The only arm that may be out of order.
+        var at = all.len()
+        loop i in 0..all.len() {
+            if all[i].span.lo > span.lo {
+                at = i
+                break
+            }
+        }
+        all.insert(at, SelectArm(kind: own kind, body: other.body, span: span))
+    }
+    all
+}
+
+/// Whether the expression consists only of literals. As an argument of `spawn` it stays in
+/// place, so that its type comes from the parameter.
+fc is_constant(e: shared Expr): bool {
+    match e.kind {
+        Int(_) | Float(_) | Duration(_) | Size(_) | Char(_) | Bool(_) | None -> true
+        Str(parts) -> {
+            loop p in parts {
+                match p {
+                    Interp(..) -> return false
+                    Text(_) -> {}
+                }
+            }
+            true
+        }
+        Unary(_, x) -> is_constant(x)
+        List(xs) | Tuple(xs) -> {
+            loop x in xs {
+                if !is_constant(x.expr) { return false }
+            }
+            true
+        }
+        _ -> false
+    }
+}
+
+/// Whether the expression is a variable or a field of one.
+fc is_variable(e: shared Expr): bool {
+    match e.kind {
+        Name(_) | SelfValue -> true
+        Field(base, _) -> is_variable(base)
+        _ -> false
+    }
+}
+
+/// An unnamed argument, whose span is no longer than its call.
+fc plain_arg(mode: UseMode, expr: shared Expr, span: Span): Arg {
+    Arg(name: none, value: Value(mode: mode, mode_span: none, expr: expr), span: span)
+}
+
+/// The closure `f`, made `own`.
+fc owned(
+    f: shared Expr,
+    params: [ClosureParam],
+    own ret: RetType?,
+    body: shared Block,
+): shared Expr {
+    fix kind = ExprKind.Closure(is_own: true, params: params.clone(), ret: own ret, body: body)
+    shared Expr(id: f.id, kind: own kind, span: f.span)
+}
+
 type Parser {
     toks: [Token]
     pos: int = 0
@@ -400,6 +748,26 @@ type Parser {
     eof_reported: bool = false
     /// The build for which `@if` and `const if` are evaluated.
     cfg: BuildCfg = BuildCfg()
+    /// Whether the parser is in the body of a `group`, but not in a function written
+    /// inside it.
+    in_group: bool = false
+    /// The same for the closure of a `thread.scope`.
+    in_scope: bool = false
+    /// The next closure is the one passed to `thread.scope`.
+    scope_next: bool = false
+    /// What the module calls `std.thread` and `thread.scope`.
+    threads: [str] = []
+    scopes: [str] = []
+    /// The thread closures in a `thread.scope` that are written `own fc`.
+    own_threads: [NodeId] = []
+    /// Whether a `spawn`, `group`, `select` or `thread.scope` was found.
+    tasks: bool = false
+    /// The names in `tasky` that were found, except where they are type parameters.
+    tasky: int = 0
+    /// The names in `tasky` that are type parameters here.
+    params: int = 0
+    /// The long forms (`List<T>`, `Map<K, V>`) found in type positions so far.
+    long: [LongForm] = []
     /// The type being read follows the `:` of a signature and starts with `{`.
     sig_map: bool = false
     /// In the guard of a match arm: the depth of `modes` at its start, else -1.
@@ -412,6 +780,8 @@ type Parser {
     /// Whether `extras` are wanted.
     want: bool = false
     extras: Extras = Extras()
+    /// The bodies of functions are passed over (`pass_body`).
+    later: bool = false
 
     // ------------------------------------------------------------ tokens
 
@@ -437,6 +807,8 @@ type Parser {
                 continue
             }
             match self.toks[i + 1].tok {
+                // The `else ->` of a `select` is a separate arm.
+                Kw(Else) if tok_at(self.toks, i + 2) == Tok.Arrow -> break
                 Dot | QDot | Kw(Else) -> { i += 1 }
                 _ -> break
             }
@@ -631,6 +1003,7 @@ type Parser {
             last_err_idx: self.last_err_idx,
             eof_reported: self.eof_reported,
             depth: self.depth,
+            long_len: self.long.len(),
             parens: self.extras.parens.len(),
         )
     }
@@ -650,6 +1023,7 @@ type Parser {
         self.last_err_idx = cp.last_err_idx
         self.eof_reported = cp.eof_reported
         self.depth = cp.depth
+        loop self.long.len() > cp.long_len { self.long.pop() }
         loop self.extras.parens.len() > cp.parens { self.extras.parens.pop() }
     }
 
@@ -754,6 +1128,7 @@ type Parser {
                 }
                 _ -> {}
             }
+            self.params = 0
             // A stray `}` stops recovery; consume it on the next round.
             var its = self.item() else {
                 self.recover(base)
@@ -947,10 +1322,6 @@ type Parser {
             }
             Kw(Extern) -> return self.extern_decl(lo, own annotations, is_pub)
             Kw(Static) -> ItemKind.Static(d: shared own try self.static_decl())
-            Kw(k) if k.is_future() -> {
-                self.future_kw(k)
-                fail Stop()
-            }
             _ -> {
                 fix i = self.idx()
                 if self.last_err_idx != i {
@@ -1000,11 +1371,7 @@ type Parser {
         if self.cfg.deny_unsafe {
             self.error("E0746", lo, "this package sets `unsafe = \"deny\"` in zex.toml")
         } else if block && self.cfg.strict && !self.safety_comment(lo) {
-            self.diags.warning(
-                "W0004",
-                lo,
-                "this `unsafe` block has no `// SAFETY:` comment",
-            )
+            self.diags.warning("W0004", lo, "this `unsafe` block has no `// SAFETY:` comment")
         }
     }
 
@@ -1138,7 +1505,7 @@ type Parser {
     ): Item ! Stop {
         var f = try self.fn_decl(annotations.clone(), is_pub, FnQual.Plain, false)
         f.is_extern = true
-        fix has_body = f.body != none
+        fix has_body = f.body.exists()
         if has_body && !body {
             self.error(
                 "E0743",
@@ -1156,11 +1523,6 @@ type Parser {
             kind: ItemKind.Fn(d: shared own f),
             span: self.sp(lo),
         )
-    }
-
-    fc future_kw(mut self, k: Kw) {
-        fix span = self.peek_span()
-        self.error("E0901", span, "`{k.as_str()}` is not supported in this version")
     }
 
     fc import_decl(mut self): Import ! Stop {
@@ -1248,6 +1610,7 @@ type Parser {
             fix lo = self.peek_span()
             fix is_const = self.eat_kw(Kw.Const)
             fix name = try self.ident()
+            self.params |= tasky(name.name)
             var bounds: [TypeExpr] = []
             var const_ty: TypeExpr? = none
             if self.eat(Tok.Colon) {
@@ -1281,10 +1644,25 @@ type Parser {
         qual: FnQual,
         body_required: bool,
     ): FnDecl ! Stop {
+        fix params = self.params
+        fix f = self.fn_decl_in(own annotations, is_pub, qual, body_required)
+        self.params = params
+        f
+    }
+
+    fc fn_decl_in(
+        mut self,
+        own annotations: [Annotation],
+        is_pub: bool,
+        qual: FnQual,
+        body_required: bool,
+    ): FnDecl ! Stop {
         fix lo = (try self.expect_fc()).span
-        // `List<T>.in(a)` (spec §21.2).
+        // `List<T>.in(a)` (spec §21.2), `thread.spawn(f)` (spec §32.2).
         fix name = if self.cfg.lib && self.at_kw(Kw.In) {
             Ident(name: "in", span: self.bump().span)
+        } else if self.cfg.lib && self.at_kw(Kw.Spawn) {
+            Ident(name: "spawn", span: self.bump().span)
         } else {
             try self.ident()
         }
@@ -1307,9 +1685,14 @@ type Parser {
         self.no_struct = saved_ns
         try self.expect_close(Tok.RParen, open)
         fix ret = try self.sig_ret()
-        var body: (shared Block)? = none
+        var body = FnBody.Missing
         if self.at(Tok.LBrace) {
-            body = shared own try self.block()
+            fix at: Span? = if qual == FnQual.Const { none } else { self.pass_body() }
+            body = if at != none {
+                FnBody.Later(at: at)
+            } else {
+                FnBody.Here(b: shared own try self.block())
+            }
         } else if body_required && !self.at(Tok.Newline) {
             self.unexpected("`\{`")
             fail Stop()
@@ -1728,16 +2111,34 @@ type Parser {
     }
 
     /// The error type after the `!` of `T ! E` or of a signature, one level deeper, because
-    /// `fc() ! fc() ! ...` could otherwise nest without limit.
+    /// `fc() ! fc() ! ...` could otherwise nest without limit. A `Map<K, V>` directly here isn't
+    /// recorded for shortening: after `!`, a `{` opens a body.
     fc err_type(mut self): TypeExpr ! Stop {
         try self.enter()
-        fix r = self.opt_type()
+        fix before = self.long.len()
+        fix t = self.opt_type() else {
+            self.leave()
+            fail err
+        }
         self.leave()
-        r
+        var i = before
+        loop i < self.long.len() {
+            fix l = self.long[i]
+            if l.kind == ShortKind.Map && l.open.lo == t.span.lo {
+                self.long.remove(i)
+            } else {
+                i += 1
+            }
+        }
+        t
     }
 
     fc opt_type(mut self): TypeExpr ! Stop {
         fix lo = self.peek_span()
+        match self.peek() {
+            Ident(n) -> { self.tasky |= tasky(n) & ~self.params }
+            _ -> {}
+        }
         fix base = try self.base_type()
         if !self.at(Tok.Question) { return base }
         self.bump()
@@ -1760,9 +2161,12 @@ type Parser {
                 }
                 var args: [TypeArg] = []
                 if self.at(Tok.Lt) {
-                    self.bump()
-                    args = try self.type_args()
+                    fix lt = self.bump().span
+                    var commas: [Span] = []
+                    args = try self.type_args_commas(mut commas)
+                    fix gt = self.peek_span()
                     try self.expect_gt()
+                    if segs.len() == 1 { self.note_long(segs[0], lt, args, commas, gt) }
                 }
                 TypeExprKind.Path(segs: own segs, args: own args)
             }
@@ -1913,18 +2317,48 @@ type Parser {
         )
     }
 
-    /// The list inside `<...>`, without the brackets. `<` pushes no newline mode, so a `->` in it
+    /// Records a `List<T>` or `Map<K, V>` in a type position, whose only segment is `seg`, so it can
+    /// be rewritten as `[T]` or `{K: V}`. `lt` is the `<` and `gt` the token containing the `>`.
+    fc note_long(mut self, seg: Ident, lt: Span, args: [TypeArg], commas: [Span], gt: Span) {
+        fix is_map = match seg.name {
+            "List" if args.len() == 1 -> false
+            "Map" if args.len() == 2 -> true
+            _ -> return
+        }
+        loop (i, a) in args.enumerate() {
+            match a {
+                // `{fc(int): str}` would parse `: str` as the return type of the key. A map whose
+                // key ends in a function type keeps the long form.
+                Type(Read, t) -> if is_map && i == 0 && ends_in_fn_type(t) { return }
+                _ -> return
+            }
+        }
+        self.long.push(LongForm(
+            kind: if is_map { ShortKind.Map } else { ShortKind.List },
+            open: Span(file: self.file, lo: seg.span.lo, hi: lt.hi),
+            comma: if is_map { commas.get(0) } else { none },
+            close: Span(file: self.file, lo: gt.lo, hi: gt.lo + 1),
+        ))
+    }
+
+    /// The list inside `<...>`, without the brackets.
+    fc type_args(mut self): [TypeArg] ! Stop {
+        var commas: [Span] = []
+        self.type_args_commas(mut commas)
+    }
+
+    /// The same, plus the spans of the commas. `<` pushes no newline mode, so a `->` in it
     /// would appear to be at the depth of a cast in a guard. It doesn't belong to the arm, and
     /// E0219 has its usual help text.
-    fc type_args(mut self): [TypeArg] ! Stop {
+    fc type_args_commas(mut self, mut commas: [Span]): [TypeArg] ! Stop {
         fix outer = self.guard_cast
         self.guard_cast = -1
-        fix r = self.type_args_list()
+        fix r = self.type_args_list(mut commas)
         self.guard_cast = outer
         r
     }
 
-    fc type_args_list(mut self): [TypeArg] ! Stop {
+    fc type_args_list(mut self, mut commas: [Span]): [TypeArg] ! Stop {
         var out: [TypeArg] = []
         loop {
             fix mode = self.pass_mode()
@@ -1942,7 +2376,8 @@ type Parser {
                 fix e = try self.expr_bp(10)
                 out.push(TypeArg.Expr(expr: shared own e))
             }
-            if !self.eat(Tok.Comma) { break }
+            if !self.at(Tok.Comma) { break }
+            commas.push(self.bump().span)
         }
         out
     }
@@ -1954,6 +2389,37 @@ type Parser {
         fix r = self.block_inner()
         self.leave()
         r
+    }
+
+    /// The block that is the whole text.
+    fc body_alone(mut self): (shared Block)? {
+        fix b = self.block() else { return none }
+        shared own b
+    }
+
+    /// Passes over the block that starts here if the body of a function may be read later, and
+    /// returns its place. A brace in a string or a comment is not a token, so it does not count.
+    fc pass_body(mut self): Span? {
+        if !self.later { return none }
+        fix start = self.idx()
+        var depth = 0
+        loop i in start..self.toks.len() {
+            match self.toks[i].tok {
+                LBrace -> { depth += 1 }
+                RBrace -> {
+                    depth -= 1
+                    if depth == 0 {
+                        fix at = self.toks[start].span.to(self.toks[i].span)
+                        self.pos = i + 1
+                        self.last_end = at.hi
+                        return at
+                    }
+                }
+                _ -> {}
+            }
+        }
+        // It never ends. Reading it gives the message.
+        none
     }
 
     fc block_inner(mut self): Block ! Stop {
@@ -2036,10 +2502,6 @@ type Parser {
                     Newline | RBrace | Semi | Eof -> StmtKind.Yield(value: none)
                     _ -> StmtKind.Yield(value: try self.value())
                 }
-            }
-            Kw(k) if k.is_future() -> {
-                self.future_kw(k)
-                fail Stop()
             }
             _ -> try self.expr_stmt(lo)
         }
@@ -2374,7 +2836,13 @@ type Parser {
             }
             match t {
                 LParen -> {
-                    fix args = try self.call_args()
+                    self.scope_next = self.of_threads(e, "scope")
+                    fix read = self.call_args()
+                    self.scope_next = false
+                    var args = own read else { fail Stop() }
+                    if self.in_scope && !self.keep_all && self.of_threads(e, "spawn") {
+                        self.thread_of_scope(e.span, mut args)
+                    }
                     e = self.mk(ExprKind.Call(callee: shared own e, args: own args), lo)
                 }
                 LBracket -> {
@@ -2587,13 +3055,15 @@ type Parser {
                 self.bump()
                 ExprKind.SelfValue
             }
-            Ident(s) if (s == "group" || s == "select") && !self.no_struct &&
-                self.peek2() == Tok.LBrace -> {
-                self.error("E0902", lo, "`{s}` is not supported in this version")
-                fail Stop()
+            Ident(s) if s == "group" && !self.no_struct && self.peek2() == Tok.LBrace -> {
+                return self.group_expr()
+            }
+            Ident(s) if s == "select" && !self.no_struct && self.peek2() == Tok.LBrace -> {
+                return self.select_expr()
             }
             Ident(name) -> {
                 fix at = self.bump().span
+                self.tasky |= tasky(name) & ~self.params
                 ExprKind.Name(id: Ident(name: name, span: at))
             }
             LParen -> return self.paren()
@@ -2627,10 +3097,7 @@ type Parser {
                 )
                 fail Stop()
             }
-            Kw(k) if k.is_future() -> {
-                self.future_kw(k)
-                fail Stop()
-            }
+            Kw(Spawn) -> return self.spawn_expr()
             _ -> {
                 self.unexpected("an expression")
                 fail Stop()
@@ -2674,6 +3141,7 @@ type Parser {
         self.again = sub.again
         self.tall = self.tall.max(sub.tall)
         self.next_id = sub.next_id
+        loop l in sub.long { self.long.push(l) }
         mem.swap(mut sub.diags, mut self.diags)
         e
     }
@@ -2904,12 +3372,592 @@ type Parser {
             }
         }
         self.jump_ok = self.idx()
-        fix body = if self.at(Tok.LBrace) { try self.block_expr() } else { try self.expr() }
+        fix body = try self.arm_body()
         fix id = self.id()
         Arm(id: id, pats: own pats, guard: guard, body: shared own body, span: self.sp(lo))
     }
 
+    /// `spawn { ... }` and `spawn f(a, b)` (spec §28) become calls of a `lib/` function with an
+    /// owned closure, so that every later check sees something it already knows:
+    ///
+    /// - `$spawn(own fc() { ... })`
+    /// - `{ fix $a = a; fix $b = b; $spawn(own fc() { f(<$a>, <$b>) }) }`
+    ///
+    /// The arguments are evaluated here and the task owns them. `<$a>` moves the value out of
+    /// `$a`, whichever way the parameter takes it. These names cannot be written in source
+    /// code.
+    ///
+    /// In a `group` the function also gets the group, and an argument that names a variable
+    /// stays as it is: the task borrows the variable.
+    ///
+    /// With `keep_all`, this, `group`, `select` and `thread.scope` stay as written.
+    fc spawn_expr(mut self): Expr ! Stop {
+        fix kw = self.bump().span
+        self.tasks = true
+        if self.at(Tok.LBrace) {
+            fix out = self.in_group
+            fix out_scope = self.in_scope
+            self.in_group = false
+            self.in_scope = false
+            fix read = self.block()
+            self.in_group = out
+            self.in_scope = out_scope
+            fix body = own read else { fail Stop() }
+            if self.keep_all {
+                fix at = body.span
+                fix e = self.mk_at(ExprKind.Block(block: shared own body), at)
+                return self.mk_at(ExprKind.Spawn(expr: shared own e), kw.to(at))
+            }
+            return self.spawned(own body, kw)
+        }
+        fix call = try self.postfix()
+        fix lo = call.span
+        fix written = match call.kind {
+            Call(callee, args) -> (callee, args.clone())
+            _ -> {
+                self.diags.error_help(
+                    "E0201",
+                    lo,
+                    "`spawn` takes a call or a block",
+                    "write `spawn f(...)` or `spawn \{ ... }`",
+                )
+                fail Stop()
+            }
+        }
+        if self.keep_all { return self.mk_at(ExprKind.Spawn(expr: shared own call), kw.to(lo)) }
+        fix (callee, given) = own written
+        var stmts: [shared Stmt] = []
+        var args: [Arg] = []
+        loop i in 0..given.len() {
+            fix mode = given[i].value.mode
+            fix value = given[i].value.expr
+            fix at = value.span
+            fix stays = mode == UseMode.Mut || is_variable(value)
+            if self.in_group && stays {
+                args.push(given[i].clone())
+                continue
+            }
+            if mode == UseMode.Mut {
+                self.diags.error_help(
+                    "E0851",
+                    given[i].span,
+                    "a task cannot borrow a variable to change it outside `group`",
+                    "give the task a value of its own, or use a channel or a `Mutex`",
+                )
+                fail Stop()
+            }
+            if is_constant(value) {
+                args.push(given[i].clone())
+                continue
+            }
+            fix name = Ident(name: "$arg{i}", span: at)
+            fix inner = Ident(name: "$value", span: at)
+            fix taken = self.mk_at(ExprKind.Name(id: name), at)
+            fix back = self.mk_at(ExprKind.Name(id: inner), at)
+            fix arm_id = self.id()
+            fix pat_id = self.id()
+            fix pat = Pattern(id: pat_id, kind: PatKind.Name(id: inner), span: at)
+            fix arm = Arm(id: arm_id, pats: [own pat], guard: none, body: shared own back, span: at)
+            fix moved = self.mk_at(
+                ExprKind.Match(mode: UseMode.Own, scrutinee: shared own taken, arms: [own arm]),
+                at,
+            )
+            args.push(Arg(
+                name: given[i].name,
+                value: Value(mode: UseMode.Plain, mode_span: none, expr: shared own moved),
+                span: given[i].span,
+            ))
+            fix let_id = self.id()
+            fix kept = Pattern(id: let_id, kind: PatKind.Name(id: name), span: at)
+            fix id = self.id()
+            fix kind = StmtKind.Let(
+                is_var: false,
+                pat: own kept,
+                ty: none,
+                value: given[i].value.clone(),
+            )
+            stmts.push(shared Stmt(id: id, kind: own kind, span: at))
+        }
+        // The call keeps its id.
+        fix again = Expr(id: call.id, kind: ExprKind.Call(callee: callee, args: own args), span: lo)
+        fix body = self.block_of(shared own again, lo)
+        fix made = self.spawned(own body, kw)
+        if stmts.len() == 0 { return made }
+        fix span = made.span
+        fix last = self.id()
+        stmts.push(shared Stmt(id: last, kind: StmtKind.Expr(expr: shared own made), span: span))
+        fix id = self.id()
+        fix all = Block(id: id, stmts: own stmts, span: span)
+        self.mk_at(ExprKind.Block(block: shared own all), span)
+    }
+
+    fc mk_at(mut self, own kind: ExprKind, span: Span): Expr {
+        fix id = self.id()
+        Expr(id: id, kind: own kind, span: span)
+    }
+
+    fc block_of(mut self, e: shared Expr, span: Span): Block {
+        fix id = self.id()
+        fix s = self.id()
+        fix one = shared Stmt(id: s, kind: StmtKind.Expr(expr: e), span: span)
+        Block(id: id, stmts: [one], span: span)
+    }
+
+    fc spawned(mut self, own body: Block, kw: Span): Expr {
+        fix span = kw.to(body.span)
+        fix f = self.mk_at(
+            ExprKind.Closure(is_own: true, params: [], ret: none, body: shared own body),
+            span,
+        )
+        var args = [plain_arg(UseMode.Plain, shared own f, span)]
+        if self.in_group {
+            fix g = self.hidden(GROUP, kw)
+            args.push(plain_arg(UseMode.Mut, g, span))
+        }
+        self.hidden_call(SPAWN, own args, kw, span)
+    }
+
+    /// A name that cannot be written in source code.
+    fc hidden(mut self, name: str, span: Span): shared Expr {
+        shared own self.mk_at(ExprKind.Name(id: Ident(name: name, span: span)), span)
+    }
+
+    fc hidden_call(mut self, callee: str, own args: [Arg], at: Span, span: Span): Expr {
+        fix f = self.hidden(callee, at)
+        self.mk_at(ExprKind.Call(callee: f, args: own args), span)
+    }
+
+    fc int_at(mut self, n: int, at: Span): shared Expr {
+        shared own self.mk_at(ExprKind.Int(v: U128.of(n)), at)
+    }
+
+    /// `group { ... }` (spec §30.1): a block that starts with `var $group = $new_group()`, which
+    /// holds the tasks, and whose value is the block written in the source. The variable goes
+    /// last, and no task is left after it.
+    fc group_expr(mut self): Expr ! Stop {
+        fix kw = self.bump().span
+        self.tasks = true
+        fix out = self.in_group
+        self.in_group = true
+        fix read = self.block()
+        self.in_group = out
+        fix body = own read else { fail Stop() }
+        fix span = kw.to(body.span)
+        if self.keep_all { return self.mk_at(ExprKind.Group(block: shared own body), span) }
+        self.grouped(own body, GROUP, kw, span)
+    }
+
+    /// Whether `callee` is the function `what` of `std.thread`, going by the imports. The checker
+    /// finds out whether the name means something else here.
+    fc of_threads(self, callee: Expr, what: str): bool {
+        match callee.kind {
+            Name(n) -> what == "scope" && self.scopes.contains(n.name)
+            Field(base, name) -> name.name == what && match base.kind {
+                Name(n) -> self.threads.contains(n.name)
+                _ -> false
+            }
+            _ -> false
+        }
+    }
+
+    /// The same for a callee that is already in the tree.
+    fc of_threads_in(self, callee: shared Expr, what: str): bool {
+        match callee.kind {
+            Name(n) -> what == "scope" && self.scopes.contains(n.name)
+            Field(base, name) -> name.name == what && match base.kind {
+                Name(n) -> self.threads.contains(n.name)
+                _ -> false
+            }
+            _ -> false
+        }
+    }
+
+    /// `thread.spawn(f)` in the closure of a `thread.scope` (spec §32.2): the call also gets the
+    /// threads of the scope. Like a task of a `group`, the thread borrows variables from
+    /// outside; an `own fc` takes what it uses with it. `span` is the callee's.
+    fc thread_of_scope(mut self, span: Span, mut args: [Arg]) {
+        if args.len() != 1 { return }
+        fix f = args[0].value.expr
+        match f.kind {
+            Closure(is_own, params, ret, body) -> {
+                if is_own { self.own_threads.push(f.id) }
+                args[0].value.expr = owned(f, params, ret.clone(), body)
+            }
+            Closure(is_own, params, none, body) -> {
+                if is_own { self.own_threads.push(f.id) }
+                args[0].value.expr = owned(f, params, none, body)
+            }
+            _ -> {}
+        }
+        fix g = self.hidden(SCOPE, span)
+        args.push(plain_arg(UseMode.Mut, g, span))
+    }
+
+    /// A `thread.spawn(...)` at the end of a scope's closure is a statement like those before
+    /// it. As the closure's value, it would be the handle of a thread that has ended, and the
+    /// thread's error would be lost with it.
+    fc drops_thread(mut self, mut body: Block) {
+        fix n = body.stmts.len()
+        if n == 0 { return }
+        fix span = body.stmts[n - 1].span
+        fix spawns = match body.stmts[n - 1].kind {
+            Expr(x) -> match x.kind {
+                Call(callee, args) -> self.of_threads_in(callee, "spawn") && args.len() == 2
+                _ -> false
+            }
+            _ -> false
+        }
+        if !spawns { return }
+        fix empty = Block(id: self.id(), stmts: [], span: span)
+        fix nothing = self.mk_at(ExprKind.Block(block: shared own empty), span)
+        fix id = self.id()
+        fix kind = StmtKind.Expr(expr: shared own nothing)
+        body.stmts.push(shared Stmt(id: id, kind: own kind, span: span))
+    }
+
+    /// The `group` around `body`, with its tasks or threads in the variable `name`.
+    fc grouped(mut self, own body: Block, name: str, kw: Span, span: Span): Expr {
+        fix made = self.hidden_call(NEW_GROUP, [], kw, kw)
+        fix begin = self.hidden_let(name, true, shared own made, kw)
+        fix inner = self.mk_at(ExprKind.Block(block: shared own body), span)
+        var all = self.block_of(shared own inner, span)
+        all.stmts.insert(0, begin)
+        self.mk_at(ExprKind.Group(block: shared own all), span)
+    }
+
+    /// What follows the `->` of an arm.
+    fc arm_body(mut self): Expr ! Stop {
+        if self.at(Tok.LBrace) { self.block_expr() } else { self.expr() }
+    }
+
+    /// `select { ... }` (spec §29.1): a block that sets up what each arm waits for and continues
+    /// in a `match` on the arm that completed. `lib/std/rt/arm.zex` has an example. Everything
+    /// written in the arms is evaluated, in order, before the first place of a variable is
+    /// handed out.
+    fc select_expr(mut self): Expr ! Stop {
+        fix kw = self.bump().span
+        self.tasks = true
+        fix open = (try self.expect(Tok.LBrace)).span
+        self.modes.push(true)
+        fix saved = self.no_struct
+        self.no_struct = false
+        fix base = self.modes.len()
+        var arms: [SelArm] = []
+        var other: Other? = none
+        var bad = false
+        loop {
+            loop {
+                if self.raw() == Tok.Newline {
+                    self.pos += 1
+                } else if self.at(Tok.Comma) || self.at(Tok.Semi) {
+                    self.bump()
+                } else {
+                    break
+                }
+            }
+            if self.at(Tok.RBrace) || self.at(Tok.Eof) { break }
+            fix lo = self.peek_span()
+            fix had = other != none
+            fix arm = self.select_arm(mut other) else {
+                bad = true
+                self.recover(base)
+                continue
+            }
+            if arm == none && had {
+                self.diags.error_help(
+                    "E0855",
+                    lo,
+                    "a `select` has one `after` or one `else`, not both",
+                    "`else` does not wait at all; `after` waits so long",
+                )
+                bad = true
+            }
+            if arm != none { arms.push(own arm) }
+            if !self.at(Tok.Comma) { self.stmt_end(base) }
+        }
+        self.modes_to(base - 1)
+        self.no_struct = saved
+        fix close = try self.expect_close(Tok.RBrace, open)
+        fix span = kw.to(close.span)
+        if arms.len() == 0 && !bad {
+            self.diags.error_help(
+                "E0855",
+                kw,
+                "this `select` waits for nothing",
+                "an arm begins with {WAITS}",
+            )
+            bad = true
+        }
+        if bad { fail Stop() }
+        if self.keep_all {
+            return self.mk_at(ExprKind.Select(arms: as_written(arms, other)), span)
+        }
+        self.selected(arms, other, kw, span)
+    }
+
+    /// One arm, or `none` if it was an `after` or `else`, which is then in `other`.
+    fc select_arm(mut self, mut other: Other?): SelArm? ! Stop {
+        fix lo = self.peek_span()
+        if self.eat_kw(Kw.Else) {
+            try self.select_arrow()
+            fix body = try self.arm_body()
+            other = Other(time: none, body: shared own body)
+            return none
+        }
+        fix after = is_name(self.peek(), "after") && match self.peek2() {
+            Assign | Dot -> false
+            _ -> true
+        }
+        if after {
+            self.bump()
+            fix d = try self.expr()
+            try self.select_arrow()
+            fix body = try self.arm_body()
+            other = Other(time: shared own d, body: shared own body)
+            return none
+        }
+        fix name = try self.name_before(Tok.Assign)
+        fix call = shared own try self.expr()
+        fix op = try self.select_op(call)
+        if name == none && op == SelOp.Wait {
+            self.diags.error_help(
+                "E0855",
+                call.span,
+                "the result of the task is lost",
+                "name it: `r = t.wait() -> ...`",
+            )
+            fail Stop()
+        }
+        try self.select_arrow()
+        fix body = try self.arm_body()
+        fix arm = SelArm(name: name, op: op, call: call, body: shared own body, span: self.sp(lo))
+        fix found: SelArm? = own arm
+        found
+    }
+
+    fc select_arrow(mut self) ! Stop {
+        try self.expect(Tok.Arrow)
+        self.jump_ok = self.idx()
+    }
+
+    fc select_op(mut self, call: shared Expr): SelOp ! Stop {
+        match call.kind {
+            Call(callee, args) -> match callee.kind {
+                Field(base, name) -> {
+                    fix n = args.len()
+                    if name.name == "recv" && n == 0 { return SelOp.Recv }
+                    if name.name == "send" && n == 1 {
+                        fix v = args[0].value.expr
+                        fix held = args[0].value.mode == UseMode.Own && is_variable(v)
+                        return if held { SelOp.SendOwn } else { SelOp.Send }
+                    }
+                    if name.name == "wait" && n == 0 {
+                        if is_variable(base) { return SelOp.Wait }
+                        self.diags.error_help(
+                            "E0855",
+                            base.span,
+                            "a `select` waits for a task that has a name",
+                            "write `fix t = ...` before the `select`",
+                        )
+                        fail Stop()
+                    }
+                }
+                _ -> {}
+            }
+            _ -> {}
+        }
+        self.diags.error_help(
+            "E0855",
+            call.span,
+            "a `select` cannot wait for this",
+            "an arm begins with {WAITS}",
+        )
+        fail Stop()
+    }
+
+    fc selected(mut self, arms: [SelArm], other: Other?, kw: Span, span: Span): Expr {
+        fix n = arms.len()
+        fix list = "$arms"
+        fix elem = self.hidden_call(ARM, [], kw, kw)
+        fix count = self.int_at(n, kw)
+        fix all = self.mk_at(ExprKind.RepeatList(elem: shared own elem, count: count), kw)
+        var stmts = [self.hidden_let(list, true, shared own all, kw)]
+        var last: [shared Expr] = []
+        var chosen: [(shared Expr, Span)] = []
+        loop i in 0..n {
+            fix at = arms[i].call.span
+            fix (base, given) = match arms[i].call.kind {
+                Call(callee, args) -> match callee.kind {
+                    Field(base, _) -> (base, args.clone())
+                    _ -> panic("an arm is a call of a method")
+                }
+                _ -> panic("an arm is a call")
+            }
+            fix name = arms[i].name
+            fix done = if arms[i].op == SelOp.Wait {
+                fix task = self.same_place(base)
+                fix place = self.element(list, i, at)
+                last.push(self.method(task, "$wait_arm", [plain_arg(UseMode.Mut, place, at)], at))
+                arms[i].call
+            } else {
+                self.channel_arm(i, base, given, arms[i].op, name != none, at, mut stmts, mut last)
+            }
+            fix first = if name != none {
+                fix id = self.id()
+                fix pat = Pattern(id: id, kind: PatKind.Name(id: name), span: name.span)
+                self.let_of(own pat, false, done, at)
+            } else {
+                fix id = self.id()
+                shared Stmt(id: id, kind: StmtKind.Expr(expr: done), span: at)
+            }
+            var block = self.block_of(arms[i].body, arms[i].span)
+            block.stmts.insert(0, first)
+            fix body = self.mk_at(ExprKind.Block(block: shared own block), arms[i].span)
+            chosen.push((shared own body, arms[i].span))
+        }
+        var waits = true
+        var limit = ExprKind.None
+        var limit_at = kw
+        if other != none {
+            fix d = other.time
+            fix at = other.body.span
+            if d != none {
+                limit_at = d.span
+                stmts.push(self.hidden_let("$after", false, d, limit_at))
+                // Rust creates a whole name here, only for its kind, which uses up an id.
+                self.id()
+                limit = ExprKind.Name(id: Ident(name: "$after", span: limit_at))
+            } else {
+                waits = false
+            }
+            chosen.push((other.body, at))
+        }
+        loop e in last {
+            fix id = self.id()
+            stmts.push(shared Stmt(id: id, kind: StmtKind.Expr(expr: e), span: e.span))
+        }
+        fix first = self.element(list, 0, kw)
+        fix many = self.int_at(n, kw)
+        fix until = self.mk_at(own limit, limit_at)
+        fix wait = self.mk_at(ExprKind.Bool(b: waits), kw)
+        fix args = [
+            plain_arg(UseMode.Mut, first, kw),
+            plain_arg(UseMode.Plain, many, kw),
+            plain_arg(UseMode.Plain, shared own until, kw),
+            plain_arg(UseMode.Plain, shared own wait, kw),
+        ]
+        fix which = self.hidden_call(SELECT, own args, kw, kw)
+        fix end = chosen.len() - 1
+        var out: [Arm] = []
+        loop i in 0..chosen.len() {
+            fix at = chosen[i].1
+            fix kind = if i == end { PatKind.Wild } else { PatKind.Lit(expr: self.int_at(i, kw)) }
+            fix pat_id = self.id()
+            fix pat = Pattern(id: pat_id, kind: own kind, span: at)
+            fix id = self.id()
+            out.push(Arm(id: id, pats: [own pat], guard: none, body: chosen[i].0, span: at))
+        }
+        fix m = self.mk_at(
+            ExprKind.Match(mode: UseMode.Plain, scrutinee: shared own which, arms: own out),
+            span,
+        )
+        fix id = self.id()
+        stmts.push(shared Stmt(id: id, kind: StmtKind.Expr(expr: shared own m), span: span))
+        fix block_id = self.id()
+        fix block = Block(id: block_id, stmts: own stmts, span: span)
+        self.mk_at(ExprKind.Block(block: shared own block), span)
+    }
+
+    /// What arm `i` of a `select` does once it is chosen, if it uses the channel `base`. `given`
+    /// are the arguments written there.
+    fc channel_arm(
+        mut self,
+        i: int,
+        base: shared Expr,
+        given: [Arg],
+        op: SelOp,
+        named: bool,
+        at: Span,
+        mut stmts: [shared Stmt],
+        mut last: [shared Expr],
+    ): shared Expr {
+        fix list = "$arms"
+        fix slot = "$slot{i}"
+        fix how = match op {
+            Recv -> "$recv_arm"
+            SendOwn -> "$own_arm"
+            _ -> "$send_arm"
+        }
+        fix made = self.method(base, how, if op == SelOp.Send { given.clone() } else { [] }, at)
+        stmts.push(self.hidden_let(slot, true, made, at))
+        if op == SelOp.SendOwn {
+            fix from = self.same_place(given[0].value.expr)
+            fix me = self.hidden(slot, at)
+            last.push(self.method(me, "$lend", [plain_arg(UseMode.Mut, from, at)], at))
+        }
+        fix before = self.hidden(slot, at)
+        fix there = self.element(list, i, at)
+        last.push(self.method(before, "$ready", [plain_arg(UseMode.Mut, there, at)], at))
+        fix me = self.hidden(slot, at)
+        fix place = self.element(list, i, at)
+        if op == SelOp.Recv {
+            return self.method(me, if named { "$take" } else { "$skip" }, [], at)
+        }
+        var args = [plain_arg(UseMode.Plain, place, at)]
+        if op == SelOp.SendOwn {
+            args.push(Arg(name: none, value: given[0].value.clone(), span: given[0].span))
+        }
+        fix went = self.method(
+            me,
+            if op == SelOp.SendOwn { "$sent_own" } else { "$sent" },
+            own args,
+            at,
+        )
+        if named { return went }
+        shared own self.hidden_call(SENT, [plain_arg(UseMode.Plain, went, at)], at, at)
+    }
+
+    /// Another read of `e`, a variable or a field of one.
+    fc same_place(mut self, e: shared Expr): shared Expr {
+        fix kind = match e.kind {
+            Field(base, name) -> ExprKind.Field(base: self.same_place(base), name: name)
+            Name(id) -> ExprKind.Name(id: id)
+            _ -> ExprKind.SelfValue
+        }
+        shared own self.mk_at(own kind, e.span)
+    }
+
+    /// `list[i]`, where `list` is a hidden variable.
+    fc element(mut self, list: str, i: int, at: Span): shared Expr {
+        fix base = self.hidden(list, at)
+        fix n = self.int_at(i, at)
+        fix index = Value(mode: UseMode.Plain, mode_span: none, expr: n)
+        shared own self.mk_at(ExprKind.Index(base: base, index: own index), at)
+    }
+
+    /// `base.name(args)`, where `name` cannot be written in source code.
+    fc method(mut self, base: shared Expr, name: str, own args: [Arg], at: Span): shared Expr {
+        fix field = ExprKind.Field(base: base, name: Ident(name: name, span: at))
+        fix callee = self.mk_at(own field, at)
+        shared own self.mk_at(ExprKind.Call(callee: shared own callee, args: own args), at)
+    }
+
+    fc hidden_let(mut self, name: str, is_var: bool, e: shared Expr, at: Span): shared Stmt {
+        fix id = self.id()
+        fix pat = Pattern(id: id, kind: PatKind.Name(id: Ident(name: name, span: at)), span: at)
+        self.let_of(own pat, is_var, e, at)
+    }
+
+    fc let_of(mut self, own pat: Pattern, is_var: bool, e: shared Expr, span: Span): shared Stmt {
+        fix id = self.id()
+        fix value = Value(mode: UseMode.Plain, mode_span: none, expr: e)
+        fix kind = StmtKind.Let(is_var: is_var, pat: own pat, ty: none, value: own value)
+        shared Stmt(id: id, kind: own kind, span: span)
+    }
+
     fc closure(mut self): Expr ! Stop {
+        fix scope = self.scope_next
+        self.scope_next = false
         fix lo = self.peek_span()
         fix is_own = self.eat_kw(Kw.Own)
         try self.expect_fc()
@@ -2927,7 +3975,21 @@ type Parser {
         self.modes.pop()
         try self.expect_close(Tok.RParen, open)
         fix ret = try self.sig_ret()
-        fix body = try self.block()
+        fix out = self.in_group
+        fix out_scope = self.in_scope
+        self.in_group = false
+        self.in_scope = scope
+        fix read = self.block()
+        self.in_group = out
+        self.in_scope = out_scope
+        var body = own read else { fail Stop() }
+        if scope && !self.keep_all {
+            self.tasks = true
+            fix span = body.span
+            if ret == none { self.drops_thread(mut body) }
+            fix all = self.grouped(own body, SCOPE, span, span)
+            body = self.block_of(shared own all, span)
+        }
         self.mk(
             ExprKind.Closure(
                 is_own: is_own,

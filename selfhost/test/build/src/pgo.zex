@@ -1,0 +1,185 @@
+// `zex build --release --pgo`: the program is built for what a command does with it.
+
+import kit.{Cmd, make_dirs, ok, program, script, tree, write}
+import sys
+
+import app.aid.{bytes_of, cc, gone, has, link_to, names, project, refused, zex_home}
+
+const WORK: str = r"""
+    import std.env
+    fc work(n: int): int {
+        var sum = 0
+        loop i in 0..n {
+            if i % 7 == 0 { sum += i } else { sum -= 1 }
+        }
+        sum
+    }
+    fc main() {
+        fix n = env.args().len()
+        print("{work(1000 * n)} of {n}")
+    }
+
+    """
+
+/// With clang, profiling needs an LLVM tool that isn't installed everywhere.
+fc counting_works(d: str): bool {
+    fix p = project(d, "try")
+    fix r = zex_home(p, ["build", "--release", "--pgo", "{p}/target/release/a", "a.zex"]).run()
+    if r.code == 0 { return true }
+    fix err = r.err_str()
+    fix why = err.contains("llvm-profdata") || err.contains("cannot build a program that counts")
+    assert(why, err)
+    eprint("not tested, `--pgo` does not work here: {err}")
+    false
+}
+
+test "a program is built for what a command does" {
+    with d = tree([]) {
+        if !counting_works(d) { return }
+        fix p = "{d}/a place"
+        write("{p}/a.zex", WORK)
+        fix exe = "{p}/target/release/a"
+        ok(zex_home(p, ["build", "--release", "a.zex"]))
+        fix plain = bytes_of(exe)
+        fix pgo = fc(cmd: str): Cmd { zex_home(p, ["build", "--release", "--pgo", cmd, "a.zex"]) }
+        // The words are passed on as written, and the profile data stays where it is.
+        var c = pgo("target/release/a 'x  y' \"$HOME\"")
+        c.env("LLVM_PROFILE_FILE", "{p}/out")
+        c.env("GCOV_PREFIX", "{p}/out")
+        fix r = c.run()
+        assert_eq(r.code, 0)
+        assert_eq(r.err_str(), "running target/release/a 'x  y' '$HOME'\n")
+        fix said = r.out_str().lines().to_list()
+        assert(said[0].ends_with(" of 2"), "{said}")
+        assert(said[1].ends_with("target/release/a"), "{said}")
+        var built = bytes_of(exe)
+        assert(built != plain, "what was counted changed nothing")
+        // The profile itself made the difference, not just the flags for using one.
+        ok(pgo("target/release/a"))
+        assert(built != bytes_of(exe), "another command gave the same program")
+        ok(pgo("target/release/a x y"))
+        built = bytes_of(exe)
+        assert(!has(built, "llvm_profile") && !has(built, "__gcov_merge"))
+        assert_eq(names(p), ["a.zex", "target"])
+        assert_eq(names("{p}/target/release"), ["a", "gen.c", "gen.o"])
+
+        // If the training run doesn't end well, nothing is built and the old program stays.
+        fix dead = "{d}/dead.sh"
+        script(dead, "#!/bin/sh\ntarget/release/a; kill -KILL $$\n")
+        loop (cmd, why) in [
+            ("false", "so nothing was built"),
+            (dead, "so nothing was built"),
+            ("true", "did not run"),
+            ("./nonesuch a", "cannot run `./nonesuch a`"),
+            ("target/release/a | cat", "no shell runs it"),
+            ("", "is empty"),
+        ] {
+            refused(pgo(cmd), [why])
+            assert(bytes_of(exe) == built, cmd)
+            assert_eq(names("{p}/target/release"), ["a", "gen.c", "gen.o"])
+        }
+        // A build without `--pgo` doesn't use the profile.
+        ok(zex_home(p, ["build", "--release", "a.zex"]))
+        assert(bytes_of(exe) == plain)
+        fix no_c = ["build", "--release", "--emit", "zir", "--pgo", "a", "a.zex"]
+        fix elsewhere = ["build", "--release", "--target", "nowhere", "--pgo", "a", "a.zex"]
+        loop (args, why) in [
+            (["build", "--pgo", "a", "a.zex"], "goes with `--release`"),
+            (["build", "--release", "--pgo"], "takes a command"),
+            (own no_c, "goes with `--release`"),
+            (own elsewhere, "this machine"),
+        ] { refused(zex_home(p, args), [why]) }
+    }
+}
+
+const COUNTED_TOML: str = r"""
+    [package]
+    name = "p"
+    version = "1.0.0"
+    zex = "0.2"
+    [link]
+    c_sources = ["c/x.c"]
+    c_include = ["c"]
+
+    """
+
+const COUNTED_MAIN: str = r"""
+    import std.proc
+    extern "C" {
+        fc twice(x: i64): i64
+    }
+    fc main() {
+        var sum = 0
+        loop i in 0..100 {
+            sum += (unsafe { twice(i.to_i64()) }).to_int()
+        }
+        print(sum)
+        proc.exit(0)
+    }
+
+    """
+
+test "counting with c and with every way to end" {
+    with d = tree([]) {
+        if !counting_works(d) { return }
+        fix p = "{d}/p"
+        write("{p}/zex.toml", COUNTED_TOML)
+        write("{p}/c/x.h", "long twice(long);\n")
+        fix twice = "long twice(long x) \{ return x > 3 ? x * 2 : x + x; }\n"
+        write("{p}/c/x.c", "#include \"x.h\"\n{twice}")
+        write("{p}/src/main.zex", COUNTED_MAIN)
+        fix build = ["build", "--release", "--pgo", "target/release/p"]
+        fix out = ok(zex_home(p, build))
+        assert(out.starts_with("9900\n"), out)
+        assert_eq(ok(program("{p}/target/release/p", [])), "9900\n")
+        write("{p}/c/x.c", "long twice(long x) \{ return x + }\n")
+        refused(zex_home(p, build), ["refused", "x.c, which `zex.toml` names"])
+
+        // A link that came with the project can't redirect the output.
+        write("{p}/c/x.c", "long twice(long x) \{ return x + x; }\n")
+        make_dirs("{d}/out")
+        link_to("{d}/out", "{p}/target/release/pgo")
+        refused(zex_home(p, build), ["is a link that zex did not make"])
+        assert(names("{d}/out").is_empty())
+    }
+}
+
+/// Whether there is such a program.
+fc there(tool: str): bool {
+    fix _r = program(tool, ["--version"]).try_run() else { return false }
+    true
+}
+
+test "a c compiler that cannot count is said" {
+    with d = tree([]) {
+        fix p = project(d, "p")
+        fix refused_with = fc(cc: str, said: [str]) {
+            fix args = ["build", "--release", "--pgo", "target/release/a", "a.zex"]
+            refused(zex_home(p, args, [("CC", cc)]), said)
+        }
+        fix other = "{d}/other.sh"
+        fix tiny = "[ \"$1\" = --version ] && \{ echo 'tinycc 1'; exit; }"
+        script(other, "#!/bin/sh\n{tiny}\nexec {cc()} \"$@\"\n")
+        refused_with(other, ["needs clang or gcc", "other.sh` is neither"])
+        // clang only. If `cc` is gcc (Linux), the script needs the real clang, because zex passes
+        // `-mllvm` to a compiler that identifies as clang and gcc doesn't accept it.
+        fix version = program(cc(), ["--version"]).run().out_str()
+        fix real = if version.contains("clang") { cc() } else { "clang" }
+        fix clang = "{d}/clang.sh"
+        fix answers = "case $1 in --version) echo 'clang version 1'; exit;; -print-prog-name*) echo llvm-profdata; exit;; esac"
+        script(clang, "#!/bin/sh\n{answers}\nexec {real} \"$@\"\n")
+        if !there(real) {
+            print("not checked: clang without llvm-profdata, as there is no clang")
+        } else if !there("llvm-profdata") {
+            refused_with(clang, ["needs `llvm-profdata`", "CC=gcc"])
+        }
+        // If gcc finds no profile it only warns, and builds the program without it.
+        if version.contains("Free Software Foundation") {
+            fix loses = "{d}/loses.sh"
+            fix each = "for a; do case $a in */done/*.o) rm -f \"$\{a%.o}.gcda\";; esac; done"
+            script(loses, "#!/bin/sh\n{each}\nexec {cc()} \"$@\"\n")
+            refused_with(loses, ["did not find what the program counted"])
+        }
+        assert(!sys.exists("{p}/target/release/a"))
+    }
+}

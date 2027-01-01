@@ -1,0 +1,533 @@
+// The order of declarations has no meaning in Zex: a program is accepted, or rejected for the same
+// reasons, whatever order they are in. Every program in the test suite is checked as written,
+// backwards, and in two other orders. So are generated programs whose declarations refer to each
+// other at random, and the programs in the directory `ZEX_ORDER_DIR`.
+//
+// Likewise, writing type arguments explicitly doesn't change a call: whatever holds for `a.m(x)`
+// holds for `a.m<int>(x)`.
+//
+// The order in a list of interfaces (`type X: A, B`, `interface C: A, B`) may change which error
+// comes first, but never whether a program is accepted or what it does when it runs.
+
+import std.env
+import std.path
+import std.text.{StrBuilder}
+
+import compiler.ast.{Module}
+import compiler.chars
+import kit.{Work, filter, full, gate_env, note, of_shard, parallel, read_text, root, shard}
+import kit.{some_checked, sorted_entries, write, zex}
+import sys
+
+import app.aid.{module_of}
+import app.xorshift.{Random}
+
+fc is_good(src: str): bool { !module_of(src).diags.has_errors() }
+
+/// The source of each declaration, including the comments above it; `none` if the text has errors.
+fc items(src: str): [str]? {
+    fix p = module_of(src)
+    if p.diags.has_errors() { return none }
+    var out: [str] = []
+    var at = 0
+    loop i in p.tree.items {
+        if i.span.hi < at { return none }
+        fix part = src.slice(at, i.span.hi)
+        // One `extern` block gives several items at the same position.
+        if is_good(part) {
+            out.push(part.trim())
+            at = i.span.hi
+        }
+    }
+    out.push(src.slice(at, src.len()).trim())
+    out
+}
+
+/// The numbers below `n` in the order `way`: 0 ascending, 1 descending, otherwise shuffled.
+fc order(n: int, way: int): [int] {
+    var v: [int] = []
+    loop i in 0..n { v.push(i) }
+    if way == 1 { v.reverse() }
+    if way > 1 {
+        fix start: u64 = 0x9e37_79b9
+        var r = Random(x: start.wrapping_mul((way + n).to_u64()))
+        loop k in 1..n {
+            fix i = n - k
+            v.swap(i, r.below(i + 1))
+        }
+    }
+    v
+}
+
+/// How often `zex check` reports each error.
+fc errors(at: str): {str: int} {
+    fix r = zex(["check", at]).run()
+    fix lines = r.err_str().lines().to_list()
+    var found: {str: int} = {}
+    loop l in lines {
+        if l.starts_with("error[") {
+            fix code = l.slice(6, 11)
+            found[code] = (found.get(code) else 0) + 1
+        }
+    }
+    if found.is_empty() && (r.code != 0 || r.signal != 0) {
+        found[if lines.is_empty() { "no message" } else { without_place(lines[0]) }] = 1
+    }
+    found
+}
+
+/// Errors without a code, from the checks on ZIR, start with their position
+/// (`error: dir/a.zex:3:40: ...`). The position depends on the order, the message doesn't.
+fc without_place(l: str): str {
+    fix at = l.find(".zex:") else { return l }
+    fix parts = l.slice(at + 5, l.len()).split(":").to_list()
+    if parts.len() < 3 || !is_number(parts[0]) || !is_number(parts[1]) { return l }
+    "error:{parts.slice(2, parts.len()).join(":")}"
+}
+
+fc is_number(s: str): bool { s != "" && s.chars().all(fc(c) { c >= '0' && c <= '9' }) }
+
+/// A program of the suite.
+type Program {
+    name: str
+    /// The path and the source of each file.
+    files: [(str, str)]
+}
+
+fc one_file(name: str, src: str): Program { Program(name: name, files: [("a.zex", src)]) }
+
+fc stem(p: str): str { path.stem(p) else "" }
+
+fc programs(): [Program] {
+    var out: [Program] = []
+    loop dir in ["run", "native", "fail"] {
+        loop p in sorted_entries("{root()}/tests/{dir}") {
+            fix name = "{dir}_{stem(p)}"
+            if sys.is_dir(p) {
+                var files: [(str, str)] = []
+                package(p, p, mut files)
+                out.push(Program(name: name, files: own files))
+            } else if p.ends_with(".zex") {
+                out.push(one_file(name, read_text(p) else ""))
+            }
+        }
+    }
+    loop p in sorted_entries("{root()}/tests/attack") {
+        fix text = read_text(p) else panic("{p} cannot be read")
+        loop part in text.split("//# ").skip(1) {
+            fix end = part.find("\n") else part.len()
+            fix src = part.slice((end + 1).min(part.len()), part.len())
+            out.push(one_file("{stem(p)}_{part.slice(0, end)}", src))
+        }
+    }
+    out.sort_by(fc(a, b) { a.name.compare(b.name) })
+    out
+}
+
+fc package(top: str, dir: str, mut out: [(str, str)]) {
+    loop p in sorted_entries(dir) {
+        if sys.is_dir(p) {
+            if !p.ends_with("/target") { package(top, p, mut out) }
+        } else if p.ends_with(".zex") || p.ends_with(".toml") {
+            out.push((p.slice(top.len() + 1, p.len()), read_text(p) else ""))
+        }
+    }
+}
+
+/// Generates declarations that refer to each other, sometimes where that isn't allowed. With
+/// `tame` such mistakes are rare, so that about half of the programs are accepted.
+type Made {
+    random: Random
+    tame: bool
+
+    fc num(mut self, n: int): int { ((self.random.next() >> 20) % n.to_u64()).to_int() }
+
+    fc of(mut self, xs: [str]): str { xs[self.num(xs.len())] }
+
+    /// A type. `param` is a type parameter in scope, or empty.
+    fc ty(mut self, param: str, deep: int): str {
+        if deep == 0 {
+            fix n = self.num(9)
+            if n < 2 && param != "" { return param }
+            if n < 7 { return self.of(["int", "str", "bool", "u8", "R0", "R1", "A0"]) }
+            return if n == 7 { "P" } else { "K" }
+        }
+        match self.num(9) {
+            0 -> "G0<{self.ty(param, deep - 1)}>"
+            1 -> "G1<{self.ty(param, deep - 1)}>"
+            2 -> "G2<{self.ty(param, deep - 1)}>"
+            3 -> "List<{self.ty(param, deep - 1)}>"
+            4 -> "B0<{self.of(["3", "C0", "C1", "300", "C2"])}>"
+            5 -> {
+                fix elem = self.ty(param, 0)
+                "[{elem}; {self.of(["2", "C0", "C2"])}]"
+            }
+            6 -> "I1<{self.ty(param, deep - 1)}>"
+            7 -> "{self.ty(param, 0)}?"
+            _ -> self.ty(param, 0)
+        }
+    }
+
+    fc bound(mut self): str {
+        match self.num(if self.tame { 40 } else { 8 }) {
+            0 -> ": Copy"
+            1 -> ": I0"
+            2 -> ": I1<{self.ty("", 0)}>"
+            3 -> ": Eq"
+            4 -> ": Copy + I0"
+            5 -> ": Clone"
+            _ -> ""
+        }
+    }
+
+    /// A number is also drawn where it is not used, so that a seed always gives the same program.
+    fc program(mut self): str {
+        var s: [str] = []
+        fix tame = self.tame
+        fix drawn = self.of(["", "", "", ": I2", ": Eq"])
+        fix supers = if tame { "" } else { drawn }
+        s.push("interface I0{supers} \{ fc m0(self): int }")
+        fix b1 = self.bound()
+        fix r = self.of(["T", "T", "T", "int", "R0"])
+        s.push("interface I1<T{b1}> \{ fc m1(self): {r}; fc d1(self): {r} \{ self.m1() } }")
+        s.push("interface I2{self.of(["", "", "", "", ": I0"])} \{ fc m2(self) }")
+        s.push("const C0: int = {self.of(["2", "C1", "C2 - 1"])}")
+        s.push("const C1: int = {self.of(["4", "C2", "1 + 2"])}")
+        s.push("const C2: int = {self.of(["3", "3", "3", "3", "3", "3", "C0 + 1", "R1(3)"])}")
+        s.push("type R0 = int where it < {self.of(["9", "C0", "C2"])}")
+        s.push("type R1 = {self.of(["int", "int", "R0"])} where it != 8")
+        s.push("type B0<const N: {self.of(["usize", "u8"])}> \{ b: [int; N] }")
+        fix a = self.ty("", 1)
+        fix n = self.ty("", 2)
+        s.push("type A0 \{ a: {a}; n: {n} }")
+        loop g in ["G0", "G1", "G2"] {
+            fix b = self.bound()
+            fix d = self.num(3)
+            fix e = self.num(2)
+            fix x = self.ty("T", d)
+            fix y = self.ty("T", e)
+            fix c = self.of(["", "", ": Copy", ": Clone", ": Eq"])
+            s.push("type {g}<T{b}>{if tame { "" } else { c }} \{ x: {x}; y: {y} }")
+        }
+        fix t = self.ty("", 0)
+        fix of = self.of(if tame {
+            ["I0", "I0, I1<int>", "I1<int>", "I2, I0"]
+        } else {
+            ["I0", "I1<int>", "I1<str>", "I2"]
+        })
+        s.push("type P: {of} \{ p: {t}; fc m0(self): int \{ 1 }; fc m1(self): int \{ 2 }; fc m2(self) \{ } }")
+        s.push("type K \{ | X | Y(v: {self.ty("", 1)}) }")
+        fix b2 = self.bound()
+        fix d = self.num(3)
+        fix y = if tame { "T" } else { self.ty("T", d) }
+        s.push("fc f<T{b2}>(x: T, y: {y}): int \{ 1 }")
+        fix t2 = self.ty("", 1)
+        s.push("fc g(x: {t2}, y: {t2}): int \{ f(x, y) + C1 }")
+        s.push("fc main() \{ print(C0) }")
+        "{s.join("\n")}\n"
+    }
+}
+
+/// The program that the seed `i` gives.
+fc made(i: int): str {
+    fix start = i.to_u64().wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    var m = Made(random: Random(x: start), tame: i % 4 != 0)
+    m.program()
+}
+
+/// How many programs to generate. `ZEX_ORDER_SEED` sets the seed of the first.
+const MADE: int = 400
+
+/// What a test found out about one program.
+type Found: Copy {
+    tested: bool = false
+    bad: str = ""
+    /// For `interface list order`: accepted in both orders, and whether the C is the same.
+    same: bool = false
+    differ: bool = false
+}
+
+/// Fails with the messages, if there are any. Returns how many programs were tested.
+fc tested(all: [Found]): int {
+    fix bad = all.map(fc(f) { f.bad }).filter(fc(b) { b != "" })
+    if !bad.is_empty() { panic("{bad.len()} of {all.len()}:\n{bad.join("\n")}") }
+    all.filter(fc(f) { f.tested }).len()
+}
+
+/// Whether this run tested more than `least` programs. When split into `n` parts, half of its share
+/// is enough, because the parts differ in size.
+fc enough(tested: int, least: int): bool {
+    fix (_, n) = shard()
+    if n == 1 { tested > least } else { tested * n * 2 > least }
+}
+
+type Orders: Work<Program, Found> {
+    dir: str
+
+    fc one(self, n: int, job: Program): Found {
+        fix name = job.name
+        var parts: [[str]] = []
+        loop (f, src) in job.files {
+            if !f.ends_with(".zex") {
+                parts.push([src])
+                continue
+            }
+            // A program that doesn't parse has no declarations to reorder.
+            fix p = items(src) else { return Found() }
+            parts.push(own p)
+        }
+        var first: {str: int} = {}
+        loop way in 0..4 {
+            fix at = "{self.dir}/{name}/{way}"
+            loop k in 0..parts.len() {
+                fix text = order(parts[k].len(), way).map(fc(i) { parts[k][i] }).join("\n\n")
+                write("{at}/{job.files[k].0}", "{text}\n")
+            }
+            fix single = job.files.len() == 1 && job.files[0].0 == "a.zex"
+            fix found = errors(if single { "{at}/a.zex" } else { at })
+            if way == 0 {
+                first = own found
+            } else if first != found {
+                return Found(tested: true, bad: "{name}: {first} as written, {found} in {at}")
+            }
+        }
+        Found(tested: true)
+    }
+}
+
+test "declaration order" {
+    gate_env()
+    var all = programs()
+    fix more = env.get("ZEX_ORDER_DIR") else ""
+    if more != "" {
+        loop p in sorted_entries(more) {
+            fix src = read_text(p) else { continue }
+            all.push(one_file("more_{stem(p)}", src))
+        }
+    }
+    fix given = env.get("ZEX_ORDER_SEED") else "1"
+    fix seed = int.parse(given) else panic("ZEX_ORDER_SEED is a number, not `{given}`")
+    loop i in seed..seed + MADE { all.push(one_file("made_{i}", made(i))) }
+    fix filt = filter()
+    fix some = all.filter(fc(p) { p.name.contains(filt) })
+    fix mine = of_shard("declaration_order", some, fc(p) { p.name })
+    fix n = tested(parallel(mine, Orders(dir: "{root()}/target/order")))
+    some_checked(mine.len(), n, "tests/\{run,native,fail,attack} and the made programs")
+    assert(filt != "" || enough(n, 1000), "{n} programs")
+}
+
+/// The functions of a module plus the methods its interfaces declare, and the `self` methods of its
+/// types that have no type parameters.
+fc methods(src: str): ([str], [str]) {
+    var declared: [str] = []
+    var of_types: [str] = []
+    loop i in module_of(src).tree.items {
+        match i.kind {
+            Interface(d) -> { loop m in d.methods { declared.push(m.name.name) } }
+            Fn(f) -> declared.push(f.name.name)
+            Type(d) -> {
+                match d.body {
+                    Members(ms) -> {
+                        loop m in ms {
+                            match m {
+                                Method(f) -> {
+                                    fix on_value = !f.params.is_empty() && f.params[0].is_self
+                                    if on_value && f.generics.is_empty() {
+                                        of_types.push(f.name.name)
+                                    }
+                                }
+                                _ -> {}
+                            }
+                        }
+                    }
+                    _ -> {}
+                }
+            }
+            _ -> {}
+        }
+    }
+    (own declared, own of_types)
+}
+
+/// `src` with `more` inserted after each of `names` that follows `before` and precedes a `(`.
+fc after_names(src: str, names: [str], before: str, more: str): str {
+    var out = StrBuilder()
+    var rest = src
+    loop {
+        fix i = rest.find(before) else { break }
+        out.add(rest.slice(0, i + before.len()))
+        fix tail = rest.slice(i + before.len(), rest.len())
+        var end = 0
+        loop c in tail.chars() {
+            if !c.is_alpha() && !chars.is_numeric(c) && c != '_' { break }
+            end += "{c}".len()
+        }
+        fix word = tail.slice(0, end)
+        out.add(word)
+        rest = tail.slice(end, tail.len())
+        if names.contains(word) && rest.starts_with("(") { out.add(more) }
+    }
+    out.add(rest)
+    out.to_str()
+}
+
+type Arguments: Work<Program, Found> {
+    dir: str
+    /// Every name of a function or method of the library.
+    lib: [str]
+
+    fc one(self, n: int, job: Program): Found {
+        fix src = job.files[0].1
+        fix (declared, all) = methods(src)
+        // Methods of built-in types (`all`, `view`) aren't declared in any module.
+        fix names = all.filter(fc(m) {
+            !declared.contains(m) && !self.lib.contains(m) && m != "all" && m != "view"
+        })
+        if names.is_empty() { return Found() }
+        fix given = after_names(after_names(src, names, "fc ", "<Zq>"), names, ".", "<int>")
+        fix at = "{self.dir}/{job.name}"
+        write("{at}/plain/a.zex", src)
+        write("{at}/given/a.zex", given)
+        fix (a, b) = (errors("{at}/plain/a.zex"), errors("{at}/given/a.zex"))
+        if a == b { return Found(tested: true) }
+        Found(tested: true, bad: "{job.name}: {a} as written, {b} in {at}/given")
+    }
+}
+
+fc library_names(dir: str, mut out: [str]) {
+    loop p in sorted_entries(dir) {
+        if sys.is_dir(p) {
+            library_names(p, mut out)
+        } else if p.ends_with(".zex") {
+            fix (declared, of_types) = methods(read_text(p) else panic("{p} cannot be read"))
+            loop n in declared { out.push(n) }
+            loop n in of_types { out.push(n) }
+        }
+    }
+}
+
+test "written type arguments" {
+    gate_env()
+    var lib: [str] = []
+    library_names("{root()}/lib", mut lib)
+    assert(lib.contains("to_str"))
+    fix filt = filter()
+    fix some = programs().filter(fc(p) { p.files.len() == 1 && p.name.contains(filt) })
+    fix mine = of_shard("written_type_arguments", some, fc(p) { p.name })
+    fix n = tested(parallel(mine, Arguments(dir: "{root()}/target/order", lib: own lib)))
+    some_checked(mine.len(), n, "the one-file programs of tests/\{run,native,fail,attack}")
+    assert(filt != "" || enough(n, 300), "{n} programs")
+}
+
+/// The program with every list of two or more interfaces reversed (`type X: B, A` for
+/// `type X: A, B`), and the number of such lists; `none` if it has errors.
+fc lists_flipped(src: str): (str, int)? {
+    fix p = module_of(src)
+    if p.diags.has_errors() { return none }
+    var lists: [[(int, int)]] = []
+    loop i in p.tree.items {
+        var one: [(int, int)] = []
+        match i.kind {
+            Type(t) -> {
+                loop r in t.impls {
+                    fix s = r.ty.span
+                    fix lo = if r.is_unsafe { last_of(src.slice(0, s.lo), "unsafe") } else { s.lo }
+                    one.push((lo, s.hi))
+                }
+            }
+            Interface(d) -> { loop s in d.supers { one.push((s.span.lo, s.span.hi)) } }
+            _ -> {}
+        }
+        if one.len() >= 2 { lists.push(own one) }
+    }
+    var out = StrBuilder()
+    var at = 0
+    loop l in lists {
+        fix last = l.len() - 1
+        out.add(src.slice(at, l[0].0))
+        loop k in 0..l.len() {
+            if k > 0 { out.add(", ") }
+            fix (lo, hi) = l[last - k]
+            out.add(src.slice(lo, hi))
+        }
+        at = l[last].1
+    }
+    out.add(src.slice(at, src.len()))
+    (out.to_str(), lists.len())
+}
+
+/// Where the last `word` in `s` begins.
+fc last_of(s: str, word: str): int {
+    var at = s.len() - word.len()
+    loop at >= 0 {
+        if s.to_bytes().slice(at, at + word.len()) == word.to_bytes() { return at }
+        at -= 1
+    }
+    panic("no {word}")
+}
+
+/// The exit status and output of running the program `a.zex` in the folder `d`.
+fc ran(d: str): str {
+    var c = zex(["run", "a.zex"])
+    c.dir(d)
+    fix r = c.run()
+    "{r.code} {r.out_str()}"
+}
+
+/// Every C file that `zex run` generates for the program, with its name, or `none` if there are
+/// none. It is the same debug build. Both orders are in a file `a.zex` in the directory where `zex`
+/// starts, so the C contains no directory name.
+fc c_of(d: str): bytes? {
+    var c = zex(["build", "--emit", "c", "a.zex"])
+    c.dir(d)
+    fix r = c.run()
+    if r.code == 0 { r.out } else { none }
+}
+
+type Lists: Work<Program, Found> {
+    dir: str
+
+    fc one(self, n: int, job: Program): Found {
+        fix src = job.files[0].1
+        fix (other, count) = lists_flipped(src) else { return Found() }
+        if count == 0 { return Found() }
+        fix name = job.name
+        fix (a, b) = ("{self.dir}/{name}/as_written", "{self.dir}/{name}/flipped")
+        write("{a}/a.zex", src)
+        write("{b}/a.zex", other)
+        fix refused = !errors("{a}/a.zex").is_empty()
+        if refused == errors("{b}/a.zex").is_empty() {
+            fix w = if refused { "refused" } else { "accepted" }
+            return Found(tested: true, bad: "{name}: {w} as written, not in {b}/a.zex")
+        }
+        if refused { return Found(tested: true) }
+        // Same C, flags and C compiler mean the same program. Every byte counts, positions too.
+        fix (x, y) = (c_of(a), c_of(b))
+        fix same = x != none && y != none && x == y
+        var found = Found(tested: true, same: same, differ: !same)
+        if same && !full() { return found }
+        fix (p, q) = (ran(a), ran(b))
+        if p != q { found.bad = "{name}: runs as `{p}`, and as `{q}` in {b}/a.zex" }
+        found
+    }
+}
+
+test "interface list order" {
+    gate_env()
+    fix filt = filter()
+    fix some = programs().filter(fc(p) {
+        p.name.contains(filt) && p.files.len() == 1 && p.files[0].0 == "a.zex"
+    })
+    fix mine = of_shard("interface_list_order", some, fc(p) { p.name })
+    fix all: [Found] = parallel(mine, Lists(dir: "{root()}/target/iface_order"))
+    fix n = tested(all)
+    fix same = all.filter(fc(f) { f.same }).len()
+    fix differ = all.filter(fc(f) { f.differ }).len()
+    fix which = if full() { "all" } else { "those" }
+    fix no_two = if differ == 0 { "NO two had other C; " } else { "" }
+    note(
+        "order: C of the two orders: {same} pairs the same, {differ} not; {no_two}{which} were run",
+    )
+    some_checked(mine.len(), n, "the one-file programs of tests/\{run,native,fail,attack}")
+    assert(filt != "" || enough(n, 300), "{n} programs")
+}

@@ -27,7 +27,7 @@ fixed. `LICENSE` is a copy of the one at the top of the repository.
 | `src/convert.js` | LSP ↔ VS Code, checking every value from the server |
 | `src/static.js` | suggestions without the server |
 | `src/find.js` | which `zex` |
-| `syntaxes/zex.tmLanguage.json` | the grammar (spec §1, compiler/zex_syntax/src/lexer.rs) |
+| `syntaxes/zex.tmLanguage.json` | the grammar (spec §1, selfhost/src/lexer.zex) |
 | `snippets/zex.json` | the snippets |
 | `data/stdlib.json` | the modules of `std`, made by `tools/gen-stdlib.js` from `lib/std` |
 | `icons/` | the icon of `.zex` files (`zex-dark.svg`, `zex-light.svg`) and of the extension (`zex.png`, made by `tools/gen-icons.js` from `tools/zex-logo.svg`) |

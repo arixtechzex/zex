@@ -1,0 +1,250 @@
+// Path dependencies: no repository, no `zex.lock`.
+
+import pkg
+import pkg.{Add, Can, Problem}
+import sys
+
+import app.common.{
+    count,
+    dir,
+    exists,
+    graph,
+    options,
+    package,
+    read,
+    refused,
+    remove,
+    resolve,
+    told,
+    write,
+}
+
+test "a_graph_of_directories_needs_no_lock" {
+    with d = dir() {
+        package(
+            "{d}/shop",
+            "shop",
+            "0.3.1",
+            "[dependencies]\na = \{ path = \"../libs/a\" }\nb = \{ path = \"../b\", features = [\"x\"] }\n[dev-dependencies]\nfake = \{ path = \"fake\" }\n",
+        )
+        package("{d}/shop/fake", "fake", "0.1.0", "")
+        // `b` again, through another path and with another feature.
+        package(
+            "{d}/libs/a",
+            "a",
+            "1.2.0",
+            "[dependencies.b]\npath = \"../../libs/../b\"\nfeatures = [\"y\"]\n[dev-dependencies]\nnone = \{ path = \"none\" }\n",
+        )
+        package(
+            "{d}/b",
+            "b",
+            "2.0.0",
+            "[dependencies]\nc = \{ path = \"../c\", optional = true }\n[features]\ndefault = [\"w\"]\nw = []\nx = []\ny = [\"dep:c\", \"c/deep\"]\nz = []\n",
+        )
+        package("{d}/c", "c", "0.1.0", "[features]\ndeep = []\n")
+        fix o = options(d)
+        fix r = try resolve("{d}/shop", false, o)
+        assert_eq(
+            graph(r),
+            [
+                "shop 0.3.1[] -> a 1.2.0, b 2.0.0",
+                "a 1.2.0[] -> b 2.0.0",
+                "b 2.0.0[default,w,x,y] -> c 0.1.0",
+                "c 0.1.0[deep] -> ",
+            ],
+        )
+        fix ps = r.graph.packages
+        assert(ps[0].is_root && !ps[1].is_root && ps.each().all(fc(p) { !p.fetched }))
+        assert_eq(ps[2].dir, "{d}/b")
+        assert_eq(r.files, ["shop", "libs/a", "b", "c"].map(fc(n) { "{d}/{n}/zex.toml" }))
+        // Including the dev dependencies.
+        fix all = try resolve("{d}/shop", true, o)
+        assert_eq(graph(all)[0], "shop 0.3.1[] -> a 1.2.0, b 2.0.0, fake 0.1.0 (dev)")
+        assert(!exists("{d}/zex-home") && !exists("{d}/shop/zex.lock"))
+    }
+}
+
+// As a path from the system, the text would stand for the bytes of `é`.
+test "a_path_that_looks_like_other_bytes" {
+    with d = dir() {
+        fix text = "\u{10ffc3}\u{10ffa9}"
+        fix real = "{d}/{sys.path_of(text.to_bytes())}"
+        fix (o, top) = (options(d), "{d}/top")
+        package("{d}/\u{e9}", "a", "1.0.0", "")
+        package(top, "top", "1.0.0", "[dependencies]\na = \{ path = \"../{text}\" }\n")
+        refused(top, false, o, "E1116", ["there is no directory `../{text}`"])
+        package(real, "a", "2.0.0", "")
+        fix r = try resolve(top, false, o)
+        assert_eq(graph(r)[1], "a 2.0.0[] -> ")
+        // `zex add --path` finds the same one, and writes its name.
+        package(top, "top", "1.0.0", "")
+        fix a = Add(from: "{d}/{text}", is_path: true)
+        fix _ = try told(fc(out): void ! Problem { try pkg.add(top, a, o, out) })
+        assert(read("{top}/zex.toml").contains("path = \"../{text}\""))
+        assert_eq(graph(try resolve(top, false, o))[1], "a 2.0.0[] -> ")
+    }
+}
+
+test "without_dependencies_only_the_lock_is_read" {
+    with d = dir() {
+        fix lock = "{d}/zex.lock"
+        package(d, "a", "1.0.0", "")
+        fix r = try resolve(d, true, options(d))
+        assert_eq(graph(r), ["a 1.0.0[] -> "])
+        assert_eq(r.files, ["{d}/zex.toml"])
+        write(lock, "lock = 1\n")
+        fix again = try resolve(d, true, options(d))
+        assert_eq(graph(again), ["a 1.0.0[] -> "])
+        assert_eq(again.files, ["{d}/zex.toml", lock])
+        write(lock, "no lock at all")
+        refused(d, true, options(d), "E1114", [])
+        assert(!exists("{d}/zex-home"))
+    }
+}
+
+test "two_large_numbers_are_two_packages" {
+    with d = dir() {
+        fix dep = fc(n: str): str { "[dependencies]\nm = \{ path = \"{n}\" }\n" }
+        package(d, "top", "1.0.0", "{dep("m1")}a = \{ path = \"a\" }\n")
+        package("{d}/a", "a", "1.0.0", dep("../m2"))
+        package("{d}/m1", "m", "1.9.0", "")
+        package("{d}/m2", "m", "2.0.0", "")
+        assert_eq(
+            graph(try resolve(d, false, options(d))),
+            [
+                "top 1.0.0[] -> m 1.9.0, a 1.0.0",
+                "m 1.9.0[] -> ",
+                "a 1.0.0[] -> m 2.0.0",
+                "m 2.0.0[] -> ",
+            ],
+        )
+        // The same major version twice.
+        package("{d}/m2", "m", "1.0.0", "")
+        refused(
+            d,
+            false,
+            options(d),
+            "E1103",
+            ["version 1 of `m`", "the directory", "a/zex.toml:5:5"],
+        )
+    }
+}
+
+/// Each problem has its error code and the place where it is reported.
+test "what_is_wrong_with_a_directory" {
+    with d = dir() {
+        fix (top, a) = ("{d}/top", "{d}/a")
+        fix ask = fc(more: str, code: str, has: [str]): str {
+            package(top, "top", "1.0.0", "[dependencies]\n{more}\n")
+            refused(top, true, options(d), code, has)
+        }
+        fix it = "a = \{ path = \"../a\" }"
+        ask(it, "E1116", ["no directory `../a`", "zex.toml:5:5"])
+        try sys.make_dir(a, 0o777)
+        ask(it, "E1116", ["no `zex.toml`"])
+        package(a, "a", "1.0.0", "")
+        remove("{a}/src/lib.zex")
+        ask(it, "E1116", ["no library"])
+        package(a, "b", "1.0.0", "[features]\nx = []\n")
+        ask(it, "E1130", ["is `b`, not `a`", "zex.toml:5:1"])
+        fix said = ask(
+            "b = \{ path = \"../a\", features = [\"y\", \"z\", \"dep:b\"] }",
+            "E1118",
+            ["no feature `y`", "it has `x`"],
+        )
+        assert_eq(count(said, "error"), 1)
+        ask("b = \{ path = \"../a\" }\n[dev-dependencies]\nb = \{ path = \"../c\" }", "E1116", [])
+        ask("top = \{ path = \".\" }", "E1115", ["`top` needs itself"])
+        package(a, "top", "1.5.0", "")
+        ask("top = \{ path = \"../a\" }", "E1103", ["the package that is built"])
+        loop p in ["/tmp", "", "..\\\\a", "\\u0000"] {
+            ask("a = \{ path = \"{p}\" }", "E1129", [])
+        }
+        write("{a}/zex.toml", "#".repeat(70_000))
+        ask(it, "E1116", ["longer than"])
+        write("{a}/zex.toml", "[package]\nname = \"a\"\nx = 1\n")
+        ask(it, "E1002", ["a/zex.toml:3:1"])
+        loop link in [
+            "c_sources = [\"../../top/x.c\"]",
+            "c_sources = [\"/etc/x.c\"]",
+            "c_include = [\"..\"]",
+            "libs = [\"-Wl,x\"]",
+            "libs = [\":../x.so\"]",
+        ] {
+            write("{top}/x.c", "")
+            package(a, "a", "1.0.0", "[link]\n{link}\n")
+            ask(it, "E1003", [])
+        }
+        package(a, "a", "1.0.0", "")
+        package(top, "top", "1.0.0", "tier = \"core\"\n[dependencies]\na = \{ path = \"../a\" }\n")
+        refused(
+            top,
+            true,
+            options(d),
+            "E1112",
+            ["`a` is of tier `std`, and this package of `core`"],
+        )
+    }
+}
+
+test "packages_do_not_need_each_other" {
+    with d = dir() {
+        fix dep = fc(n: str): str { "[dependencies]\n{n} = \{ path = \"../{n}\" }\n" }
+        package("{d}/top", "top", "1.0.0", dep("a"))
+        package("{d}/a", "a", "1.0.0", dep("b"))
+        package("{d}/b", "b", "1.0.0", dep("c"))
+        package("{d}/c", "c", "1.0.0", dep("a"))
+        refused(
+            "{d}/top",
+            false,
+            options(d),
+            "E1115",
+            ["`a` needs `b` needs `c` needs `a`", "c/zex.toml:5:5"],
+        )
+    }
+}
+
+/// Two packages that enable each other's features one at a time, and an endless chain of
+/// packages that each need one more.
+test "a_graph_ends" {
+    with d = dir() {
+        fix n = 1000
+        fix chain = fc(other: str, step: int): str {
+            var fs: [str] = []
+            loop i in 0..n { fs.push("f{i} = [\"{other}/f{(i + step) % n}\"]\n") }
+            "[dependencies]\n{other} = \{ path = \"../{other}\" }\n[features]\n{fs.join("")}"
+        }
+        fix first = "[dependencies]\na = \{ path = \"../a\", features = [\"f0\"] }\n"
+        package("{d}/top", "top", "1.0.0", first)
+        package("{d}/a", "a", "1.0.0", chain("b", 0))
+        package("{d}/b", "b", "1.0.0", chain("a", 1))
+        refused("{d}/top", false, options(d), "E1109", [])
+        loop i in 0..1100 {
+            package(
+                "{d}/p{i}",
+                "p{i}",
+                "1.0.0",
+                "[dependencies]\np{i + 1} = \{ path = \"../p{i + 1}\" }\n",
+            )
+        }
+        refused("{d}/p0", false, options(d), "E1109", ["more than 1000 packages"])
+    }
+}
+
+test "what_packages_in_directories_can_do" {
+    with d = dir() {
+        package(
+            "{d}/top",
+            "top",
+            "1.0.0",
+            "[dependencies]\na = \{ path = \"../a\" }\nb = \{ path = \"../b\" }\n",
+        )
+        package("{d}/a", "a", "1.0.0", "[link]\nlibs = [\"m\"]\n")
+        package("{d}/b", "b", "1.0.0", "")
+        write("{d}/b/src/deep/x.zex", "fc f() \{ unsafe \{ g() } }\n")
+        var r = try resolve("{d}/top", false, options(d))
+        assert(r.can == [Can(), Can(c_code: true), Can()])
+        r.scan()
+        assert(r.can == [Can(), Can(c_code: true), Can(unsafe_code: true)])
+    }
+}

@@ -1,0 +1,240 @@
+// Macros that expand to a constant.
+
+import base.say
+import sys
+
+import app.eval.{Val, Why, no}
+import app.lex
+import app.lex.{Kind, Reader, Tok}
+import app.limits
+import app.parse
+import app.parse.{Unit}
+import app.types.{Num}
+
+pub type Value: Copy {
+    | Int(v: Val)
+    /// In a notation that Zex and C share.
+    | Float(text: str, n: Num)
+    | Text(text: str)
+}
+
+pub type Constant: Copy {
+    pub name: str
+    pub value: Value?
+    /// The C that the value came from, or why there isn't one.
+    pub text: str
+}
+
+/// A macro that might be a constant, or the reason it isn't.
+pub type Candidate: Copy {
+    pub name: str
+    pub why: str?
+    /// Whether its whole text comes from files we translate.
+    own_text: bool
+}
+
+/// Macros that depend on the place or the day.
+const HERE: [str; 10] = [
+    "__LINE__",
+    "__COUNTER__",
+    "__INCLUDE_LEVEL__",
+    "__DATE__",
+    "__TIME__",
+    "__TIMESTAMP__",
+    "__FILE__",
+    "__FILE_NAME__",
+    "__BASE_FILE__",
+    "__VERSION__",
+]
+
+/// All macros that use one of `from`, directly or not. `users` has the macros that use a
+/// word directly.
+fc lead(users: {bytes: [bytes]}, own from: [bytes]): Set<bytes> {
+    var seen = Set<bytes>()
+    loop n in from { seen.add(n) }
+    var open = own from
+    loop {
+        fix n = open.pop() else { break }
+        if !users.contains(n) { continue }
+        loop u in users[n] {
+            if !seen.contains(u) {
+                seen.add(u)
+                open.push(u)
+            }
+        }
+    }
+    seen
+}
+
+/// Whether `##` is in it, which creates names that we can't see.
+fc pastes(t: bytes): bool {
+    loop i in 0..t.len() {
+        if lex.starts_with(t, i, "##") || lex.starts_with(t, i, "%:") ||
+                lex.starts_with(t, i, "??") {
+            return true
+        }
+    }
+    false
+}
+
+/// The macros in the `wanted` files that `keep` accepts, sorted by name.
+pub fc candidates(r: Reader, wanted: Set<int>, keep: fc(str): bool): [Candidate] {
+    var users: {bytes: [bytes]} = {}
+    loop (name, m) in r.macros {
+        var words = lex.reader(m.text)
+        loop {
+            fix t = words.token() else { break }
+            if t.kind != Kind.Ident { continue }
+            if !users.contains(t.raw) { users[t.raw] = [] }
+            users[t.raw].push(name)
+        }
+    }
+    var places: [bytes] = []
+    loop s in HERE { places.push(s.to_bytes()) }
+    fix here = lead(users, own places)
+    var others: [bytes] = []
+    loop (n, _) in users {
+        fix m = r.macros.get(n) else { continue }
+        if !wanted.contains(m.file) { others.push(n) }
+    }
+    loop (n, m) in r.macros { if pastes(m.text) { others.push(n) } }
+    fix foreign = lead(users, own others)
+    var out: [Candidate] = []
+    loop (name, m) in r.macros {
+        fix text = name.to_str() else { continue }
+        // Macros without a text are for `#ifdef`.
+        if !wanted.contains(m.file) || m.text.is_empty() || !keep(text) { continue }
+        var why: str? = none
+        if m.call {
+            why = "a macro with parameters"
+        } else if here.contains(name) {
+            why = "its value depends on where or when it is used"
+        }
+        out.push(Candidate(name: text, why: why, own_text: !foreign.contains(name)))
+    }
+    out.sort_by(fc(a, b) { a.name.compare(b.name) })
+    out
+}
+
+/// The values of those that are constants. `texts` has the expansion of each candidate
+/// without a `why`, from `cc.constants`.
+pub fc values(mut u: Unit, list: [Candidate], texts: [bytes?]): [Constant] {
+    var at = 0
+    var out: [Constant] = []
+    loop c in list {
+        fix why = c.why
+        if why != none {
+            out.push(Constant(name: c.name, value: none, text: why))
+            continue
+        }
+        fix text = if at < texts.len() { texts[at] } else { none }
+        at += 1
+        fix (v, from) = value(mut u, c.own_text, text) else {
+            out.push(Constant(name: c.name, value: none, text: err.text))
+            continue
+        }
+        out.push(Constant(name: c.name, value: v, text: from))
+    }
+    out
+}
+
+fc value(mut u: Unit, own_text: bool, text: bytes?): (Value, str) ! Why {
+    fix t = text else "".to_bytes()
+    if t.len() > limits.MACRO { fail no("it stands for more than {limits.MACRO} bytes") }
+    fix toks = tokens(t)
+    if toks.is_empty() { fail no("it stands for nothing that has a value") }
+    fix c = toks.map(fc(t) { t.shown() }).join(" ")
+    if toks.each().all(fc(t) { t.kind == Kind.Str }) {
+        // Don't show text from other files.
+        if !own_text { fail no("a text that is not only from this file") }
+        return (Value.Text(text: try string(toks)), c)
+    }
+    fix f = float(toks)
+    if f != none { return (Value.Float(text: f.0, n: f.1), c) }
+    var p = parse.parser(mut u, toks)
+    fix v = p.value() else {
+        // The reason can quote the text.
+        fail no(if own_text { "it is not a constant: {err.text}" } else { "it is not a constant" })
+    }
+    if p.peek() != none { fail no("it is not a constant") }
+    (Value.Int(v: v), c)
+}
+
+pub fc tokens(text: bytes): [Tok] {
+    var r = lex.reader(text)
+    var out: [Tok] = []
+    loop {
+        fix t = r.token() else { break }
+        // Nobody writes a constant longer than this.
+        if out.len() == 1000 { return [] }
+        out.push(t)
+    }
+    out
+}
+
+/// Joins adjacent string literals. Only accepts characters that are written the same way
+/// in C and stand for one character.
+fc string(toks: [Tok]): str ! Why {
+    fix odd = no("a text with characters that are not read")
+    var out: [u8] = []
+    loop t in toks {
+        fix b = t.raw
+        fix end = b.len() - 1
+        if end < 1 || b[0] != 34 || b[end] != 34 { fail odd }
+        var i = 1
+        loop i < end {
+            var c = b[i]
+            if c == 92 {
+                i += 1
+                if i == end { fail odd }
+                c = match b[i] {
+                    110 -> 10
+                    116 -> 9
+                    114 -> 13
+                    92 | 34 | 39 -> b[i]
+                    _ -> fail odd
+                }
+            } else if c < 32 || c == 0x7f {
+                fail odd
+            }
+            out.push(c)
+            i += 1
+        }
+    }
+    sys.of_list(own out).to_str() else { fail no("a text that is not UTF-8") }
+}
+
+/// `1.5`, `(-1e10f)`.
+fc float(toks: [Tok]): (str, Num)? {
+    var (lo, hi) = (0, toks.len())
+    loop hi - lo >= 2 && toks[lo].is("(") && toks[hi - 1].is(")") {
+        lo += 1
+        hi -= 1
+    }
+    fix minus = if hi - lo == 2 && toks[lo].is("-") { "-" } else { "" }
+    lo += minus.len()
+    if hi - lo != 1 { return none }
+    fix t = toks[lo]
+    fix s = t.shown().to_lower()
+    if t.kind != Kind.Num || s.starts_with("0x") || !(s.contains(".") || s.contains("e")) {
+        return none
+    }
+    fix single = s.ends_with("f")
+    fix digits = if single { s.slice(0, s.len() - 1) } else { s }
+    fix b = digits.to_bytes()
+    loop i in 0..b.len() {
+        if !lex.is_digit(b[i]) && b[i] != 46 && b[i] != 101 && b[i] != 43 && b[i] != 45 {
+            return none
+        }
+    }
+    fix v = f64.parse(digits) else { return none }
+    // Not infinite.
+    if v - v != 0.0 { return none }
+    if !single { return (minus + say.float_debug(v), Num.Double) }
+    // Zex parses the text as the larger type first, and that has to give the same result.
+    fix less = f32.parse(digits) else { return none }
+    if less - less != 0.0 { return none }
+    fix wide = f64.parse(say.float_exp32(less)) else { return none }
+    if wide.to_f32() != less { return none }
+    (minus + say.float_debug(wide), Num.Float)
+}

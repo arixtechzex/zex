@@ -1,0 +1,317 @@
+// A check can't be interrupted. If one never ends, the user is told, and only
+// what depends on it is held up.
+
+import std.io.{BufReader, Bytes, Reader, Writer}
+import std.mem
+import std.thread
+
+import kit
+import lsp
+import lsp.check.{real}
+import lsp.env.{Env, Stuck, kept_packages}
+import lsp.json
+import lsp.json.{Value, map}
+import lsp.rpc
+import lsp.uri
+import lsp.work.{all_ended, leave}
+import sys
+
+/// One end of a pipe within this process, for bytes.
+type Start: Writer {
+    to: Channel<bytes>
+
+    pub fc write(mut self, data: Slice<u8>): int! {
+        try self.to.send(sys.of_list(data.each().to_list()))
+        data.len()
+    }
+
+    pub fc write_str(mut self, s: str) ! { try self.to.send(s.to_bytes()) }
+
+    pub fc flush(mut self) ! {}
+}
+
+/// The other end.
+type End: Reader {
+    from: Channel<bytes>
+    left: Bytes
+
+    pub fc read(mut self, mut into: SliceMut<u8>): int! {
+        loop {
+            fix n = try self.left.read(mut into)
+            if n > 0 { return n }
+            self.left = Bytes(self.from.recv() else { return 0 })
+        }
+    }
+}
+
+fc end(from: Channel<bytes>): End { End(from: from, left: Bytes("".to_bytes())) }
+
+/// Room for all that a test sends.
+const ROOM: int = 10_000
+
+fc s(text: str): Value { Value.Str(s: text) }
+
+fc n(x: int): Value { Value.Int(n: x) }
+
+type Session {
+    to: Channel<bytes>
+    from: Channel<str>
+    output: Channel<bytes>
+    server: Channel<int>
+    /// Closed, it lets the checks of `ENDLESS` go on.
+    until: Channel<int>
+    dir: str
+    id: int = 0
+
+    fc start(dir: str, slow: Duration): Session {
+        fix input = Channel<bytes>(capacity: ROOM)
+        fix output = Channel<bytes>(capacity: ROOM)
+        fix over = Channel<int>(capacity: 1)
+        fix until = Channel<int>(capacity: 1)
+        leave(thread.spawn(own fc() {
+            // Check the whole program only when a request needs it.
+            fix env = Env(
+                version: "1",
+                packages: kept_packages(),
+                quiet: 10ms,
+                calm: 1000h,
+                slow: slow,
+                stuck: Stuck(text: ENDLESS, until: until),
+            )
+            over.send(lsp.serve(end(input), Start(to: output), own env)) else {}
+        }))
+        fix answers = Channel<str>(capacity: ROOM)
+        leave(thread.spawn(own fc() {
+            var r = BufReader(end(output))
+            loop {
+                fix b = rpc.read_frame(mut r) else { break }
+                if b == none { break }
+                answers.send(b.to_str() else panic("not UTF-8")) else { break }
+            }
+        }))
+        var it = Session(
+            to: input,
+            from: answers,
+            output: output,
+            server: over,
+            until: until,
+            dir: real(dir),
+        )
+        it.ask("initialize", map([]))
+        it.next()
+        it.tell("initialized", map([]))
+        it
+    }
+
+    fc send(mut self, m: Value) {
+        var to = Start(to: self.to)
+        rpc.write_frame(mut to, m) else panic(err.message())
+    }
+
+    fc tell(mut self, method: str, own p: Value) { self.send(rpc.note(method, own p)) }
+
+    fc ask(mut self, method: str, own p: Value): int {
+        self.id += 1
+        self.send(with_id(rpc.note(method, own p), self.id))
+        self.id
+    }
+
+    fc next(mut self): Value {
+        fix text = select {
+            m = self.from.recv() -> m
+            after 120s -> none
+        }
+        if text == none { panic("the server says nothing") }
+        json.parse(text.to_bytes()) else panic(err.msg)
+    }
+
+    fc doc(self, file: str, version: int): Value {
+        map([("uri", s(uri.of_path("{self.dir}/{file}"))), ("version", n(version))])
+    }
+
+    fc open(mut self, file: str, text: str) {
+        fix uri = s(uri.of_path("{self.dir}/{file}"))
+        fix doc = map([("uri", own uri), ("version", n(1)), ("text", s(text))])
+        self.tell("textDocument/didOpen", map([("textDocument", own doc)]))
+    }
+
+    fc change(mut self, file: str, version: int, text: str) {
+        fix all = Value.List(xs: [map([("text", s(text))])])
+        fix doc = self.doc(file, version)
+        fix p = map([("textDocument", own doc), ("contentChanges", own all)])
+        self.tell("textDocument/didChange", own p)
+    }
+
+    fc about(mut self, method: str, file: str, line: int, column: int): int {
+        fix at = map([("line", n(line)), ("character", n(column))])
+        fix doc = self.doc(file, 1)
+        self.ask("textDocument/{method}", map([("textDocument", own doc), ("position", own at)]))
+    }
+
+    /// The next message must be the diagnostics for this version, with these codes.
+    fc said(mut self, file: str, version: int, codes: [str]) {
+        fix m = self.next()
+        fix shown = m.to_str()
+        fix p = m.get("params") else panic(shown)
+        assert_eq(p.get("uri")?.str() else "", uri.of_path("{self.dir}/{file}"))
+        assert_eq(p.get("version")?.int() else -1, version)
+        fix list = p.get("diagnostics")?.list() else panic(shown)
+        assert_eq(list.map(fc(d) { d.get("code")?.str() else shown }), codes)
+    }
+
+    fc answer(mut self, id: int): Value {
+        fix m = self.next()
+        assert(is_for(m, id), m.to_str())
+        m
+    }
+
+    fc stop(mut self) {
+        fix id = self.ask("shutdown", Value.Null)
+        self.answer(id)
+        self.tell("exit", Value.Null)
+        self.to.close()
+        assert_eq(code_of(self.server), 0)
+        // The session is over although checks still run. Now they may end, and leave nothing.
+        self.until.close()
+        self.output.close()
+        all_ended()
+    }
+}
+
+fc is_for(m: Value, id: int): bool { (m.get("id")?.int() else -1) == id }
+
+fc with_id(own m: Value, id: int): Value {
+    match own m {
+        Map(all) -> {
+            var all = own all
+            all.set("id", n(id))
+            Value.Map(m: own all)
+        }
+        m -> m
+    }
+}
+
+/// The exit code, or -1 if the server does not end.
+fc code_of(server: Channel<int>): int {
+    select {
+        code = server.recv() -> code else -1
+        after 120s -> -1
+    }
+}
+
+/// The check of this text never ends. No program can cause that, since everything has a limit. A
+/// bug in the checker could, though.
+const ENDLESS: str = "fc main() \{\n    fix endless = 1\n}\n"
+
+/// Accepts the first bytes and then blocks until `until` is closed.
+type Unread: Writer {
+    waits: Channel<int>
+    until: Channel<int>
+
+    pub fc write(mut self, _data: Slice<u8>): int! {
+        self.waits.close()
+        self.until.recv()
+        fail error("nobody reads")
+    }
+
+    pub fc flush(mut self) ! {}
+}
+
+/// Even if the session's own thread is busy at that moment.
+test "the_session_ends_when_nobody_reads" {
+    loop (last, code) in [("", 1), ("shutdown", 0), ("exit", 0)] {
+        fix input = Channel<bytes>(capacity: ROOM)
+        fix waits = Channel<int>(capacity: 1)
+        fix over = Channel<int>(capacity: 1)
+        fix until = Channel<int>(capacity: 1)
+        leave(thread.spawn(own fc() {
+            over.send(lsp.serve(
+                end(input),
+                Unread(waits: waits, until: until),
+                Env(version: "1", packages: kept_packages()),
+            )) else {}
+        }))
+        fix send = fc(method: str, id: int) {
+            fix m = rpc.note(method, map([]))
+            var to = Start(to: input)
+            rpc.write_frame(mut to, if id > 0 { with_id(own m, id) } else { m })
+                else panic("closed")
+        }
+        send("initialize", 1)
+        assert(waits.recv() == none)
+        if last != "" { send("shutdown", 2) }
+        // With `exit` the input stays open.
+        if last == "exit" { send("exit", 0) } else { input.close() }
+        assert_eq((last, code_of(over)), (last, code))
+        until.close()
+        all_ended()
+    }
+}
+
+const GOOD: str = "fc give(): int \{ 1 }\n\nfc main() \{ print(give()) }\n"
+
+test "a_check_that_does_not_end_stops_nothing_else" {
+    with dir = kit.tree([]) {
+        // Long enough that nothing before the hover is answered because of it.
+        var it = Session.start(dir, 40s)
+        it.open("a.zex", GOOD)
+        it.said("a.zex", 1, [])
+        // Once this is answered, the server has the base for `a.zex`.
+        fix id = it.about("completion", "a.zex", 2, 13)
+        it.answer(id)
+        it.open("b.zex", ENDLESS)
+
+        // Edits inside a function don't need the thread that is stuck.
+        it.change("a.zex", 2, GOOD.replace("\{ 1 }", "\{ \"1\" }"))
+        it.said("a.zex", 2, ["E0401"])
+        it.change("a.zex", 3, GOOD)
+        it.said("a.zex", 3, [])
+        fix id_2 = it.about("completion", "a.zex", 2, 13)
+        fix m = it.answer(id_2)
+        assert(m.to_str().contains("give"), m.to_str())
+        loop method in ["documentSymbol", "formatting"] {
+            fix id = it.about(method, "b.zex", 0, 0)
+            assert(it.answer(id).get("result") != none)
+        }
+
+        // Requests that need the check wait until it is considered stuck.
+        fix id_3 = it.about("hover", "b.zex", 1, 9)
+        fix told = it.next()
+        assert_eq(told.get("method")?.str() else told.to_str(), "window/showMessage")
+        fix r = it.answer(id_3)
+        assert_eq(r.at(["error", "code"])?.int() else 0, rpc.REQUEST_FAILED)
+
+        // A new text gets things going again.
+        it.change("b.zex", 2, GOOD)
+        it.said("b.zex", 2, [])
+        loop file in ["a.zex", "b.zex"] {
+            fix id = it.about("hover", file, 0, 4)
+            fix m = it.answer(id)
+            assert(m.to_str().contains("fc give(): int"), m.to_str())
+            fix id_2 = it.about("completion", file, 2, 13)
+            fix m_2 = it.answer(id_2)
+            assert(m_2.to_str().contains("give"), m_2.to_str())
+        }
+        it.stop()
+    }
+}
+
+test "the_session_ends_while_a_check_does_not" {
+    with dir = kit.tree([]) {
+        var it = Session.start(dir, 300ms)
+        // Three threads are stuck or waiting, and no more are started after that.
+        loop i in 0..5 {
+            it.open("{i}.zex", ENDLESS)
+            thread.sleep(400ms)
+        }
+        fix id = it.about("hover", "0.zex", 1, 9)
+        loop {
+            fix m = it.next()
+            if is_for(m, id) {
+                assert(m.get("error") != none, m.to_str())
+                break
+            }
+        }
+        it.stop()
+    }
+}

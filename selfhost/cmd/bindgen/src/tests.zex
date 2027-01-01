@@ -1,0 +1,1103 @@
+// What the pairs in `tests/bindgen` can't show.
+
+import std.env
+import std.io.{BufReader}
+import std.mem
+import std.path
+import std.test
+import std.text.{StrBuilder}
+
+import base.wide.{Wide}
+import compiler.kept
+import sys
+import sys.{Pipe}
+
+import app.cc
+import app.cc.{Running, WAIT_AND_END}
+import app.eval
+import app.eval.{Val, Why, no}
+import app.files
+import app.lex
+import app.lib
+import app.lib.{Checked}
+import app.macros
+import app.options.{Options, Problem, shown}
+import app.parse
+import app.parse.{Body, Unit}
+import app.types.{Num, Q, TagId, Ty}
+import app.write
+import app.write.{Made}
+
+const SEEDS: [str; 12] = [
+    "attributes.h",
+    "digraphs.h",
+    "enums.h",
+    "files.h",
+    "lost.h",
+    "lost_records.h",
+    "macros.h",
+    "names.h",
+    "numbers.h",
+    "pointers.h",
+    "records.h",
+    "typedefs.h",
+]
+
+/// The headers of `SEEDS`, from the repository that the tests run in.
+fc seeds(): [str] {
+    var at = env.cwd() else panic(err.message())
+    loop !sys.is_dir(path.join(at, "tests/bindgen")) {
+        at = path.parent(at) else panic("no tests/bindgen above the current directory")
+    }
+    var out: [str] = []
+    loop n in SEEDS {
+        fix b = sys.read(path.join(at, "tests/bindgen/{n}")) else panic("{n}: {err.message()}")
+        out.push(b.to_str() else panic(n))
+    }
+    out
+}
+
+fc options(): Options {
+    var words: [str] = []
+    loop w in (env.get("CC") else "").split(" ") { if w != "" { words.push(w) } }
+    fix cc = if words.is_empty() { "cc" } else { words.remove(0) }
+    Options(cc: cc, cflags: own words, verify: true)
+}
+
+/// `header` as the preprocessor gives one that uses no macros.
+fc expanded(header: str): bytes {
+    fix first = "# 1 \"<stdin>\"\nstruct zex_prefix \{ int zex; int _ ; };\n"
+    "{first}# 1 \"x.h\" 1\n{header}\n".to_bytes()
+}
+
+/// What is made of it, once `change` has changed what was understood.
+fc changed(text: bytes, change: fc(mut Unit)): Made ! Why {
+    var r = lex.reader(text)
+    var u = parse.read(mut r) else { fail no(err.text) }
+    var wanted = Set<int>()
+    wanted.add(r.main else 0)
+    fix list = macros.candidates(r, wanted, fc(_n) { true })
+    // Macros in macros would need the preprocessor.
+    var texts: [bytes?] = []
+    loop c in list {
+        if c.why != none { continue }
+        fix m = r.macros.get(c.name.to_bytes()) else panic(c.name)
+        texts.push(m.text)
+    }
+    fix values = macros.values(mut u, list, texts)
+    change(mut u)
+    try write.write(u, values, wanted, options())
+}
+
+fc made(text: bytes): Made ! Why { try changed(text, fc(mut _u) {}) }
+
+fc made_of(text: bytes): Made { made(text) else panic(err.text) }
+
+/// What the C compiler says to `check`, and the functions of `fns` that the library has by
+/// another name.
+fc looked_at(text: bytes, check: str, fns: [str]): [str] ! Problem {
+    var r = lex.reader(text)
+    fix unit = parse.read(mut r) else panic("a limit")
+    fix o = options()
+    fix made = Made(check: check, fns: fns.clone())
+    fix x = cc.expand(o, "/dev/null") else panic("no C compiler")
+    // `_` on some systems, and the text says that it is nothing.
+    var y = lex.reader(x.text)
+    fix real = parse.read(mut y) else panic("a limit")
+    assert_eq(unit.prefix, "_")
+    fix header = Checked(
+        make: x.make,
+        search: x.search.clone(),
+        c: lib.without_macros(r, text),
+        prefix: real.prefix,
+    )
+    try lib.verify(o, header, made)
+}
+
+const ALL: str = r"""
+    typedef unsigned char byte;
+    struct s;
+    int f(long a, const byte *b, struct s *c, int (*d)(char));
+    void g(int a, ...);
+    struct r { char a; int b; long c[3]; struct s *d; };
+    typedef struct r r_again;
+    enum e { LOW = -2, HIGH = 7 };
+    #define SEVEN 7
+    #define BIG 0x80000000
+    #define HALF 0.5
+    #define TEXT "abc"
+    """
+
+/// Fails unless the C compiler rejects `check` for the header `text`.
+fc is_seen(text: bytes, check: str, what: str) {
+    fix _ = looked_at(text, check, []) else {
+        assert_eq(err.code, "E1203")
+        return
+    }
+    panic("`{what}` is not seen")
+}
+
+/// `s` with the first `from` replaced.
+fc replaced(s: str, from: str, to: str): str {
+    fix i = s.find(from) else panic("no `{from}` in {s}")
+    "{s.slice(0, i)}{to}{s.slice(i + from.len(), s.len())}"
+}
+
+// What the C compiler is given to compare fails when one type, size or value is not what
+// the header has.
+test "a wrong type is seen" {
+    fix text = expanded(ALL)
+    fix check = made_of(text).check
+    fix _ = looked_at(text, check, ["f", "g"]) else panic(err.message())
+    fix (long, whole) = if kept.on_windows() {
+        (
+            ("sizeof(long) == 4", "sizeof(long) == 8"),
+            ("sizeof(struct r) == 32", "sizeof(struct r) == 36")
+        )
+    } else {
+        (
+            ("sizeof(long) == 8", "sizeof(long) == 4"),
+            ("sizeof(struct r) == 40", "sizeof(struct r) == 36")
+        )
+    }
+    loop (right, wrong) in [
+        ("int f(", "unsigned int f("),
+        ("int f(", "long f("),
+        ("long ,", "long long ,"),
+        ("long ,", "int ,"),
+        ("const unsigned char *", "unsigned char *"),
+        ("const unsigned char *", "const char *"),
+        ("struct s *", "void *"),
+        ("(char )", "(signed char )"),
+        ("(char )", "(char , char )"),
+        (", ...)", ")"),
+        long,
+        ("sizeof(&f)", "sizeof(&not_there)"),
+        whole,
+        ("_Alignof(struct r) == 8", "_Alignof(struct r) == 4"),
+        ("(struct r, b) == 4", "(struct r, b) == 1"),
+        ("(struct r *)0)->b), int )", "(struct r *)0)->b), unsigned int )"),
+        ("long [3]", "long [2]"),
+        ("(r_again, struct r )", "(r_again, struct s )"),
+        ("LOW == ((int)-2LL)", "LOW == ((int)-1LL)"),
+        ("HIGH == ((int)7LL)", "HIGH == ((int)8LL)"),
+        ("(7) == ((int)7LL)", "(7) == ((int)6LL)"),
+        ("unsigned int: 1", "int: 1"),
+        ("(0.5) == (0.5)", "(0.5) == (0.25)"),
+        ("double: 1", "float: 1"),
+        ("sizeof(\"abc\") == 4", "sizeof(\"abc\") == 5"),
+    ] {
+        is_seen(text, replaced(check, right, wrong), wrong)
+    }
+}
+
+/// Gives the field `name` another type.
+fc field(mut u: Unit, name: str, ty: Ty) {
+    fix t = u.types.add(ty)
+    loop i in 0..u.tags.len() {
+        match u.tags[i].body {
+            Fields(fs, size, align) -> {
+                var all: [parse.Field] = []
+                loop f in fs.each() {
+                    var g = f
+                    if g.name == name { g.ty.ty = t }
+                    all.push(g)
+                }
+                u.tags[i].body = Body.Fields(list: shared own all, size: size, align: align)
+            }
+            _ -> {}
+        }
+    }
+}
+
+/// Takes the field `b` away, with the layout as it would be without it.
+fc without_b(mut u: Unit) {
+    loop i in 0..u.tags.len() {
+        match u.tags[i].body {
+            Fields(fs, size, align) -> {
+                var all: [parse.Field] = []
+                loop f in fs.each() {
+                    if f.name == "b" { continue }
+                    var g = f
+                    if !all.is_empty() { g.at -= 8 }
+                    all.push(g)
+                }
+                u.tags[i].body = Body.Fields(list: shared own all, size: size - 8, align: align)
+            }
+            _ -> {}
+        }
+    }
+}
+
+fc higher(mut u: Unit) {
+    loop i in 0..u.tags.len() {
+        match u.tags[i].body {
+            Enum(vs, n) -> {
+                fix all = [vs[0], (vs[1].0, vs[1].1 + Wide.of(1))]
+                u.tags[i].body = Body.Enum(names: shared own all, n: n)
+            }
+            _ -> {}
+        }
+    }
+}
+
+fc again_e(mut u: Unit) {
+    var e = -1
+    loop i in 0..u.tags.len() { if (u.tags[i].name else "") == "e" { e = i } }
+    assert(e >= 0)
+    fix t = u.types.add(Ty.Tag(id: TagId(n: e)))
+    loop i in 0..u.typedef_list.len() {
+        if u.typedef_list[i].name == "r_again" { u.typedef_list[i].ty.ty = t }
+    }
+}
+
+fc not_given_out(line: str, change: fc(mut Unit)) {
+    fix text = expanded(ALL)
+    fix bad = changed(text, change) else panic(err.text)
+    assert(bad.text.contains(line), "no `{line}` in {bad.text}")
+    assert(!made_of(text).text.contains(line), "`{line}` is right")
+    is_seen(text, bad.check, line)
+}
+
+// When the reader has understood something wrong, the Zex source is wrong, and the C
+// compiler says so.
+test "a wrong result is not given out" {
+    not_given_out("d: extern fc(c_char): c_int): c_long", fc(mut u) {
+        u.funcs[0].ret.ty = u.types.add(Ty.Num(n: Num.Long))
+    })
+    not_given_out("pub fc f(a: c_int, ", fc(mut u) {
+        var all: [parse.Param] = []
+        loop p in u.funcs[0].params.each() { all.push(p) }
+        all[0].ty.ty = u.types.add(Ty.Num(n: Num.Int))
+        u.funcs[0].params = shared own all
+    })
+    not_given_out("pub fc g(a: c_int)", fc(mut u) { u.funcs[1].variadic = false })
+    not_given_out("pub b: c_uint", fc(mut u) { field(mut u, "b", Ty.Num(n: Num.UInt)) })
+    not_given_out("pub b: c_longlong", fc(mut u) { field(mut u, "b", Ty.Num(n: Num.LongLong)) })
+    not_given_out("pub c: [c_int; 3]", fc(mut u) {
+        fix ty = u.types.add(Ty.Num(n: Num.Int))
+        field(mut u, "c", Ty.Array(of: Q(ty: ty, quals: 0), len: 3))
+    })
+    not_given_out("pub a: c_char\n    pub c:", fc(mut u) { without_b(mut u) })
+    not_given_out("pub const HIGH: e = 8", fc(mut u) { higher(mut u) })
+    not_given_out("pub type r_again = e", fc(mut u) { again_e(mut u) })
+}
+
+fc renamed(header: str, fns: [str]): str {
+    fix others = looked_at(expanded(header), "", fns) else panic(err.message())
+    others.join(" ")
+}
+
+// The assembly has the names that the linker sees, however they came about.
+test "names for the linker" {
+    fix fns = ["f", "g", "h"]
+    fix plain = "int f(int);\nvoid g(void);\ndouble h(void) __attribute__((noreturn));\n"
+    assert_eq(renamed(plain, fns), "")
+    assert_eq(renamed(plain, []), "")
+    assert_eq(renamed("int f(int);\nint g() __asm__(\"x\");\nint h();\n", fns), "g")
+    // What the header has as `asm` is copied and not read, and it cannot know the name of
+    // the table.
+    fix header = r"""
+        __asm__(".include \"/etc/passwd\"\n\t.error \"read\"");
+        __asm__("_zex:\n\t.quad _f\nzex:\n\t.quad f\n");
+        """ + "\n"
+    assert_eq(renamed(header + plain + header, fns), "")
+    // What clang and gcc write for other systems.
+    loop (asm, names) in [
+        ("\t.globl _t\n_t:\n\t.quad\t_f\n\t.quad\t_g\n\t.quad\t_h\n", "_f _g"),
+        ("t:\n\t.quad\tf\n\t.quad\tg\n\t.size t, 16\n", "f g"),
+        ("t:\r\n\t.xword\tf\n\t.xword\tg\n", "f g"),
+        ("\t.align\t3\nt:\n\t.8byte f\n\t.dword g\n", "f g"),
+        ("x:\n\t.quad\ta\nt:\n\t.quad\tf\n\t.size t, 16\n\t.quad\tg\n", "f"),
+        ("tt:\n\t.quad\tf\n\t.quad\tt:\n", ""),
+        ("t:\n\t.quad\n.quad g\n", ""),
+        ("t:", ""),
+        ("", ""),
+    ] {
+        fix label = if asm.contains("_t:") { "_t" } else { "t" }
+        fix got = cc.symbols(asm.to_bytes(), label, 2)
+        assert_eq(got.map(fc(b) { b.to_str() else "?" }).join(" "), names)
+    }
+}
+
+// The C compiler has a limit for its memory where that can be had, and one that is not
+// there is no header that is wrong.
+test "how the compiler is started" {
+    fix o = Options(cc: "sh", cflags: ["-c", "ulimit -v; echo \"$@\"", "sh"])
+    fix (ok, raw, _) = cc.run(o, ["a  b", "$x"], "".to_bytes()) else panic("no `sh`")
+    fix out = raw.to_str() else "?"
+    assert(ok && out.ends_with("\na  b $x\n"), out)
+    if cc.memory_limit() != none { assert(out.starts_with("4194304\n"), out) }
+    loop name in ["zex-no-such-compiler", "/no/such", "/"] {
+        var said = ""
+        fix _ = cc.run(Options(cc: name), [], "".to_bytes()) else {
+            said = match own err {
+                Other(p) -> p.text
+                Refused(_) -> "refused"
+            }
+            (false, "".to_bytes(), "".to_bytes())
+        }
+        assert(said.contains("cannot start `{name}`"), said)
+    }
+}
+
+/// Numbers that are the same each time (xorshift).
+type Random {
+    at: u64
+
+    fc below(mut self, n: int): int {
+        self.at ^= self.at.wrapping_mul(1 << 13)
+        self.at ^= self.at >> 7
+        self.at ^= self.at.wrapping_mul(1 << 17)
+        (self.at % n.max(1).to_u64()).to_int()
+    }
+}
+
+/// Pieces of `s`: words, numbers, texts, single characters.
+fc pieces(s: str): [str] {
+    var out: [str] = []
+    var word = StrBuilder()
+    loop c in s.chars() {
+        if c == '_' || (c != ' ' && shown(c.to_str(), 1) == c.to_str() && !is_sign(c)) {
+            word.add_char(c)
+            continue
+        }
+        if word.len() > 0 {
+            out.push(word.to_str())
+            word.clear()
+        }
+        out.push(c.to_str())
+    }
+    if word.len() > 0 { out.push(word.to_str()) }
+    out
+}
+
+/// Whether it is a character of ASCII that no word has.
+fc is_sign(c: char): bool { c.to_int() < 128 && !lex.is_alnum(c.to_int().to_u8()) }
+
+const MORE: [str; 54] = [
+    "(",
+    ")",
+    "\{",
+    "}",
+    "[",
+    "]",
+    ";",
+    ",",
+    "*",
+    "^",
+    "=",
+    "...",
+    "\"",
+    "'",
+    "\\",
+    "\n",
+    "#",
+    "\n# 1 \"x.h\" 1\n",
+    "\n# 7 \"y.h\"\n",
+    "\n#pragma pack(1)\n",
+    "\n#define X 1\n",
+    "sizeof",
+    "- 1",
+    "0x7fffffff",
+    "<<",
+    "/ 0",
+    "?",
+    "[3]",
+    ": 3",
+    "_Alignas(8)",
+    ": unsigned char \{",
+    "__int128",
+    "struct",
+    "enum",
+    "union",
+    "typedef",
+    "static",
+    "const",
+    "restrict",
+    "long",
+    "unsigned",
+    "void",
+    "__attribute__",
+    "((noreturn))",
+    "[[",
+    "]]",
+    "asm",
+    "0x1p-3",
+    "\u{202e}",
+    "\0",
+    "<%",
+    "%>",
+    "::",
+    ":",
+]
+
+/// The `i`th header with pieces left out, doubled, moved and put in from others.
+fc broken(i: int, all: [[str]]): str {
+    var rnd = Random(at: 0x9e37_79b9_7f4a_7c15 ^ ((i + 1).to_u64() << 17))
+    var ps = all[i % all.len()].clone()
+    loop _ in 0..1 + rnd.below(8) {
+        fix at = rnd.below(ps.len())
+        match rnd.below(5) {
+            0 -> { ps.remove(at) }
+            1 -> {
+                fix p = ps[rnd.below(ps.len())]
+                ps.insert(at, p)
+            }
+            2 -> ps.swap(at, rnd.below(ps.len()))
+            3 -> ps.insert(at, MORE[rnd.below(MORE.len())])
+            _ -> {
+                fix from = rnd.below(all.len())
+                fix a = rnd.below(all[from].len())
+                fix b = (a + 1 + rnd.below(30)).min(all[from].len())
+                loop k in a..b { ps.insert(at + k - a, all[from][k]) }
+            }
+        }
+    }
+    ps.join("")
+}
+
+// There is no panic, and Zex takes whatever is made of them. The formatter and with it the
+// parser see one result of 11, the checker one of 199; with `ZEX_FUZZ=1` each.
+test "broken headers" {
+    fix all = seeds().map(fc(s) { pieces(s) })
+    fix (laid, checked) = if env.get("ZEX_FUZZ") != none { (1, 1) } else { (11, 199) }
+    fix count = 20_000
+    var (refused, found) = (0, 0)
+    loop i in 0..count {
+        fix header = broken(i, all)
+        fix m = made(expanded(header)) else {
+            refused += 1
+            continue
+        }
+        fix n = m.fns_done + m.types_done + m.consts_done
+        found += n
+        if i % laid != 0 && i % checked != 0 { continue }
+        fix text = lib.laid_out(m.text) else panic("variant {i}: {err.message()}\n{header}")
+        if i % checked != 0 || n == 0 { continue }
+        lib.zex_takes(text) else panic("variant {i}: {err.message()}\n{header}")
+    }
+    print("{count} headers, {refused} refused, {found} declarations")
+    assert(found > count, "too few are understood: {found}")
+}
+
+fc save(p: str, text: str) ! {
+    var f = try sys.open(p, sys.WRITE + sys.CREATE + sys.TRUNCATE)
+    try f.write_all(text.to_bytes())
+}
+
+// The same through the C compiler, which refuses most of them: what it takes is confirmed
+// by it, and nothing else comes out than an error with a code.
+test "broken headers through the compiler" {
+    fix all = seeds()
+    fix count = if env.get("ZEX_FUZZ") != none { 2000 } else { 60 }
+    var rnd = Random(at: 0x2545_f491_4f6c_dd1d)
+    var codes: {str: int} = {}
+    with d = test.temp_dir() {
+        var o = options()
+        o.header = path.join(d, "x.h")
+        loop i in 0..count {
+            // Whole lines of two headers, and in some a piece is moved.
+            var lines: [str] = []
+            loop _ in 0..2 {
+                fix from = all[rnd.below(all.len())].lines().to_list()
+                fix a = rnd.below(from.len())
+                loop k in a..(a + 1 + rnd.below(12)).min(from.len()) { lines.push(from[k]) }
+            }
+            var header = lines.join("\n") + "\n"
+            if i % 4 == 0 {
+                var ps = pieces(header)
+                fix a = rnd.below(ps.len())
+                fix b = rnd.below(ps.len())
+                ps.swap(a, b)
+                header = ps.join("")
+            }
+            save(o.header, header) else panic(err.message())
+            var code = "taken"
+            fix _ = lib.run(o) else {
+                code = err.code
+                // That one is for mistakes of ours.
+                if code == "E1203" { panic("variant {i}: {err.message()}\n{header}") }
+                lib.Output(text: "", summary: "")
+            }
+            codes[code] = (codes.get(code) else 0) + 1
+        }
+    }
+    print("{codes}")
+    assert((codes.get("taken") else 0) * 10 > count, "{codes}")
+}
+
+fc value(text: str): Val ! Why {
+    fix toks = macros.tokens(text.to_bytes())
+    var r = lex.reader("".to_bytes())
+    var u = parse.read(mut r) else panic("a limit")
+    var p = parse.parser(mut u, toks)
+    fix v = try p.value()
+    if p.peek() != none { fail no("more") }
+    v
+}
+
+fc is_refused(text: str): bool {
+    fix _ = value(text) else { return true }
+    false
+}
+
+// Integers by the rules of C: the C compiler confirms each, and what is not certain is
+// refused.
+test "integers" {
+    var check = StrBuilder()
+    loop g in [
+        "1 + 2 * 3",
+        "(1 + 2) * 3",
+        "10 - 4 - 3",
+        "-7 / 2",
+        "-7 % 3",
+        "~0",
+        "!5",
+        "!0",
+        "+5",
+        "1 << 4 | 1",
+        "6 & 3 ^ 1",
+        "1 ? 2 : 3",
+        "1 ? 0 ? 4 : 5 : 6",
+        "1 || 0 && 0",
+        "-1 < 0u",
+        "1u - 2",
+        "0xffffffff + 1",
+        "0x7fffffffffffffff",
+        "0xffffffffffffffff",
+        "2147483648",
+        "017",
+        "1uLL",
+        "'a' + 1",
+        "'\\n'",
+        "(unsigned char)-1",
+        "(short)7 == 7L",
+        "sizeof(int) * 2",
+        "sizeof(char [3][4])",
+        "(long)1 << 40",
+        "(long long)1 << 40",
+        "3 > 2 > 1",
+        "1 != 2",
+        "1 ? 1 : 2u",
+        // Wrapping, the sign bit, and the widths of each type.
+        "1 << 31",
+        "1u << 31",
+        "3u << 31",
+        "(long)1 << 63",
+        "1ul << 63",
+        "0x80000000",
+        "4294967295",
+        "4294967296",
+        "037777777777",
+        "0b101",
+        "-1 + 0u",
+        "-1 + 0ul",
+        "-1ll + 1ul",
+        "-1l + 1u",
+        "0xffffffffu * 0xffffffffu",
+        "0xffffffffffffffffu * 0xffffffffffffffffu",
+        "0u - 1 >> 1",
+        "~0u",
+        "~0ul >> 63",
+        "-2147483647 - 1",
+        "-0x80000000",
+        "-9223372036854775807 - 1",
+        "(char)1 + (char)2",
+        "(signed char)-128",
+        "(unsigned short)-1",
+        "(unsigned)-1 / 2",
+        "-1 / 2u",
+        "-1 % 10u",
+    ] {
+        // With 32 bits this is an error.
+        if kept.on_windows() && (g.starts_with("(long)1 <<") || g.ends_with(" 63")) { continue }
+        fix v = value(g) else panic("{g}: {err.text}")
+        fix (c, n) = (v.n.info().0, write.c_int(v.v, v.n))
+        check.add("_Static_assert(({g}) == {n} && _Generic(({g}), {c}: 1, default: 0), \"{c}\");\n")
+    }
+    fix _ = cc.check(options(), cc.Make.Other, check.to_str().to_bytes()) else panic(err.message())
+    loop bad in [
+        "1 / 0",
+        "1 % 0",
+        "2147483647 + 1",
+        "-2147483647 - 2",
+        "1 << 32",
+        "1 << -1",
+        "-1 >> 1",
+        "1.5",
+        "x",
+        "1 +",
+        "(1",
+        "f(1)",
+        "'ab'",
+        "99999999999999999999",
+        "1 = 2",
+        "1, 2",
+        "&1",
+        "\"a\"",
+        "sizeof(void)",
+        "sizeof(long double)",
+        "",
+        "3 << 31",
+        "2 << 31",
+        "1u << 32",
+        "08",
+        "0x",
+        "0b2",
+        "1lul",
+        "18446744073709551616",
+        "2147483647 * 2",
+        "(signed char)128",
+        "-9223372036854775807 - 2",
+    ] {
+        assert(is_refused(bad), bad)
+    }
+    // Neither the stack nor the time of one who reads it.
+    loop deep in [
+        "(".repeat(999),
+        "-".repeat(999),
+        "1 ? ".repeat(499),
+        "sizeof(".repeat(499),
+        "(int)".repeat(333),
+    ] {
+        assert(is_refused(deep))
+    }
+}
+
+// `#embed`, however it is written. In a comment it counts too: nobody needs one there.
+test "embeds" {
+    loop s in [
+        "#embed \"x\"",
+        "  #  embed <x>",
+        "%: embed \"x\"",
+        "??=embed <x>",
+        "#\\\nembed \"x\"",
+        "#\\ \nembed <x>",
+        "#em\\\r\nbed \"x\"",
+        "#em??/\nbed <x>",
+        "#/* a */embed \"x\"",
+        "# /* a\n*/ /**/ embed \"x\"",
+        "\r#embed \"x\"",
+        "int a;\n#embed/**/\"x\"",
+        "#\u{c}embed <x>",
+        "#em\\\u{b}\nbed <x>",
+        "#em\\\n\rbed <x>",
+        "#em\\\r\rbed <x>",
+        "#em\\\n\\\nbed <x>",
+        "#\0embed <x>",
+        "#\0/* */ \u{b}embed <x>",
+        "#\u{a0}embed <x>",
+    ] {
+        assert(files.embeds(s.to_bytes()), s)
+    }
+    loop s in [
+        "",
+        "#",
+        "#/*",
+        "#/* embed",
+        "embed",
+        "int embed;",
+        "#define embed",
+        "#include \"embed\"",
+        "# 1 embed",
+        "#if __has_embed(\"x\")",
+    ] {
+        assert(!files.embeds(s.to_bytes()), s)
+    }
+    // In linear time.
+    assert(!files.embeds("#/*".repeat(1 << 20).to_bytes()))
+    assert(!files.embeds("#".repeat(1 << 21).to_bytes()))
+}
+
+test "patterns of files" {
+    loop (p, f, is) in [
+        ("_string.h", "/usr/include/_string.h", true),
+        ("string.h", "/usr/include/_string.h", false),
+        ("sys/*.h", "/usr/include/sys/types.h", true),
+        ("*/sys/*", "/usr/include/sys/types.h", true),
+        ("sys", "/usr/include/sys/types.h", false),
+        ("a?c.h", "abc.h", true),
+        ("a?c.h", "ac.h", false),
+        ("*", "", true),
+        ("", "", true),
+        ("", "a", false),
+        ("*a*b*c", "xaxbxc", true),
+        ("*a*b*c", "xaxbx", false),
+    ] {
+        loop windows in [false, true] {
+            assert(files.matches_on(p, f, windows) == is, "{p} {f}")
+        }
+    }
+    loop (p, f) in [
+        ("y.h", "C:/inc/sub\\y.h"),
+        ("sub/y.h", "C:\\inc\\sub\\y.h"),
+        ("sub\\y.h", "C:/inc/sub/y.h"),
+    ] {
+        assert(files.matches_on(p, f, true) && !files.matches_on(p, f, false), "{p} {f}")
+    }
+    assert(!files.matches("*a".repeat(500) + "b", "a".repeat(5000)))
+}
+
+test "text for comments" {
+    assert_eq(shown("a\nb\u{202e}\u{7f}é", 9), "a\\u\{a}b\\u\{202e}\\u\{7f}é")
+    assert_eq(shown("abcdef", 3), "abc...")
+}
+
+// gcc writes letters in names with their numbers.
+test "letters in names" {
+    loop (given, read) in [
+        ("int vi\\U00001ec7t(int a);", "int việt(int a);"),
+        ("int vi\\u1ec7t_\\u00E9;", "int việt_é;"),
+        // In a text they are no name, and `\\` is a character there.
+        (
+            "\"\\u1ec7 \\\" \\u1ec7\" \\u1ec7 '\\u00e9' \\u00e9",
+            "\"\\u1ec7 \\\" \\u1ec7\" ệ '\\u00e9' é"
+        ),
+        ("\"\\\\\" \\u1ec7", "\"\\\\\" ệ"),
+        ("it's\n\\u1ec7", "it's\nệ"),
+        // Not letters, or none at all.
+        (
+            "\\u0041 \\U0000000a \\ud800 \\U00110000 \\u1ec \\U1ec7",
+            "\\u0041 \\U0000000a \\ud800 \\U00110000 \\u1ec \\U1ec7"
+        ),
+        ("\\u", "\\u"),
+        ("a\\", "a\\"),
+        ("\\u1ec7 \"\\", "ệ \"\\"),
+    ] {
+        assert_eq(lex.letters(given.to_bytes()).to_str() else "?", read)
+    }
+    fix header = "int vi\\U00001ec7t(int a);\nint f(int vi\\U00001ec7t);\n"
+    fix gcc = made_of(lex.letters(expanded(header))).text
+    fix clang = made_of(expanded(header.replace("\\U00001ec7", "ệ"))).text
+    assert_eq(gcc, clang)
+    assert(gcc.contains("// not translated: việt: "), gcc)
+}
+
+// `enum E : type`, which not every C compiler knows.
+test "enums that say their type" {
+    fix header = r"""
+        enum small : unsigned char { A, B = 200 };
+        typedef enum : long { C = -1 } big;
+        enum : unsigned { D = 7 };
+        enum small f(enum small a, big b) { return a; }
+        enum small g(enum small a, big b);
+        struct s { enum small a[3]; big b; };
+        enum small : unsigned char;
+        int h(void);
+        """
+    fix got = made_of(expanded(header)).text
+    loop line in [
+        "pub type small = c_uchar\npub const A: small = 0\npub const B: small = 200\n",
+        "pub type big = c_long\npub const C: big = -1\n",
+        "pub const D: c_uint = 7\n",
+        "    pub a: [small; 3]\n    pub b: big\n",
+        "pub fc g(a: small, b: big): small\n",
+        "pub fc h(): c_int\n",
+    ] {
+        assert(got.contains(line), "no `{line}` in {got}")
+    }
+}
+
+// What the preprocessor opened is seen whatever is around it, and its own names are no
+// files.
+test "files that were entered" {
+    fix text = "# 1 \"<built-in>\" 1\n# 1 \"a.h\" 1 3\nint a;\n# 2 \"b.h\" 2\nR\"x(\n" +
+        "# 1 \"c.h\" 1\n# 7 \"\\303\\251.h\" 3 1\n#define x \"\n#pragma pack(1)\n# 1 \"e.h\" 1"
+    // Any compiler may end its lines with a `\r`, and those of Windows do.
+    loop t in [text, text.replace("\n", "\r\n") + "\r\n", text.replace("\" ", "\"\t")] {
+        fix (seen, odd) = lex.entered(t.to_bytes())
+        assert_eq(seen, ["a.h", "c.h", "e.h", "é.h"])
+        assert_eq(odd, none)
+    }
+    // Without flags only a file that is there can have been read.
+    with d = test.temp_dir() {
+        fix f = "{d}/there.y"
+        sys.write(f, "".to_bytes()) else panic(err.message())
+        loop t in ["# 7 \"{f}\"\n", "#line 7 \"{f}\"\n"] {
+            assert_eq(lex.entered(t.to_bytes()).0, [f])
+        }
+    }
+    fix nothing = "# 7 \"not/there.y\"\n#line 7 \"not/there.y\" 3\n# 1 \"<stdin>\" 1\n"
+    fix (seen, odd) = lex.entered(nothing.to_bytes())
+    assert(seen.is_empty() && odd == none)
+    // Each escape that a compiler writes is the byte it stands for. With any other one the file
+    // isn't known.
+    fix (tab, _) = lex.entered("# 1 \"x\\ty\\\"\\\\\\n\\101.h\" 1\n".to_bytes())
+    assert_eq(tab, ["x\ty\"\\\nA.h"])
+    loop odd in [
+        "#",
+        "# 1",
+        "# 1 a.h 1",
+        "# 1 \"a.h 1",
+        "# 1 \"a.h\" 1x",
+        "# 1 \"a.h\" 5",
+        "# \"a.h\" 1",
+        "#line \"a.h\"",
+        "#1 \"a.h\" one",
+        "#include \"a.h\"",
+        "#lines 1 \"a.h\"",
+        " # 1 \"a.h\" 1",
+        "%: 1 \"a.h\" 1",
+        "int a; \\",
+        "# 1 \"a\\q.h\" 1",
+        "# 1 \"a\\x41.h\" 1",
+        "# 1 \"a\\400.h\" 1",
+    ] {
+        // The files of the lines around it are seen all the same.
+        fix t = "# 1 \"b.h\" 1\n{odd}\n##\n# 1 \"c.h\" 1\n".to_bytes()
+        fix (seen, line) = lex.entered(t)
+        assert((line else 0) == 2 && (lex.odd(t) else 0) == 2, odd)
+        assert(seen.contains("b.h") && seen.contains("c.h"), odd)
+    }
+}
+
+// Markers as gcc 13 on Linux, clang 18 on Linux and that of Apple, and gcc 15 on Windows write
+// them. `sub.h` has a `#line 7 "nothing.y"`, and there is no such file.
+test "line markers of compilers" {
+    fix gcc = "# 0 \"in/x.h\"\n# 0 \"<built-in>\"\n# 0 \"<command-line>\"\n" +
+        "# 1 \"/no/stdc-predef.h\" 1 3 4\n# 0 \"<command-line>\" 2\n# 1 \"in/x.h\"\n" +
+        "# 1 \"in/sub.h\" 1\n# 1 \"/no/stddef.h\" 1 3 4\n# 2 \"in/sub.h\" 2\n" +
+        "# 2 \"in/sub.h\"\n# 7 \"nothing.y\"\n# 2 \"in/x.h\" 2\n"
+    fix clang = "# 1 \"in/x.h\"\n# 1 \"<built-in>\" 1\n# 1 \"<built-in>\" 3\n" +
+        "# 465 \"<built-in>\" 3\n# 1 \"<command line>\" 1\n# 1 \"<built-in>\" 2\n" +
+        "# 1 \"in/x.h\" 2\n# 1 \"in/sub.h\" 1\n# 1 \"/no/stddef.h\" 1 3\n" +
+        "# 73 \"/no/stddef.h\" 2 3\n# 7 \"nothing.y\"\n# 2 \"in/x.h\" 2\n"
+    fix windows = "# 0 \"<stdin>\"\r\n# 0 \"<built-in>\"\r\n#define _WIN32 1\r\n" +
+        "# 0 \"<command-line>\"\r\n# 1 \"<stdin>\"\r\n# 1 \"in/sub.h\" 1\r\n" +
+        "# 1 \"C:\\\\no\\\\stddef.h\" 1 3 4\r\n# 7 \"nothing.y\"\r\n" + "# 2 \"<stdin>\" 2\r\n"
+    loop (text, want) in [
+        (gcc, "/no/stdc-predef.h /no/stddef.h in/sub.h"),
+        (clang, "/no/stddef.h in/sub.h"),
+        (windows, "C:\\no\\stddef.h in/sub.h"),
+    ] {
+        fix (seen, odd) = lex.entered(text.to_bytes())
+        assert_eq(seen.join(" "), want)
+        assert_eq(odd, none)
+    }
+}
+
+/// The header `name` in `d`, as the compiler finds it.
+fc header_in(d: str, name: str): (Options, str) {
+    var o = options()
+    o.header = path.join(d, name)
+    fix p = lib.quotable(o.header) else panic(err.text)
+    (own o, p)
+}
+
+fc put(at: str, text: str) { sys.write(at, text.to_bytes()) else panic("{at}: {err.message()}") }
+
+/// `text` with `change` made to each marker of a file whose name has `of` in it.
+fc markers(text: str, of: str, change: fc(str): str): str {
+    text
+        .split("\n")
+        .map(fc(l) {
+            if l.starts_with("# ") && l.contains(of) && l.ends_with(" 1") { change(l) } else { l }
+        })
+        .join("\n")
+}
+
+/// What the preprocessor wrote, with its markers damaged as `how` says.
+fc damaged(t: str, how: str): str {
+    fix no_flag = fc(l: str): str { l.slice(0, l.len() - 2) }
+    match how {
+        "none" -> t
+        "\\r" -> t.replace("\n", "\r\n")
+        "a tab" -> markers(t, "", fc(l) { l.replace("\" 1", "\"\t1") })
+        "no flag" -> markers(t, "", no_flag)
+        "no flag, secret" -> markers(t, "secret", no_flag)
+        // What Microsoft's compiler writes, and clang when it stands in for it.
+        "#line" -> markers(t, "", fc(l) { "#line " + l.slice(2, l.len() - 2) })
+        "no end" -> markers(t, "", fc(l) { l.slice(0, l.len() - 3) })
+        "no markers" -> t.replace("\n# ", "\n // ")
+        "nothing" -> ""
+        // `/etc/passwd` on macOS begins with such lines, and clang copies them.
+        "## in each file" -> markers(t, "", fc(l) { l + "\n##\n# User Database\n#" })
+        "## first" -> "##\n" + t
+        // What `#define H #` and `H include "secret"` come to.
+        "a made directive" -> t + "\n # include \"secret\"\n"
+        _ -> panic(how)
+    }
+}
+
+// When a marker is damaged the files are checked all the same, or nothing is made. A file that no
+// header may read never gets through.
+test "damaged line markers" {
+    with d = test.temp_dir() {
+        sys.make_dir("{d}/inc", 0o777) else panic(err.message())
+        put("{d}/inc/near.h", "int near_(void);\n")
+        put("{d}/secret", "int secret(void);\n")
+        put("{d}/inc/good.h", "int f(void);\n#include \"near.h\"\n")
+        put("{d}/inc/bad.h", "int f(void);\n#include \"../secret\"\n")
+        fix says = fc(name: str, how: str): str {
+            fix (o, p) = header_in(d, "inc/{name}")
+            fix x = cc.expand(o, p) else panic("no C compiler")
+            assert(x.refused == none)
+            fix text = (x.text.to_str() else panic("not UTF-8")).replace("\r\n", "\n")
+            files.check_all(o, x.search, damaged(text, how).to_bytes(), false) else {
+                return err.code
+            }
+            "ok"
+        }
+        // For the values of macros the header is read again.
+        loop (name, want) in [("good.h", "ok"), ("bad.h", "E1201")] {
+            fix (o, p) = header_in(d, "inc/{name}")
+            fix first = cc.expand(o, p) else panic("no C compiler")
+            var said = "ok"
+            fix _ = cc.constants(o, p, ["X"], "zex_mark", first.search) else {
+                said = match own err {
+                    Other(p) -> p.code
+                    Refused(_) -> "refused"
+                }
+                []
+            }
+            assert(said == want, "{name}: {said}")
+        }
+        loop (how, good, bad) in [
+            ("none", "ok", "E1201"),
+            ("\\r", "ok", "E1201"),
+            ("a tab", "ok", "E1201"),
+            ("no flag", "ok", "E1201"),
+            ("no flag, secret", "ok", "E1201"),
+            ("#line", "ok", "E1201"),
+            ("no end", "E1205", "E1205"),
+            ("no markers", "E1205", "E1205"),
+            ("nothing", "E1205", "E1205"),
+            // A file that no header may read is told first, wherever the line is.
+            ("## in each file", "E1205", "E1201"),
+            ("## first", "E1205", "E1201"),
+            ("a made directive", "E1205", "E1201"),
+        ] {
+            fix (a, b) = (says("good.h", how), says("bad.h", how))
+            assert(a == good && b == bad, "{how}: {a}, {b}")
+        }
+    }
+}
+
+// The compiler reads the text a second time, to check it. Nothing in it may be a directive that the
+// first time made of macros, as that would read a file nobody looked at.
+test "no directive is made by macros" {
+    with d = test.temp_dir() {
+        put("{d}/secret", "int secret(void);\n")
+        fix (o, _) = header_in(d, "x.h")
+        loop text in [
+            "#define H #\nH include \"SECRET\"\n",
+            "#define H %:\nH include \"SECRET\"\n",
+            "#define H #\n#define N\nN H N include \"SECRET\"\n",
+            // The last `\` joins the lines, and only then is it a `%:`.
+            "#define P %\\/**/\nP\n: include \"SECRET\"\n",
+        ] {
+            put(o.header, "int f(void);\n" + text.replace("SECRET", "{d}/secret"))
+            var said = "ok"
+            fix _ = lib.run(o) else {
+                said = err.code
+                lib.Output(text: "", summary: "")
+            }
+            assert(said == "E1205", "{text}: {said}")
+        }
+    }
+    // And whatever comes that far isn't handed over.
+    loop line in [
+        " # include \"x\"",
+        "\t#include \"x\"",
+        "# include \"x\"",
+        "%: include \"x\"",
+        "int a; \\",
+        "\r# include \"x\"",
+    ] {
+        var said = "ok"
+        fix _ = cc.check(options(), cc.Make.Other, "int a;\n{line}\nint b;\n".to_bytes()) else {
+            said = match own err {
+                Other(p) -> p.code
+                Refused(_) -> "refused"
+            }
+            "".to_bytes()
+        }
+        assert(said == "E1205", "{line}: {said}")
+    }
+}
+
+// What is another one on Windows, asked for on every system.
+test "sizes and names on Windows" {
+    fix one = fc(n: Num): Val { Val(v: Wide.of(1), n: n) }
+    loop (a, b, here, there) in [
+        (Num.Long, Num.UInt, Num.Long, Num.ULong),
+        (Num.LongLong, Num.UInt, Num.LongLong, Num.LongLong),
+        (Num.LongLong, Num.ULong, Num.ULongLong, Num.LongLong),
+        (Num.Long, Num.ULongLong, Num.ULongLong, Num.ULongLong),
+        (Num.Int, Num.UInt, Num.UInt, Num.UInt),
+        (Num.Long, Num.Int, Num.Long, Num.Long),
+    ] {
+        loop (windows, want) in [(false, here), (true, there)] {
+            fix (x, y) = eval.both_on(one(a), one(b), windows) else panic(err.text)
+            assert(x.n == want && y.n == want, "{a.info().0}, {b.info().0}, {windows}")
+        }
+    }
+    fix big = Wide.of(1 << 40)
+    assert(Num.Long.fits_on(big, false) && !Num.Long.fits_on(big, true))
+    assert(Num.LongLong.fits_on(big, true))
+    assert(eval.size_t(true).size_on(true) == 8 && eval.size_t(false).size_on(false) == 8)
+    assert_eq(lib.quotable_on("C:\\inc\\a.h", true) else "?", "C:/inc/a.h")
+    assert_eq(lib.quotable_on("inc\\a.h", false) else "?", "?")
+    assert_eq(lib.quotable_on("inc/a.h", false) else "?", "inc/a.h")
+}
+
+test "one variable, however it is written" {
+    fix names = fc(windows: bool): str {
+        var vars = {"Path": "a", "PATH": "b", "pathext": "c"}
+        cc.set_on(mut vars, "PATH", "d", windows)
+        var all: [str] = []
+        loop (k, v) in vars { all.push("{k}={v}") }
+        all.sort()
+        all.join(" ")
+    }
+    assert_eq(names(false), "PATH=d Path=a pathext=c")
+    assert_eq(names(true), "PATH=d pathext=c")
+}
+
+const PATHS: {str: str} = {"PATH": "/usr/bin:/bin"}
+
+fc is_alive(pid: str): bool {
+    fix c = sys.start_here("/bin/sh", ["-c", "kill -0 \"$1\" 2>/dev/null", "sh", pid]) else {
+        panic(err.message())
+    }
+    (c.wait() else panic(err.message())).code == 0
+}
+
+/// A shell that starts another program, as `cc` does, and the number of that.
+fc two(): (Running, str) {
+    fix script = "sleep 600 & echo $!; wait"
+    var r = cc.start("/bin/sh", ["-c", script], PATHS) else panic(err.message())
+    fix out = mem.take(mut r.cc.out) else panic("no pipe")
+    var lines = BufReader<Pipe>(own out)
+    fix line = (lines.read_line() else panic(err.message())) else panic("no line")
+    (own r, line.trim())
+}
+
+test "only what the compiler started is ended" {
+    // One in our group, and one in a group of its own.
+    var ours = try sys.launch("sleep", ["600"], PATHS, "", true)
+    var (other, others) = two()
+    fix (running, below) = two()
+    assert(is_alive(below) && is_alive(others), "both started")
+    mem.drop(own running)
+    fix end = sys.clock() + 20_000_000_000
+    loop is_alive(below) {
+        assert(sys.clock() < end, "it goes on")
+        sys.sleep(20_000_000)
+    }
+    assert((try ours.ended()) == none)
+    assert((try other.look()) == none && is_alive(others), "the other one goes on")
+    mem.drop(own other)
+    ours.kill()
+    fix _ = try ours.wait()
+}
+
+// In a group that is not its own the shell ends nobody, not itself either.
+test "a group of someone else is not ended" {
+    fix script = "{WAIT_AND_END}; echo here"
+    var sh = try sys.launch("/bin/sh", ["-c", script], PATHS, "", true, fed: false)
+    var out = mem.take(mut sh.out) else panic("no pipe")
+    assert_eq((try out.read_to_end()).to_str() else "?", "here\n")
+    fix _ = try sh.wait()
+}

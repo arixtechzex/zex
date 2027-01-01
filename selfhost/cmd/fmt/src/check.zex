@@ -1,0 +1,208 @@
+// Checks whether two texts are the same program, so that the formatter can verify its
+// own output. They are if the only differences are the order of adjacent imports, and
+// commas and semicolons without a meaning.
+
+import std.hash
+import std.hash.{Hasher}
+import std.text.{StrBuilder}
+
+import compiler.ast.{Item, NodeId}
+import compiler.chars
+import compiler.dump
+
+import app.layout.{slice}
+import app.print.{File}
+
+/// The parts of a text that get compared. Each is a hash, or the sorted hashes of a run
+/// of imports.
+pub type Meaning {
+    tree: [[u64]] = []
+    /// The words, except those the layout may add or drop. This covers parentheses and
+    /// the spelling of literals.
+    words: [[u64]] = []
+    comments: [[u64]] = []
+    /// For each `extern` block: its first item, the number of items, and how many
+    /// annotations belong to the block.
+    externs: [(int?, int, int)] = []
+
+    pub fc of(f: File): Meaning {
+        fix items = f.module.items
+        fix toks = f.toks
+        fix said = f.extras.comments
+        var m = Meaning()
+        // The next token and the next comment.
+        var (tok, comment) = (0, 0)
+        var at = 0
+        loop at < items.len() {
+            fix run = is_import(items[at])
+            var after = at + 1
+            loop run && after < items.len() && is_import(items[after]) { after += 1 }
+            var hashes: [u64] = []
+            loop i in at..after { hashes.push(tree_hash(items[i])) }
+            hashes.sort()
+            m.tree.push(own hashes)
+            // The comments of a run go from the item before it to the item after it.
+            fix is_last = after == items.len()
+            fix end = if run && !is_last { items[after].span.lo } else { items[after - 1].span.hi }
+            var here: [u64] = []
+            loop comment < said.len() {
+                fix c = said[comment].span
+                if c.lo >= end && !(run && is_last) { break }
+                here.push(hash.of(text(f.src, c.lo, c.hi)))
+                comment += 1
+            }
+            if run { here.sort() }
+            m.comments.push(own here)
+            var each: [u64] = []
+            loop i in at..after {
+                var h = Hasher()
+                loop tok < toks.len() && toks[tok].span.lo < items[i].span.hi {
+                    fix t = toks[tok]
+                    fix s = text(f.src, t.span.lo, t.span.hi)
+                    match t.tok {
+                        Newline | Comma | Semi | Eof -> {}
+                        // Could be the end of type arguments plus something else.
+                        Shr | Ge | ShrEq -> {
+                            loop k in 0..s.len() { add(mut h, s.slice(k, k + 1)) }
+                        }
+                        _ -> add(mut h, s)
+                    }
+                    tok += 1
+                }
+                each.push(h.finish())
+            }
+            each.sort()
+            m.words.push(own each)
+            at = after
+        }
+        var rest: [u64] = []
+        loop i in comment..said.len() {
+            fix c = said[i].span
+            rest.push(hash.of(text(f.src, c.lo, c.hi)))
+        }
+        m.comments.push(own rest)
+        // The items of a block are contiguous, so their positions in the file are enough.
+        // Reordering adjacent imports doesn't change those.
+        var places: {NodeId: int} = {}
+        loop i in 0..items.len() { places[items[i].id] = i }
+        loop b in f.extras.externs {
+            fix id = b.items.first()
+            fix first: int? = if id == none { none } else { places.get(id) }
+            m.externs.push((first, b.items.len(), b.annotations))
+        }
+        m
+    }
+
+    /// Takes over the words of the same program with some types spelled differently.
+    pub fc take_words(mut self, other: Meaning) { self.words = other.words.clone() }
+
+    /// What differs from the other one, if anything.
+    pub fc differs(self, other: Meaning): str? {
+        if self.tree != other.tree {
+            "the tree is another one"
+        } else if self.words != other.words {
+            "the words are others"
+        } else if self.comments != other.comments {
+            "the comments are others"
+        } else if self.externs != other.externs {
+            "the `extern` blocks are others"
+        } else {
+            none
+        }
+    }
+}
+
+fc is_import(i: Item): bool {
+    match i.kind {
+        Import(_) -> true
+        _ -> false
+    }
+}
+
+fc text(src: str, lo: int, hi: int): str { one_line_end(slice(src, lo, hi)) }
+
+/// Normalizes line endings the way the lexer sees them, even inside strings.
+pub fc one_line_end(text: str): str {
+    if !text.contains("\r\n") { return text }
+    var out = StrBuilder.with_capacity(text.len())
+    var line = ""
+    loop (i, next) in text.split("\n").enumerate() {
+        if i > 0 {
+            out.add(chars.trim_end_of(line, 13))
+            out.add("\n")
+        }
+        line = next
+    }
+    // The last one isn't followed by a line break, so its `\r`s stay.
+    out.add(line)
+    out.to_str()
+}
+
+/// Adds the text and its length.
+fc add(mut h: Hasher, s: str) {
+    fix b = s.to_bytes()
+    h.add_bytes(b.view())
+}
+
+/// Hash of an item's `{:?}` output, without its ids and spans.
+fc tree_hash(it: Item): u64 {
+    var o = StrBuilder()
+    dump.item(mut o, it)
+    stripped(o.to_str())
+}
+
+/// Hashes everything except spans (`12..34`) and node ids (`NodeId(5)`) outside of
+/// quotes. `dump.item` names every field by hand: one that it leaves out isn't compared,
+/// so there is a test that it leaves out none. The pieces between the parts left out are
+/// added one by one, each with its length.
+fc stripped(s: str): u64 {
+    fix b = s.to_bytes()
+    fix n = b.len()
+    var h = Hasher()
+    // Start of the piece that isn't added yet.
+    var from = 0
+    // The last word was `NodeId`, and it was followed by `(`.
+    var after_id = false
+    var i = 0
+    loop i < n {
+        // A run of letters, digits, `_` and `.`.
+        fix word = i
+        loop i < n && in_word(b[i]) { i += 1 }
+        if i > word {
+            if is_span(b, word, i) || after_id && digits(b, word, i) {
+                add(mut h, s.slice(from, word))
+                from = i
+            }
+            after_id = i < n && b[i] == 40 && s.slice(word, i) == "NodeId"
+        } else {
+            after_id = false
+        }
+        if i == n { break }
+        fix c = b[i]
+        i += 1
+        if c != 34 && c != 39 { continue }
+        // A string or character literal.
+        loop i < n && b[i] != c { i += if b[i] == 92 { 2 } else { 1 } }
+        i = (i + 1).min(n)
+    }
+    add(mut h, s.slice(from, n))
+    h.finish()
+}
+
+fc is_digit(c: u8): bool { c >= 48 && c <= 57 }
+
+fc in_word(c: u8): bool {
+    is_digit(c) || c >= 97 && c <= 122 || c >= 65 && c <= 90 || c == 95 || c == 46
+}
+
+fc digits(b: bytes, lo: int, hi: int): bool {
+    loop i in lo..hi { if !is_digit(b[i]) { return false } }
+    lo < hi
+}
+
+/// Whether it is two numbers with `..` between them.
+fc is_span(b: bytes, lo: int, hi: int): bool {
+    var i = lo
+    loop i < hi && is_digit(b[i]) { i += 1 }
+    i > lo && i + 2 < hi && b[i] == 46 && b[i + 1] == 46 && digits(b, i + 2, hi)
+}

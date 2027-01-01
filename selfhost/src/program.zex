@@ -14,6 +14,7 @@ import std.text.{StrBuilder}
 import base.wide.{Wide}
 
 import app.ast.{
+    Block,
     ConstDecl,
     Field,
     FnDecl,
@@ -26,7 +27,7 @@ import app.ast.{
     TypeDecl,
     Variant,
 }
-import app.build.{Tier}
+import app.build.{BuildCfg, Tier}
 import app.span.{SourceMap, Span}
 import app.types
 import app.types.{CONSTS, DefId, IntK, Ty, TyId, Types, Tys, work}
@@ -44,6 +45,9 @@ pub type Imports = shared [[(int, ModRef?)]]
 pub type ModInfo {
     /// Display name used by `zex test` (`main`, `models.user`, or the file stem).
     pub name: str
+    /// The name in messages: `app.geo` for a module of this package, `geo@1.shapes` for one of
+    /// another package, and just `name` for the library and for a file outside any package.
+    pub shown: str
     pub ast: Module
     pub is_prelude: bool
     /// A module of the standard library in `lib/`.
@@ -54,6 +58,8 @@ pub type ModInfo {
     pub tier: Tier
     /// Code only used by tests, which the tier doesn't restrict.
     pub only_tests: [Span]
+    /// For a module of the library: what it was parsed with, to read a body later.
+    pub cfg: BuildCfg
 
     /// Whether this is the library module `name`. A module of the program may have any
     /// name, even `alloc.list`; only the flag set by the loader says that it is the
@@ -205,11 +211,11 @@ pub type LendTables {
 
     pub fc new(): LendTables {
         LendTables(
-            lent_errors: Set(),
-            format_puts: Set(),
-            value_param_uses: Set(),
-            moved_loops: Set(),
-            takes: Set(),
+            lent_errors: Set.trusted_keys(),
+            format_puts: Set.trusted_keys(),
+            value_param_uses: Set.trusted_keys(),
+            moved_loops: Set.trusted_keys(),
+            takes: Set.trusted_keys(),
         )
     }
 }
@@ -388,6 +394,7 @@ pub type WellKnown: Copy {
     pub hash: DefId
     pub clone: DefId
     pub copy: DefId
+    pub send: DefId
     pub error: DefId
     pub invalid: DefId
     pub drop: DefId
@@ -480,6 +487,19 @@ pub type Loaded {
     pub theirs: [bool]
     /// `c_char` is unsigned on the target (spec §23).
     pub c_char_unsigned: bool
+
+    pub fc copy(self): Loaded {
+        Loaded(
+            sm: self.sm,
+            modules: self.modules,
+            roots: self.roots.clone(),
+            next_id: self.next_id,
+            imports: self.imports,
+            test_modules: self.test_modules.clone(),
+            theirs: self.theirs.clone(),
+            c_char_unsigned: self.c_char_unsigned,
+        )
+    }
 }
 
 pub type Program {
@@ -516,6 +536,23 @@ pub type Program {
     pub refine_checks: {NodeId: DefId}
     /// Locals captured by each closure literal (by expression id).
     pub captures: {NodeId: Ids}
+    /// The closures that `spawn` creates. They are only called once, so they may move what they
+    /// captured.
+    pub once: Set<NodeId>
+    /// The closures in `once` that `spawn` creates in a `group`, with the variable that stands
+    /// for the group. They borrow variables from outside it.
+    pub lent_to_group: {NodeId: NodeId}
+    /// The closures passed to functions of `std.par`. They run in several tasks at once, so they
+    /// must not modify anything outside them.
+    pub side_by_side: Set<NodeId>
+    /// The closures that go to another task or thread (`send_closure`). Everything they use is
+    /// `Send`.
+    pub sent: Set<NodeId>
+    /// The `group`s with tasks that can end with an error although nobody waits for them.
+    pub group_fails: Set<NodeId>
+    /// The variables that stand for a group. The end of a group counts as a use of everything
+    /// its tasks borrow, because it waits for them.
+    pub groups: Set<NodeId>
     pub const_tys: {DefId: TyId}
     /// Values of the constants that are known at compile time and are the same at run
     /// time.
@@ -538,6 +575,14 @@ pub type Program {
     pub lend: LendTables
     /// -1 if there is none.
     pub root_module: int
+    /// The bodies that the parser passed over and the checker read, by the id of the function.
+    pub late: {NodeId: shared Block}
+    /// The functions of the library whose bodies were not checked (`reach.zex`), by id. Nothing is
+    /// known about what is in them.
+    pub unread: Set<NodeId>
+    /// What the program was made from, if there are any in `unread`.
+    pub from: Loaded?
+    pub task: Task
 
     /// See the function `own_clone`.
     pub fc own_clone(self, d: DefId): DefId? {
@@ -582,11 +627,46 @@ pub type Program {
 
     pub fc fn_decl(self, d: DefId): shared FnDecl { fn_decl(self.modules, self.def(d)) }
 
+    /// What the program was made from, to make it again with all of the library.
+    pub fc from_all(self): Loaded? {
+        fix l = self.from else { return none }
+        l.copy()
+    }
+
+    /// The body of `f`; `none` if it has none or is in `unread`.
+    pub fc body_of(self, f: shared FnDecl): (shared Block)? {
+        if self.unread.contains(f.id) { return none }
+        match f.body {
+            Here(b) -> b
+            Later(_) -> self.late.get(f.id)
+            Missing -> none
+        }
+    }
+
     pub fc type_decl(self, d: DefId): shared TypeDecl { type_decl(self.modules, self.def(d)) }
 
     pub fc const_decl(self, d: DefId): shared ConstDecl { const_decl(self.modules, self.def(d)) }
 
     pub fc static_decl(self, d: DefId): shared StaticDecl { static_decl(self.modules, self.def(d)) }
+
+    /// Whether `d` is a `static` that each thread has a copy of (`@thread_local`, spec §25.2).
+    pub fc per_thread(self, d: DefId): bool {
+        fix def = self.def(d)
+        match def.kind {
+            Static(item) -> {
+                fix anns = self.modules[def.module].ast.items[item].annotations.each()
+                anns.any(fc(a) { a.is("thread_local") })
+            }
+            _ -> false
+        }
+    }
+
+    /// `rt.blocking` (spec §32.1): its closure runs on another thread, and the caller is paused
+    /// until it is done.
+    pub fc is_blocking(self, d: DefId): bool {
+        fix def = self.def(d)
+        def.name == BLOCKING.1 && self.modules[def.module].lib_named(BLOCKING.0)
+    }
 
     /// The fields of a record type, in declaration order. See `fields_of`.
     pub fc record_fields(self, d: DefId): Seq<Field> {
@@ -769,11 +849,39 @@ fc is_plain_self(d: DefId, ti: TypeInfo, types: Types, r: TyId): bool {
 
 // ------------------------------------------------------------ names of types
 
-pub fc ty_name(types: Types, defs: [Def], t: TyId): str { name_in(types, defs, t, false) }
+/// The name of `t` as `zex fmt` writes it, with `[T]` and `{K: V}` for the library's lists and
+/// maps. All messages and the language server get type names from here.
+pub fc ty_name(types: Types, defs: [Def], t: TyId): str {
+    name_in(types, fc(d) { defs[d.n].name }, t, Words.Zex)
+}
 
-/// The same for ZIR, which writes a function type as `fn(A) -> R`: the names of its functions and
-/// types do not follow the language's syntax.
-pub fc zir_ty_name(types: Types, defs: [Def], t: TyId): str { name_in(types, defs, t, true) }
+/// The names of two types for one message. If two different declared types in them have the same
+/// name, each is qualified with its module: `app.geo.Point`.
+pub fc ty_names(types: Types, defs: [Def], mods: Mods, a: TyId, b: TyId): (str, str) {
+    var seen: [DefId] = []
+    fix look = fc(d: DefId): str {
+        seen.push(d)
+        ""
+    }
+    name_in(types, look, a, Words.Zex)
+    name_in(types, look, b, Words.Zex)
+    fix name = fc(d: DefId): str {
+        fix def = defs[d.n]
+        if seen.each().any(fc(x) { x != d && defs[x.n].name == def.name }) {
+            "{mods[def.module].shown}.{def.name}"
+        } else {
+            def.name
+        }
+    }
+    (name_in(types, name, a, Words.Zex), name_in(types, name, b, Words.Zex))
+}
+
+/// The same for ZIR, which writes `List<T>`, and `fn(A) -> R` for a function type.
+/// The names of functions and types in ZIR do not follow the syntax of the
+/// language.
+pub fc zir_ty_name(types: Types, defs: [Def], t: TyId): str {
+    name_in(types, fc(d) { defs[d.n].name }, t, Words.Zir)
+}
 
 /// Whether the text of `t` ends in a function type (`fc()`, `shared fc()`, `*extern fc()`), so that
 /// a `?` or `!` written after it would belong to the function.
@@ -785,20 +893,45 @@ fc ends_in_fn(types: Types, t: TyId): bool {
     }
 }
 
-/// What follows the `)` of a function type: `: R`, ` ! E`, ` !`, or nothing.
-fc gives(types: Types, defs: [Def], r: TyId, zir: bool): str {
-    match types.get(r) {
-        Void -> ""
-        _ if zir -> " -> {name_in(types, defs, r, zir)}"
-        Res(a, e) if types.get(a) == Ty.Void -> {
-            fix e = name_in(types, defs, e, zir)
-            if e == "Error" { " !" } else { " ! {e}" }
-        }
-        _ -> ": {name_in(types, defs, r, zir)}"
+/// How `name_in` spells a type.
+type Words: Copy, Eq {
+    | Zex
+    /// The same, right after a `!`, where a `{` would start the body of a function: a map that
+    /// starts there is written `Map<K, V>`.
+    | AfterBang
+    | Zir
+
+    fc inside(self): Words { if self == Words.Zir { Words.Zir } else { Words.Zex } }
+
+    fc after_bang(self): Words { if self == Words.Zir { Words.Zir } else { Words.AfterBang } }
+}
+
+/// Whether `{K: V}` cannot be used: `: V` would belong to a function type that ends the key.
+fc long_key(types: Types, k: TyId): bool {
+    if ends_in_fn(types, k) { return true }
+    match types.get(k) {
+        Res(_, e) -> ends_in_fn(types, e)
+        _ -> false
     }
 }
 
-fc name_in(types: Types, defs: [Def], t: TyId, zir: bool): str {
+/// What follows the `)` of a function type: `: R`, ` ! E`, ` !`, or nothing.
+fc gives(types: Types, named: fc(DefId): str, r: TyId, words: Words): str {
+    match types.get(r) {
+        Void -> ""
+        _ if words == Words.Zir -> " -> {name_in(types, named, r, words)}"
+        Res(a, e) if types.get(a) == Ty.Void -> {
+            fix e = name_in(types, named, e, Words.AfterBang)
+            if e == "Error" { " !" } else { " ! {e}" }
+        }
+        _ -> ": {name_in(types, named, r, Words.Zex)}"
+    }
+}
+
+/// `named` returns the name of a declared type.
+fc name_in(types: Types, named: fc(DefId): str, t: TyId, words: Words): str {
+    fix zir = words == Words.Zir
+    fix w = words.inside()
     fix word = if zir { "fn" } else { "fc" }
     match types.get(t) {
         Error -> "\{unknown}"
@@ -813,29 +946,37 @@ fc name_in(types: Types, defs: [Def], t: TyId, zir: bool): str {
         F32 -> "f32"
         F64 -> "f64"
         Int(k) -> k.name()
-        List(a) -> "List<{name_in(types, defs, a, zir)}>"
-        Set(a) -> "Set<{name_in(types, defs, a, zir)}>"
-        Range(a) -> "Range<{name_in(types, defs, a, zir)}>"
-        Seq(a, m) -> "Seq<{mode_prefix(m)}{name_in(types, defs, a, zir)}>"
-        Lend(a, m) -> "Lend<{mode_prefix(m)}{name_in(types, defs, a, zir)}>"
-        Map(a, b) -> "Map<{name_in(types, defs, a, zir)}, {name_in(types, defs, b, zir)}>"
-        Tuple(ts) -> "({names(types, defs, ts, zir)})"
+        List(a) if !zir -> "[{name_in(types, named, a, w)}]"
+        List(a) -> "List<{name_in(types, named, a, w)}>"
+        Set(a) -> "Set<{name_in(types, named, a, w)}>"
+        Range(a) -> "Range<{name_in(types, named, a, w)}>"
+        Seq(a, m) -> "Seq<{mode_prefix(m)}{name_in(types, named, a, w)}>"
+        Lend(a, m) -> "Lend<{mode_prefix(m)}{name_in(types, named, a, w)}>"
+        Map(a, b) if words == Words.Zex && !long_key(types, a) -> {
+            fix (k, v) = (name_in(types, named, a, w), name_in(types, named, b, w))
+            "\{{k}: {v}}"
+        }
+        Map(a, b) -> "Map<{name_in(types, named, a, w)}, {name_in(types, named, b, w)}>"
+        Tuple(ts) -> "({names(types, named, ts, w)})"
         Fn(ps, r) -> {
-            fix ps = ps.map(fc(p) { "{mode_prefix(p.0)}{name_in(types, defs, p.1, zir)}" })
-            "{word}({ps.join(", ")}){gives(types, defs, r, zir)}"
+            fix ps = ps.map(fc(p) { "{mode_prefix(p.0)}{name_in(types, named, p.1, w)}" })
+            "{word}({ps.join(", ")}){gives(types, named, r, w)}"
         }
         Opt(a) -> {
-            fix n = name_in(types, defs, a, zir)
             fix closed = match types.get(a) {
                 Fn(..) | CFn(..) | Raw(_) | Res(..) -> true
                 _ -> false
             }
-            if closed || (!zir && ends_in_fn(types, a)) { "({n})?" } else { "{n}?" }
+            if closed || (!zir && ends_in_fn(types, a)) {
+                "({name_in(types, named, a, w)})?"
+            } else {
+                "{name_in(types, named, a, words)}?"
+            }
         }
         Res(a, e) -> {
-            fix en = name_in(types, defs, e, zir)
+            fix en = name_in(types, named, e, words.after_bang())
             // `fc(A)!` is a function that can fail; "a function or an error" is `(fc(A))!`.
-            fix n = name_in(types, defs, a, zir)
+            fix n = name_in(types, named, a, w)
             fix an = if !zir && ends_in_fn(types, a) { "({n})" } else { n }
             if en != "Error" {
                 "{an} ! {en}"
@@ -846,25 +987,32 @@ fc name_in(types: Types, defs: [Def], t: TyId, zir: bool): str {
             }
         }
         Adt(d, ts) | Iface(d, ts) -> {
-            fix name = defs[d.n].name
-            if ts.is_empty() { name } else { "{name}<{names(types, defs, ts, zir)}>" }
+            fix name = named(d)
+            if ts.is_empty() { name } else { "{name}<{names(types, named, ts, w)}>" }
         }
         Param(p) -> types.param_names.get(p) else "T"
         SelfTy -> "Self"
-        Shared(a) -> "shared {name_in(types, defs, a, zir)}"
-        Weak(a) -> "weak {name_in(types, defs, a, zir)}"
-        Cell(a) -> "Cell<{name_in(types, defs, a, zir)}>"
-        Raw(a) -> "*{name_in(types, defs, a, zir)}"
-        CFn(ps, r) -> "extern {word}({names(types, defs, ps, zir)}){gives(types, defs, r, zir)}"
-        Array(a, l) -> "[{name_in(types, defs, a, zir)}; {name_in(types, defs, l, zir)}]"
+        Shared(a) -> "shared {name_in(types, named, a, w)}"
+        Weak(a) -> "weak {name_in(types, named, a, w)}"
+        Cell(a) -> "Cell<{name_in(types, named, a, w)}>"
+        Raw(a) -> "*{name_in(types, named, a, w)}"
+        CFn(ps, r) -> "extern {word}({names(types, named, ps, w)}){gives(types, named, r, w)}"
+        Array(a, l) -> "[{name_in(types, named, a, w)}; {name_in(types, named, l, w)}]"
         Val(v) -> v.show()
         Poly(ms) -> poly_name(types, ms)
     }
 }
 
-fc names(types: Types, defs: [Def], ts: Tys, zir: bool): str {
-    ts.map(fc(x) { name_in(types, defs, x, zir) }).join(", ")
+fc names(types: Types, named: fc(DefId): str, ts: Tys, words: Words): str {
+    ts.map(fc(x) { name_in(types, named, x, words) }).join(", ")
 }
+
+/// The module and name of `rt.blocking`.
+pub const BLOCKING: (str, str) = ("std.rt", "blocking")
+
+/// The functions of `std.par` that take a function value and run it in several tasks at
+/// once.
+pub const SIDE_BY_SIDE: [str; 5] = ["par.map", "par.each", "par.sum", "par.reduce", "par.sort_by"]
 
 /// The constant term comes last.
 fc poly_name(types: Types, ms: shared [(Ids, Wide)]): str {
@@ -927,7 +1075,7 @@ test "names of function types" {
         ),
         (opt, "(fc(own int): bool)?", "(fn(own int) -> bool)?"),
         (c, "extern fc(int): int", "extern fn(int) -> int"),
-        (list, "List<fc(own int): bool>", "List<fn(own int) -> bool>"),
+        (list, "[fc(own int): bool]", "List<fn(own int) -> bool>"),
         (handle_opt, "(shared fc(own int): bool)?", "shared fn(own int) -> bool?"),
         (handle_or, "(shared fc(own int): bool) ! str", "shared fn(own int) -> bool ! str"),
     ]

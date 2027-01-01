@@ -1,0 +1,206 @@
+// Writes selfhost/src/embed.zex, the texts that the compiler carries: the library, the runtime and
+// the explanations of the errors.
+//
+//   embed            writes the file
+//   embed --check    only says whether the file is what it would write
+//
+// Run it at the top of the repository. The modules and their order are in modules.txt. Every text is
+// read back out of what was made, by the rules of the language for strings of several lines, and has
+// to be equal to its file byte for byte; otherwise nothing is written.
+
+import std.env
+import std.fs
+import std.proc
+import std.text.{StrBuilder}
+
+const OUT: str = "selfhost/src/embed.zex"
+const LIST: str = "selfhost/cmd/embed/modules.txt"
+const QUOTES: str = "\"\"\""
+
+/// The files of runtime/. The constant of `zex_rt.h` is `RT_H`.
+fc runtime(): [str] {
+    [
+        "zex_rt.h",
+        "zex_ctx.h",
+        "zex_rt.c",
+        "zex_wait.h",
+        "zex_switch.h",
+        "zex_wait.c",
+        "zex_chan.c",
+        "zex_thread.c",
+        "zex_net.c",
+        "zex_task.c",
+        "zex_poll.c",
+        "zex_os.c",
+        "zex_wv.h",
+        "zex_wv_macos.m",
+        "zex_win.h",
+        "zex_win.c",
+        "zex_os_win.c",
+        "zex_net_win.c",
+        "zex_poll_win.c",
+        "zex_zone_win.c",
+    ]
+}
+
+/// A constant with the text of a file.
+type Text: Clone {
+    name: str
+    path: str
+}
+
+fc stop(why: str): never {
+    eprint("embed: {why}")
+    proc.exit(1)
+}
+
+fc main() {
+    fix args = env.args()
+    fix check = args.len() == 1 && args[0] == "--check"
+    if !args.is_empty() && !check {
+        eprint("usage: embed [--check]")
+        proc.exit(2)
+    }
+    if !fs.exists(LIST) { stop("no {LIST} here; run this at the top of the repository") }
+    fix made = make()
+    if check {
+        fix there = fs.read_str(OUT) else ""
+        if there != made { stop("{OUT} is old: run embed") }
+        return
+    }
+    fs.write_str(OUT, made) else stop(err.message())
+    print("{OUT}: {made.len()} bytes, every text equal to its file")
+}
+
+fc text_of(p: str): str { fs.read_str(p) else stop("{p}: {err.message()}") }
+
+/// The names of the modules, in order.
+fc modules(): [str] {
+    var names: [str] = []
+    var known: Set<str> = Set()
+    loop l in text_of(LIST).lines() {
+        if l == "" || l.starts_with("#") { continue }
+        fix is_later = l.starts_with("- ")
+        fix name = if is_later { l.slice(2, l.len()) } else { l }
+        if known.contains(name) { stop("{LIST} has `{name}` twice") }
+        known.add(name)
+        if !fs.exists(file_of(name)) {
+            stop("{LIST} has `{name}`, and there is no {file_of(name)}")
+        }
+        if !is_later { names.push(name) }
+    }
+    loop found in fs.walk("lib") {
+        fix e = found else stop("lib: {err.message()}")
+        fix name = module_of(e.path) else continue
+        if !known.contains(name) { stop("{e.path} is not in {LIST}") }
+    }
+    names
+}
+
+fc file_of(name: str): str { "lib/{name.replace(".", "/")}.zex" }
+
+/// `lib/std/rt/job.zex` is `std.rt.job`.
+fc module_of(p: str): str? {
+    if !p.ends_with(".zex") { return none }
+    p.slice("lib/".len(), p.len() - ".zex".len()).replace("/", ".")
+}
+
+fc others(): [Text] {
+    var out: [Text] = []
+    loop f in runtime() {
+        fix name = f.slice("zex_".len(), f.len()).replace(".", "_").to_upper()
+        out.push(Text(name: name, path: "runtime/{f}"))
+    }
+    loop e in fs.list("runtime") else stop("runtime: {err.message()}") {
+        if !runtime().contains(e.name) { stop("runtime/{e.name} is in no list of `embed`") }
+    }
+    out.push(Text(name: "ERRORS_MD", path: "docs/ERRORS.md"))
+    out
+}
+
+/// The file as a string of several lines, raw unless it has three quotes in it.
+fc literal(p: str): str {
+    fix text = text_of(p)
+    if text.contains("\r") {
+        stop("{p} has a carriage return, which a string of several lines may lose")
+    }
+    if !text.contains(QUOTES) { return "r{QUOTES}\n{text}\n{QUOTES}" }
+    fix safe = text.replace("\\", "\\\\").replace("\{", "\\\{").replace(QUOTES, "\\\"\\\"\\\"")
+    "{QUOTES}\n{safe}\n{QUOTES}"
+}
+
+fc make(): str {
+    fix names = modules()
+    var texts: [Text] = []
+    var out = StrBuilder()
+    out.add(
+        "// The texts that the compiler carries: the library, the runtime and the explanations\n",
+    )
+    out.add("// of the errors. Written by `cmd/embed`: change the files, not this one.\n\n")
+    out.add("/// The modules of the standard library written in Zex, in `lib/`: the name and the text.\n")
+    out.add("pub const LIB: [(str, str); {names.len()}] = [\n")
+    loop i in 0..names.len() {
+        out.add("    (\"{names[i]}\", LIB_{i}),\n")
+        texts.push(Text(name: "LIB_{i}", path: file_of(names[i])))
+    }
+    out.add("]\n")
+    fix more = others()
+    loop t in texts { out.add("\n// {t.path}\nconst {t.name}: str = {literal(t.path)}\n") }
+    loop t in more { out.add("\n// {t.path}\npub const {t.name}: str = {literal(t.path)}\n") }
+    loop t in more { texts.push(t.clone()) }
+    fix made = out.to_str()
+    read_back(made, texts)
+    made
+}
+
+/// What the lexer makes of each text, against the file. The quotes that close a string are the first
+/// ones that a line begins with, blanks aside.
+fc read_back(made: str, want: [Text]) {
+    fix lines = made.split("\n").to_list()
+    var (i, n) = (0, 0)
+    loop i < lines.len() {
+        fix head = lines[i]
+        i += 1
+        if !head.contains("const ") ||
+                !head.ends_with(" = {QUOTES}") && !head.ends_with(" = r{QUOTES}") {
+            continue
+        }
+        if n == want.len() { stop("more texts were written than were asked for") }
+        fix t = want[n]
+        n += 1
+        fix start = "const {t.name}: str = "
+        if !head.contains(start) { stop("`{head}` is not where {t.name} should be") }
+        fix is_raw = head.ends_with("r{QUOTES}")
+        var body: [str] = []
+        loop !lines[i].trim().starts_with(QUOTES) {
+            if lines[i].contains(QUOTES) { stop("{t.name}: three quotes in a line") }
+            body.push(lines[i])
+            i += 1
+        }
+        if lines[i] != QUOTES { stop("{t.name}: the quotes that close it do not stand alone") }
+        i += 1
+        fix text = body.join("\n")
+        fix got = if is_raw { text } else { unescaped(t.name, text) }
+        if got != text_of(t.path) { stop("{t.name} is not what is in {t.path}") }
+    }
+    if n != want.len() { stop("fewer texts were written than were asked for") }
+}
+
+fc unescaped(name: str, text: str): str {
+    var out = StrBuilder()
+    var after = false
+    loop c in text.chars() {
+        if after {
+            if c != '\\' && c != '{' && c != '"' {
+                stop("{name}: an escape that `embed` does not write")
+            }
+            after = false
+            out.add_char(c)
+            continue
+        }
+        if c == '{' { stop("{name}: a brace that would be interpolation") }
+        after = c == '\\'
+        if !after { out.add_char(c) }
+    }
+    out.to_str()
+}

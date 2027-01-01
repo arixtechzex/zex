@@ -1,0 +1,149 @@
+// Variables that weaken a check. Only a `zex` built with the feature `internal-switches`, which
+// some tests need, knows them. For any other `zex` we set each of them to the value that would
+// weaken its check, and programs that must be rejected still have to be.
+//
+// `zex --version` tells the two apart, so each test here runs with one of them and reports it when
+// it has nothing to do.
+
+import std.path
+
+import kit.{Ran, note, program, read_text, root, sorted_entries, tree, write}
+
+import app.aid.{ending, none_of, part, zex_in}
+
+/// Every variable that has ever disabled or relaxed a check, with the value that did so.
+/// `ZEX_OWN_PASS` once let errors from the ownership check through in test builds.
+const SWITCHES: [(str, str); 5] = [
+    ("ZEX_ZIR_BORROW", "off"),
+    ("ZEX_ZIR_BORROW", "report"),
+    ("ZEX_ZIR_BORROW_AT", "1"),
+    ("ZEX_OWN_PASS", "1"),
+    ("ZEX_LIB_IMPORTS", "1"),
+]
+
+/// Rejected only by the second borrow check (see `zex explain E0737`).
+fc behind_shared(): str { part("switches.zexs", "behind_shared") }
+
+/// Rejected by the loader: only the library may import `alloc`.
+fc imports_alloc(): str { part("switches.zexs", "imports_alloc") }
+
+/// `zex` in `d` with this variable set, or with none of them if its name is empty.
+fc zex_with(d: str, args: [str], switch: (str, str)): Ran {
+    var c = zex_in(d, args)
+    loop (name, _) in SWITCHES { c.env_remove(name) }
+    if switch.0 != "" { c.env(switch.0, switch.1) }
+    c.run()
+}
+
+fc version(): str {
+    with d = tree([]) {
+        fix r = zex_with(d, ["--version"], ("", ""))
+        assert_eq(r.code, 0)
+        return r.out_str().trim()
+    }
+}
+
+fc has_switches(): bool { version().contains("internal-switches") }
+
+/// Runs `zex <cmd>` on `text`. Returns whether it was rejected with `code`, along with everything it
+/// printed.
+fc refused(d: str, text: str, cmd: str, switch: (str, str), code: str): (bool, str) {
+    write("{d}/p.zex", text)
+    fix r = zex_with(d, [cmd, "p.zex"], switch)
+    fix err = r.err_str()
+    (r.code == 2 && err.contains("error[{code}]"), "{ending(r)}\n{err}")
+}
+
+test "no switch weakens a check" {
+    if has_switches() {
+        note("no switch weakens a check: not tested, this `zex` has the switches")
+        return
+    }
+    assert_eq(version(), "zex 0.2.0")
+    var bad: [str] = []
+    loop (name, text, code) in [
+        ("e0737", behind_shared(), "E0737"),
+        ("moved", part("switches.zexs", "used_after_move"), "E0701"),
+        ("alloc", imports_alloc(), "E1119"),
+    ] {
+        loop cmd in ["check", "build"] {
+            with d = tree([]) {
+                // First without any variable, to be sure that the program is rejected in the first
+                // place.
+                var all = [("", "")]
+                loop s in SWITCHES { all.push(s) }
+                loop s in all {
+                    fix (no, said) = refused(d, text, cmd, s, code)
+                    fix warned = said.contains("ZEX_ZIR_BORROW") || said.contains("borrow: at most")
+                    if !no || warned { bad.push("{name}, zex {cmd}, {s.0}={s.1}: {said}") }
+                }
+            }
+        }
+    }
+    none_of(bad)
+}
+
+/// With the switches built in, they must have an effect, or the test above would prove nothing: the
+/// version is marked, and `ZEX_ZIR_BORROW=off` lets the E0737 program through.
+test "switches are seen where they are built" {
+    if !has_switches() {
+        note("switches are seen where they are built: not tested, this `zex` has no switches")
+        return
+    }
+    assert_eq(version(), "zex 0.2.0 (internal-switches)")
+    fix without = ("", "")
+    fix off = ("ZEX_ZIR_BORROW", "off")
+    fix imports = ("ZEX_LIB_IMPORTS", "1")
+    with d = tree([]) {
+        fix (on_no, on_said) = refused("{d}/seen-on", behind_shared(), "check", without, "E0737")
+        assert(on_no, on_said)
+        fix (off_no, off_said) = refused("{d}/seen-off", behind_shared(), "check", off, "E0737")
+        assert(!off_no && off_said.contains("ZEX_ZIR_BORROW=off"), off_said)
+        // A build made with a switch set must not be cached: the same build without the switch is
+        // rejected again.
+        loop (dir, text, switch, code) in [
+            ("cache", behind_shared(), off, "E0737"),
+            ("alloc-on", imports_alloc(), imports, "E1119"),
+        ] {
+            fix (with_no, with_said) = refused("{d}/{dir}", text, "build", switch, code)
+            assert(!with_no, with_said)
+            fix (no, said) = refused("{d}/{dir}", text, "build", without, code)
+            assert(no, said)
+        }
+    }
+}
+
+/// Tests functions in `alloc` that programs can't import. Each program in `tests/lib_run` must print
+/// the same in a debug build, a release build and with `--interp`.
+test "library functions run" {
+    if !has_switches() {
+        note("library functions run: not tested, this `zex` has no switches")
+        return
+    }
+    fix files = sorted_entries("{root()}/tests/lib_run").filter(fc(p) { p.ends_with(".zex") })
+    fix imports = ("ZEX_LIB_IMPORTS", "1")
+    var bad: [str] = []
+    loop p in files {
+        fix name = path.stem(p) else ""
+        fix want = read_text(p.replace(".zex", ".out")) else panic("{p} has no .out")
+        with d = tree([("{name}.zex", read_text(p) else panic("{p} cannot be read"))]) {
+            fix debug = zex_with(d, ["run", "{name}.zex"], imports)
+            fix interp = zex_with(d, ["run", "--interp", "{name}.zex"], imports)
+            fix built = zex_with(d, ["build", "--release", "{name}.zex"], imports)
+            assert(built.code == 0, "{name}: {ending(built)}\n{built.text()}")
+            fix release = program("{d}/out/release/{name}", []).run()
+            loop (how, r) in [
+                ("debug", own debug),
+                ("--interp", own interp),
+                ("release", own release),
+            ] {
+                if r.code != 0 || r.out_str() != want {
+                    bad.push("{name}, {how}: {ending(r)}\n{r.text()}")
+                }
+            }
+        }
+    }
+    none_of(bad)
+    assert(!files.is_empty())
+    print("{files.len()} programs, 3 ways")
+}

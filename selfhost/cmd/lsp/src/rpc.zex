@@ -1,0 +1,412 @@
+// Message framing (a header with the length, then JSON-RPC 2.0), and the queue
+// between the reader and the worker.
+
+import std.collections.{Deque}
+import std.io
+import std.io.{BufReader, Reader, Writer}
+import std.sync.{Condition, Mutex}
+import std.thread
+
+import base.say
+import sys
+
+import app.json
+import app.json.{Value, map}
+import app.uri.{ascii_lower}
+
+/// Large enough for the largest text, even if every byte is written as `\u0000`.
+pub const MAX_MESSAGE: int = 32 << 20
+const MAX_HEADER: int = 8 << 10
+
+pub const PARSE_ERROR: int = -32700
+pub const INVALID_REQUEST: int = -32600
+pub const METHOD_NOT_FOUND: int = -32601
+pub const INVALID_PARAMS: int = -32602
+pub const INTERNAL_ERROR: int = -32603
+pub const NOT_INITIALIZED: int = -32002
+pub const CANCELLED: int = -32800
+pub const CONTENT_MODIFIED: int = -32801
+pub const REQUEST_FAILED: int = -32803
+
+/// A code and a message.
+pub type Fault: Error, Copy {
+    pub code: int
+    pub msg: str
+
+    pub fc message(self): str { self.msg }
+}
+
+pub type Message {
+    | Request(id: Value, method: str, params: Value)
+    | Note(method: str, params: Value)
+    /// The answer to a request from the server. We don't need any of them.
+    | Answer
+    /// Something we can't understand. This may have been its id.
+    | Bad(id: Value, fault: Fault)
+}
+
+/// At most `left` more bytes of `from`.
+view type Take<R: Reader>: Reader {
+    mut from: BufReader<R>
+    left: int
+
+    pub fc read(mut self, mut into: SliceMut<u8>): int! {
+        var part = into.slice(0, into.len().min(self.left))
+        if part.is_empty() { return 0 }
+        fix n = self.from.read(mut part) else { fail error("cannot read: {err.message()}") }
+        self.left -= n
+        n
+    }
+
+    /// The bytes up to and including the next `\n`, or up to the end.
+    fc line(mut self): bytes! {
+        var out: [u8] = []
+        var one: [u8] = [0]
+        loop out.is_empty() || one[0] != 10 {
+            if try self.read(mut one[..]) == 0 { break }
+            out.push(one[0])
+        }
+        sys.of_list(own out)
+    }
+}
+
+/// Reads the bytes of the next message. `none` if the stream ends between two
+/// messages. After an error there's no way to tell where the next one starts.
+pub fc read_frame<R: Reader>(mut input: BufReader<R>): bytes?! {
+    fix length = try read_header(mut input) else { return none }
+    if length > MAX_MESSAGE.to_u64() { fail error("a message of {length} bytes is too large") }
+    fix n = length.to_int()
+    var rest = Take(from: mut input, left: n)
+    fix body = try rest.read_all()
+    if body.len() != n { fail error("the stream ends inside of a message") }
+    fix whole: bytes? = body
+    whole
+}
+
+/// The length that the header gives.
+fc read_header<R: Reader>(mut input: BufReader<R>): u64?! {
+    var head = Take(from: mut input, left: MAX_HEADER)
+    var length: u64? = none
+    var first = true
+    loop {
+        fix line = try head.line()
+        if line.is_empty() && first { return none }
+        first = false
+        fix end = line.len() - 2
+        if end < 0 || line[end] != 13 || line[end + 1] != 10 {
+            fail error("a line of the header does not end, or the header is too long")
+        }
+        if end == 0 { break }
+        var colon = 0
+        loop colon < end && line[colon] != 58 { colon += 1 }
+        if colon == end { fail error("a line of the header has no `:`") }
+        fix name = ascii_lower(say.lossy(line.slice(0, colon)))
+        fix value = say.lossy(trim_ascii(line.slice(colon + 1, end)))
+        match name {
+            "content-length" -> {
+                fix n = digits(value)
+                if n == none || length != none { fail error("`Content-Length` is not one number") }
+                length = n
+            }
+            // Old clients say `utf8`.
+            "content-type" -> {
+                fix v = ascii_lower(value)
+                fix at = v.find("charset=")
+                if at != none {
+                    fix set = without_quotes(v.slice(at + 8, v.len()))
+                    if set != "utf-8" && set != "utf8" { fail error("only UTF-8 is understood") }
+                }
+            }
+            _ -> {}
+        }
+    }
+    if length == none { fail error("the header has no `Content-Length`") }
+    length
+}
+
+fc trim_ascii(b: bytes): bytes {
+    fix is_blank = fc(c: u8): bool { c == 32 || c == 9 || c == 10 || c == 12 || c == 13 }
+    var (lo, hi) = (0, b.len())
+    loop lo < hi && is_blank(b[lo]) { lo += 1 }
+    loop lo < hi && is_blank(b[hi - 1]) { hi -= 1 }
+    b.slice(lo, hi)
+}
+
+/// The number of a text that has only digits.
+fc digits(s: str): u64? {
+    if s.is_empty() || !s.chars().all(fc(c) { c.is_digit() }) { return none }
+    fix n = u64.parse(s) else { return none }
+    n
+}
+
+fc without_quotes(s: str): str {
+    fix b = s.to_bytes()
+    var (lo, hi) = (0, b.len())
+    loop lo < hi && b[lo] == 34 { lo += 1 }
+    loop lo < hi && b[hi - 1] == 34 { hi -= 1 }
+    s.slice(lo, hi)
+}
+
+pub fc write_frame<W: Writer>(mut out: W, v: Value) ! {
+    fix body = v.to_str()
+    try out.write_str("Content-Length: {body.len()}\r\n\r\n{body}")
+    try out.flush()
+}
+
+pub fc read_message(body: bytes): Message {
+    fix v = json.parse(body) else {
+        return Message.Bad(id: Value.Null, fault: Fault(code: PARSE_ERROR, msg: err.msg))
+    }
+    fix bad = fc(id: Value, what: str): Message {
+        Message.Bad(id: id.clone(), fault: Fault(code: INVALID_REQUEST, msg: what))
+    }
+    match own v {
+        Map(members) -> {
+            var m = own members
+            fix id = m.remove("id")
+            var good = true
+            var known = Value.Null
+            if id != none {
+                match id {
+                    Int(_) | Str(_) -> { known = id.clone() }
+                    _ -> { good = false }
+                }
+            }
+            fix version = m.get("jsonrpc") else Value.Null
+            if (version.str() else "") != "2.0" { return bad(known, "`jsonrpc` is not \"2.0\"") }
+            fix given = m.remove("method") else {
+                if m.contains("result") || m.contains("error") { return Message.Answer }
+                Value.Null
+            }
+            fix method = given.str() else {
+                return bad(known, "`method` is not a string")
+            }
+            if !good { return bad(known, "`id` is not an integer or a string") }
+            fix params = m.remove("params") else Value.Null
+            match params {
+                Null | Map(_) | List(_) -> {}
+                _ -> { return bad(known, "`params` is not an object or an array") }
+            }
+            if id == none { return Message.Note(method: method, params: own params) }
+            Message.Request(id: own known, method: method, params: own params)
+        }
+        _ -> bad(Value.Null, "a message is an object")
+    }
+}
+
+/// The answer to a request.
+pub fc answer(own id: Value, own r: Value ! Fault): Value {
+    var key = "result"
+    fix v = own r else {
+        key = "error"
+        map([("code", Value.Int(n: err.code)), ("message", Value.Str(s: err.msg))])
+    }
+    map([("jsonrpc", Value.Str(s: "2.0")), ("id", own id), (key, own v)])
+}
+
+pub fc note(method: str, own params: Value): Value {
+    map([("jsonrpc", Value.Str(s: "2.0")), ("method", Value.Str(s: method)), ("params", own params)])
+}
+
+/// Messages that have been read but not processed. Holds as many bytes as the
+/// largest message can have, or a single message. When it's full the reader waits.
+/// `D` is what the checking threads tell.
+pub type Queue<D> {
+    inner: Mutex<Inner<D>>
+    changed: Condition
+
+    pub fc new(): Queue<D> {
+        Queue(inner: Mutex(Inner<D>(list: Deque(), done: Deque())), changed: Condition())
+    }
+
+    /// `size` is the length of its text.
+    pub fc push(self, own m: Message, size: int) {
+        fix room = fc(q: Inner<D>): bool { q.list.is_empty() || q.bytes + size <= MAX_MESSAGE }
+        with q = self.changed.wait(self.inner, room) {
+            q.bytes += size
+            q.list.push_back((own m, size))
+        }
+        self.changed.notify_all()
+    }
+
+    pub fc done(self, thread: int, own d: D) {
+        with q = self.inner.lock() { q.done.push_back((thread, own d)) }
+        self.changed.notify_all()
+    }
+
+    pub fc close(self) {
+        with q = self.inner.lock() { q.closed = true }
+        self.changed.notify_all()
+    }
+
+    /// The next message. Messages have priority over results, because after an
+    /// edit nobody cares about results for the old text. If `until` (of `sys.clock`)
+    /// has passed, returns whatever is there.
+    pub fc pop(self, until: int?): Next<D> {
+        fix next = if until == none {
+            with q = self.changed.wait(self.inner, fc(q) { q.has_next() }) { q.next() }
+        } else {
+            self.pop_within(1ns * (until - sys.clock()).max(0)) else Next<D>.Time
+        }
+        // There may be room for one more message now.
+        self.changed.notify_all()
+        next
+    }
+
+    fc pop_within(self, left: Duration): Next<D>! {
+        with q = try self.changed.wait_timeout(self.inner, left, fc(q) { q.has_next() }) {
+            q.next()
+        }
+    }
+
+    /// Whether `f` is true for one of the waiting messages.
+    pub fc any(self, f: fc(Message): bool): bool {
+        with q = self.inner.lock() { q.list.each().any(fc(m) { f(m.0) }) }
+    }
+}
+
+type Inner<D> {
+    list: Deque<(Message, int)>
+    bytes: int = 0
+    closed: bool = false
+    /// From the checking threads, with the id of the thread.
+    done: Deque<(int, D)>
+
+    fc has_next(self): bool { !self.list.is_empty() || self.closed || !self.done.is_empty() }
+
+    fc next(mut self): Next<D> {
+        fix first = self.list.pop_front()
+        if first != none {
+            fix (m, size) = own first
+            self.bytes -= size
+            return Next<D>.Message(m: own m)
+        }
+        if self.closed { return Next<D>.End }
+        fix (i, d) = self.done.pop_front() else { return Next<D>.Time }
+        Next<D>.Done(thread: i, d: own d)
+    }
+}
+
+pub type Next<D> {
+    | Message(m: Message)
+    | Done(thread: int, d: D)
+    /// The deadline came first.
+    | Time
+    /// There won't be any more.
+    | End
+}
+
+/// The messages of a stream, and what is wrong after them.
+fc frames(s: str): ([str], str) {
+    var input = BufReader<io.Bytes>(io.Bytes(s.to_bytes()))
+    var all: [str] = []
+    loop {
+        fix b = read_frame(mut input) else { return (own all, err.message()) }
+        if b == none { return (own all, "") }
+        all.push(say.lossy(b))
+    }
+}
+
+test "frames_one_after_the_other" {
+    fix s = "content-length:2\r\n\r\n\{}Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: 4\r\n\r\n\"đ\""
+    fix (all, why) = frames(s)
+    assert_eq(all, ["\{}", "\"đ\""])
+    assert_eq(why, "")
+    var out = Kept()
+    try write_frame(mut out, Value.Str(s: "đ"))
+    assert_eq(say.lossy(sys.of_list(out.all.clone())), "Content-Length: 4\r\n\r\n\"đ\"")
+}
+
+type Kept: Writer {
+    all: [u8] = []
+
+    pub fc write(mut self, data: Slice<u8>): int! {
+        loop x in data { self.all.push(x) }
+        data.len()
+    }
+
+    pub fc flush(mut self) ! {}
+}
+
+test "a_header_is_strict" {
+    loop s in [
+        "Content-Length: 2\n\n\{}",
+        "Content-Length: 2\r\n",
+        "Content-Length 2\r\n\r\n\{}",
+        "Content-Length: -2\r\n\r\n\{}",
+        "Content-Length: +2\r\n\r\n\{}",
+        "Content-Length:\r\n\r\n\{}",
+        "Content-Length: 2 2\r\n\r\n\{}",
+        "Content-Length: 2\r\nContent-Length: 2\r\n\r\n\{}",
+        "Content-Length: 99999999999999999999999\r\n\r\n\{}",
+        "Content-Length: 67108865\r\n\r\n\{}",
+        "Content-Type: text/plain; charset=latin1\r\nContent-Length: 2\r\n\r\n\{}",
+        "X: 1\r\n\r\n\{}",
+        "\r\n",
+        "Content-Length: 3\r\n\r\n\{}",
+        "x",
+    ] {
+        fix (all, why) = frames(s)
+        assert(all.is_empty() && why != "", say.quoted(s))
+    }
+    fix long = "X: {"x".repeat(1 << 20)}\r\nContent-Length: 2\r\n\r\n\{}"
+    fix (_, why) = frames(long)
+    assert(why.contains("too long"), why)
+}
+
+test "messages_that_are_none" {
+    fix code = fc(s: str): (Value, int) {
+        match read_message(s.to_bytes()) {
+            Bad(id, fault) -> (id.clone(), fault.code)
+            _ -> panic(s)
+        }
+    }
+    fix one = Value.Int(n: 1)
+    loop (s, id, want) in [
+        ("\{", Value.Null, PARSE_ERROR),
+        ("[]", Value.Null, INVALID_REQUEST),
+        ("\{}", Value.Null, INVALID_REQUEST),
+        ("\{\"id\":1,\"method\":\"x\"}", one.clone(), INVALID_REQUEST),
+        ("\{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"x\"}", one.clone(), INVALID_REQUEST),
+        ("\{\"jsonrpc\":\"2.0\",\"id\":1}", one.clone(), INVALID_REQUEST),
+        ("\{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":2}", Value.Str(s: "a"), INVALID_REQUEST),
+        ("\{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"x\"}", Value.Null, INVALID_REQUEST),
+        ("\{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"x\"}", Value.Null, INVALID_REQUEST),
+        (
+            "\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x\",\"params\":3}",
+            one.clone(),
+            INVALID_REQUEST
+        ),
+    ] {
+        assert_eq(code(s), (id.clone(), want))
+    }
+    fix r = "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}"
+    match read_message(r.to_bytes()) {
+        Answer -> {}
+        _ -> panic(r)
+    }
+}
+
+test "the_reader_waits_when_too_much_is_there" {
+    fix q = shared Queue<int>.new()
+    fix t = thread.spawn(own fc() {
+        loop _ in 0..8 { q.push(Message.Answer, MAX_MESSAGE / 2 + 1) }
+        q.close()
+    })
+    var n = 0
+    loop {
+        match q.pop(none) {
+            Message(_) -> {}
+            _ -> break
+        }
+        with inner = q.inner.lock() { assert(inner.bytes <= MAX_MESSAGE) }
+        n += 1
+    }
+    try t.join()
+    assert_eq(n, 8)
+    fix empty = Queue<int>.new()
+    match empty.pop(sys.clock()) {
+        Time -> {}
+        _ -> panic("something is there")
+    }
+}

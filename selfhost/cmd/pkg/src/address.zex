@@ -1,0 +1,242 @@
+// Checks what a package says about where others come from. All of it could be
+// written by an attacker, and it ends up in arguments of `git` and in file names.
+
+import std.text.{StrBuilder}
+
+import compiler.chars
+import compiler.toml
+
+/// Why `url` isn't a valid package address. The reason never quotes it.
+pub fc check_url(url: str): str? {
+    if url.len() > 1000 { return "this address is too long" }
+    var who: str? = none
+    var host = ""
+    var path = ""
+    fix parts = split_first(url, "://")
+    if parts != none {
+        fix (scheme, rest) = parts
+        if scheme != "https" && scheme != "ssh" {
+            return "only `https://` and `ssh://` are accepted"
+        }
+        fix (front, behind) = split_first(rest, "/") else (rest, "")
+        path = behind
+        fix (u, h) = split_last(front, "@") else ("", front)
+        if h.len() != front.len() { who = u }
+        if scheme == "https" && who != none {
+            return "an address with `https` has no user and no password in it"
+        }
+        fix (name, port) = split_first(h, ":") else (h, "1")
+        if !is_port(port) { return "the part before the first `/` is `host` or `host:port`" }
+        host = name
+    } else {
+        fix no = "an address is `https://...` or `ssh://...`"
+        fix (front, rest) = split_first(url, ":") else { return no }
+        fix (u, h) = split_last(front, "@") else { return no }
+        who = u
+        host = h
+        path = if rest.starts_with("/") { rest.slice(1, rest.len()) } else { rest }
+    }
+    fix user = who
+    if user != none && user.contains(":") { return "an address has no password in it" }
+    if user != none && !is_word(user, "-._") {
+        return "the user is made of letters, digits and `-._`"
+    }
+    if !is_word(host, "-.") || host.split(".").any(fc(p) { p.is_empty() }) {
+        return "the host is made of letters, digits and `-.`"
+    }
+    loop p in path.split("/") {
+        if p == "." || p == ".." || !is_word(p, "-._~+") {
+            return "the path has parts of letters, digits and `-._~+`, with one `/` between"
+        }
+    }
+    none
+}
+
+/// The text before the first `sep` and the one after it.
+pub fc split_first(s: str, sep: str): (str, str)? {
+    fix i = s.find(sep) else { return none }
+    (s.slice(0, i), s.slice(i + sep.len(), s.len()))
+}
+
+/// The same for the last `sep`, which is one byte long.
+fc split_last(s: str, sep: str): (str, str)? {
+    fix (b, x) = (s.to_bytes(), sep.to_bytes()[0])
+    var i = b.len()
+    loop i > 0 {
+        i -= 1
+        if b[i] == x { return (s.slice(0, i), s.slice(i + 1, s.len())) }
+    }
+    none
+}
+
+/// A number from 1 to 65535, in digits only.
+fc is_port(s: str): bool {
+    if s.is_empty() { return false }
+    var n = 0
+    loop c in s.chars() {
+        fix d = c.to_int() - 48
+        if d < 0 || d > 9 { return false }
+        n = (n * 10 + d).min(65536)
+    }
+    n >= 1 && n <= 65535
+}
+
+/// A leading `-` could be taken as an option by `ssh`.
+fc is_word(s: str, more: str): bool {
+    !s.is_empty() && !s.starts_with("-") && all_of(s, more)
+}
+
+/// Whether `s` has only ASCII letters, digits and characters of `more`.
+fc all_of(s: str, more: str): bool {
+    loop c in s.chars() {
+        fix n = c.to_int()
+        fix usual = (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122)
+        if !usual && !more.contains("{c}") { return false }
+    }
+    true
+}
+
+/// Checks a tag before anything else is done with it.
+pub fc check_tag(tag: str): str? {
+    if tag.is_empty() || tag.len() > 200 || tag.starts_with("-") || !all_of(tag, "-._+/") {
+        return "a tag is made of letters, digits and `-._+/`, and starts with no `-`"
+    }
+    none
+}
+
+/// Requires a full commit id. A short one can become ambiguous later.
+pub fc check_rev(rev: str): str? {
+    if !is_hex(rev, 40) && !is_hex(rev, 64) {
+        return "a commit is written in full: 40 or 64 digits from `0` to `f`"
+    }
+    none
+}
+
+/// Why `path` isn't valid in `path = "..."`.
+pub fc check_path(path: str): str? {
+    if path.is_empty() || path.len() > 1000 { return "a `path` is the name of a directory" }
+    if path.starts_with("/") ||
+            path.chars().any(fc(c) { c == ':' || c == '\\' || chars.is_control(c) }) {
+        return "a `path` starts at this `zex.toml` and has `/` between its parts"
+    }
+    none
+}
+
+/// Whether `s` is `n` lowercase hex digits.
+pub fc is_hex(s: str, n: int): bool {
+    if s.len() != n { return false }
+    loop c in s.chars() {
+        fix x = c.to_int()
+        if !((x >= 48 && x <= 57) || (x >= 97 && x <= 102)) { return false }
+    }
+    true
+}
+
+/// The address without the user part, for messages.
+pub fc shown(url: str): str {
+    fix (a, b) = toml.secret(url) else { return url }
+    "{url.slice(0, a)}{url.slice(b + 1, url.len())}"
+}
+
+/// Removes the part before the `@` from each address in the text, because it may be
+/// a password, and everything that could affect the terminal.
+pub fc scrub(text: str): str {
+    var out: [str] = []
+    loop l in text.lines() {
+        var clean = StrBuilder()
+        loop c in l.chars() { if !chars.is_control(c) { clean.add_char(c) } }
+        out.push(shown(clean.to_str()))
+    }
+    out.join("\n")
+}
+
+test "addresses" {
+    loop s in [
+        "https://example.com/zex/markdown",
+        "https://example.com:8443/~me/a.git",
+        "ssh://git@example.com/a/b",
+        "ssh://example.com:22/a",
+        "git@example.com:a/b.git",
+        "git@example.com:/srv/a",
+    ] {
+        assert(check_url(s) == none, s)
+    }
+    loop s in [
+        "",
+        "a",
+        "/srv/a",
+        "../a",
+        "example.com:a",
+        "http://example.com/a",
+        "git://example.com/a",
+        "file:///srv/a",
+        "HTTPS://example.com/a",
+        "ext::sh -c touch% /tmp/x",
+        "ext::https://example.com/a",
+        "fd::17/a",
+        "--upload-pack=touch /tmp/x",
+        "-u@example.com:a",
+        "ssh://-oProxyCommand=x/a",
+        "ssh://git@-oProxyCommand=x/a",
+        "git@-oProxyCommand=x:a",
+        "git@example.com:-a",
+        "git@example.com:",
+        "https://example.com",
+        "https://example.com/",
+        "https://example.com/a/",
+        "https://example.com//a",
+        "https://example.com/../a",
+        "https://example.com/a b",
+        "https://example.com/a\n",
+        "https://example.com/a\0",
+        "https://example.com/%2e%2e",
+        "https://example.com/a?token=1",
+        "https://example.com/a#b",
+        "https://example.com:0/a",
+        "https://example.com:+1/a",
+        "https://example.com:99999/a",
+        "https://exa..mple/a",
+        "https://user@example.com/a",
+        "https://user:s3cret@example.com/a",
+        "https://user:s3/cret@example.com/a",
+        "ssh://user:s3cret@example.com/a",
+        "user:s3cret@example.com:a",
+        "https://éxample.com/a",
+    ] {
+        fix why = check_url(s) else panic(s)
+        assert(!why.contains("s3") && !why.contains("cret"), why)
+    }
+    assert(check_url("https://example.com/{"a".repeat(2000)}") != none)
+}
+
+test "tags_commits_paths" {
+    assert(check_tag("v1.4.0") == none)
+    loop s in ["", "-f", "a b", "a~1", "a^", "a:b", "a*", "@\{u}", "a\n", "é"] {
+        assert(check_tag(s) != none, s)
+    }
+    assert(check_rev("0a".repeat(20)) == none)
+    assert(check_rev("0a".repeat(32)) == none)
+    loop s in ["", "0a0a0a0", "0A".repeat(20), "0g".repeat(20), "HEAD"] {
+        assert(check_rev(s) != none, s)
+    }
+    assert(check_path("../a/b") == none)
+    loop s in ["", "/a", "c:/a", "a\\b", "a\0b"] { assert(check_path(s) != none, s) }
+}
+
+test "who_uses_an_address_is_not_shown" {
+    loop (s, want) in [
+        ("https://u:p@h/a", "https://h/a"),
+        ("https://u:p/@w@h/a", "https://h/a"),
+        ("git@h:a", "h:a"),
+        ("fatal: no 'https://u:p@h/a'", "fatal: no 'https://h/a'"),
+        ("cannot reach git@h now", "cannot reach h now"),
+        ("\u{1b}[31mred\u{7}", "[31mred"),
+        ("plain\nlines", "plain\nlines"),
+    ] {
+        assert_eq(scrub(s), want)
+    }
+    assert_eq(
+        toml.stars("# é\na = \{ git = \"https://u:p w@h/a\" }\nb = \"g@h:a\"\n"),
+        "# é\na = \{ git = \"https://*****@h/a\" }\nb = \"*@h:a\"\n",
+    )
+}

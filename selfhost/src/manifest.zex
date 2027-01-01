@@ -3,6 +3,8 @@
 
 import std.mem
 
+import sys
+
 import app.build.{Tier}
 import app.diag
 import app.diag.{Diags}
@@ -20,6 +22,10 @@ const NOWHERE: Span = Span(file: FileId(n: 0), lo: 0, hi: 0)
 pub type Placed: Copy {
     pub text: str = ""
     pub span: Span = NOWHERE
+
+    /// The text as a path. Without `path_of`, a character that marks a byte which isn't UTF-8 would
+    /// be taken for that byte.
+    pub fc path(self): str { sys.path_of(self.text.to_bytes()) }
 }
 
 /// The contents of a package's manifest.
@@ -46,6 +52,7 @@ pub type Manifest {
     pub ui: Ui? = none
     /// `[bundle]`, each string with its location.
     pub bundle: [(str, Placed)] = []
+    pub runtime: Runtime = Runtime()
 
     /// A copy of the contents, even if this is behind a `shared`.
     pub fc copied(self): Manifest { self.clone() }
@@ -83,6 +90,39 @@ pub type Manifest {
         t
     }
 }
+
+/// `[runtime]` (spec §32.1).
+pub type Runtime: Copy {
+    /// `none`: one per processor.
+    pub workers: int? = none
+    pub blocking_threads: int = 64
+    /// In bytes, for a release build.
+    pub stack: int = 256 << 10
+    /// In nanoseconds.
+    pub exit_grace: int = 5_000_000_000
+}
+
+/// An integer followed by one of the units, such as `64kb`. A number too large for an `int` gives
+/// `none`: Rust parses a `u64`, but those are above every range here anyway.
+fc with_unit(s: str, units: [(str, int)]): int? {
+    fix b = s.to_bytes()
+    var n = 0
+    var at = 0
+    loop at < b.len() && b[at] >= 48 && b[at] <= 57 {
+        n = n * 10 + b[at].to_int() - 48
+        if n > MOST_UNITS { return none }
+        at += 1
+    }
+    if at == 0 { return none }
+    fix unit = s.slice(at, s.len())
+    loop u in units {
+        if u.0 == unit { return if n > MOST_UNITS / u.1 { none } else { n * u.1 } }
+    }
+    none
+}
+
+/// Above the upper end of every range in `[runtime]`.
+const MOST_UNITS: int = 1 << 52
 
 pub fc no_manifest(): Manifest { Manifest() }
 
@@ -261,12 +301,64 @@ type Reader {
         }
     }
 
-    fc number(mut self, k: Key, v: Value) {
-        fix ok = match v.val {
-            Int(n) -> n >= 1
-            _ -> false
+    fc number(mut self, k: Key, v: Value, most: int): int? {
+        fix n = match v.val {
+            Int(n) -> n
+            _ -> 0
         }
-        if !ok { self.err("E1003", v.span, "`{k.text}` is a number above 0") }
+        if n < 1 {
+            self.err("E1003", v.span, "`{k.text}` is a number above 0")
+            return none
+        }
+        if n > most {
+            self.err("E1003", v.span, "`{k.text}` is at most {most}")
+            return none
+        }
+        n
+    }
+
+    /// A string with a number and a unit, from `least` to `most`; `what` describes it in the error.
+    fc measure(
+        mut self,
+        k: Key,
+        v: Value,
+        units: [(str, int)],
+        least: int,
+        most: int,
+        what: str,
+    ): int? {
+        match v.val {
+            Str(s) -> {
+                fix n = with_unit(s, units)
+                if n != none && n >= least && n <= most { return n }
+            }
+            _ -> {}
+        }
+        self.err("E1003", v.span, "`{k.text}` is {what}")
+        none
+    }
+
+    fc runtime(mut self, e: Entry) {
+        match e.key.text {
+            "workers" -> { self.m.runtime.workers = self.number(e.key, e.value, 1024) }
+            "blocking_threads" -> {
+                fix n = self.number(e.key, e.value, 4096)
+                if n != none { self.m.runtime.blocking_threads = n }
+            }
+            "stack" -> {
+                fix units = [("kb", 1 << 10), ("mb", 1 << 20)]
+                fix what = "a size from \"64kb\" to \"256mb\""
+                fix n = self.measure(e.key, e.value, units, 64 << 10, 256 << 20, what)
+                if n != none { self.m.runtime.stack = n }
+            }
+            "exit_grace" -> {
+                fix units = [("ms", 1_000_000), ("s", 1_000_000_000), ("m", 60_000_000_000)]
+                fix what = "a time from \"0s\" to \"60m\", such as \"500ms\""
+                fix n = self.measure(e.key, e.value, units, 0, 3_600_000_000_000, what)
+                if n != none { self.m.runtime.exit_grace = n }
+            }
+            _ -> {}
+        }
     }
 
     /// The string in `v`, if it is one of `all`.
@@ -328,13 +420,7 @@ type Reader {
                     t.entries,
                     ["workers", "blocking_threads", "stack", "exit_grace"],
                 )
-                loop e in t.entries {
-                    match e.key.text {
-                        "workers" | "blocking_threads" -> self.number(e.key, e.value)
-                        "stack" | "exit_grace" -> { self.text(e.key, e.value) }
-                        _ -> {}
-                    }
-                }
+                loop e in t.entries { self.runtime(e) }
             }
             "link" if n == 1 -> self.link(t)
             "target" if n == 2 -> {
@@ -377,6 +463,24 @@ type Reader {
         }
     }
 
+    /// Paths that start at this `zex.toml`. Any other is an error and not in the result, so
+    /// nobody looks for it.
+    fc paths(mut self, k: Key, v: Value): [Placed] {
+        var all: [Placed] = []
+        loop p in self.texts(k, v) {
+            if is_relative(p.text) {
+                all.push(p)
+            } else {
+                self.err(
+                    "E1003",
+                    p.span,
+                    "a path in `[link]` starts at this `zex.toml` and has `/` between its parts",
+                )
+            }
+        }
+        all
+    }
+
     fc link(mut self, t: Table) {
         self.known("`[link]`", t.entries, ["libs", "c_sources", "c_include"])
         loop e in t.entries {
@@ -392,10 +496,10 @@ type Reader {
                         self.m.libs.push(l.text)
                     }
                 }
-                "c_sources" -> { self.m.c_sources = self.texts(e.key, e.value) }
+                "c_sources" -> { self.m.c_sources = self.paths(e.key, e.value) }
                 "c_include" -> {
                     var seen: Set<str> = Set()
-                    fix all = self.texts(e.key, e.value)
+                    fix all = self.paths(e.key, e.value)
                     loop d in all {
                         fix again = seen.contains(d.text)
                         seen.add(d.text)
@@ -521,7 +625,7 @@ type Reader {
                 "panic" -> {
                     self.m.abort = self.one_of(e.key, e.value, ["unwind", "abort"]) == "abort"
                 }
-                "const_steps" -> self.number(e.key, e.value)
+                "const_steps" -> { self.number(e.key, e.value, 0x7FFF_FFFF_FFFF_FFFF) }
                 _ -> {}
             }
         }
@@ -699,10 +803,31 @@ pub fc at_name(f: str): bool {
     n.starts_with("@")
 }
 
+/// Whether the text `s` starts where it's put: no root, no drive, no other computer.
+fc is_relative(s: str): bool {
+    loop c in s.chars() {
+        if c == ':' || c == '\\' || c < ' ' || (c >= '\u{7f}' && c <= '\u{9f}') { return false }
+    }
+    !s.starts_with("/")
+}
+
+test "a path in link starts here" {
+    loop s in ["a.c", "c/a.c", "../a.c", "é.c", ""] { assert(is_relative(s), s) }
+    loop s in ["/a", "//host/s/x", "c:/a", "a\\b", "a\0b"] { assert(!is_relative(s), s) }
+}
+
 /// The message for a C source whose name starts with `@` (`at_name`). (No `:` before the `@`:
 /// messages about packages go through the removal of addresses, which would take `a:b@` for a
 /// password.)
 pub const AT_NAME: str = "the name of a C source cannot start with `@`, which clang reads as a file of arguments"
+
+test "a name with a character that marks a byte" {
+    // `sys` writes the byte 255 of a path as U+10FFFF. In `zex.toml` that is a character like any
+    // other, and the file has its four bytes in its name.
+    fix p = Placed(text: "a\u{10ffff}.c")
+    assert(sys.raw(p.path()) == p.text.to_bytes())
+    assert(sys.raw(p.text) != p.text.to_bytes())
+}
 
 test "versions" {
     assert_eq((parse_version("1.20.3") else Version()).to_str(), "1.20.3")

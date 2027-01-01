@@ -1,0 +1,233 @@
+// What the server says about programs is what `zex check` says, and what it shows is what the
+// language has.
+
+import std.path
+
+import compiler.diag
+import compiler.lexer
+import compiler.span
+import compiler.token.{Kw}
+import kit
+import kit.{Work, filter, parallel, root, sorted_entries, tree}
+import lsp.json
+import lsp.json.{Value, map}
+import sys
+
+import app.editor.{Editor, doc, is, list_at, n, pos, read, text_at}
+import app.found.{published, same_as}
+
+fc is_zex(p: str): bool { p.ends_with(".zex") }
+
+/// A name, a value and the type that both a hover and an error write for it.
+fc types(): [(str, str, str)] {
+    [
+        ("ints", "[1, 2]", "[int]"),
+        ("rows", "[[1], [2]]", "[[int]]"),
+        ("ages", "\{\"a\": 1}", "\{str: int}"),
+        ("here", "\{\"a\": [Point(y: 1)]}", "\{str: [Point]}"),
+        ("far", "geo.all()", "[Point]"),
+        ("held", "Box(one: [1])", "Box<[int]>"),
+        ("may", "ints.get(0)", "int?"),
+        ("first", "rows.first()", "[int]?"),
+        ("call", "count", "fc([int], mut \{str: int}): \{str: int}"),
+        ("many", "Map<int, fc(): [int]>()", "\{int: fc(): [int]}"),
+    ]
+}
+
+const ALIKE: str = r"""
+    import app.geo
+
+    type Point {
+        y: int
+    }
+
+    type Box<T> {
+        one: T
+    }
+
+    fc count(a: [int], mut b: {str: int}): {str: int} {
+        b.clone()
+    }
+
+    fc main() {
+
+    """
+
+const GEO: str = r"""
+    pub type Point {
+        pub x: int
+    }
+
+    pub fc all(): [Point] {
+        []
+    }
+
+    pub fc one(): Point {
+        Point(x: 1)
+    }
+
+    """
+
+/// A hover and an error message write the type of a variable identically. Two modules each have a
+/// type `Point`, and both are shown simply as `Point`, except in an error that mentions the two
+/// together, which names their modules.
+test "a_hover_and_an_error_write_a_type_alike" {
+    fix types = types()
+    fix start = "{ALIKE.trim()}\n"
+    fix values = types.map(fc(t) { "    fix {t.0} = {t.1}\n" }).join("")
+    fix wrong = types.map(fc(t) { "    fix not_{t.0}: bool = {t.0}\n" }).join("")
+    fix points = "    fix other: Point = geo.one()\n    fix lists: \{str: [Point]} = geo.all()\n}\n"
+    fix first = "{start}{values}".lines().count()
+    with dir = tree([
+        ("zex.toml", "[package]\nname = \"alike\"\nversion = \"0.1.0\"\n"),
+        ("src/geo.zex", GEO),
+        ("src/main.zex", "{start}{values}{wrong}{points}"),
+    ]) {
+        fix file = "{dir}/src/main.zex"
+        var e = Editor.start(dir)
+        e.initialize(dir)
+        e.open(file)
+        var errors: [str] = []
+        loop errors.is_empty() {
+            fix (f, list) = published(e.must())
+            if f == file { errors = list.filter(fc(m) { m.contains("E0401") }) }
+        }
+        loop want in [
+            "expected app.main.Point, found app.geo.Point",
+            "expected \{str: [app.main.Point]}, found [app.geo.Point]",
+        ] {
+            fix there = errors.each().any(fc(m) { (m.lines().first() else "").ends_with(want) })
+            assert(there, "{want}: {errors}")
+        }
+        loop (i, t) in types.enumerate() {
+            fix (name, _, want) = t
+            fix line = first + i
+            fix found = "] {line + 1}:"
+            fix error = errors.filter(fc(m) { m.contains(found) })
+            assert(error.len() == 1, "no error in line {found} {errors}")
+            fix start = "expected bool, found "
+            fix at = error[0].find(start) else panic(error[0])
+            fix in_error = error[0].slice(at + start.len(), error[0].len()).lines().first() else ""
+            // Hover at the declaration; at a wrong use, it shows the type expected there.
+            fix ask = [("textDocument", doc(file)), ("position", pos(line - types.len(), 8))]
+            e.request(n(i), "textDocument/hover", map(ask.clone()))
+            var hover = e.must()
+            loop !is(hover.get("id") else Value.Null, n(i)) { hover = e.must() }
+            fix text = text_at(hover, ["result", "contents", "value"]) else {
+                panic("{name}: {hover.to_str()}")
+            }
+            fix head = "```zex\n{name}: "
+            assert(text.starts_with(head), "{name}: {text}")
+            fix rest = text.slice(head.len(), text.len())
+            fix in_hover = rest.slice(0, rest.find("\n```") else rest.len())
+            assert_eq((name, in_error), (name, in_hover))
+            assert_eq((name, in_hover), (name, want))
+        }
+        e.stopped()
+    }
+}
+
+/// The programs and packages in `tests/fail` and `tests/run`.
+test "diagnostics_are_those_of_zex_check" {
+    var e = Editor.start("/")
+    e.initialize(root())
+    var bad: [str] = []
+    var count = 0
+    loop d in ["tests/fail", "tests/run"] {
+        loop p in sorted_entries("{root()}/{d}") {
+            if !p.contains(filter()) { continue }
+            fix file = main_file(p) else { continue }
+            count += 1
+            same_as(mut e, p, file) else {
+                bad.push(err.message())
+                break // What it got may be of this program or of the next.
+            }
+        }
+    }
+    print("{count} programs")
+    assert(bad.is_empty(), bad.join("\n"))
+    assert(count > 400 || filter() != "", "only {count} programs")
+    e.stopped()
+}
+
+/// The file to open for a program or a package.
+fc main_file(p: str): str? {
+    if !sys.is_dir(p) { return if is_zex(p) { p } else { none } }
+    loop f in ["main.zex", "lib.zex"] {
+        fix at = "{p}/src/{f}"
+        if kit.read_text(at) != none { return at }
+    }
+    none
+}
+
+/// The programs in `tests/attack`, which has many per file, and in `tests/zir_borrow`.
+test "diagnostics_of_attacks" {
+    with dir = tree([]) {
+        var all = sorted_entries("{root()}/tests/zir_borrow").filter(fc(p) { is_zex(p) })
+        loop p in sorted_entries("{root()}/tests/attack") {
+            fix group = (path.name(p) else "").replace(".zex", "")
+            loop part in read(p).split("//# ").skip(1) {
+                fix end = part.find("\n") else panic(part)
+                fix at = "{dir}/{group}.{part.slice(0, end)}.zex"
+                kit.write(at, part.slice(end + 1, part.len()))
+                all.push(at)
+            }
+        }
+        assert(all.len() > 1200, "{all.len()} programs")
+        // Four servers, each with every fourth program.
+        fix said: [str] = parallel([0, 1, 2, 3], Quarter(all: own all))
+        fix bad = said.filter(fc(w) { w != "" })
+        assert(bad.is_empty(), bad.join("\n"))
+    }
+}
+
+type Quarter: Work<int, str> {
+    all: [str]
+
+    fc one(self, _n: int, from: int): str {
+        self.look(from) else { return err.message() }
+        ""
+    }
+
+    fc look(self, from: int) ! {
+        var e = Editor.start("/")
+        e.initialize(root())
+        var i = from
+        loop i < self.all.len() {
+            try same_as(mut e, self.all[i], self.all[i])
+            i += 4
+        }
+        try e.stop()
+    }
+}
+
+/// The words that VS Code highlights must be exactly the language's keywords.
+test "the_grammar_has_the_keywords" {
+    fix text = read("{root()}/editors/vscode/syntaxes/zex.tmLanguage.json")
+    fix g = json.parse(text.to_bytes()) else panic(err.message())
+    var words: [str] = []
+    loop w in list_at(g, ["repository", "keywords", "patterns"]) else panic("no patterns") {
+        fix m = text_at(w, ["match"]) else { continue }
+        assert(m.starts_with("\\b") && m.ends_with("\\b"), m)
+        var inner = m.slice(2, m.len() - 2)
+        if inner.starts_with("(?:") && inner.ends_with(")") {
+            inner = inner.slice(3, inner.len() - 1)
+        }
+        loop w in inner.split("|") {
+            // Names with a special meaning everywhere that aren't keywords.
+            if !["Self", "err", "it"].contains(w) { words.push(w) }
+        }
+    }
+    loop w in words { assert(Kw.from_word(w) != none, "{w} is no keyword") }
+    loop p in sorted_entries("{root()}/tests/run") {
+        if !is_zex(p) || sys.is_dir(p) { continue }
+        fix text = read(p)
+        var diags = diag.no_diags()
+        loop t in lexer.lex(text, span.FileId(n: 0), mut diags) {
+            match t.tok {
+                Kw(k) -> assert(words.contains(k.as_str()), "{k.as_str()} is missing")
+                _ -> {}
+            }
+        }
+    }
+}

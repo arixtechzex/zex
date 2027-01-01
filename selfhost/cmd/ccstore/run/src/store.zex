@@ -1,0 +1,979 @@
+// Tests the store of linked programs (`src/main.zex`).
+
+import std.env
+import std.fs
+import std.test
+
+import sys
+import sys.{Ran}
+
+import app.tool
+import app.tool.{elsewhere, both, put, read, shown, text}
+
+const C: str = "#include <stdio.h>\nint main(void) \{ printf(\"one\\n\"); return 0; }\n"
+
+/// C with a reference that nothing resolves.
+const OPEN: str = "int f(void); int main(void) \{ return f(); }\n"
+
+type Store {
+    dir: str
+
+    /// A new store in the empty folder `dir`, with `a.c` and `a.o` next to it.
+    fc new(dir: str): Store {
+        fix s = Store(dir: dir)
+        s.tool(["set-up", "store"])
+        s.object("a", C, ["-O0"])
+        s
+    }
+
+    fc at(self, name: str): str { "{self.dir}/{name}" }
+
+    /// Runs cc-store, which has to succeed.
+    fc tool(self, args: [str]) {
+        fix out = tool.tool(args, self.dir)
+        assert(out.ok(), shown(args, out))
+    }
+
+    fc is_intact(self): bool { tool.tool(["check", "store"], self.dir).ok() }
+
+    fc cc(self, args: [str], vars: {str: str} = {}): Ran {
+        tool.plainly(self.at("store/bin/cc"), args, vars, self.dir)
+    }
+
+    fc object(self, name: str, c: str, flags: [str]) {
+        put(self.at("{name}.c"), c)
+        fix args = both(flags, ["-c", "{name}.c", "-o", "{name}.o"])
+        fix out = self.cc(args)
+        assert(out.ok(), shown(args, out))
+    }
+
+    /// Links, and returns what the store did, from the last line of its log.
+    fc link(self, args: [str], vars: {str: str} = {}): str {
+        fix out = self.cc(args, vars)
+        assert(out.ok(), shown(args, out))
+        self.last()
+    }
+
+    /// Links; `why` is for the message if the store did something else than `want`.
+    fc links_as(self, args: [str], want: str, why: str) {
+        fix did = self.link(args)
+        assert(did == want, "{why}: {did}, not {want}")
+    }
+
+    fc log(self): [str] {
+        fix log = fs.read_str(self.at("store/log")) else ""
+        log.lines().to_list()
+    }
+
+    fc last(self): str {
+        fix line = self.log().last() else ""
+        line.slice(0, line.find(" ") else line.len())
+    }
+
+    fc says(self, program: str): str { text(tool.plainly(self.at(program), [], {}, "").out) }
+
+    fc inode(self, program: str): int { inode(self.at(program)) }
+
+    fc kept(self): [str] {
+        var all: [str] = []
+        fix top = self.at("store/programs")
+        fix some = sys.list(top) else { return all }
+        loop d in some {
+            fix here = sys.list("{top}/{d}") else { continue }
+            loop name in here { all.push("{top}/{d}/{name}") }
+        }
+        all
+    }
+}
+
+fc inode(p: str): int { (sys.metadata(p) else panic("{p}: {err.message()}")).ino }
+
+test "the same program is the same file" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        try fs.make_dir("{d}/other")
+        assert_eq(s.link(["a.o", "-o", "x"]), "new")
+        // `zex` does this after linking.
+        try sys.set_mode("{d}/x", 0o755)
+        // Different folders for the object and the program.
+        try fs.copy("{d}/a.o", "{d}/other/b.o")
+        assert_eq(s.link(["other/b.o", "-o", "other/x"]), "hit")
+        assert_eq(s.inode("x"), s.inode("other/x"))
+        assert_eq(s.says("other/x"), "one\n")
+        // A program already there is replaced, not overwritten: its other name keeps the old one.
+        put("{d}/y", "old")
+        try sys.link("{d}/y", "{d}/z")
+        try fs.rename("{d}/other/x", "{d}/w")
+        try fs.rename("{d}/y", "{d}/other/x")
+        assert_eq(s.link(["a.o", "-o", "other/x"]), "hit")
+        assert_eq(read("{d}/z"), "old")
+        assert_eq(s.kept().len(), 1)
+        assert(s.is_intact())
+    }
+}
+
+const FLAGS: [str; 11] = [
+    "-O1",
+    "-O2",
+    "-O3",
+    "-g",
+    "-DZX_RELEASE",
+    // `-fstack-check` is on by default on macOS.
+    "-fno-stack-check",
+    "-fwrapv",
+    "-ftrapv",
+    "-fno-builtin",
+    "-mcpu=generic",
+    "-ffp-contract=fast",
+]
+
+/// C code for which each of these flags changes the object, after `#include <string.h>` and `C`.
+const MORE: str = r"""
+    double f(double a, double b, double c) { char x[70000]; x[(int)a] = 1; return a * b + c + x[(int)b]; }
+    double h(double a, double b, double c) { double p = a * b; return p + c; }
+    int g(int a) { return a + 1 > a; }
+    int k(int a) { return a * 7 + 1; }
+    unsigned long m(const char *s) { return strlen("four") + strlen(s); }
+    long t(const long *p, long n) { long s = 0; for (long i = 0; i < n; i++) s += p[i] * 3; return s; }
+    #ifdef ZX_RELEASE
+    int r;
+    #endif
+    """
+
+fc arch(): str { const if build.arch == "aarch64" { "arm64" } else { "x86_64" } }
+
+/// Any difference in the input gives a different key: one byte of the C, any compiler or linker
+/// flag, their order, an environment variable, the name.
+test "another program is not taken" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        fix base = ["a.o", "-o", "x"]
+        assert_eq(s.link(base), "new")
+        s.object("a", C.replace("one", "onf"), ["-O0"])
+        assert_eq(s.link(base), "new")
+        assert_eq(s.says("x"), "onf\n")
+        fix more = "#include <string.h>\n{C}{MORE}\n"
+        fix object = fc(): bytes { sys.read("{d}/a.o") else panic("no object") }
+        var linked: [bytes] = []
+        loop f in FLAGS {
+            // Combined with -O1, because some of them have no effect at -O0.
+            fix level = if f.starts_with("-O") { "-O0" } else { "-O1" }
+            s.object("a", more, [level])
+            fix plain = object()
+            loop flags in [[level], [level, f]] {
+                s.object("a", more, flags)
+                fix now = object()
+                fix want = if linked.contains(now) { "hit" } else { "new" }
+                s.links_as(base, want, "{flags} for the object")
+                linked.push(now)
+            }
+            assert(object() != plain, "{f} is not seen in the object: a poor test")
+        }
+        s.object("a", C, ["-O0"])
+        s.object("b", "int b;\n", ["-O0"])
+        assert_eq(s.link(base), "hit")
+        // Everything that `zex` passes when linking.
+        loop flags in [["-fstack-check"], ["-arch", arch()], ["-arch", arch(), "-fstack-check"]] {
+            fix args = both(base, flags)
+            s.links_as(args, "new", "{flags}")
+            s.links_as(args, "hit", "{flags}")
+        }
+        assert_eq(s.link(["a.o", "-o", "x2"]), "new")
+        fix named = fc(n: str): [str] {
+            ["a.o", "-o", "x", "-Xlinker", "-final_output", "-Xlinker", n]
+        }
+        assert_eq(s.link(named("n")), "new")
+        assert_eq(s.link(named("m")), "new")
+        assert_eq(s.link(named("n")), "hit")
+        assert_eq(s.link(["a.o", "b.o", "-o", "x"]), "new")
+        assert_eq(s.link(["b.o", "a.o", "-o", "x"]), "new")
+        assert_eq(s.link(base, {"MACOSX_DEPLOYMENT_TARGET": "26.0"}), "new")
+        assert_eq(s.link(base, {"LANG": "C"}), "new")
+        assert_eq(s.link(base, {"TMPDIR": "/tmp", "HOME": "/"}), "hit")
+        // A different C compiler, linker or SDK changes the hash in `config`.
+        fix config = "{d}/store/bin/config"
+        fix all = read(config).trim()
+        fix last = all.len() - 1
+        fix digit = if all.ends_with("0") { "1" } else { "0" }
+        put(config, "{all.slice(0, last)}{digit}\n")
+        assert_eq(s.link(base), "new")
+    }
+}
+
+/// The linker writes into an existing file, which must never be one from the store.
+test "a kept program is not written to" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        s.object("b", C.replace("one", "two"), ["-O0"])
+        assert_eq(s.link(["a.o", "-o", "x"]), "new")
+        try sys.set_mode("{d}/x", 0o755)
+        try sys.link("{d}/x", "{d}/y")
+        loop (args, want) in [
+            (["b.o", "-o", "x"], "new"),
+            (["b.o", "-o", "x", "-Wl,-dead_strip"], "other"),
+        ] {
+            assert_eq(s.link(args), want)
+            assert_eq((s.says("x"), s.says("y")), ("two\n", "one\n"))
+            assert(s.is_intact())
+        }
+        put("{d}/words", "b.o '-o' \"n\" -Wl,-map,m3")
+        put("{d}/more", "@words")
+        // Other calls don't write to it either.
+        loop (name, args) in [
+            ("p", ["-c", "b.c", "-o", "p"]),
+            ("q", ["b.o", "-oq"]),
+            ("a.out", ["b.o"]),
+            ("o1", ["b.o", "--output=o1"]),
+            ("o2", ["b.o", "--output", "o2"]),
+            ("o3", ["b.o", "-Wl,-o,o3"]),
+            ("m3", ["@more"]),
+            ("deps", ["-c", "b.c", "-MD", "-MF", "deps"]),
+            ("m1", ["b.o", "-o", "n", "-Wl,-map,m1"]),
+            ("m2", ["b.o", "-o", "n", "-Xlinker", "-map", "-Xlinker", "m2"]),
+        ] {
+            try sys.link("{d}/y", "{d}/{name}")
+            assert(s.cc(args).ok(), "{args}")
+            assert(s.inode(name) != s.inode("y"), "{args}")
+            assert_eq(s.says("y"), "one\n")
+            assert(s.is_intact())
+        }
+    }
+}
+
+const FILES: [str; 3] = ["a.out", "x", "r"]
+
+/// Puts a file of ours where the C compiler may write.
+fc fresh(d: str) ! {
+    loop f in FILES {
+        fix (one, two) = ("{d}/{f}", "{d}/{f}.2")
+        fs.remove(one) else {}
+        fs.remove(two) else {}
+        put(one, "mine")
+        // The last one has no second name and is read-only.
+        if f == "r" { try sys.set_mode(one, 0o444) } else { try sys.link(one, two) }
+    }
+}
+
+fc inodes(s: Store): [int] {
+    var all: [int] = []
+    loop f in FILES { all.push(s.inode(f)) }
+    all
+}
+
+/// What is in these files; `none` for one that is gone.
+fc left(d: str): [bytes?] {
+    var all: [bytes?] = []
+    loop f in FILES {
+        fix b = sys.read("{d}/{f}") else {
+            all.push(none)
+            continue
+        }
+        all.push(b)
+    }
+    all
+}
+
+/// A call affects other files exactly as the C compiler would without the store, and never
+/// changes the content of a file through one of its other names.
+test "files of others stay" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        put("{d}/bad.c", "int x = y;\n")
+        s.object("u", OPEN, [])
+        // Calls that create none of these files.
+        loop args in [
+            ["--version"],
+            ["--version", "-o", "x"],
+            ["-print-prog-name=ld"],
+            ["-v"],
+            ["-c", "a.c"],
+            ["-c", "a.c", "-o", "a.o"],
+            ["-E", "a.c"],
+            ["-fsyntax-only", "a.c", "-o", "x"],
+        ] {
+            try fresh(d)
+            fix before = inodes(s)
+            assert(s.cc(args).ok(), "{args}")
+            assert(inodes(s) == before, "{args}")
+            fix mine: bytes? = "mine".to_bytes()
+            assert(left(d) == [mine, mine, mine], "{args}")
+        }
+        // Calls that fail, and may remove the file they were supposed to create.
+        loop args in [
+            ["-c", "bad.c", "-o", "x"],
+            ["-c", "bad.c", "-o", "r"],
+            ["bad.c"],
+            ["u.o", "-o", "x"],
+            ["u.o", "-o", "r"],
+            ["u.o"],
+            ["none.o", "-o", "x"],
+        ] {
+            try fresh(d)
+            assert(!tool.plainly("/usr/bin/cc", args, env.vars(), d).ok(), "{args}")
+            fix want = left(d)
+            try fresh(d)
+            assert(!s.cc(args).ok(), "{args}")
+            assert(left(d) == want, "{args}")
+            loop f in ["a.out.2", "x.2"] { assert(read("{d}/{f}") == "mine", "{args} {f}") }
+        }
+        fix all = (try sys.list(d)).filter(fc(n) { n.starts_with(".cc-store") })
+        assert(all.is_empty(), "{all}")
+    }
+}
+
+/// A link reads its input as it would without the store. If a signal ends the C compiler, the
+/// same signal ends the store's `cc`.
+test "a link is like that of the compiler" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        fix args = ["-x", "c", "-", "-o", "x"]
+        fix out = tool.plainly("{d}/store/bin/cc", args, env.vars(), d, C.to_bytes())
+        assert(out.ok(), shown(args, out))
+        assert_eq(s.says("x"), "one\n")
+        // A compiler that is killed by a signal when linking, after printing something.
+        fix real = "{d}/real"
+        put(
+            real,
+            "#!/bin/sh\nfor a; do [ \"$a\" = -o ] && link=1; [ \"$a\" = -c ] && c=1; done\n[ \"$link\" ] && [ ! \"$c\" ] && \{ echo ill >&2; kill -\"$(cat sick)\" $$; }\nexec \"$(/usr/bin/xcrun -f clang)\" \"$@\"\n",
+        )
+        try sys.set_mode(real, 0o755)
+        s.tool(["set-up", "store", real])
+        loop n in [9, 11, 6, 15, 5] {
+            put("{d}/sick", "{n}")
+            fix out = s.cc(["a.o", "-o", "x"])
+            assert_eq(out.signal, n)
+            assert_eq(text(out.err), "ill\n")
+            assert_eq(s.last(), "other")
+        }
+        assert(s.kept().is_empty())
+    }
+}
+
+/// Anything that could depend on something outside the key is linked without the store.
+test "what is not known is not kept" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        put("{d}/words", "-O0")
+        put("{d}/e.c", C)
+        put("{d}/w.o", "a.o")
+        put("{d}/@w.o", "a.o")
+        fix base = ["a.o", "-o", "x"]
+        assert_eq(s.link(["@w.o", "-o", "x"]), "other")
+        loop more in [
+            ["-lz"],
+            ["-L."],
+            ["-L", "."],
+            ["-framework", "CoreFoundation"],
+            ["@words"],
+            ["-fsanitize=undefined"],
+            ["-fwrapv"],
+            ["-O1"],
+            ["-pthread"],
+            ["-mcpu=generic"],
+            ["-Wall"],
+            ["-DX"],
+            ["-g"],
+            ["-O3"],
+            ["-lm"],
+            ["-fno-stack-check"],
+            ["-mllvm", "-global-isel=0"],
+            ["-fprofile-generate"],
+            ["-Wl,-dead_strip"],
+            ["-Xlinker", "-dead_strip", "-Xlinker", "-dead_strip"],
+        ] {
+            loop _ in 0..2 { s.links_as(both(base, more), "other", "{more}") }
+        }
+        assert_eq(s.link(["e.c", "-o", "x"]), "other")
+        // The compiler was replaced after `set-up`.
+        fix config = "{d}/store/bin/config"
+        var lines = read(config).lines().to_list()
+        lines[1] = "1 1.1"
+        put(config, lines.join("\n"))
+        assert_eq(s.link(base), "other")
+        assert(s.kept().is_empty())
+    }
+}
+
+test "a link that fails or warns says so each time" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        s.object("u", OPEN, [])
+        loop _ in 0..2 {
+            fix out = s.cc(["u.o", "-o", "x"])
+            assert_eq((out.code, out.signal), (1, 0))
+            assert(text(out.err).contains("_f"), text(out.err))
+            assert_eq(s.last(), "other")
+        }
+        // The object is for a newer system version than the program.
+        s.object("a", C, ["-mmacosx-version-min=15.0"])
+        loop _ in 0..2 {
+            fix args = ["a.o", "-o", "x", "-mmacosx-version-min=13.0"]
+            fix out = s.cc(args)
+            assert(out.ok() && !out.err.is_empty(), shown(args, out))
+            assert_eq(s.last(), "other")
+        }
+        assert(s.kept().is_empty())
+    }
+}
+
+/// Where the bytes `part` begin in `b`.
+fc position(b: bytes, part: bytes): int {
+    loop i in 0..=b.len() - part.len() { if b.slice(i, i + part.len()) == part { return i } }
+    panic("not there")
+}
+
+/// Something wrote to a program in the store, through any of its names.
+test "a damaged program is not used" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        fix base = ["a.o", "-o", "x"]
+        loop grow in [false, true] {
+            s.link(base)
+            try sys.set_mode("{d}/x", 0o755)
+            fix b = try sys.read("{d}/x")
+            fix at = position(b, "one\n".to_bytes())
+            fix end = if grow { "\0" } else { "" }
+            fix parts = [b.slice(0, at), "O".to_bytes(), b.slice(at + 1, b.len()), end.to_bytes()]
+            try sys.write("{d}/x", sys.joined(parts.clone()))
+            fix said = tool.tool(["check", "store"], d)
+            assert_eq((said.code, said.signal), (1, 0))
+            assert(text(said.out).contains("1 programs, 0 MB, 1 damaged"), text(said.out))
+            fix before = s.log().len()
+            assert_eq(s.link(base), "new")
+            assert(s.log()[before].starts_with("damaged "), "{s.log()}")
+            assert_eq(s.says("x"), "one\n")
+            try sys.remove_all("{d}/store/programs")
+        }
+    }
+}
+
+/// The one way left for two builds with the same output: a link that fails runs again, as asked, and
+/// writes to what the other one put there.
+test "`check` finds a program that a failed link wrote to" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        s.object("b", C.replace("one", "two"), ["-O0"])
+        fix real = "{d}/real"
+        put(
+            real,
+            r"""
+#!/bin/sh
+case "$1 $3" in
+    "a.o x") DIR/store/bin/cc b.o -o x && echo half > x; exit 1;;
+    a.o*) exit 1;;
+esac
+exec "$(/usr/bin/xcrun -f clang)" "$@"
+""".replace("DIR", d),
+        )
+        try sys.set_mode(real, 0o755)
+        s.tool(["set-up", "store", real])
+        assert_eq(s.cc(["a.o", "-o", "x"]).code, 1)
+        assert_eq(inode("{s.kept()[0]}/program"), s.inode("x"))
+        fix said = tool.tool(["check", "store"], d)
+        assert_eq((said.code, said.signal), (1, 0))
+        assert(text(said.out).contains("1 programs, 0 MB, 1 damaged"), text(said.out))
+    }
+}
+
+test "with objects or an output that others can write to, the store is not used" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        fix signed = ["a.o", "-o", "x", "-Xlinker", "-final_output", "-Xlinker", "none.o"]
+        assert_eq((s.link(signed), s.link(signed)), ("new", "hit"))
+        s.tool(["clean", "store", "0"])
+        assert_eq(s.link(["a.o", "-o", "x"]), "new")
+        fix kept = inode("{s.kept()[0]}/program")
+        fix refused = fc(args: [str], out: str, at: str) {
+            fix r = s.cc(args)
+            assert(r.ok(), shown(args, r))
+            assert_eq(
+                text(r.err),
+                "cc-store: linked without the store: others can write to `{at}`\n",
+            )
+            assert_eq((s.last(), s.says(out)), ("other", "one\n"))
+            assert(s.inode(out) != kept, "taken from the store")
+        }
+        try fs.make_dir("{d}/open")
+        try fs.copy("{d}/a.o", "{d}/open/a.o")
+        loop mode in [0o777, 0o775] {
+            try sys.set_mode("{d}/open", mode)
+            refused(["open/a.o", "-o", "y"], "y", "open/a.o")
+            refused(["a.o", "-o", "open/x"], "open/x", "open")
+            try sys.set_mode("{d}/a.o", mode)
+            refused(["a.o", "-o", "z"], "z", "a.o")
+            try sys.set_mode("{d}/a.o", 0o644)
+        }
+        assert_eq(s.kept().len(), 1)
+        assert(s.is_intact())
+    }
+}
+
+test "others cannot write to a program, whatever the umask is" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        fix out = tool.plainly("/bin/sh", ["-c", "umask 0; exec store/bin/cc a.o -o x"], {}, d)
+        assert(out.ok(), text(out.err))
+        assert_eq((s.last(), (try sys.metadata("{d}/x")).mode), ("new", 0o755))
+        try sys.set_mode("{d}/x", 0o775)
+        assert_eq(tool.tool(["check", "store"], d).code, 1)
+    }
+}
+
+/// In nanoseconds.
+const MOMENT: int = 20_000_000
+
+test "the oldest go first" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        // One megabyte each.
+        fix big = fc(first: int): str { "char x[1 << 20] = \{{first}};\n{C}" }
+        loop i in 0..4 {
+            s.object("a", big(i + 1), [])
+            assert_eq(s.link(["a.o", "-o", "x{i}"]), "new")
+            sys.sleep(MOMENT)
+            if i == 2 {
+                // The first one is used again.
+                s.object("a", big(1), [])
+                assert_eq(s.link(["a.o", "-o", "x0"]), "hit")
+                sys.sleep(MOMENT)
+            }
+        }
+        try fs.make_dirs("{d}/store/programs/00/tmp-1")
+        fix said = tool.tool(["clean", "store", "2"], d)
+        assert(said.ok(), text(said.err))
+        fix left = s.kept().map(fc(p) { inode("{p}/program") })
+        assert(left.len() == 1, text(said.out))
+        assert_eq(left, [s.inode("x3")])
+        // The programs that came from it still work.
+        assert_eq(s.says("x1"), "one\n")
+    }
+}
+
+test "set-up again changes nothing" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        fix all = fc(): [(int, int)] {
+            ["cc", "config"].map(fc(n) {
+                fix m = sys.metadata("{d}/store/bin/{n}") else panic("{n}: {err.message()}")
+                (m.ino, m.nsec)
+            })
+        }
+        fix before = all()
+        s.tool(["set-up", "store"])
+        assert(all() == before)
+        assert_eq(tool.tool(["set-up"], d).code, 2)
+    }
+}
+
+/// Runs `program` through a shell that first does `first`, with `$$` as the process id of the program.
+/// It does not see what the shell adds to the variables, which would give it another key.
+fc after(first: str, program: str, args: [str], dir: str, vars: {str: str} = {}): Ran {
+    tool.plainly(
+        "/bin/sh",
+        both(
+            ["-c", "{first}; exec env -u PWD -u OLDPWD -u SHLVL -u _ \"$0\" \"$@\"", program],
+            args,
+        ),
+        vars,
+        dir,
+    )
+}
+
+test "without its own copy of a kept program the compiler does not run" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        s.object("b", C.replace("one", "two"), ["-O0"])
+        assert_eq(s.link(["a.o", "-o", "x"]), "new")
+        try fs.make_dir("{d}/shut")
+        try sys.link("{d}/x", "{d}/shut/x")
+        fix before = s.log().len()
+        loop args in [
+            ["b.o", "-o", "shut/x"],
+            ["b.o", "-o", "shut/x", "-Wl,-dead_strip"],
+            ["-c", "b.c", "-o", "shut/x"],
+        ] {
+            // No other name can be made in there, but the file itself can be written.
+            try sys.set_mode("{d}/shut", 0o500)
+            fix out = s.cc(args)
+            try sys.set_mode("{d}/shut", 0o755)
+            assert(out.code == 2, shown(args, out))
+            assert(text(out.err).starts_with("cc-store: shut/x has other names"), text(out.err))
+        }
+        assert_eq(s.log().len(), before)
+        assert_eq(s.says("x"), "one\n")
+        assert(s.is_intact())
+    }
+}
+
+test "a store that others can write to is not used" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        try fs.make_dir("{d}/above")
+        fix s = Store.new("{d}/above")
+        fix base = ["a.o", "-o", "x"]
+        assert_eq(s.link(base), "new")
+        fix (log, kept) = (s.log(), s.kept())
+        loop (at, mode, back) in [
+            ("above/store", 0o777, 0o700),
+            ("above/store", 0o770, 0o700),
+            ("above", 0o777, 0o755),
+        ] {
+            try sys.set_mode("{d}/{at}", mode)
+            // They could have named another compiler, too.
+            loop args in [base.clone(), ["-c", "a.c", "-o", "c.o"]] {
+                fix out = s.cc(args)
+                assert(out.code == 2, shown(args, out))
+                assert(text(out.err).contains("the store is not used"), text(out.err))
+            }
+            loop what in [
+                ["check", "store"],
+                ["clean", "store", "0"],
+                ["set-up", "store"],
+                ["plan", "store"],
+            ] {
+                fix out = tool.tool(what, s.dir)
+                assert(out.code == 2, "{at} {mode:o}: {shown(what, out)}")
+                assert(text(out.err).contains("can write to"), text(out.err))
+                assert(text(out.err).contains("delete `store`"), text(out.err))
+                assert_eq((try sys.metadata("{d}/{at}")).mode, mode)
+            }
+            assert(!sys.exists("{s.dir}/c.o"), "the compiler ran")
+            try sys.set_mode("{d}/{at}", back)
+        }
+        // Others can add to a sticky folder, but not change what we have in it: the compiler is known.
+        try sys.set_mode(s.at("store"), 0o1777)
+        try fs.remove(s.at("x"))
+        assert(s.cc(base).ok(), "the compiler did not do it")
+        assert_eq(s.says("x"), "one\n")
+        assert(s.inode("x") != inode("{kept[0]}/program"), "taken from the store")
+        assert_eq(tool.tool(["set-up", "store"], s.dir).code, 2)
+        try sys.set_mode(s.at("store"), 0o700)
+        assert(s.log() == log && s.kept() == kept)
+        assert_eq(s.link(base), "hit")
+    }
+}
+
+test "a number of megabytes that does not fit is refused" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        assert_eq(s.link(["a.o", "-o", "x"]), "new")
+        loop n in ["17592186044416", "18446744073709551615", "18446744073709551616", "-1", ""] {
+            fix out = tool.tool(["clean", "store", n], d)
+            assert(out.code == 2, shown([n], out))
+            assert(s.kept().len() == 1, n)
+        }
+        s.tool(["clean", "store", "17592186044415"])
+        assert_eq(s.kept().len(), 1)
+    }
+}
+
+test "objects that change during the link are not kept" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        fix real = "{d}/real"
+        // Another object takes the place of `a.o` before the linker reads it.
+        put(
+            real,
+            "#!/bin/sh\nfor a; do [ \"$a\" = a.o ] && [ -f late.o ] && mv late.o a.o; done\nexec \"$(/usr/bin/xcrun -f clang)\" \"$@\"\n",
+        )
+        try sys.set_mode(real, 0o755)
+        s.tool(["set-up", "store", real])
+        s.object("late", C.replace("one", "two"), ["-O0"])
+        try fs.copy("{d}/a.o", "{d}/first.o")
+        assert_eq(s.link(["a.o", "-o", "x"]), "other")
+        assert_eq(s.says("x"), "two\n")
+        assert(s.kept().is_empty())
+        try fs.copy("{d}/first.o", "{d}/a.o")
+        assert_eq(s.link(["a.o", "-o", "x"]), "new")
+        assert_eq(s.says("x"), "one\n")
+    }
+}
+
+test "nothing is written through a name that was guessed" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        s.object("b", C.replace("one", "two"), ["-O0"])
+        fix base = ["a.o", "-o", "x"]
+        assert_eq(s.link(base), "new")
+        put("{d}/mine", "mine")
+        fix cc = "store/bin/cc"
+        fix out = after("ln -s mine .cc-store-$$-x", cc, ["b.o", "-o", "x"], d)
+        assert(out.ok(), text(out.err))
+        assert_eq(read("{d}/mine"), "mine")
+        assert_eq(s.says("x"), "two\n")
+        try fs.remove("{d}/store/bin/cc")
+        fix me = try fs.absolute(env.get("CC_STORE") else "")
+        fix trap = "ln -s ../../mine store/bin/.cc-store-$$-cc"
+        fix again = after(trap, me, ["set-up", "store"], d, env.vars())
+        assert(again.ok(), text(again.err))
+        assert_eq(read("{d}/mine"), "mine")
+        assert(!(try sys.link_metadata("{d}/store/bin/cc")).is_link())
+        // A folder that is there already does not become part of a kept program.
+        fix place = s.kept().filter(fc(p) { inode("{p}/program") != s.inode("x") })[0]
+        try sys.remove_all(place)
+        fix left = "'{place.slice(0, place.len() - 64)}tmp-'$$"
+        fix last = after("mkdir {left}; echo > {left}/theirs", cc, base, d)
+        assert(last.ok(), text(last.err))
+        assert_eq(try sys.list(place), ["program", "sum"])
+    }
+}
+
+test "what is not of the store is passed over and stays" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        assert_eq(s.link(["a.o", "-o", "x"]), "new")
+        fix kept = s.kept()[0]
+        fix folder = kept.slice(0, kept.len() - 65)
+        fix top = "{d}/store/programs"
+        try fs.make_dirs("{top}/notes/tmp-1")
+        try fs.make_dirs("{folder}/tmp-1/deep")
+        try fs.make_dirs("{folder}/tmp-0123456789abcdef01234567")
+        try fs.make_dir("{folder}/tmp-notes")
+        fix mine = [
+            "{top}/.DS_Store",
+            "{top}/notes/tmp-1/a",
+            "{folder}/.DS_Store",
+            "{folder}/tmp-notes/a",
+            "{folder}/tmp-text",
+            "{folder}/{"0".repeat(63)}",
+            "{kept}/.DS_Store",
+        ]
+        loop p in mine { put(p, "mine") }
+        fix said = tool.tool(["check", "store"], d)
+        assert(said.ok(), shown(["check"], said))
+        assert_eq(text(said.out), "1 programs, 0 MB, 0 damaged\n")
+        fix left = (try sys.list(folder)).filter(fc(n) { n.starts_with("tmp-") })
+        assert(left.len() == 2, "{left}")
+        s.tool(["clean", "store", "0"])
+        assert(!sys.exists("{kept}/program"), "not removed")
+        loop p in mine { assert_eq(read(p), "mine") }
+        fix now = tool.tool(["check", "store"], d)
+        assert_eq(text(now.out), "0 programs, 0 MB, 0 damaged\n")
+    }
+}
+
+/// A C compiler that writes down where it links and says `says`.
+fc noting(s: Store, says: str) {
+    fix real = s.at("noting")
+    put(
+        real,
+        "#!/bin/sh\ncase \" $* \" in *' -o x '*|*/x\\ *) echo \"$3\" >> {s.dir}/where; {says};; esac\n" +
+            "exec \"$(/usr/bin/xcrun -f clang)\" \"$@\"\n",
+    )
+    sys.set_mode(real, 0o755) else panic(err.message())
+    s.tool(["set-up", "store", real])
+}
+
+test "a program is linked inside the store" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        noting(s, ":")
+        assert_eq(s.link(["a.o", "-o", "x"]), "new")
+        fix at = read(s.at("where")).trim().to_str()
+        assert(at.contains("/store/programs/") && at.ends_with("/x"), at)
+        assert_eq(s.link(["a.o", "-o", "x"]), "hit")
+        assert(s.is_intact())
+    }
+}
+
+test "a link with a warning runs once, unless it names our folder" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        loop (says, runs) in [("echo careful >&2", 1), ("echo \"careful: $3\" >&2", 2)] {
+            noting(s, says)
+            fix out = s.cc(["a.o", "-o", "x"])
+            fix said = text(out.err)
+            assert(out.ok() && said.contains("careful") && !said.contains("tmp-"), said)
+            assert_eq(read(s.at("where")).lines().to_list().len(), runs)
+            assert_eq((s.last(), s.says("x")), ("other", "one\n"))
+            try fs.remove(s.at("where"))
+        }
+        assert(s.kept().is_empty())
+    }
+}
+
+test "a program without its sum is kept again" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        assert_eq(s.link(["a.o", "-o", "x"]), "new")
+        try fs.remove("{s.kept()[0]}/sum")
+        loop want in ["new", "hit"] { assert_eq(s.link(["a.o", "-o", "x"]), want) }
+        assert(s.is_intact())
+    }
+}
+
+test "a folder that was never a store is not to be deleted" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        try fs.make_dir("{d}/shared")
+        try sys.set_mode("{d}/shared", 0o777)
+        fix said = text(tool.tool(["set-up", "shared"], d).err)
+        assert(said.contains("choose another folder") && !said.contains("delete"), said)
+    }
+}
+
+test "a folder that `clean` left takes the program again" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        fix base = ["a.o", "-o", "x"]
+        assert_eq(s.link(base), "new")
+        fix note = "{s.kept()[0]}/.DS_Store"
+        put(note, "mine")
+        s.tool(["clean", "store", "0"])
+        assert_eq(s.link(base), "new")
+        assert_eq(s.link(base), "hit")
+        assert_eq(read(note), "mine")
+        assert(s.is_intact())
+    }
+}
+
+test "what another build puts at the output is not kept" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        fix real = "{d}/real"
+        put(
+            real,
+            "#!/bin/sh\n\"$(/usr/bin/xcrun -f clang)\" \"$@\" || exit\n[ ! -f theirs ] || cp theirs x\n",
+        )
+        try sys.set_mode(real, 0o755)
+        s.tool(["set-up", "store", real])
+        s.object("b", C.replace("one", "two"), ["-O0"])
+        assert_eq(s.link(["b.o", "-o", "x"]), "new")
+        try fs.copy("{d}/x", "{d}/theirs")
+        try fs.remove("{d}/x")
+        loop want in ["new", "hit"] {
+            assert_eq(s.link(["a.o", "-o", "x"]), want)
+            assert_eq(s.says("x"), "one\n")
+        }
+        assert(s.is_intact())
+        fix all = (try sys.list(d)).filter(fc(n) { n.starts_with(".cc-store") })
+        assert(all.is_empty(), "{all}")
+    }
+}
+
+test "only we can look into the folders of a store" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        assert_eq(s.link(["a.o", "-o", "x"]), "new")
+        fix kept = s.kept()[0]
+        loop p in ["{d}/store/bin", "{d}/store/programs", kept.slice(0, kept.len() - 65), kept] {
+            assert((try sys.metadata(p)).mode & 0o777 == 0o700, p)
+        }
+        // One that is there gets shut.
+        try sys.set_mode("{d}/store/bin", 0o755)
+        s.tool(["set-up", "store"])
+        assert_eq((try sys.metadata("{d}/store/bin")).mode & 0o777, 0o700)
+    }
+}
+
+test "programs that others can write to are not used" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        fix base = ["a.o", "-o", "x"]
+        assert_eq(s.link(base), "new")
+        try fs.remove("{d}/x")
+        try sys.set_mode("{d}/store/programs", 0o777)
+        assert(s.cc(base).ok(), "the compiler did not do it")
+        assert(s.inode("x") != inode("{s.kept()[0]}/program"), "taken from the store")
+        assert_eq(s.log().len(), 1)
+        assert(!s.is_intact())
+    }
+}
+
+/// `config` in there names the compiler.
+test "a `bin` that others can write to or replace is not used" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        fix base = ["a.o", "-o", "x"]
+        // The real folder is where others can replace it.
+        try fs.make_dir("{d}/open")
+        try sys.set_mode("{d}/open", 0o777)
+        try fs.rename("{d}/store/bin", "{d}/open/bin")
+        try sys.symlink("../open/bin", "{d}/store/bin")
+        fix linked = s.cc(base)
+        assert(linked.code == 2, shown(base, linked))
+        assert(text(linked.err).contains("the store is not used"), text(linked.err))
+        try fs.remove("{d}/store/bin")
+        try fs.rename("{d}/open/bin", "{d}/store/bin")
+        try sys.set_mode("{d}/store/bin", 0o777)
+        assert_eq(s.cc(base).code, 2)
+        try sys.set_mode("{d}/store/bin", 0o700)
+        assert_eq(s.link(base), "new")
+    }
+}
+
+test "programs that cannot be listed are not none" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        fix both_say = fc(code: int, part: str) {
+            loop args in [["check", "store"], ["clean", "store", "9"]] {
+                fix out = tool.tool(args, d)
+                assert(out.code == code, shown(args, out))
+                assert("{text(out.out)}{text(out.err)}".contains(part), shown(args, out))
+            }
+        }
+        both_say(0, "0 ")
+        assert_eq(s.link(["a.o", "-o", "x"]), "new")
+        try sys.set_mode(s.at("store/programs"), 0)
+        both_say(2, "store/programs: ")
+        try sys.set_mode(s.at("store/programs"), 0o700)
+        both_say(0, "1 programs")
+        try sys.remove_all(s.at("store"))
+        both_say(2, "store/programs: ")
+    }
+}
+
+test "a kept program that cannot be run is damaged" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        fix base = ["a.o", "-o", "x"]
+        assert_eq(s.link(base), "new")
+        try sys.set_mode(s.at("x"), 0o644)
+        assert(!s.is_intact())
+        assert_eq(s.link(base), "new")
+        assert_eq(s.says("x"), "one\n")
+        assert(s.is_intact())
+    }
+}
+
+test "an argument that is not UTF-8 is counted" {
+    if elsewhere() { return }
+    with d = test.temp_dir() {
+        fix s = Store.new(d)
+        assert_eq(s.link(["a.o", "-o", "x"]), "new")
+        fix odd = sys.path_of(sys.of_list([0xFF]))
+        loop args in [["clean", "store", "0"], ["check", "store"], ["set-up", "store", "cc"]] {
+            fix out = tool.tool(both(args, [odd]), d)
+            assert(out.code == 2 && text(out.err).starts_with("cc-store set-up <"), "{args}")
+        }
+        assert_eq(s.kept().len(), 1)
+    }
+}

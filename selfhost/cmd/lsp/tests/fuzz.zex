@@ -1,0 +1,525 @@
+// Sends broken messages and random sequences of edits and requests. The server must always
+// answer, with a protocol error where appropriate, and never report a bug in itself.
+// `ZEX_FUZZ=<steps>` runs longer, `ZEX_SEED=<n>` picks another sequence.
+
+import std.collections.{Deque, SortedMap}
+import std.env
+import std.fs
+import std.io.{BufReader, Bytes, Reader, Writer}
+import std.path
+import std.thread
+
+import compiler.paths
+import kit
+import lsp
+import lsp.env.{Env, kept_packages}
+import lsp.json
+import lsp.json.{Value, map}
+import lsp.rpc
+import lsp.uri
+import lsp.work.{all_ended, leave}
+import sys
+
+/// Pseudorandom numbers, always the same sequence.
+type Rng {
+    x: u64
+
+    fc below(mut self, n: int): int {
+        self.x ^= self.x.wrapping_mul(1 << 13)
+        self.x ^= self.x >> 7
+        self.x ^= self.x.wrapping_mul(1 << 17)
+        ((self.x >> 11) % n.max(1).to_u64()).to_int()
+    }
+}
+
+/// One end of a pipe within this process, for bytes.
+type Start: Writer {
+    to: Channel<bytes>
+
+    pub fc write(mut self, data: Slice<u8>): int! {
+        try self.to.send(sys.of_list(data.each().to_list()))
+        data.len()
+    }
+
+    pub fc write_str(mut self, s: str) ! { try self.to.send(s.to_bytes()) }
+
+    pub fc flush(mut self) ! {}
+}
+
+/// The other end.
+type End: Reader {
+    from: Channel<bytes>
+    left: Bytes
+
+    pub fc read(mut self, mut into: SliceMut<u8>): int! {
+        loop {
+            fix n = try self.left.read(mut into)
+            if n > 0 { return n }
+            self.left = Bytes(self.from.recv() else { return 0 })
+        }
+    }
+}
+
+fc end(from: Channel<bytes>): End { End(from: from, left: Bytes("".to_bytes())) }
+
+/// Room for all that is on its way at one time.
+const ROOM: int = 10_000
+
+const METHODS: [str; 10] = [
+    "definition",
+    "hover",
+    "references",
+    "inlayHint",
+    "prepareRename",
+    "rename",
+    "completion",
+    "signatureHelp",
+    "documentSymbol",
+    "formatting",
+]
+
+/// Pieces that the lexer and the parser treat specially.
+const PIECES: [str; 32] = [
+    "(",
+    ")",
+    "\{",
+    "}",
+    "[",
+    "]",
+    "\"",
+    "\"\{",
+    "}\"",
+    ".",
+    "?.",
+    ",",
+    ":",
+    "<",
+    ">",
+    "|",
+    "//",
+    "/*",
+    "\n",
+    "😀",
+    "ố",
+    "import app.a\n",
+    "fc f(",
+    "type T \{\n",
+    "match x \{\n",
+    "fix ",
+    "-> ",
+    "fc(",
+    "99999999999999",
+    "@if(",
+    "self",
+    "= ",
+]
+
+const TOML: str = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"
+
+const FILES: [str; 4] = ["src/main.zex", "src/a.zex", "zex.toml", "alone.zex"]
+
+/// Farther than any text goes.
+const FAR: (int, int) = (1 << 31, 1 << 31)
+
+fc s(text: str): Value { Value.Str(s: text) }
+
+fc n(x: int): Value { Value.Int(n: x) }
+
+fc place(line: int, column: int): Value { map([("line", n(line)), ("character", n(column))]) }
+
+fc with_id(own m: Value, id: int): Value {
+    match own m {
+        Map(all) -> {
+            var all = own all
+            all.set("id", n(id))
+            Value.Map(m: own all)
+        }
+        m -> m
+    }
+}
+
+type Fuzz {
+    r: Rng
+    texts: [str]
+    dir: str
+    seed: int
+    to: Channel<bytes>
+    from: Channel<bytes>
+    id: int = 1
+    /// The positions of the words in the last full text of each file.
+    words: SortedMap<str, [(int, int)]> = SortedMap<str, [(int, int)]>()
+    /// Files with an invalid edit, or `zex.toml` after any edit. Nothing useful can come from
+    /// them until the full text is sent again.
+    lost: Set<str>
+    /// The number of answers with some content, by method.
+    useful: SortedMap<str, int> = SortedMap<str, int>()
+    asked: {int: str} = {}
+    /// The most recent messages, written to a file when something goes wrong.
+    last: Deque<bytes> = Deque<bytes>()
+
+    fc file(mut self): str {
+        // The first one has the most to find.
+        fix i = match self.r.below(40) {
+            0 -> 2
+            n -> [0, 0, 1, 3][n % 4]
+        }
+        path.join(self.dir, FILES[i])
+    }
+
+    /// The start of a word that was in the file recently, or a position nearby.
+    fc pos(mut self, p: str): (int, int) {
+        var near = FAR
+        if self.r.below(40) != 0 && self.words.contains(p) {
+            fix i = self.r.below(self.words[p].len())
+            near = self.words[p][i]
+        }
+        fix off = [0, 0, 0, 1, 2, 5][self.r.below(6)]
+        (near.0, near.1 + off)
+    }
+
+    fc range(mut self, p: str): Value {
+        fix (line, column) = self.pos(p)
+        fix lines = self.r.below(20) / 19
+        fix columns = self.r.below(9)
+        map([("start", place(line, column)), ("end", place(line + lines, column + columns))])
+    }
+
+    /// Records the full text of a file.
+    fc set(mut self, p: str, text: str) {
+        var words = [(0, 0)]
+        loop (l, line) in text.lines().enumerate() {
+            var before = ' '
+            var column = 0
+            loop c in line.chars() {
+                if is_word(c) && !is_word(before) { words.push((l, column)) }
+                column += if c.to_int() > 0xFFFF { 2 } else { 1 }
+                before = c
+            }
+        }
+        self.words.set(p, own words)
+    }
+
+    /// A piece of some program.
+    fc piece(mut self): str {
+        if self.r.below(2) == 0 { return PIECES[self.r.below(PIECES.len())] }
+        fix i = self.r.below(self.texts.len())
+        fix t = self.texts[i].chars().to_list()
+        fix at = self.r.below(t.len())
+        fix n = self.r.below(60)
+        t.each().skip(at).take(n).map(fc(c) { "{c}" }).to_list().join("")
+    }
+
+    fc change(mut self): Value {
+        fix file = self.file()
+        fix lost = self.lost.remove(file)
+        fix k = self.r.below(3)
+        fix one = if k == 0 || lost {
+            fix i = self.r.below(self.texts.len())
+            fix text = if file.ends_with("zex.toml") { TOML } else { self.texts[i] }
+            self.set(file, text)
+            map([("text", s(text))])
+        } else {
+            fix range = self.range(file)
+            map([("range", own range), ("text", s(self.piece()))])
+        }
+        changed(file, own one)
+    }
+
+    fc question(mut self): Value {
+        fix file = self.file()
+        var m = METHODS[self.r.below(METHODS.len())]
+        // It checks the whole program like `rename` does, but succeeds more often.
+        if m == "references" && self.r.below(3) > 0 { m = "inlayHint" }
+        fix new = if self.r.below(4) == 0 { self.piece() } else { "zz9" }
+        var range = self.range(file)
+        if self.r.below(2) == 0 {
+            range = map([("start", place(0, 0)), ("end", place(1000, 0))])
+        }
+        fix (line, column) = self.pos(file)
+        fix p = map([
+            ("textDocument", doc(file)),
+            ("position", place(line, column)),
+            ("range", own range),
+            ("newName", s(new)),
+            ("context", map([("includeDeclaration", Value.Bool(b: true))])),
+        ])
+        self.id += 1
+        self.asked[self.id] = m
+        with_id(rpc.note("textDocument/{m}", own p), self.id)
+    }
+
+    /// The value with one in it replaced by a different one.
+    fc broken(mut self, own v: Value): Value {
+        fix other = match self.r.below(7) {
+            0 -> Value.Null
+            1 -> n(-1)
+            2 -> n(9223372036854775807)
+            3 -> s("x")
+            4 -> Value.List(xs: [])
+            5 -> map([])
+            _ -> Value.Float(x: 1e300)
+        }
+        if self.r.below(4) == 0 { return other }
+        match own v {
+            Map(m) -> {
+                if m.is_empty() { return other }
+                fix i = self.r.below(m.len())
+                var all: SortedMap<str, Value> = SortedMap()
+                var at = 0
+                loop (k, x) in m {
+                    all.set(k, if at == i { self.broken(x.clone()) } else { x.clone() })
+                    at += 1
+                }
+                Value.Map(m: own all)
+            }
+            List(xs) -> {
+                if xs.is_empty() { return other }
+                fix i = self.r.below(xs.len())
+                var all = own xs
+                all[i] = self.broken(all[i].clone())
+                Value.List(xs: own all)
+            }
+            _ -> other
+        }
+    }
+
+    fc send(mut self, body: bytes) {
+        self.last.push_back(body)
+        if self.last.len() > 400 { self.last.pop_front() }
+        self.to.send("Content-Length: {body.len()}\r\n\r\n".to_bytes())
+            else self.give_up("the server reads no more")
+        self.to.send(body) else self.give_up("the server reads no more")
+    }
+
+    /// Reads messages until the answer arrives.
+    fc wait(mut self, id: int) {
+        loop {
+            fix body = select {
+                b = self.from.recv() -> b
+                after 120s -> none
+            }
+            if body == none { self.give_up("no answer to {id}") }
+            fix m = json.parse(body) else self.give_up("not JSON: {err.msg}")
+            fix code = m.at(["error", "code"])?.int() else 0
+            fix text = m.at(["params", "message"])?.str() else ""
+            if code == rpc.INTERNAL_ERROR || text.contains("a bug in zex") {
+                self.give_up(m.to_str())
+            }
+            fix answer = m.get("id")?.int()
+            if answer != none {
+                fix method = self.asked.remove(answer)
+                fix r = m.get("result")
+                if method != none && r != none && !is_empty_list(r) {
+                    self.useful.set(method, (self.useful.get(method) else 0) + 1)
+                }
+                if answer == id && m.get("method") == none { return }
+            }
+        }
+    }
+
+    fc give_up(self, what: str): never {
+        fix to = path.join(fs.temp_dir(), "zex-lsp-fuzz-{self.seed}.txt")
+        var all: [u8] = []
+        loop b in self.last {
+            loop c in bytes_of(b) { all.push(c) }
+            all.push(10)
+        }
+        fs.write(to, all.view()) else panic("{what}; {to}: {err.message()}")
+        panic("{what}; the last messages are in {to}")
+    }
+
+    fc lose_all(mut self) { loop (p, _) in self.words { self.lost.add(p) } }
+
+    fc step(mut self) {
+        var m = if self.r.below(3) == 0 { self.change() } else { self.question() }
+        if self.r.below(6) == 0 {
+            self.lose_all()
+            m = self.broken(m.clone())
+        }
+        var body = m.to_str().to_bytes()
+        if self.r.below(12) == 0 {
+            self.lose_all()
+            body = spoiled(body, mut self.r)
+        }
+        self.send(body)
+        fix toml = path.join(self.dir, "zex.toml")
+        if self.r.below(4) == 0 && self.lost.contains(toml) {
+            self.send(changed(toml, map([("text", s(TOML))])).to_str().to_bytes())
+            self.lost.remove(toml)
+        }
+        // Sometimes waits for a check to finish before sending more.
+        fix method = if self.r.below(3) == 0 { "textDocument/hover" } else { "$/nothing" }
+        fix p = map([("textDocument", doc(path.join(self.dir, "src/main.zex")))])
+        self.id += 1
+        self.send(with_id(rpc.note(method, own p), self.id).to_str().to_bytes())
+        self.wait(self.id)
+    }
+}
+
+fc bytes_of(b: bytes): [u8] {
+    var out: [u8] = []
+    loop i in 0..b.len() { out.push(b[i]) }
+    out
+}
+
+fc is_word(c: char): bool { c.is_alpha() || c.is_digit() }
+
+fc is_empty_list(v: Value): bool {
+    match v {
+        List(xs) -> xs.is_empty()
+        _ -> false
+    }
+}
+
+fc doc(file: str): Value { map([("uri", s(uri.of_path(file)))]) }
+
+fc changed(file: str, own one: Value): Value {
+    fix p = map([("textDocument", doc(file)), ("contentChanges", Value.List(xs: [own one]))])
+    rpc.note("textDocument/didChange", own p)
+}
+
+/// The bytes with up to three of them removed, added, or everything after one cut off.
+fc spoiled(body: bytes, mut r: Rng): bytes {
+    var b = bytes_of(body)
+    loop _ in 0..=r.below(3) {
+        if b.is_empty() { break }
+        fix i = r.below(b.len())
+        match r.below(3) {
+            0 -> { b.remove(i) }
+            1 -> b.insert(i, r.below(256).to_u8())
+            _ -> { loop b.len() > i.max(1) { b.pop() } }
+        }
+    }
+    sys.of_list(own b)
+}
+
+fc texts(): [str] {
+    fix dir = "{kit.root()}/tests"
+    var all: [str] = []
+    loop d in ["run", "fail", "zir_borrow"] {
+        loop p in kit.sorted_entries("{dir}/{d}") {
+            if (paths.extension(p) else "") != "zex" { continue }
+            fix t = kit.read_text(p) else { continue }
+            all.push(t)
+        }
+    }
+    loop p in kit.sorted_entries("{dir}/attack") {
+        // These files contain many programs each.
+        fix text = kit.read_text(p) else panic(p)
+        loop (i, part) in text.split("//# ").enumerate() {
+            if i == 0 { continue }
+            fix end = part.find("\n") else panic(p)
+            all.push(part.slice(end + 1, part.len()))
+        }
+    }
+    all.filter(fc(t) { t.len() < 6000 && t != "" })
+}
+
+fc one(seed: int, steps: int): SortedMap<str, int> {
+    fix start = [
+        ("zex.toml", TOML),
+        ("src/main.zex", "import app.a\n\nfc main() \{ print(a.one()) }\n"),
+        ("src/a.zex", "pub fc one(): int \{ 1 }\n"),
+    ]
+    with dir = kit.tree(start) {
+        fix input = Channel<bytes>(capacity: ROOM)
+        fix output = Channel<bytes>(capacity: ROOM)
+        fix server = thread.spawn(own fc(): int {
+            fix env = Env(
+                version: "1",
+                quiet: 0ms,
+                calm: 20ms,
+                slow: 60s,
+                packages: kept_packages(),
+            )
+            lsp.serve(end(input), Start(to: output), own env)
+        })
+        fix answers = Channel<bytes>(capacity: ROOM)
+        leave(thread.spawn(own fc() {
+            var r = BufReader(end(output))
+            loop {
+                fix b = rpc.read_frame(mut r) else { break }
+                if b == none { break }
+                answers.send(b) else { break }
+            }
+        }))
+        var f = Fuzz(
+            r: Rng(x: (seed * 2 + 1).to_u64()),
+            texts: texts(),
+            dir: dir,
+            seed: seed,
+            to: input,
+            from: answers,
+            lost: Set(),
+        )
+        fix init = rpc.note("initialize", map([("capabilities", map([]))]))
+        f.send(with_id(own init, 1).to_str().to_bytes())
+        f.wait(1)
+        loop i in 0..FILES.len() {
+            fix p = path.join(dir, FILES[i])
+            fix text = kit.read_text(p) else f.texts[i]
+            f.set(p, text)
+            fix doc = map([("uri", s(uri.of_path(p))), ("version", n(1)), ("text", s(text))])
+            fix open = rpc.note("textDocument/didOpen", map([("textDocument", own doc)]))
+            f.send(open.to_str().to_bytes())
+        }
+        loop _ in 0..steps { f.step() }
+        f.send(with_id(rpc.note("shutdown", Value.Null), -7).to_str().to_bytes())
+        f.wait(-7)
+        f.send(rpc.note("exit", Value.Null).to_str().to_bytes())
+        assert_eq(server.join() else panic(err.message()), 0)
+        output.close()
+        return f.useful.clone()
+    }
+}
+
+fc number(name: str, or: int): int {
+    fix v = env.get(name) else { return or }
+    int.parse(v) else panic("{name} is no number")
+}
+
+test "no_message_and_no_edit_finds_a_bug" {
+    fix steps = number("ZEX_FUZZ", 20_000)
+    fix seed = number("ZEX_SEED", 1)
+    fix threads = 8
+    var all: [thread.Thread<SortedMap<str, int>>] = []
+    loop t in 0..threads { all.push(thread.spawn(own fc() { one(seed + t, steps / threads) })) }
+    var useful: SortedMap<str, int> = SortedMap()
+    var failed: [str] = []
+    loop t in own all {
+        fix r = t.join() else {
+            failed.push(err.message())
+            continue
+        }
+        loop (m, n) in r { useful.set(m, (useful.get(m) else 0) + n) }
+    }
+    assert(failed.is_empty(), failed.join("\n"))
+    all_ended()
+    print("answers with something in them: {useful}")
+    // Every method needs some real answers, or the steps test nothing.
+    loop m in METHODS { assert((useful.get(m) else 0) >= steps / 400 && useful.contains(m), m) }
+}
+
+/// Headers and bodies, cut off or changed at any position.
+test "any_bytes_end_or_give_a_message" {
+    var r = Rng(x: 3)
+    fix good = "Content-Length: 35\r\nContent-Type: x\r\n\r\n\{\"jsonrpc\":\"2.0\",\"method\":\"abcdef\"}"
+    fix twice = bytes_of("{good}{good}".to_bytes())
+    loop _ in 0..200_000 {
+        var b = twice.clone()
+        loop _ in 0..=r.below(4) {
+            fix i = r.below(b.len())
+            match r.below(3) {
+                0 -> { b.remove(i) }
+                1 -> b.insert(i, r.below(256).to_u8())
+                _ -> { b[i] = r.below(256).to_u8() }
+            }
+        }
+        var input = BufReader(Bytes(sys.of_list(own b)))
+        loop {
+            fix m = rpc.read_frame(mut input) else { break }
+            fix body = m else { break }
+            fix _ = rpc.read_message(body)
+        }
+    }
+}

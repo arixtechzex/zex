@@ -1,0 +1,112 @@
+// The echo server in examples/ under load, short of files, and with clients that don't read.
+
+import std.net
+
+import kit.{ok, program, read_text, root, tree, zex}
+import sys
+
+/// Builds a program or package of the repository for release into `d`. Returns its path.
+fc release_exe(d: str, p: str): str {
+    var c = zex(["build", "--release", "{root()}/{p}"])
+    c.env("ZEX_TARGET_DIR", "{d}/target")
+    ok(c).trim()
+}
+
+/// The first line of a file that a program is writing.
+fc first_line(p: str): str {
+    loop _ in 0..3000 {
+        fix t = read_text(p) else ""
+        fix end = t.find("\n")
+        if end != none { return t.slice(0, end) }
+        sys.sleep(10_000_000)
+    }
+    panic("{p}: no line after 30 seconds")
+}
+
+/// Starts the echo server under `ulimit -n files`, passes its address and its process id to
+/// `clients`, asks it to stop, and returns its last line. The server must exit with 0.
+fc with_echo(d: str, workers: int, files: int, clients: fc(str, int)): str {
+    fix server = release_exe(d, "examples/echo")
+    fix said = "{d}/said-{workers}"
+    fix sh = "ulimit -n {files}; exec \"$0\" 127.0.0.1:0 > \"$1\" 2> /dev/null"
+    var c = program("sh", ["-c", sh, server, said])
+    c.env("ZEX_WORKERS", "{workers}")
+    var s = c.start() else panic(err.message())
+    fix pid = s.id()
+    {
+        // Signal only our own child, by pid, also if a client fails.
+        defer program("kill", ["-TERM", "{pid}"]).run()
+        clients(first_line(said).replace("listening at ", ""), pid)
+    }
+    fix r = s.finish() else panic(err.message())
+    fix lines = (read_text(said) else "").lines().to_list()
+    assert(r.code == 0, "{r.code}: {lines}")
+    lines[lines.len() - 1]
+}
+
+/// The echo server in `examples/` serves many connections at once and shuts down cleanly when
+/// asked.
+test "echo under load" {
+    with d = tree([]) {
+        fix load = release_exe(d, "bench/net/load.zex")
+        loop workers in [1, 4] {
+            fix last = with_echo(d, workers, 256, fc(addr, _pid) {
+                fix r = program(load, [addr, "100", "1"]).run()
+                fix all = r.out_str().starts_with("100 of 100 connections, 0 failed")
+                assert(r.code == 0 && all, "{workers} workers: {r.text()}")
+            })
+            assert_eq(last, "served 100 connections, 0 closed while open")
+        }
+    }
+}
+
+/// More connections than the server may have open files. It must keep running, and serve new
+/// connections normally once some are closed.
+test "echo without files" {
+    with d = tree([]) {
+        fix load = release_exe(d, "bench/net/load.zex")
+        loop workers in [1, 4] {
+            with_echo(d, workers, 40, fc(addr, _pid) {
+                // Linux queues connections the server can't accept yet; macOS doesn't.
+                program(load, [addr, "120", "1"]).run()
+                fix few = program(load, [addr, "10", "1"]).run().out_str()
+                fix all = few.starts_with("10 of 10 connections, 0 failed")
+                assert(all, "{workers} workers: {few}")
+            })
+        }
+    }
+}
+
+/// The memory of a process, in KB.
+fc memory(pid: int): int {
+    fix text = program("ps", ["-o", "rss=", "-p", "{pid}"]).run().out_str()
+    int.parse(text.trim()) else panic("ps says `{text}`")
+}
+
+/// Clients that send and never read must not cost the server more memory than the one buffer each
+/// connection has.
+test "echo to who does not read" {
+    with d = tree([]) {
+        with_echo(d, 2, 256, fc(addr, pid) {
+            var clients: [net.Conn] = []
+            loop _ in 0..50 {
+                var c = net.connect(addr) else panic(err.message())
+                // A write that would have to wait fails at once.
+                c.set_write_timeout(0s)
+                clients.push(own c)
+            }
+            fix before = memory(pid)
+            fix sevens: [u8; 65536] = [7; 65536]
+            var sent = 0
+            loop _ in 0..50 {
+                loop i in 0..clients.len() {
+                    loop { sent += clients[i].write(sevens[..]) else { break } }
+                }
+                sys.sleep(10_000_000)
+            }
+            fix after = memory(pid)
+            assert(sent > 1 << 20, "{sent}")
+            assert(after < before + (16 << 10), "{before} KB, then {after} KB")
+        })
+    }
+}
