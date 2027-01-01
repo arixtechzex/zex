@@ -26,9 +26,11 @@ checksum, unpacks it into `~/.local/share/zex` and links `zex` into `~/.local/bi
 the script is `tools/install.sh` in the source tree. If `~/.local/bin` isn't on your `PATH`, it prints the line to add.
 Run it with `| sh -s -- --uninstall` at the end instead of `| sh` to remove Zex again.
 
-On macOS there is also a disk image, a `.dmg` file. Open it and run `Install Zex.command`, which installs to the same
-places and needs no network. This preview is not signed with Apple, so macOS blocks it at first; `READ ME.txt` in the
-image says what to do if you trust the place where you got it.
+On macOS there is also an installer, a `.pkg` file, for macOS 15.5 or newer. Open it and click through. It puts Zex in
+`/usr/local/zex` and links `zex` into `/usr/local/bin`, so every new Terminal window finds `zex`. It asks for the
+password of an administrator and needs no network. This preview is not signed with Apple, so macOS blocks the installer
+the first time. If you trust the place where you got it, choose Open Anyway in System Settings, under Privacy &
+Security. To remove Zex again, run `sudo rm -rf /usr/local/zex /usr/local/bin/zex`.
 
 After either of these, open a new terminal and go on with `zex doctor` at the end of this section. The rest of the
 section is the same by hand.

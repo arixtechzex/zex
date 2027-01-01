@@ -106,11 +106,10 @@ development repository, whose history isn't in this one.
 | | Tests | Passed | Failed | Skipped |
 |---|---|---|---|---|
 | macOS, Apple M4 | 6,649 | 6,648 | 0 | 1 |
-| Linux x86-64 server, Ubuntu 24.04 | 6,615 | 6,614 | 0 | 1 |
+| Linux x86-64 server, Ubuntu 24.04 | 6,649 | 6,648 | 0 | 1 |
 
-These are the tests of the packages of the compiler and the programs of five suites in `tests/`: `run`, `native`,
-`late-drop`, `fail` and `attack`. The row for macOS covers all 28 packages, the one for Linux 27, without
-`selfhost/cmd/lsp`. One program counts as skipped because it has nothing to build on that system.
+These are the tests of the 28 packages of the compiler and the programs of five suites in `tests/`: `run`, `native`,
+`late-drop`, `fail` and `attack`. One program counts as skipped because it has nothing to build on that system.
 
 The packages passed the checks of `tools/test-package.py`: 175 for macOS, and 186 for Linux on Ubuntu 24.04.
 AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer were not run on 0.2.0.
@@ -305,9 +304,19 @@ Tools:
 The speed of programs wasn't measured on 0.1.0 or 0.2.0 as a whole, and no such figures are published with them. What was
 measured is how long the compiler takes, and the code for `%` that is new in 0.2.0.
 
-**The compiler of 0.2.0 takes less time and memory than that of 0.1.0.** Processor time and peak memory of `zex check`, the
-lowest and the highest of 3 runs in which the two took turns, on 2027-01-01 on an Apple M4 that was busy with other work
-(load 8).
+**`zex check` of 0.2.0 takes less time and memory than that of 0.1.0 for large programs.** For small ones it takes the
+same time or less, and about the same memory. Processor time and peak memory on 2027-01-01, 0.2.0 against 0.1.0, on
+Linux x86-64:
+
+| Program | Time | Memory |
+|---|---|---|
+| `examples/hello.zex` | 24 % less | the same |
+| `examples/todo` | 2 % less | 4 % more |
+| the package manager of Zex, `selfhost/cmd/pkg` | 14 % less | 15 % less |
+| the interpreter, `selfhost/cmd/interp` | 17 % less | 15 % less |
+| the commands of `zex`, `selfhost/cmd/zex` | 16 % less | 15 % less |
+
+On an Apple M4 that was busy with other work (load 8), the lowest and the highest of 3 runs in which the two took turns:
 
 | Program | 0.1.0 | 0.2.0 |
 |---|---|---|

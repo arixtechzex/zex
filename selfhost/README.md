@@ -60,9 +60,9 @@ ZEX_TEST_ZEX="$PWD/selfhost/cmd/whole/target/release/zex" zex test selfhost/test
 `test/suite` builds a program that runs the programs of `tests/` and compares what they print, and `test/borrow` one for the
 programs that the ownership check has to accept or refuse.
 
-For 0.2.0, on 2027-01-01, these passed: on macOS the tests of the 28 packages here, 767 tests, and on Linux x86-64 those
-of 27, 733 tests, without `cmd/lsp`. The suites `run`, `native`, `late-drop`, `fail` and `attack` on both, 5,881
-programs. `test/borrow` in all its parts on Linux, 12,653 programs, and its part `library` on macOS, 48 programs.
+For 0.2.0, on 2027-01-01, these passed on macOS and on Linux x86-64: the tests of the 28 packages here, 767 tests, and
+the suites `run`, `native`, `late-drop`, `fail` and `attack`, 5,881 programs. `test/borrow` passed in all its parts on
+Linux, 12,653 programs, and in its part `library` on macOS, 48 programs.
 
 ## Where things are
 
